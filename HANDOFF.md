@@ -104,7 +104,7 @@ Verified real-world results so far:
 
 ## 2a. Work in progress
 
-None. Everything is committed. (Session 1 left S2-01 uncommitted; session 2
+None. Everything is committed (session 3 ends at 3ef75f4). (Session 1 left S2-01 uncommitted; session 2
 finished, verified and committed it. Its design is now in §4 D24 and §5.)
 
 ## 3. Environment & toolchain (READ — non-obvious)

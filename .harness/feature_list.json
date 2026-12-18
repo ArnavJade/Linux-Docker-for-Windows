@@ -222,7 +222,7 @@
     "cargo test -p engine-cpu --test cpu_tests"
    ],
    "passes": true,
-   "verified_commit": "PENDING",
+   "verified_commit": "3ef75f4",
    "notes": "async injection by RIP redirect (D30), thread-directed tgkill, fs: rewrite (D31), interruptible wait (D32); Go build + SIGURG preemption verified. Gaps in HANDOFF \u00a77: pipe-read EINTR, SA_RESTART, guest faults still dispatched on the guest stack (F27)"
   },
   {
