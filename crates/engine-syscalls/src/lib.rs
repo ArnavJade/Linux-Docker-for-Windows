@@ -6,6 +6,7 @@ pub mod futex;
 pub mod guest;
 pub mod net;
 pub mod pipe;
+pub mod shm;
 pub mod signal;
 pub mod sys;
 pub mod vfs;
@@ -168,6 +169,20 @@ impl Process {
             sig_pending: Default::default(),
             sig_info: Mutex::new([None; 65]),
         })
+    }
+
+    /// mkdir -p in the overlay (bypassing virtual mounts), for container setup.
+    pub fn ensure_dir(&self, comps: &[&[u8]], mode: u32) -> R<()> {
+        for i in 0..comps.len() {
+            let parent: Vec<Vec<u8>> = comps[..i].iter().map(|c| c.to_vec()).collect();
+            let dir = self.vfs.ov.walk(&parent)?;
+            if self.vfs.ov.lookup(&dir, comps[i])?.is_none() {
+                let mut ino = engine_vfs::inode::Inode::dir(mode);
+                ino.mtime = vfs::now_secs();
+                self.vfs.ov.create(&parent, comps[i], ino)?;
+            }
+        }
+        Ok(())
     }
 
     /// Creates or truncates a container file and writes `data` (resolv.conf etc.).

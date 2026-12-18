@@ -188,6 +188,9 @@ fn run_container(
             eprintln!("winlinux: warning: cannot write {path}: errno {e}");
         }
     }
+    if let Err(e) = p.ensure_dir(&[b"dev", b"shm"], 0o1777) {
+        eprintln!("winlinux: warning: cannot create /dev/shm: errno {e}");
+    }
     let wd = workdir
         .or_else(|| cfg["WorkingDir"].as_str().map(String::from))
         .filter(|w| !w.is_empty())

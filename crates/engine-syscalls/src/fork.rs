@@ -106,7 +106,11 @@ pub fn fork(
     drop(r);
     let pid = child.id();
     let mut out = W(BufWriter::with_capacity(1 << 20, PipeW(w)));
-    if let Err(e) = write_snapshot(p, ctx, &mut out, pid, flags, newsp, ctid, tls) {
+    let child_h = {
+        use std::os::windows::io::AsRawHandle;
+        child.as_raw_handle() as usize
+    };
+    if let Err(e) = write_snapshot(p, ctx, &mut out, (pid, child_h), flags, newsp, ctid, tls) {
         eprintln!("winlinux: fork: snapshot failed: {e}");
         return Err(EAGAIN);
     }
@@ -123,7 +127,7 @@ fn write_snapshot<T: Write>(
     p: &Process,
     ctx: &ThreadCtx,
     o: &mut W<T>,
-    child: u32,
+    (child, child_h): (u32, usize),
     flags: u64,
     newsp: u64,
     ctid: u64,
@@ -272,6 +276,29 @@ fn write_snapshot<T: Write>(
     o.u64(bb)?;
     o.u64(bc)?;
     o.u64(p.mem.arena().0)?;
+    // MAP_SHARED views: the child maps the same sections at the same bases.
+    let views = p.mem.views();
+    o.u64(views.len() as u64)?;
+    for (base, v) in views {
+        let mut h: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+        // SAFETY: duplicating our own section handle into the (suspended-on-pipe) child.
+        unsafe {
+            use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            DuplicateHandle(
+                GetCurrentProcess(),
+                v.section as _,
+                child_h as _,
+                &mut h,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            );
+        }
+        for x in [base, v.size, v.offset, v.access as u64, h as u64] {
+            o.u64(x)?;
+        }
+    }
     let vmas = p.mem.vmas();
     o.u64(vmas.len() as u64)?;
     for (start, v) in vmas {
@@ -279,6 +306,10 @@ fn write_snapshot<T: Write>(
         o.u64(v.end)?;
         o.u64(v.prot as u64)?;
         o.bytes(v.name.as_bytes())?;
+        o.u64(v.shared as u64)?;
+        if v.shared {
+            continue; // the child maps the view itself
+        }
         if v.prot == PROT_NONE {
             o.u64(0)?;
             continue;
@@ -494,6 +525,22 @@ pub fn child_main(
     p.mem.set_brk_state(bb, bc);
     let n = i.u64().map_err(e)?;
     for _ in 0..n {
+        let mut x = [0u64; 5];
+        for v in x.iter_mut() {
+            *v = i.u64().map_err(e)?;
+        }
+        let view = engine_cpu::mem::View {
+            size: x[1],
+            offset: x[2],
+            access: x[3] as u32,
+            section: x[4] as usize,
+        };
+        p.mem
+            .restore_view(x[0], view)
+            .map_err(|en| format!("fork: map shared view {:#x}: errno {en}", x[0]))?;
+    }
+    let n = i.u64().map_err(e)?;
+    for _ in 0..n {
         let (start, end, prot) = (
             i.u64().map_err(e)?,
             i.u64().map_err(e)?,
@@ -501,6 +548,12 @@ pub fn child_main(
         );
         let name = String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned();
         let len = end - start;
+        if i.u64().map_err(e)? != 0 {
+            p.mem
+                .restore_shared_vma(start, end, prot, &name)
+                .map_err(|en| format!("fork: shared vma {start:#x}: errno {en}"))?;
+            continue;
+        }
         let initial = if prot == PROT_NONE {
             PROT_NONE
         } else {

@@ -157,7 +157,7 @@ impl OpenFile {
             // Raw ReadFile, never Rust's buffered stdin: bytes buffered here would be
             // lost to forked children sharing the same stdin.
             FileKind::Stdio(_) | FileKind::Dev(Dev::Tty) => {
-                crate::pipe::read(std_handle(Stdio::In), buf, self.nonblock())?
+                crate::pipe::read_std(std_handle(Stdio::In), buf, self.nonblock())?
             }
             FileKind::Pipe(h) => crate::pipe::read(h.0, buf, self.nonblock())?,
             FileKind::SockPair { r, .. } => crate::pipe::read(r.0, buf, self.nonblock())?,
@@ -202,8 +202,8 @@ impl OpenFile {
                 }
                 return Ok(n);
             }
-            FileKind::Stdio(s) => crate::pipe::write(std_handle(*s), buf)?,
-            FileKind::Dev(Dev::Tty) => crate::pipe::write(std_handle(Stdio::Err), buf)?,
+            FileKind::Stdio(s) => crate::pipe::write_std(std_handle(*s), buf)?,
+            FileKind::Dev(Dev::Tty) => crate::pipe::write_std(std_handle(Stdio::Err), buf)?,
             FileKind::Pipe(h) => crate::pipe::write(h.0, buf)?,
             FileKind::SockPair { w, .. } => match &*w.lock().unwrap() {
                 Some(h) => crate::pipe::write(h.0, buf)?,
@@ -360,11 +360,22 @@ impl Vfs {
     ) -> R<Target> {
         let mut path = path.to_vec();
         let mut base = base.to_vec();
+        // /dev/shm is a real, writable directory of the container's overlay (like
+        // Docker's tmpfs), hidden under the virtual /dev mount.
+        let mut dev_real = false;
         for _ in 0..8 {
-            match self.ov.resolve(&base, &path, follow, &Self::is_mount)? {
+            let is_mount = |c: &[Vec<u8>]| Self::is_mount(c) && !(dev_real && c[0] == b"dev");
+            match self.ov.resolve(&base, &path, follow, &is_mount)? {
                 Resolved::Found { comps, node } => return Ok(Target::Ov { comps, node }),
                 Resolved::Missing { parent, name, .. } => {
                     return Ok(Target::OvMissing { parent, name });
+                }
+                Resolved::Mount { at, rest }
+                    if at[0] == b"dev" && rest.first().is_some_and(|r| r == b"shm") =>
+                {
+                    dev_real = true;
+                    path = rest.join(&b'/');
+                    base = at;
                 }
                 Resolved::Mount { at, rest } => {
                     let full: Vec<u8> = join(&[at.clone(), rest.clone()].concat());
@@ -629,7 +640,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             [b"stdout"] => VNode::Symlink(b"/proc/self/fd/1".to_vec()),
             [b"stderr"] => VNode::Symlink(b"/proc/self/fd/2".to_vec()),
             [b"fd"] => VNode::Symlink(b"/proc/self/fd".to_vec()),
-            [b"shm" | b"pts"] => VNode::Dir(Vec::new()),
+            [b"pts"] => VNode::Dir(Vec::new()),
             _ => return Err(ENOENT),
         }),
         b"proc" => {

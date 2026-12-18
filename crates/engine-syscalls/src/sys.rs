@@ -20,6 +20,24 @@ const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
 
 pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> Flow {
+    // Calls that may block: also log the entry so a hang shows where each thread sits.
+    if p.strace
+        && matches!(
+            nr,
+            0 | 7 | 23 | 35 | 43 | 45 | 61 | 202 | 230 | 232 | 270 | 271 | 281
+        )
+    {
+        let line = format!(
+            "[strace {}] {}({:#x}, {:#x}, {:#x}, {:#x}) ...\n",
+            crate::current_tid(),
+            engine_abi::sysno::name(nr).unwrap_or("?"),
+            a[0],
+            a[1],
+            a[2],
+            a[3]
+        );
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    }
     let r = call(p, ctx, nr, a);
     if p.strace {
         let name = engine_abi::sysno::name(nr).unwrap_or("?");
@@ -32,14 +50,16 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
             Ok(Flow::Resume) => "(sigreturn)".into(),
             Err(e) => format!("-{e} ({})", errno_name(*e)),
         };
-        eprintln!(
-            "[strace {}] {name}({:#x}, {:#x}, {:#x}, {:#x}) = {ret}",
+        // One write per line: eprintln! issues several writes, which interleave across processes.
+        let line = format!(
+            "[strace {}] {name}({:#x}, {:#x}, {:#x}, {:#x}) = {ret}\n",
             crate::current_tid(),
             a[0],
             a[1],
             a[2],
             a[3]
         );
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
     }
     match r {
         Ok(f) => f,
@@ -388,6 +408,39 @@ impl Process {
         }
         let fixed = flags & MAP_FIXED != 0;
         let noreplace = flags & MAP_FIXED_NOREPLACE != 0;
+        let shared = flags & 3 == MAP_SHARED && !fixed && !noreplace;
+        if shared
+            && (flags & MAP_ANONYMOUS != 0
+                || matches!(self.fd(fd as u64)?.kind, FileKind::Dev(Dev::Zero)))
+        {
+            let name = if flags & MAP_ANONYMOUS != 0 {
+                "/dev/zero (deleted)"
+            } else {
+                "/dev/zero"
+            };
+            let s = crate::shm::anon_section(page_up(len))?;
+            let start = self
+                .mem
+                .map_shared(s, 0, len, prot, crate::shm::ACCESS_ALL, name)?;
+            return self.mmap_exec(start, len, prot, name);
+        }
+        if shared && let FileKind::Host { file, .. } = &self.fd(fd as u64)?.kind {
+            let f = self.fd(fd as u64)?;
+            let size = f.size();
+            if off < size {
+                let name = String::from_utf8_lossy(&self.file_path(&f)).into_owned();
+                let (s, access) = crate::shm::file_section(file, f.writable())?;
+                if prot & PROT_WRITE != 0 && !f.writable() {
+                    // SAFETY: closing the section we just created.
+                    unsafe { windows_sys::Win32::Foundation::CloseHandle(s as _) };
+                    return Err(EACCES);
+                }
+                // The mapping stops at EOF: Windows cannot map beyond a file's end.
+                let n = len.min(size - off);
+                let start = self.mem.map_shared(s, off, n, prot, access, &name)?;
+                return self.mmap_exec(start, n, prot, &name);
+            }
+        }
         if flags & MAP_ANONYMOUS != 0 {
             let name = if flags & MAP_STACK != 0 {
                 "[stack]"
@@ -406,8 +459,8 @@ impl Process {
         ) {
             return Err(ENODEV);
         }
-        // shortcut: MAP_SHARED file mappings are private copies (no write-back, no
-        // coherence with write(2)); upgrade with section-backed views when a workload needs it.
+        // shortcut: MAP_SHARED|MAP_FIXED, shared mappings of virtual files and of
+        // ranges past EOF are private copies (no write-back).
         let name = String::from_utf8_lossy(&self.file_path(&f)).into_owned();
         let start = self
             .mem
@@ -432,6 +485,21 @@ impl Process {
                 })?;
         }
         if prot != PROT_READ | PROT_WRITE {
+            self.mem.protect(start, page_up(len), prot)?;
+        }
+        ok(start)
+    }
+
+    fn mmap_exec(&self, start: u64, len: u64, prot: u32, name: &str) -> R<Flow> {
+        if prot & PROT_EXEC != 0 {
+            self.mem
+                .protect(start, page_up(len), PROT_READ | PROT_WRITE)?;
+            self.cpu
+                .on_exec_mapping(&self.mem, start, page_up(len))
+                .map_err(|e| {
+                    eprintln!("winlinux: rewrite of {name} failed: {e}");
+                    ENOMEM
+                })?;
             self.mem.protect(start, page_up(len), prot)?;
         }
         ok(start)
@@ -944,7 +1012,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if a[0] & 0xfff != 0 {
                 return Err(EINVAL);
             }
-            if matches!(a[2] as i32, MADV_DONTNEED) && p.mem.check(a[0], a[1], PROT_WRITE) {
+            // DONTNEED zero-fills private memory; shared pages keep their contents
+            if matches!(a[2] as i32, MADV_DONTNEED)
+                && p.mem.check(a[0], a[1], PROT_WRITE)
+                && !p.mem.vma_at(a[0]).is_some_and(|(_, v)| v.shared)
+            {
                 slice_mut(m, a[0], a[1] as usize)?.fill(0);
             }
             ok(0)
@@ -1810,8 +1882,16 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
                     std::time::Instant::now() + t.saturating_sub(now)
                 })
             };
-            p.futex
-                .wait(addr, word, val, deadline, bitset, &|| p.signal_pending())?;
+            let cross = op & 128 == 0 && p.mem.vma_at(addr).is_some_and(|(_, v)| v.shared);
+            p.futex.wait(
+                addr,
+                word,
+                val,
+                deadline,
+                bitset,
+                &|| p.signal_pending(),
+                cross,
+            )?;
             ok(0)
         }
         1 => ok(p.futex.wake(addr, val, !0)),

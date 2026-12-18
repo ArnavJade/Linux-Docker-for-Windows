@@ -1,4 +1,4 @@
-//! Linux pipes as inheritable Windows anonymous pipes, so they survive fork (a
+//! Linux pipes as inheritable, overlapped Windows named pipes, so they survive fork (a
 //! forked child is a new Windows process that inherits handles by value).
 // HANDLEs are opaque kernel values typed as pointers; they are never dereferenced.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -6,7 +6,8 @@ use engine_abi::errno::*;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
-use windows_sys::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
+use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
 /// An owned, inheritable Win32 handle (closed on drop).
 #[derive(Debug)]
@@ -29,19 +30,65 @@ impl Handle {
     }
 }
 
-/// (read end, write end), both inheritable.
+/// (read end, write end), both inheritable and overlapped. A named pipe, not
+/// CreatePipe: on a synchronous pipe, PeekNamedPipe (poll readiness) blocks
+/// while another thread or process sits in ReadFile on the same handle.
 pub fn pipe() -> Result<(Handle, Handle), i32> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+        PIPE_ACCESS_INBOUND,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    static N: AtomicU32 = AtomicU32::new(0);
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: std::ptr::null_mut(),
         bInheritHandle: 1,
     };
-    let (mut r, mut w) = (std::ptr::null_mut(), std::ptr::null_mut());
-    // SAFETY: out-pointers are valid locals.
-    if unsafe { CreatePipe(&mut r, &mut w, &sa, 1 << 16) } == 0 {
+    let name: Vec<u16> = format!(
+        r"\\.\pipe\winlinux-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect();
+    // SAFETY: name is NUL-terminated; sa is a valid local.
+    let r = unsafe {
+        CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            1 << 16,
+            1 << 16,
+            0,
+            &sa,
+        )
+    };
+    if r == INVALID_HANDLE_VALUE {
         return Err(EMFILE);
     }
-    Ok((Handle(r), Handle(w)))
+    let r = Handle(r);
+    // SAFETY: as above.
+    let w = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            &sa,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        )
+    };
+    if w == INVALID_HANDLE_VALUE {
+        return Err(EMFILE);
+    }
+    Ok((r, Handle(w)))
 }
 
 /// Bytes available to read without blocking; None if the write side is gone.
@@ -61,7 +108,54 @@ pub fn available(h: HANDLE) -> Option<u32> {
     (ok != 0).then_some(avail)
 }
 
+thread_local! {
+    /// Manual-reset event for this thread's overlapped pipe I/O (never closed: lives as long as the thread).
+    static IO_EVENT: HANDLE = {
+        // SAFETY: plain event creation.
+        unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) }
+    };
+}
+
+/// One ReadFile/WriteFile; `ov` = the handle is overlapped (our pipes), else synchronous
+/// (host std handles, which may be files: an OVERLAPPED there would pin the offset).
+/// Returns bytes transferred or the Win32 error.
+fn io(h: HANDLE, ov: bool, op: impl FnOnce(*mut u32, *mut OVERLAPPED) -> i32) -> Result<u32, u32> {
+    use windows_sys::Win32::System::IO::GetOverlappedResult;
+    let mut n = 0u32;
+    if !ov {
+        // SAFETY: trivially safe error query after the call.
+        return if op(&mut n, std::ptr::null_mut()) != 0 {
+            Ok(n)
+        } else {
+            Err(unsafe { GetLastError() })
+        };
+    }
+    // SAFETY: OVERLAPPED is plain data; zero is its valid initial state.
+    let mut o: OVERLAPPED = unsafe { std::mem::zeroed() };
+    o.hEvent = IO_EVENT.with(|e| *e);
+    // SAFETY: `o` outlives the operation: we wait for completion before returning.
+    unsafe {
+        if op(&mut n, &mut o) == 0 && GetLastError() != ERROR_IO_PENDING {
+            return Err(GetLastError());
+        }
+        if GetOverlappedResult(h, &o, &mut n, 1) == 0 {
+            return Err(GetLastError());
+        }
+    }
+    Ok(n)
+}
+
+/// Read from one of our (overlapped) pipes.
 pub fn read(h: HANDLE, buf: &mut [u8], nonblock: bool) -> Result<usize, i32> {
+    read_any(h, buf, nonblock, true)
+}
+
+/// Read from a synchronous host handle (stdin).
+pub fn read_std(h: HANDLE, buf: &mut [u8], nonblock: bool) -> Result<usize, i32> {
+    read_any(h, buf, nonblock, false)
+}
+
+fn read_any(h: HANDLE, buf: &mut [u8], nonblock: bool, ov: bool) -> Result<usize, i32> {
     if nonblock {
         match available(h) {
             Some(0) => return Err(EAGAIN),
@@ -69,36 +163,39 @@ pub fn read(h: HANDLE, buf: &mut [u8], nonblock: bool) -> Result<usize, i32> {
             Some(_) => {}
         }
     }
-    let mut n = 0u32;
     let len = buf.len().min(u32::MAX as usize) as u32;
-    // SAFETY: buf is valid for len bytes; synchronous handle.
-    if unsafe { ReadFile(h, buf.as_mut_ptr(), len, &mut n, std::ptr::null_mut()) } == 0 {
-        // SAFETY: trivially safe.
-        return match unsafe { GetLastError() } {
-            ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => Ok(0),
-            _ => Err(EIO),
-        };
+    // SAFETY: buf is valid for len bytes until `io` returns.
+    match io(h, ov, |n, o| unsafe {
+        ReadFile(h, buf.as_mut_ptr(), len, n, o)
+    }) {
+        Ok(n) => Ok(n as usize),
+        Err(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_HANDLE_EOF) => Ok(0),
+        Err(_) => Err(EIO),
     }
-    Ok(n as usize)
 }
 
+/// Write to one of our (overlapped) pipes.
 pub fn write(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
+    write_any(h, buf, true)
+}
+
+/// Write to a synchronous host handle (stdout/stderr).
+pub fn write_std(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
+    write_any(h, buf, false)
+}
+
+fn write_any(h: HANDLE, buf: &[u8], ov: bool) -> Result<usize, i32> {
     let mut done = 0;
     while done < buf.len() {
-        let mut n = 0u32;
         let len = (buf.len() - done).min(1 << 20) as u32;
-        // SAFETY: buf[done..] is valid for len bytes; synchronous handle.
-        if unsafe { WriteFile(h, buf[done..].as_ptr(), len, &mut n, std::ptr::null_mut()) } == 0 {
-            if done > 0 {
-                break;
-            }
-            // SAFETY: trivially safe.
-            return match unsafe { GetLastError() } {
-                ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => Err(EPIPE),
-                _ => Err(EIO),
-            };
+        let p = buf[done..].as_ptr();
+        // SAFETY: buf[done..] is valid for len bytes until `io` returns.
+        match io(h, ov, |n, o| unsafe { WriteFile(h, p, len, n, o) }) {
+            Ok(n) => done += n as usize,
+            Err(_) if done > 0 => break,
+            Err(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => return Err(EPIPE),
+            Err(_) => return Err(EIO),
         }
-        done += n as usize;
     }
     Ok(done)
 }

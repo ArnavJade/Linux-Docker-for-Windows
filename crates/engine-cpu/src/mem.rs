@@ -5,8 +5,11 @@
 //! 64 KiB-granular reservations made on demand for MAP_FIXED / ET_EXEC addresses
 //! outside it. Inside a reservation Windows commits, decommits and protects at
 //! 4 KiB granularity, which gives Linux semantics for private mappings.
-//! shortcut: no placeholders yet, so MAP_SHARED / section views are unsupported;
-//! upgrade to VirtualAlloc2 placeholders in S2-01 (design doc §2.2).
+//! MAP_SHARED memory is a Windows section view. Views need 64 KiB-aligned bases,
+//! so they live in their own address window (SHARED_BASE) instead of the arena;
+//! a fork child maps the same section at the same base (see `views`).
+//! shortcut: no placeholders, so MAP_FIXED shared mappings and growing mremap of
+//! shared memory are unsupported; upgrade to VirtualAlloc2 placeholders if needed.
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use std::collections::BTreeMap;
@@ -17,6 +20,8 @@ pub const PAGE: u64 = 0x1000;
 const GRAN: u64 = 0x10000;
 const ARENA_BASE: u64 = 0x1000_0000_0000;
 const ARENA_SIZE: u64 = 0x100_0000_0000; // 1 TiB of address space, reserved only
+const SHARED_BASE: u64 = 0x3000_0000_0000;
+const SHARED_SIZE: u64 = 0x100_0000_0000;
 
 pub fn page_down(x: u64) -> u64 {
     x & !(PAGE - 1)
@@ -30,6 +35,20 @@ pub struct Vma {
     pub end: u64,
     pub prot: u32,
     pub name: String,
+    /// Backed by a section view (MAP_SHARED), not private committed pages.
+    pub shared: bool,
+}
+
+/// A mapped section view: `section` is owned (closed when the view goes away).
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    /// Bytes mapped (not page-rounded: file sections can end mid-page).
+    pub size: u64,
+    /// Offset of the view in the section (64 KiB multiple).
+    pub offset: u64,
+    pub section: usize,
+    /// FILE_MAP_* access the view was mapped with.
+    pub access: u32,
 }
 
 pub fn win_prot(prot: u32) -> u32 {
@@ -54,6 +73,8 @@ struct Inner {
     arena: (u64, u64),
     brk_base: u64,
     brk_cur: u64,
+    /// Section views by base address.
+    views: BTreeMap<u64, View>,
 }
 
 pub struct GuestMemory {
@@ -63,6 +84,13 @@ pub struct GuestMemory {
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         let m = self.inner.get_mut().unwrap();
+        for (&base, v) in &m.views {
+            // SAFETY: our own views/handles; no guest code runs any more.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as _ });
+                windows_sys::Win32::Foundation::CloseHandle(v.section as _);
+            }
+        }
         for &base in std::iter::once(&m.arena.0).chain(m.extra.keys()) {
             // SAFETY: releasing reservations this GuestMemory made; no guest code runs any more.
             unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
@@ -184,11 +212,51 @@ impl Inner {
         }
         self.carve(lo, hi);
         let keys: Vec<u64> = self.vmas.range(lo..hi).map(|(&k, _)| k).collect();
+        let mut shared = false;
         for k in keys {
             let v = self.vmas.remove(&k).unwrap();
-            self.decommit(k, v.end)?;
+            if v.shared {
+                shared = true;
+                let mut old = 0;
+                // SAFETY: pages of one of our views; the view itself stays until unused.
+                unsafe { VirtualProtect(k as _, (v.end - k) as usize, PAGE_NOACCESS, &mut old) };
+            } else {
+                self.decommit(k, v.end)?;
+            }
+        }
+        if shared {
+            self.drop_unused_views();
         }
         Ok(())
+    }
+
+    /// Unmaps views no VMA refers to any more.
+    fn drop_unused_views(&mut self) {
+        let dead: Vec<u64> = self
+            .views
+            .iter()
+            .filter(|(b, v)| !self.overlaps(**b, **b + v.size))
+            .map(|(b, _)| *b)
+            .collect();
+        for b in dead {
+            let v = self.views.remove(&b).unwrap();
+            // SAFETY: our own view and section handle, no VMA uses them.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: b as _ });
+                windows_sys::Win32::Foundation::CloseHandle(v.section as _);
+            }
+        }
+    }
+
+    fn find_free_shared(&self, size: u64) -> Option<u64> {
+        let mut cur = SHARED_BASE;
+        for (&b, v) in &self.views {
+            if b >= cur + size {
+                break;
+            }
+            cur = cur.max((b + v.size + GRAN - 1) & !(GRAN - 1));
+        }
+        (cur + size <= SHARED_BASE + SHARED_SIZE).then_some(cur)
     }
 }
 
@@ -225,8 +293,101 @@ impl GuestMemory {
                 arena: (a, a + ARENA_SIZE),
                 brk_base: 0,
                 brk_cur: 0,
+                views: BTreeMap::new(),
             }),
         })
+    }
+
+    /// mmap(MAP_SHARED): maps `len` bytes of `section` from byte `offset` (page
+    /// multiple). Takes ownership of `section` (closed on failure too). `access` is
+    /// the FILE_MAP_* access the section allows; `prot` is applied on top.
+    pub fn map_shared(
+        &self,
+        section: usize,
+        offset: u64,
+        len: u64,
+        prot: u32,
+        access: u32,
+        name: &str,
+    ) -> Result<u64, i32> {
+        let close = || {
+            // SAFETY: the caller handed us this handle.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(section as _) };
+        };
+        let delta = offset % GRAN;
+        // exact bytes: a file section may end mid-page, and a view may not exceed it
+        let size = delta + len;
+        let mut m = self.inner.lock().unwrap();
+        let Some(base) = m.find_free_shared((size + GRAN - 1) & !(GRAN - 1)) else {
+            close();
+            return Err(ENOMEM);
+        };
+        let view = View {
+            size,
+            offset: offset - delta,
+            section,
+            access,
+        };
+        if let Err(e) = map_view(base, &view) {
+            close();
+            return Err(e);
+        }
+        m.views.insert(base, view);
+        let start = base + delta;
+        let end = start + page_up(len);
+        m.vmas.insert(
+            start,
+            Vma {
+                end,
+                prot,
+                name: name.to_string(),
+                shared: true,
+            },
+        );
+        set_prot(base, start - base, PROT_NONE)?;
+        set_prot(start, end - start, prot)?;
+        set_prot(end, page_up(base + size).saturating_sub(end), PROT_NONE)?;
+        Ok(start)
+    }
+
+    /// Section views (base, view) for fork snapshots.
+    pub fn views(&self) -> Vec<(u64, View)> {
+        self.inner
+            .lock()
+            .unwrap()
+            .views
+            .iter()
+            .map(|(&b, v)| (b, *v))
+            .collect()
+    }
+
+    /// Fork child: maps a parent's view at the same base (the VMAs follow with
+    /// `restore_shared_vma`). Takes ownership of `view.section`.
+    pub fn restore_view(&self, base: u64, view: View) -> Result<(), i32> {
+        map_view(base, &view)?;
+        set_prot(base, page_up(view.size), PROT_NONE)?;
+        self.inner.lock().unwrap().views.insert(base, view);
+        Ok(())
+    }
+
+    pub fn restore_shared_vma(
+        &self,
+        start: u64,
+        end: u64,
+        prot: u32,
+        name: &str,
+    ) -> Result<(), i32> {
+        set_prot(start, end - start, prot)?;
+        self.inner.lock().unwrap().vmas.insert(
+            start,
+            Vma {
+                end,
+                prot,
+                name: name.to_string(),
+                shared: true,
+            },
+        );
+        Ok(())
     }
 
     pub fn arena(&self) -> (u64, u64) {
@@ -279,6 +440,7 @@ impl GuestMemory {
                 end: start + len,
                 prot,
                 name: name.to_string(),
+                shared: false,
             },
         );
         Ok(start)
@@ -335,6 +497,24 @@ impl GuestMemory {
         let mut m = self.inner.lock().unwrap();
         if !m.covered(lo, hi) {
             return Err(ENOMEM);
+        }
+        m.carve(lo, hi);
+        let shared: Vec<(u64, u64)> = m
+            .vmas
+            .range(lo..hi)
+            .filter(|(_, v)| v.shared)
+            .map(|(&s, v)| (s, v.end))
+            .collect();
+        if !shared.is_empty() {
+            // shortcut: a range mixing private and shared VMAs is changed VMA by VMA
+            // only for the shared ones; mixed mprotect calls are not seen in practice.
+            for &(s, e) in &shared {
+                set_prot(s, e - s, prot).map_err(|_| EACCES)?;
+            }
+            for (_, v) in m.vmas.range_mut(lo..hi) {
+                v.prot = prot;
+            }
+            return Ok(());
         }
         if prot == PROT_NONE {
             m.chunks(lo, hi, |a, b| {
@@ -464,6 +644,9 @@ impl GuestMemory {
         if !self.check_mapped(old, old_len) {
             return Err(EFAULT);
         }
+        if v.shared && new_len > old_len {
+            return Err(ENOMEM); // see module shortcut
+        }
         if new_len <= old_len {
             if new_len < old_len {
                 self.unmap(old + new_len, old_len - new_len)?;
@@ -495,6 +678,36 @@ impl GuestMemory {
     fn check_mapped(&self, addr: u64, len: u64) -> bool {
         self.inner.lock().unwrap().covered(addr, addr + len)
     }
+}
+
+fn map_view(base: u64, v: &View) -> Result<(), i32> {
+    // SAFETY: mapping a section we own at a free 64 KiB-aligned address of our window.
+    let p = unsafe {
+        MapViewOfFileEx(
+            v.section as _,
+            v.access,
+            (v.offset >> 32) as u32,
+            v.offset as u32,
+            v.size as usize,
+            base as _,
+        )
+    };
+    if p.Value as u64 != base {
+        return Err(ENOMEM);
+    }
+    Ok(())
+}
+
+fn set_prot(at: u64, len: u64, prot: u32) -> Result<(), i32> {
+    if len == 0 {
+        return Ok(());
+    }
+    let mut old = 0;
+    // SAFETY: pages of one of our section views.
+    if unsafe { VirtualProtect(at as _, len as usize, win_prot(prot), &mut old) } == 0 {
+        return Err(EACCES);
+    }
+    Ok(())
 }
 
 impl Inner {

@@ -21,6 +21,10 @@ pub struct Futexes {
 impl Futexes {
     /// FUTEX_WAIT[_BITSET]. `word` must point at the (checked, mapped) futex word.
     /// `interrupted` is polled every 20 ms; when true the wait ends with EINTR.
+    /// `cross_process`: the word is in shared memory, where wakers in other processes
+    /// cannot reach this queue; the word is polled (2 ms) and a change ends the wait
+    /// like a (permitted) spurious wakeup.
+    #[allow(clippy::too_many_arguments)]
     pub fn wait(
         &self,
         addr: u64,
@@ -29,6 +33,7 @@ impl Futexes {
         deadline: Option<Instant>,
         bitset: u32,
         interrupted: &dyn Fn() -> bool,
+        cross_process: bool,
     ) -> Result<(), i32> {
         if bitset == 0 {
             return Err(EINVAL);
@@ -45,7 +50,7 @@ impl Futexes {
             }
             q.entry(addr).or_default().push_back(w.clone());
         }
-        let slice = std::time::Duration::from_millis(20);
+        let slice = std::time::Duration::from_millis(if cross_process { 2 } else { 20 });
         let mut woken = w.woken.lock().unwrap();
         let mut why = ETIMEDOUT;
         while !*woken {
@@ -55,6 +60,10 @@ impl Futexes {
             }
             if interrupted() {
                 why = EINTR;
+                break;
+            }
+            if cross_process && word.load(Ordering::SeqCst) != val {
+                why = 0;
                 break;
             }
             let nap = deadline.map_or(slice, |d| (d - now).min(slice));
@@ -73,7 +82,7 @@ impl Futexes {
             if v.is_empty() {
                 q.remove(&addr);
             }
-            return Err(why);
+            return if why == 0 { Ok(()) } else { Err(why) };
         }
         Ok(())
     }
@@ -147,11 +156,14 @@ mod tests {
     fn wait_wake_timeout() {
         let f = Arc::new(Futexes::default());
         let word = Arc::new(AtomicU32::new(0));
-        assert_eq!(f.wait(1, &word, 5, None, !0, &|| false), Err(EAGAIN));
+        assert_eq!(f.wait(1, &word, 5, None, !0, &|| false, false), Err(EAGAIN));
         let dl = Instant::now() + Duration::from_millis(20);
-        assert_eq!(f.wait(1, &word, 0, Some(dl), !0, &|| false), Err(ETIMEDOUT));
+        assert_eq!(
+            f.wait(1, &word, 0, Some(dl), !0, &|| false, false),
+            Err(ETIMEDOUT)
+        );
         let (f2, w2) = (f.clone(), word.clone());
-        let t = std::thread::spawn(move || f2.wait(1, &w2, 0, None, !0, &|| false));
+        let t = std::thread::spawn(move || f2.wait(1, &w2, 0, None, !0, &|| false, false));
         while f.wake(1, 1, !0) == 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
