@@ -1,0 +1,319 @@
+//! Native guest execution: per-thread context, SysV<->Win64 trampolines and VEH.
+//!
+//! Flow: `run(ctx)` -> `winlinux_enter_guest` saves host callee-saved state, loads
+//! guest state from `ctx` and jumps to guest code. A rewritten `syscall` reaches
+//! `winlinux_syscall_entry` (via the runtime entry stub that loads `ctx` into R11
+//! from the TEB TLS slot), which saves all guest state and returns from
+//! `winlinux_enter_guest` with `stop = STOP_SYSCALL`. Faults in guest code are
+//! caught by the VEH, which copies the CPU context into `ctx` and also exits.
+//! Linux `syscall` clobbers RCX (= return RIP) and R11 (= RFLAGS), which is why
+//! the entry path may use them. The guest red zone (128 bytes below RSP) is never
+//! written; the host side runs on the thread's own Windows stack.
+use crate::backend::GuestRegs;
+use iced_x86::{Decoder, DecoderOptions, Register};
+use std::arch::{asm, global_asm};
+use std::collections::HashSet;
+use std::mem::offset_of;
+use std::sync::{OnceLock, RwLock};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Diagnostics::Debug::*;
+use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Threading::{TlsAlloc, TlsGetValue, TlsSetValue};
+
+pub const STOP_SYSCALL: u64 = 1;
+pub const STOP_FAULT: u64 = 2;
+pub const XSAVE_SIZE: usize = 0x3000;
+
+#[repr(C, align(64))]
+pub struct ThreadCtx {
+    pub regs: GuestRegs,
+    pub host_rsp: u64,
+    pub in_guest: u64,
+    pub stop: u64,
+    /// Windows exception code / fault address / access kind (0 read, 1 write, 8 exec).
+    pub fault_code: u64,
+    pub fault_addr: u64,
+    pub fault_access: u64,
+    _pad: [u64; 6],
+    pub xsave: [u8; XSAVE_SIZE],
+}
+const _: () = assert!(offset_of!(ThreadCtx, xsave) % 64 == 0);
+
+impl ThreadCtx {
+    pub fn new() -> Box<ThreadCtx> {
+        // SAFETY: all-zero is a valid ThreadCtx (plain integers / byte arrays).
+        let mut c: Box<ThreadCtx> = unsafe { Box::new_zeroed().assume_init() };
+        c.regs.rflags = 0x202;
+        // Legacy region: FCW (x87 control) = 0x37F at 0, MXCSR = 0x1F80 at 24.
+        // XSTATE_BV stays 0 so xrstor loads the init state for everything except MXCSR.
+        c.xsave[0..2].copy_from_slice(&0x37Fu16.to_le_bytes());
+        c.xsave[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        c
+    }
+
+    /// Guest MXCSR from the saved XSAVE area.
+    pub fn mxcsr(&self) -> u32 {
+        u32::from_le_bytes(self.xsave[24..28].try_into().unwrap())
+    }
+}
+
+macro_rules! r {
+    ($f:ident) => {
+        offset_of!(ThreadCtx, regs) + offset_of!(GuestRegs, $f)
+    };
+}
+
+global_asm!(
+    ".globl winlinux_enter_guest",
+    "winlinux_enter_guest:",
+    "push rbx", "push rbp", "push rdi", "push rsi", "push r12", "push r13", "push r14", "push r15",
+    "sub rsp, 168",
+    "movdqu [rsp], xmm6", "movdqu [rsp+16], xmm7", "movdqu [rsp+32], xmm8", "movdqu [rsp+48], xmm9",
+    "movdqu [rsp+64], xmm10", "movdqu [rsp+80], xmm11", "movdqu [rsp+96], xmm12", "movdqu [rsp+112], xmm13",
+    "movdqu [rsp+128], xmm14", "movdqu [rsp+144], xmm15",
+    "stmxcsr [rsp+160]", "fnstcw [rsp+164]",
+    "mov [rcx + {host_rsp}], rsp",
+    "mov r11, rcx",
+    "mov qword ptr [r11 + {in_guest}], 1",
+    "mov eax, -1", "mov edx, -1",
+    "xrstor64 [r11 + {xsave}]",
+    "mov rax, [r11 + {fs}]",
+    "wrfsbase rax",
+    // Build [rflags, rip] below the guest red zone, restore GPRs, popfq, jump.
+    "mov rsp, [r11 + {rsp}]",
+    "lea rsp, [rsp - 128]",
+    "push qword ptr [r11 + {rip}]",
+    "push qword ptr [r11 + {rflags}]",
+    "mov rax, [r11 + {rax}]", "mov rbx, [r11 + {rbx}]", "mov rcx, [r11 + {rcx}]", "mov rdx, [r11 + {rdx}]",
+    "mov rsi, [r11 + {rsi}]", "mov rdi, [r11 + {rdi}]", "mov rbp, [r11 + {rbp}]", "mov r8, [r11 + {r8}]",
+    "mov r9, [r11 + {r9}]", "mov r10, [r11 + {r10}]", "mov r12, [r11 + {r12}]", "mov r13, [r11 + {r13}]",
+    "mov r14, [r11 + {r14}]", "mov r15, [r11 + {r15}]",
+    "mov r11, [r11 + {r11}]",
+    "popfq",
+    "lea rsp, [rsp + 136]",
+    "jmp qword ptr [rsp - 136]",
+
+    // Entered from guest code with R11 = ctx, RCX = return RIP, everything else guest.
+    ".globl winlinux_syscall_entry",
+    "winlinux_syscall_entry:",
+    "mov [r11 + {rax}], rax", "mov [r11 + {rbx}], rbx", "mov [r11 + {rdx}], rdx", "mov [r11 + {rsi}], rsi",
+    "mov [r11 + {rdi}], rdi", "mov [r11 + {rbp}], rbp", "mov [r11 + {r8}], r8", "mov [r11 + {r9}], r9",
+    "mov [r11 + {r10}], r10", "mov [r11 + {r12}], r12", "mov [r11 + {r13}], r13", "mov [r11 + {r14}], r14",
+    "mov [r11 + {r15}], r15",
+    "mov [r11 + {rip}], rcx",
+    "mov [r11 + {rcx}], rcx",
+    "mov [r11 + {rsp}], rsp",
+    "lea rsp, [rsp - 128]",
+    "pushfq",
+    "pop rax",
+    "lea rsp, [rsp + 128]",
+    "mov [r11 + {rflags}], rax",
+    "mov [r11 + {r11}], rax",
+    "mov eax, -1", "mov edx, -1",
+    "xsave64 [r11 + {xsave}]",
+    "mov qword ptr [r11 + {stop}], 1",
+    // Return from winlinux_enter_guest to the host.
+    ".globl winlinux_exit_to_host",
+    "winlinux_exit_to_host:",
+    "mov qword ptr [r11 + {in_guest}], 0",
+    "mov rsp, [r11 + {host_rsp}]",
+    "movdqu xmm6, [rsp]", "movdqu xmm7, [rsp+16]", "movdqu xmm8, [rsp+32]", "movdqu xmm9, [rsp+48]",
+    "movdqu xmm10, [rsp+64]", "movdqu xmm11, [rsp+80]", "movdqu xmm12, [rsp+96]", "movdqu xmm13, [rsp+112]",
+    "movdqu xmm14, [rsp+128]", "movdqu xmm15, [rsp+144]",
+    "ldmxcsr [rsp+160]", "fldcw [rsp+164]",
+    "add rsp, 168",
+    "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx",
+    "ret",
+
+    // Entered via VEH redirect after a guest fault; GPRs already copied by the VEH.
+    ".globl winlinux_fault_entry",
+    "winlinux_fault_entry:",
+    "mov eax, -1", "mov edx, -1",
+    "xsave64 [r11 + {xsave}]",
+    "jmp winlinux_exit_to_host",
+    host_rsp = const offset_of!(ThreadCtx, host_rsp),
+    in_guest = const offset_of!(ThreadCtx, in_guest),
+    stop = const offset_of!(ThreadCtx, stop),
+    xsave = const offset_of!(ThreadCtx, xsave),
+    fs = const r!(fs_base),
+    rsp = const r!(rsp), rip = const r!(rip), rflags = const r!(rflags),
+    rax = const r!(rax), rbx = const r!(rbx), rcx = const r!(rcx), rdx = const r!(rdx),
+    rsi = const r!(rsi), rdi = const r!(rdi), rbp = const r!(rbp), r8 = const r!(r8),
+    r9 = const r!(r9), r10 = const r!(r10), r11 = const r!(r11), r12 = const r!(r12),
+    r13 = const r!(r13), r14 = const r!(r14), r15 = const r!(r15),
+);
+
+unsafe extern "win64" {
+    fn winlinux_enter_guest(ctx: *mut ThreadCtx);
+    fn winlinux_syscall_entry();
+    fn winlinux_fault_entry();
+}
+
+struct Globals {
+    tls_index: u32,
+    /// Runtime stub: `mov r11, gs:[TlsSlots+idx*8]; jmp winlinux_syscall_entry`.
+    entry_stub: u64,
+    ud2_sites: RwLock<HashSet<u64>>,
+}
+
+static G: OnceLock<Globals> = OnceLock::new();
+
+/// Number of FS_BASE repairs done by the VEH (diagnostics).
+pub static FS_REPAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn g() -> &'static Globals {
+    G.get_or_init(|| {
+        // SAFETY: plain Win32 calls; results checked.
+        let idx = unsafe { TlsAlloc() };
+        assert!(
+            idx < 64,
+            "TLS index {idx} >= 64 needs TlsExpansionSlots (not supported)"
+        );
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as *mut u8;
+        assert!(!page.is_null());
+        let disp = 0x1480u32 + idx * 8; // TEB.TlsSlots on x64
+        let mut code = vec![0x65, 0x4C, 0x8B, 0x1C, 0x25];
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
+        code.extend_from_slice(&(winlinux_syscall_entry as *const () as u64).to_le_bytes());
+        // SAFETY: page is a fresh 4 KiB RW allocation; code is < 32 bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
+            let mut old = 0;
+            VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old);
+            AddVectoredExceptionHandler(1, Some(veh));
+        }
+        Globals {
+            tls_index: idx,
+            entry_stub: page as u64,
+            ud2_sites: RwLock::new(HashSet::new()),
+        }
+    })
+}
+
+/// One-time init; returns the address guest patch stubs jump to.
+pub fn syscall_entry_stub() -> u64 {
+    g().entry_stub
+}
+
+pub fn register_ud2_site(rip: u64) {
+    g().ud2_sites.write().unwrap().insert(rip);
+}
+
+/// True if the CPU and OS allow user-mode WRFSBASE (CPUID.7.0:EBX[0]).
+pub fn has_fsgsbase() -> bool {
+    let r = std::arch::x86_64::__cpuid_count(7, 0);
+    r.ebx & 1 != 0
+}
+
+/// Bytes needed by XSAVE for the features enabled in XCR0 (CPUID.0xD.0:EBX).
+pub fn xsave_size() -> usize {
+    std::arch::x86_64::__cpuid_count(0xD, 0).ebx as usize
+}
+
+/// Runs the guest thread described by `ctx` until it issues a syscall or faults.
+/// Returns `ctx.stop` (STOP_SYSCALL / STOP_FAULT). `ctx` must stay at a fixed
+/// address while the thread runs guest code (it is reachable from TLS).
+pub fn run(ctx: &mut ThreadCtx) -> u64 {
+    let gl = g();
+    assert!(
+        xsave_size() <= XSAVE_SIZE,
+        "XSAVE area {} > {}",
+        xsave_size(),
+        XSAVE_SIZE
+    );
+    // SAFETY: binds this OS thread to ctx; enter_guest only returns via exit_to_host.
+    unsafe {
+        TlsSetValue(gl.tls_index, ctx as *mut ThreadCtx as _);
+        ctx.stop = 0;
+        winlinux_enter_guest(ctx);
+    }
+    ctx.stop
+}
+
+fn rdfsbase() -> u64 {
+    let v: u64;
+    // SAFETY: FSGSBASE is checked at startup (has_fsgsbase).
+    unsafe { asm!("rdfsbase {}", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
+fn wrfsbase(v: u64) {
+    // SAFETY: as above; writes only this thread's FS base.
+    unsafe { asm!("wrfsbase {}", in(reg) v, options(nomem, nostack)) };
+}
+
+fn uses_fs_segment(rip: u64) -> bool {
+    // SAFETY: rip is the faulting guest instruction; the 15 bytes are inside a code mapping
+    // (an instruction that faults on data access has been fetched successfully).
+    let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, 15) };
+    let ins = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE).decode();
+    ins.segment_prefix() == Register::FS || ins.memory_segment() == Register::FS
+}
+
+unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
+    const CONTINUE_EXECUTION: i32 = -1;
+    const CONTINUE_SEARCH: i32 = 0;
+    let Some(gl) = G.get() else {
+        return CONTINUE_SEARCH;
+    };
+    // SAFETY: TlsGetValue on our own slot; null for non-guest threads.
+    let ctxp = unsafe { TlsGetValue(gl.tls_index) } as *mut ThreadCtx;
+    if ctxp.is_null() {
+        return CONTINUE_SEARCH;
+    }
+    // SAFETY: the OS passes valid pointers; ctxp was set by `run` on this thread.
+    let (rec, c, ctx) = unsafe {
+        (
+            &*(*info).ExceptionRecord,
+            &mut *(*info).ContextRecord,
+            &mut *ctxp,
+        )
+    };
+    if ctx.in_guest == 0 {
+        return CONTINUE_SEARCH;
+    }
+    let code = rec.ExceptionCode;
+    // 1. Windows reset FS_BASE on a context switch: restore and retry (design §2.4).
+    if code == EXCEPTION_ACCESS_VIOLATION
+        && ctx.regs.fs_base != 0
+        && rdfsbase() != ctx.regs.fs_base
+        && uses_fs_segment(c.Rip)
+    {
+        wrfsbase(ctx.regs.fs_base);
+        FS_REPAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return CONTINUE_EXECUTION;
+    }
+    // 2. ud2 placed over a `syscall` that had no room for a jmp patch.
+    if code == EXCEPTION_ILLEGAL_INSTRUCTION && gl.ud2_sites.read().unwrap().contains(&c.Rip) {
+        c.Rcx = c.Rip + 2;
+        c.R11 = ctxp as u64;
+        c.Rip = winlinux_syscall_entry as *const () as u64;
+        return CONTINUE_EXECUTION;
+    }
+    // 3. Genuine guest fault: capture state and leave guest execution.
+    let r = &mut ctx.regs;
+    (r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp) =
+        (c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp);
+    (r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15) =
+        (c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15);
+    (r.rip, r.rflags) = (c.Rip, c.EFlags as u64);
+    ctx.stop = STOP_FAULT;
+    ctx.fault_code = code as u32 as u64;
+    ctx.fault_access = rec.ExceptionInformation[0] as u64;
+    ctx.fault_addr = if code == EXCEPTION_ACCESS_VIOLATION {
+        rec.ExceptionInformation[1] as u64
+    } else {
+        c.Rip
+    };
+    c.R11 = ctxp as u64;
+    c.Rip = winlinux_fault_entry as *const () as u64;
+    CONTINUE_EXECUTION
+}

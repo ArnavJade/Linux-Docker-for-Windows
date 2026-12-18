@@ -1,0 +1,26 @@
+[package]
+name = "engine-cpu"
+description = "Guest memory, ELF loader, syscall rewriter, SysV<->Win64 trampoline and VEH for native x86-64 Linux execution."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-abi.workspace = true
+goblin = { version = "0.10", default-features = false, features = ["std", "elf64", "elf32", "endian_fd"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info", "intel"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_Security_Cryptography",
+    "Win32_System_SystemInformation",
+] }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "code_asm"] }

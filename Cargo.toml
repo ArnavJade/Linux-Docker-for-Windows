@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine-abi", "crates/engine-vfs", "crates/cli-runner"]
+members = ["crates/engine-abi", "crates/engine-vfs", "crates/engine-cpu", "crates/cli-runner"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +18,7 @@ too_many_arguments = "allow"
 [workspace.dependencies]
 engine-abi = { path = "crates/engine-abi" }
 engine-vfs = { path = "crates/engine-vfs" }
+engine-cpu = { path = "crates/engine-cpu" }
 windows-sys = "0.61"
 
 [profile.dev]

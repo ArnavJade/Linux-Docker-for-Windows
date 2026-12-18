@@ -1,0 +1,262 @@
+//! Tier-1 tests of the native execution core with hand-assembled guest code.
+use engine_abi::flags::*;
+use engine_cpu::cpu::{has_fsgsbase, xsave_size};
+use engine_cpu::rewrite::rewrite_region;
+use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend, ThreadCtx};
+use iced_x86::code_asm::*;
+use std::sync::OnceLock;
+
+fn mem() -> &'static GuestMemory {
+    static M: OnceLock<GuestMemory> = OnceLock::new();
+    M.get_or_init(|| GuestMemory::new().unwrap())
+}
+
+/// Assembles guest code, rewrites its syscalls, maps it RX. Returns (entry, stats).
+fn code(
+    f: impl FnOnce(&mut CodeAssembler) -> Result<(), IcedError>,
+) -> (u64, engine_cpu::rewrite::RewriteStats) {
+    let m = mem();
+    let addr = m
+        .map(
+            0,
+            0x10000,
+            PROT_READ | PROT_WRITE,
+            false,
+            false,
+            "test-code",
+        )
+        .unwrap();
+    let mut a = CodeAssembler::new(64).unwrap();
+    f(&mut a).unwrap();
+    let bytes = a.assemble(addr).unwrap();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
+    let st = rewrite_region(m, addr, bytes.len() as u64).unwrap();
+    m.protect(addr, 0x10000, PROT_READ | PROT_EXEC).unwrap();
+    (addr, st)
+}
+
+fn thread(entry: u64) -> Box<ThreadCtx> {
+    let stack = mem()
+        .map(
+            0,
+            0x10000,
+            PROT_READ | PROT_WRITE,
+            false,
+            false,
+            "test-stack",
+        )
+        .unwrap();
+    let mut t = ThreadCtx::new();
+    t.regs.rip = entry;
+    t.regs.rsp = stack + 0x10000 - 64;
+    t
+}
+
+fn run(t: &mut ThreadCtx) -> CpuStopReason {
+    NativeRewriterBackend.run_thread(t)
+}
+
+#[test]
+fn cpu_features() {
+    assert!(has_fsgsbase(), "FSGSBASE required");
+    assert!(xsave_size() <= engine_cpu::cpu::XSAVE_SIZE);
+}
+
+#[test]
+fn syscall_roundtrip_preserves_gprs() {
+    let (entry, st) = code(|a| {
+        a.mov(rbx, 0x1111_1111_1111_1111u64)?;
+        a.mov(rdx, 0x3333u64)?;
+        a.mov(rsi, 0x4444u64)?;
+        a.mov(rdi, 0x5555u64)?;
+        a.mov(rbp, 0x6666u64)?;
+        a.mov(r8, 0x8888u64)?;
+        a.mov(r9, 0x9999u64)?;
+        a.mov(r10, 0xAAAAu64)?;
+        a.mov(r12, 0xCCCCu64)?;
+        a.mov(r13, 0xDDDDu64)?;
+        a.mov(r14, 0xEEEEu64)?;
+        a.mov(r15, 0xFFFFu64)?;
+        a.mov(qword_ptr(rsp - 8), rbx)?; // red zone data must survive
+        a.mov(eax, 39)?; // getpid
+        a.syscall()?;
+        a.mov(r12, qword_ptr(rsp - 8))?;
+        a.mov(rdi, rax)?; // result of first syscall
+        a.mov(eax, 60)?;
+        a.syscall()?;
+        Ok(())
+    });
+    assert_eq!((st.syscalls, st.jmp_patched), (2, 2));
+    let mut t = thread(entry);
+    match run(&mut t) {
+        CpuStopReason::Syscall { nr: 39, args } => {
+            assert_eq!(args, [0x5555, 0x4444, 0x3333, 0xAAAA, 0x8888, 0x9999])
+        }
+        r => panic!("{r:?}"),
+    }
+    let r = &t.regs;
+    assert_eq!(
+        (r.rbx, r.rbp, r.r12, r.r13, r.r14, r.r15),
+        (
+            0x1111_1111_1111_1111,
+            0x6666,
+            0xCCCC,
+            0xDDDD,
+            0xEEEE,
+            0xFFFF
+        )
+    );
+    assert_eq!(r.rcx, r.rip, "Linux: RCX = return RIP");
+    t.regs.rax = 4242;
+    match run(&mut t) {
+        CpuStopReason::Syscall { nr: 60, args } => assert_eq!(args[0], 4242),
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(t.regs.r12, 0x1111_1111_1111_1111, "red zone intact");
+}
+
+#[test]
+fn ud2_fallback_for_tiny_stub() {
+    // `syscall; ret` right at a function start: no 5-byte window -> ud2 + VEH.
+    let (entry, st) = code(|a| {
+        let mut f = a.create_label();
+        let mut start = a.create_label();
+        a.jmp(start)?;
+        a.int3()?;
+        a.set_label(&mut f)?;
+        a.syscall()?;
+        a.ret()?;
+        a.int3()?;
+        a.set_label(&mut start)?;
+        a.mov(eax, 39)?;
+        a.call(f)?;
+        a.mov(rdi, rax)?;
+        a.mov(eax, 60)?;
+        a.syscall()?;
+        Ok(())
+    });
+    assert_eq!(st.ud2_patched, 1, "{st:?}");
+    let mut t = thread(entry);
+    assert!(matches!(run(&mut t), CpuStopReason::Syscall { nr: 39, .. }));
+    t.regs.rax = 77;
+    match run(&mut t) {
+        CpuStopReason::Syscall { nr: 60, args } => assert_eq!(args[0], 77),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[test]
+fn fs_base_survives_preemption() {
+    // 300M fs:[0] reads; Windows resets FS_BASE on every context switch, the VEH repairs it.
+    let tls = mem()
+        .map(0, 0x1000, PROT_READ | PROT_WRITE, false, false, "tls")
+        .unwrap();
+    unsafe { *(tls as *mut u64) = 0x75F5_F5F5 };
+    let (entry, _) = code(|a| {
+        let mut top = a.create_label();
+        let mut bad = a.create_label();
+        a.mov(rcx, 3_000_000_000u64)?;
+        a.xor(edi, edi)?;
+        a.set_label(&mut top)?;
+        a.mov(rax, qword_ptr(0).fs())?;
+        a.cmp(rax, 0x75F5_F5F5i32)?;
+        a.jne(bad)?;
+        a.dec(rcx)?;
+        a.jnz(top)?;
+        a.mov(eax, 60)?;
+        a.syscall()?;
+        a.set_label(&mut bad)?;
+        a.mov(edi, 1)?;
+        a.mov(eax, 60)?;
+        a.syscall()?;
+        Ok(())
+    });
+    let mut t = thread(entry);
+    t.regs.fs_base = tls;
+    match run(&mut t) {
+        CpuStopReason::Syscall { nr: 60, args } => {
+            assert_eq!(args[0], 0, "fs:[0] read a wrong value")
+        }
+        r => panic!("{r:?}"),
+    }
+    let n = engine_cpu::cpu::FS_REPAIRS.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("fs repairs: {n}");
+    assert!(
+        n > 0,
+        "expected at least one preemption-induced FS_BASE repair"
+    );
+}
+
+#[test]
+fn guest_fault_is_reported() {
+    let (entry, _) = code(|a| {
+        a.mov(rbx, 0x1234u64)?;
+        a.mov(rax, qword_ptr(0x10))?;
+        Ok(())
+    });
+    let mut t = thread(entry);
+    match run(&mut t) {
+        CpuStopReason::Fault {
+            code,
+            addr,
+            access,
+            rip,
+        } => {
+            assert_eq!((code, addr, access), (0xC000_0005, 0x10, 0));
+            assert_eq!(rip, entry + 10, "rip of the faulting mov");
+        }
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(t.regs.rbx, 0x1234);
+}
+
+#[test]
+fn vector_state_preserved_across_host() {
+    // Guest loads ymm0..15 with distinct patterns, syscalls; the host clobbers all
+    // vector registers and MXCSR; guest then verifies every lane.
+    let data = mem()
+        .map(0, 0x1000, PROT_READ | PROT_WRITE, false, false, "vec")
+        .unwrap();
+    for i in 0..16u64 * 4 {
+        unsafe { *((data as *mut u64).add(i as usize)) = 0x0101_0101_0101_0101 * (i + 1) };
+    }
+    let (entry, _) = code(|a| {
+        let ys = [
+            ymm0, ymm1, ymm2, ymm3, ymm4, ymm5, ymm6, ymm7, ymm8, ymm9, ymm10, ymm11, ymm12, ymm13,
+            ymm14, ymm15,
+        ];
+        a.mov(rbx, data)?;
+        for (i, y) in ys.iter().enumerate() {
+            a.vmovdqu(*y, ymmword_ptr(rbx + (i * 32) as i32))?;
+        }
+        a.mov(eax, 39)?;
+        a.syscall()?;
+        a.xor(edi, edi)?;
+        for (i, y) in ys.iter().enumerate() {
+            a.vpcmpeqq(*y, *y, ymmword_ptr(rbx + (i * 32) as i32))?;
+            a.vpmovmskb(eax, *y)?;
+            a.cmp(eax, -1)?;
+            a.setne(cl)?;
+            a.movzx(ecx, cl)?;
+            a.or(edi, ecx)?;
+        }
+        a.mov(eax, 60)?;
+        a.syscall()?;
+        Ok(())
+    });
+    let mut t = thread(entry);
+    assert!(matches!(run(&mut t), CpuStopReason::Syscall { nr: 39, .. }));
+    unsafe {
+        std::arch::asm!(
+            "vpcmpeqd ymm0, ymm0, ymm0", "vpcmpeqd ymm1, ymm1, ymm1", "vpcmpeqd ymm7, ymm7, ymm7",
+            "vpxor ymm15, ymm15, ymm15", "vpxor ymm8, ymm8, ymm8",
+            out("ymm0") _, out("ymm1") _, out("ymm7") _, out("ymm8") _, out("ymm15") _,
+        )
+    };
+    match run(&mut t) {
+        CpuStopReason::Syscall { nr: 60, args } => {
+            assert_eq!(args[0], 0, "a ymm register changed across the syscall")
+        }
+        r => panic!("{r:?}"),
+    }
+}
