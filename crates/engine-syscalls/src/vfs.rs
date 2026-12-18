@@ -71,6 +71,15 @@ pub enum FileKind {
     Stdio(Stdio),
     /// One end of an inheritable anonymous pipe.
     Pipe(crate::pipe::Handle),
+    Epoll(crate::events::Epoll),
+    EventFd(crate::events::EventFd),
+    /// One end of socketpair(AF_UNIX): a pipe in each direction.
+    /// shortcut: stream semantics only (no datagram boundaries, no SCM_RIGHTS); the
+    /// real AF_UNIX implementation is S3-03.
+    SockPair {
+        r: crate::pipe::Handle,
+        w: Mutex<Option<crate::pipe::Handle>>,
+    },
 }
 
 /// Win32 std handle for a Stdio stream.
@@ -146,6 +155,15 @@ impl OpenFile {
                 crate::pipe::read(std_handle(Stdio::In), buf, self.nonblock())?
             }
             FileKind::Pipe(h) => crate::pipe::read(h.0, buf, self.nonblock())?,
+            FileKind::SockPair { r, .. } => crate::pipe::read(r.0, buf, self.nonblock())?,
+            FileKind::EventFd(e) => {
+                if buf.len() < 8 {
+                    return Err(EINVAL);
+                }
+                buf[..8].copy_from_slice(&e.read(self.nonblock())?.to_le_bytes());
+                return Ok(8);
+            }
+            FileKind::Epoll(_) => return Err(EINVAL),
             FileKind::Dir { .. } => return Err(EISDIR),
         };
         if off.is_none() {
@@ -179,6 +197,16 @@ impl OpenFile {
             FileKind::Stdio(s) => crate::pipe::write(std_handle(*s), buf)?,
             FileKind::Dev(Dev::Tty) => crate::pipe::write(std_handle(Stdio::Err), buf)?,
             FileKind::Pipe(h) => crate::pipe::write(h.0, buf)?,
+            FileKind::SockPair { w, .. } => match &*w.lock().unwrap() {
+                Some(h) => crate::pipe::write(h.0, buf)?,
+                None => return Err(EPIPE),
+            },
+            FileKind::EventFd(e) => {
+                let v: [u8; 8] = buf.get(..8).and_then(|b| b.try_into().ok()).ok_or(EINVAL)?;
+                e.write(u64::from_le_bytes(v))?;
+                8
+            }
+            FileKind::Epoll(_) => return Err(EINVAL),
             FileKind::Dev(Dev::Full) => return Err(ENOSPC),
             FileKind::Dev(_) => buf.len(),
             FileKind::Dir { .. } => return Err(EISDIR),
@@ -625,7 +653,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"uptime"] => VNode::File(b"1000.00 1000.00\n".to_vec()),
                 [b"version"] => VNode::File(b"Linux version 6.6.0-winlinux (winlinux) #1 SMP\n".to_vec()),
                 [b"filesystems"] => VNode::File(b"nodev\tproc\nnodev\ttmpfs\n\toverlay\n".to_vec()),
-                [b"stat"] => VNode::File(b"cpu  0 0 0 0 0 0 0 0 0 0\nbtime 0\n".to_vec()),
+                [b"stat"] => VNode::File(proc_stat()),
                 [b"sys"] => VNode::Dir(Vec::new()),
                 _ => return Err(ENOENT),
             })
@@ -639,6 +667,21 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             _ => return Err(ENOENT),
         }),
     }
+}
+
+fn proc_stat() -> Vec<u8> {
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut s = String::from("cpu  0 0 0 0 0 0 0 0 0 0\n");
+    for i in 0..n {
+        s += &format!("cpu{i} 0 0 0 0 0 0 0 0 0 0\n");
+    }
+    s += &format!(
+        "btime {}\nprocesses 1\nprocs_running 1\n",
+        now_secs() - 1000
+    );
+    s.into_bytes()
 }
 
 fn cpuinfo() -> Vec<u8> {

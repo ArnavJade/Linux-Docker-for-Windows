@@ -1,0 +1,345 @@
+//! Signal delivery (x86-64 rt_sigframe ABI). Signals are delivered when a guest
+//! thread returns from a syscall or faults; blocking waits (poll family, epoll,
+//! futex, nanosleep, pause) notice pending signals and return EINTR.
+//! shortcut: a thread spinning in pure guest code without syscalls is not
+//! interrupted (no SuspendThread-based injection yet; needed for Go preemption).
+use crate::guest::{read_val, write, write_val};
+use crate::{Process, R};
+use engine_abi::KSigaction;
+use engine_abi::errno::*;
+use engine_cpu::ThreadCtx;
+use std::cell::Cell;
+use std::sync::atomic::Ordering;
+
+pub const SIGKILL: u32 = 9;
+pub const SIGSTOP: u32 = 19;
+pub const SIGCHLD: u32 = 17;
+const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_RESTORER: u64 = 0x0400_0000;
+const SA_NODEFER: u64 = 0x4000_0000;
+const SA_RESETHAND: u64 = 0x8000_0000;
+const SS_ONSTACK: i32 = 1;
+const SS_DISABLE: i32 = 2;
+/// sizeof(kernel ucontext) = flags 8 + link 8 + stack_t 24 + sigcontext 256 + sigset 8.
+const UC_SIZE: u64 = 304;
+const UC_MCONTEXT: u64 = 40;
+const UC_SIGMASK: u64 = 296;
+const SIGINFO_SIZE: u64 = 128;
+
+thread_local! {
+    static MASK: Cell<u64> = const { Cell::new(0) };
+    static TPENDING: Cell<u64> = const { Cell::new(0) };
+    /// sigaltstack: (sp, size, flags)
+    static ALTSTACK: Cell<(u64, u64, i32)> = const { Cell::new((0, 0, SS_DISABLE)) };
+    /// rt_sigsuspend: the mask to restore after the handler (saved in the frame).
+    static SUSPEND_RESTORE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+pub fn set_suspend_restore(m: Option<u64>) {
+    SUSPEND_RESTORE.set(m);
+}
+
+pub fn mask() -> u64 {
+    MASK.get()
+}
+
+pub fn set_mask(m: u64) {
+    MASK.set(m & !(bit(SIGKILL) | bit(SIGSTOP)));
+}
+
+pub fn bit(sig: u32) -> u64 {
+    1 << (sig - 1)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// A handler frame was set up in the thread context.
+    Handler,
+    Ignored,
+    /// Default action terminates the process.
+    Fatal,
+}
+
+/// Linux siginfo_t (128 bytes) with the fields we fill.
+#[derive(Clone, Copy)]
+pub struct SigInfo {
+    pub signo: i32,
+    pub code: i32,
+    pub pid: u32,
+    pub status: i32,
+    pub addr: u64,
+}
+
+impl SigInfo {
+    pub fn user(sig: u32, pid: u32) -> SigInfo {
+        SigInfo {
+            signo: sig as i32,
+            code: 0,
+            pid,
+            status: 0,
+            addr: 0,
+        } // SI_USER
+    }
+    fn bytes(&self) -> [u8; SIGINFO_SIZE as usize] {
+        let mut b = [0u8; SIGINFO_SIZE as usize];
+        b[0..4].copy_from_slice(&self.signo.to_le_bytes());
+        b[8..12].copy_from_slice(&self.code.to_le_bytes());
+        if self.addr != 0 {
+            b[16..24].copy_from_slice(&self.addr.to_le_bytes()); // si_addr (SIGSEGV/SIGBUS/SIGILL/SIGFPE)
+        } else {
+            b[16..20].copy_from_slice(&self.pid.to_le_bytes());
+            b[24..28].copy_from_slice(&self.status.to_le_bytes());
+        }
+        b
+    }
+}
+
+impl Process {
+    /// Marks a process-directed signal pending (kill, SIGCHLD).
+    pub fn raise(&self, info: SigInfo) {
+        let sig = info.signo as u32;
+        self.sig_info.lock().unwrap()[sig as usize] = Some(info);
+        self.sig_pending.fetch_or(bit(sig), Ordering::SeqCst);
+    }
+
+    /// Claims a pending signal in `set` without running its handler (sigtimedwait).
+    pub fn take_pending(&self, set: u64) -> Option<SigInfo> {
+        let tp = TPENDING.get() & set;
+        if tp != 0 {
+            let sig = tp.trailing_zeros() + 1;
+            TPENDING.set(TPENDING.get() & !bit(sig));
+            return Some(SigInfo::user(sig, self.pid));
+        }
+        loop {
+            let pp = self.sig_pending.load(Ordering::SeqCst) & set;
+            if pp == 0 {
+                return None;
+            }
+            let sig = pp.trailing_zeros() + 1;
+            if self.sig_pending.fetch_and(!bit(sig), Ordering::SeqCst) & bit(sig) != 0 {
+                return Some(
+                    self.sig_info.lock().unwrap()[sig as usize]
+                        .take()
+                        .unwrap_or(SigInfo::user(sig, 0)),
+                );
+            }
+        }
+    }
+
+    pub fn pending_set(&self) -> u64 {
+        self.sig_pending.load(Ordering::SeqCst) | TPENDING.get()
+    }
+
+    /// A deliverable (unblocked) signal is pending for the calling thread.
+    pub fn signal_pending(&self) -> bool {
+        (self.sig_pending.load(Ordering::SeqCst) | TPENDING.get()) & !MASK.get() != 0
+    }
+
+    /// Delivers at most one pending signal to the calling thread's `ctx`.
+    /// Returns Some(sig) if its default action terminates the process.
+    pub fn deliver_pending(&self, ctx: &mut ThreadCtx) -> Option<u32> {
+        loop {
+            let tp = TPENDING.get() & !MASK.get();
+            let pp = self.sig_pending.load(Ordering::SeqCst) & !MASK.get();
+            let (sig, info) = if tp != 0 {
+                let sig = tp.trailing_zeros() + 1;
+                TPENDING.set(TPENDING.get() & !bit(sig));
+                (sig, SigInfo::user(sig, self.pid))
+            } else if pp != 0 {
+                let sig = pp.trailing_zeros() + 1;
+                if self.sig_pending.fetch_and(!bit(sig), Ordering::SeqCst) & bit(sig) == 0 {
+                    continue; // another thread took it
+                }
+                let info = self.sig_info.lock().unwrap()[sig as usize]
+                    .take()
+                    .unwrap_or(SigInfo::user(sig, 0));
+                (sig, info)
+            } else {
+                return None;
+            };
+            match self.deliver(ctx, info) {
+                Delivery::Handler => return None,
+                Delivery::Ignored => continue,
+                Delivery::Fatal => return Some(sig),
+            }
+        }
+    }
+
+    pub fn deliver(&self, ctx: &mut ThreadCtx, info: SigInfo) -> Delivery {
+        let sig = info.signo as u32;
+        let act = {
+            let mut s = self.sig.lock().unwrap();
+            let a = s.actions[sig as usize];
+            if a.handler > 1 && a.flags & SA_RESETHAND != 0 {
+                s.actions[sig as usize] = KSigaction::default();
+            }
+            a
+        };
+        match act.handler {
+            1 => return Delivery::Ignored,
+            // SIGCHLD SIGCONT SIGURG SIGWINCH ignore; stop signals: no job control yet.
+            0 if matches!(sig, 17 | 18 | 23 | 28 | 19 | 20 | 21 | 22) => return Delivery::Ignored,
+            0 => return Delivery::Fatal,
+            _ => {}
+        }
+        if act.flags & SA_RESTORER == 0 {
+            return Delivery::Fatal; // no way back from the handler
+        }
+        match self.build_frame(ctx, &act, info) {
+            Ok(()) => Delivery::Handler,
+            Err(_) => Delivery::Fatal, // could not write the frame: kernel forces SIGSEGV
+        }
+    }
+
+    fn build_frame(&self, ctx: &mut ThreadCtx, act: &KSigaction, info: SigInfo) -> R<()> {
+        let m = &self.mem;
+        let r = &ctx.regs;
+        let (ass, asz, aflags) = ALTSTACK.get();
+        let on_alt = aflags != SS_DISABLE && r.rsp > ass && r.rsp <= ass + asz;
+        let mut sp = if act.flags & SA_ONSTACK != 0 && aflags != SS_DISABLE && !on_alt {
+            ass + asz
+        } else {
+            r.rsp - 128
+        };
+        // FPU/XSAVE state
+        let xs = engine_cpu::cpu::xsave_size().min(ctx.xsave.len()) as u64;
+        sp = (sp - xs) & !63;
+        let fpstate = sp;
+        write(m, fpstate, &ctx.xsave[..xs as usize])?;
+        // frame: [pretcode][ucontext][siginfo], with (frame + 8) 16-byte aligned
+        let frame = ((sp - (8 + UC_SIZE + SIGINFO_SIZE)) & !15) - 8;
+        let uc = frame + 8;
+        let si = uc + UC_SIZE;
+        write_val(m, frame, &act.restorer)?;
+        let mut u = [0u64; (UC_SIZE / 8) as usize];
+        u[2] = ass;
+        u[3] = (if on_alt { SS_ONSTACK } else { aflags }) as u32 as u64;
+        u[4] = asz;
+        let mc = [
+            r.r8,
+            r.r9,
+            r.r10,
+            r.r11,
+            r.r12,
+            r.r13,
+            r.r14,
+            r.r15,
+            r.rdi,
+            r.rsi,
+            r.rbp,
+            r.rbx,
+            r.rdx,
+            r.rax,
+            r.rcx,
+            r.rsp,
+            r.rip,
+            r.rflags,
+            0x2b_0000_0000_0033, // cs=0x33, gs=0, fs=0, ss=0x2b
+            0,
+            if info.addr != 0 { 14 } else { 0 }, // trapno (#PF) for faults
+            MASK.get(),
+            info.addr, // cr2
+            fpstate,
+        ];
+        u[(UC_MCONTEXT / 8) as usize..(UC_MCONTEXT / 8) as usize + mc.len()].copy_from_slice(&mc);
+        u[(UC_SIGMASK / 8) as usize] = SUSPEND_RESTORE.take().unwrap_or(MASK.get());
+        // SAFETY: plain u64 array viewed as bytes.
+        let ub = unsafe { std::slice::from_raw_parts(u.as_ptr() as *const u8, UC_SIZE as usize) };
+        write(m, uc, ub)?;
+        write(m, si, &info.bytes())?;
+        let sig = info.signo as u32;
+        let mut newmask = MASK.get() | act.mask;
+        if act.flags & SA_NODEFER == 0 {
+            newmask |= bit(sig);
+        }
+        set_mask(newmask);
+        let r = &mut ctx.regs;
+        r.rsp = frame;
+        r.rip = act.handler;
+        r.rdi = sig as u64;
+        r.rsi = si;
+        r.rdx = uc;
+        r.rax = 0;
+        r.rflags &= !(1 << 10 | 1 << 8); // clear DF and TF like the kernel
+        Ok(())
+    }
+
+    /// rt_sigreturn: restore the context saved by `build_frame` (ucontext at rsp).
+    pub fn sigreturn(&self, ctx: &mut ThreadCtx) -> R<()> {
+        let uc = ctx.regs.rsp;
+        let u: [u64; (UC_SIZE / 8) as usize] = read_val(&self.mem, uc)?;
+        let mc = &u[(UC_MCONTEXT / 8) as usize..];
+        let r = &mut ctx.regs;
+        [
+            r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx,
+            r.rdx, r.rax, r.rcx, r.rsp, r.rip,
+        ] = mc[..17].try_into().unwrap();
+        // user-changeable flags only (CF PF AF ZF SF TF DF OF AC)
+        const USER: u64 = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x400 | 0x800 | 0x40000;
+        r.rflags = (r.rflags & !USER) | (mc[17] & USER);
+        let fpstate = mc[23];
+        if fpstate != 0 {
+            let xs = engine_cpu::cpu::xsave_size().min(ctx.xsave.len());
+            let b = crate::guest::slice(&self.mem, fpstate, xs)?;
+            ctx.xsave[..xs].copy_from_slice(b);
+        }
+        set_mask(u[(UC_SIGMASK / 8) as usize]);
+        Ok(())
+    }
+}
+
+/// sigaltstack(ss, old_ss).
+pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
+    let (sp, size, flags) = ALTSTACK.get();
+    let on = flags != SS_DISABLE && rsp > sp && rsp <= sp + size;
+    if old != 0 {
+        let o: [u64; 3] = [
+            sp,
+            (if on { SS_ONSTACK } else { flags }) as u32 as u64,
+            size,
+        ];
+        write_val(&p.mem, old, &o)?;
+    }
+    if ss != 0 {
+        if on {
+            return Err(EPERM);
+        }
+        let n: [u64; 3] = read_val(&p.mem, ss)?;
+        let fl = n[1] as i32;
+        if fl & SS_DISABLE != 0 {
+            ALTSTACK.set((0, 0, SS_DISABLE));
+        } else {
+            if n[2] < 2048 {
+                return Err(ENOMEM);
+            }
+            ALTSTACK.set((n[0], n[2], 0));
+        }
+    }
+    Ok(())
+}
+
+/// tgkill/tkill to the calling thread itself.
+pub fn raise_thread(sig: u32) {
+    TPENDING.set(TPENDING.get() | bit(sig));
+}
+
+/// Fork child / new thread: reset per-thread state (altstack is not inherited by
+/// threads; the mask is).
+pub fn init_thread(mask: u64) {
+    set_mask(mask);
+    TPENDING.set(0);
+    ALTSTACK.set((0, 0, SS_DISABLE));
+}
+
+/// Windows exception code -> (Linux signal, si_code).
+pub fn fault_signal(code: u32, access: u64) -> (u32, i32) {
+    match code {
+        0xC000_001D | 0xC000_0096 => (4, 1), // ILLEGAL_INSTRUCTION / PRIV -> SIGILL
+        0xC000_0094 | 0xC000_0095 => (8, 1), // INT_DIVIDE_BY_ZERO / OVERFLOW -> SIGFPE
+        0x8000_0003 | 0x8000_0004 => (5, 1), // BREAKPOINT / SINGLE_STEP -> SIGTRAP
+        0xC000_0005 if access == 8 => (11, 2), // exec fault -> SEGV_ACCERR
+        0xC000_0005 => (11, 1),              // SEGV_MAPERR (approx.)
+        0x8000_0002 => (7, 1),               // DATATYPE_MISALIGNMENT -> SIGBUS
+        _ => (11, 1),
+    }
+}

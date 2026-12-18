@@ -34,7 +34,7 @@ fn put(p: &Process, parent: &[&str], name: &str, data: &[u8], mode: u32) {
 
 fn run(fix: &str, args: &[&str], env: &[&str]) -> i32 {
     let (ov, dir) = rootfs(fix);
-    let p = Process::new(ov, "test", false).unwrap();
+    let p = std::sync::Arc::new(Process::new(ov, "test", false).unwrap());
     put(&p, &[], fix, &fixture(fix), 0o755);
     put(
         &p,

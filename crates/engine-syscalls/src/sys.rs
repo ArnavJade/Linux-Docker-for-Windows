@@ -19,20 +19,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
 
-pub fn dispatch(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> Flow {
+pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> Flow {
     let r = call(p, ctx, nr, a);
     if p.strace {
         let name = engine_abi::sysno::name(nr).unwrap_or("?");
         let ret = match &r {
             Ok(Flow::Ret(v)) => format!("{:#x}", v),
             Ok(Flow::Exit(c)) => format!("exit {c}"),
+            Ok(Flow::ThreadExit(c)) => format!("thread exit {c}"),
             Ok(Flow::Killed(s)) => format!("killed by signal {s}"),
             Ok(Flow::Exec(_)) => "0 (exec)".into(),
+            Ok(Flow::Resume) => "(sigreturn)".into(),
             Err(e) => format!("-{e} ({})", errno_name(*e)),
         };
         eprintln!(
-            "[strace] {name}({:#x}, {:#x}, {:#x}, {:#x}) = {ret}",
-            a[0], a[1], a[2], a[3]
+            "[strace {}] {name}({:#x}, {:#x}, {:#x}, {:#x}) = {ret}",
+            crate::current_tid(),
+            a[0],
+            a[1],
+            a[2],
+            a[3]
         );
     }
     match r {
@@ -115,6 +121,16 @@ impl Process {
                 s
             }
             FileKind::Dev(d) => virt_stat(&self.file_path(f), &VNode::Dev(*d)),
+            FileKind::SockPair { .. } => {
+                let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
+                s.st_mode = S_IFSOCK | 0o777;
+                s
+            }
+            FileKind::Epoll(_) | FileKind::EventFd(_) => {
+                let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
+                s.st_mode = 0o600;
+                s
+            }
             FileKind::Pipe(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFIFO | 0o600;
@@ -576,27 +592,6 @@ impl Process {
         }
         ok(0)
     }
-
-    fn exit_by_signal(&self, sig: u64) -> R<Flow> {
-        const IGNORED_BY_DEFAULT: [u64; 4] = [17, 23, 28, 18]; // SIGCHLD SIGURG SIGWINCH SIGCONT
-        let h = self
-            .sig
-            .lock()
-            .unwrap()
-            .actions
-            .get(sig as usize)
-            .map(|a| a.handler)
-            .ok_or(EINVAL)?;
-        if sig == 0 || h == 1 || (h == 0 && IGNORED_BY_DEFAULT.contains(&sig)) {
-            return ok(0);
-        }
-        // shortcut: no signal delivery yet (S3); a signal to self with a handler is dropped,
-        // a default-action signal terminates like the kernel would.
-        if h > 1 {
-            return ok(0);
-        }
-        Ok(Flow::Killed(sig as i32))
-    }
 }
 
 /// Re-evaluates `check` (number of ready fds) until it is non-zero or `timeout`
@@ -624,23 +619,30 @@ fn wait_ready(
 }
 
 impl Process {
-    /// poll(2) revents for one fd (POLLIN 1, POLLOUT 4, POLLHUP 0x10, POLLNVAL 0x20).
+    /// poll(2) revents for one fd (POLLNVAL 0x20 for a bad fd).
     fn readiness(&self, fd: i32, events: i16) -> i16 {
-        let Ok(f) = self.fd(fd as u64) else {
-            return 0x20;
-        };
-        let pipe_in = |h| match crate::pipe::available(h) {
-            Some(0) => 0,
-            Some(_) => events & 1,
-            None => (events & 1) | 0x10,
-        };
-        match &f.kind {
-            FileKind::Pipe(h) if f.readable() => pipe_in(h.0),
-            FileKind::Stdio(crate::vfs::Stdio::In) if !f.is_tty() => {
-                pipe_in(crate::vfs::std_handle(crate::vfs::Stdio::In))
-            }
-            _ => events & (1 | 4),
+        match self.fd(fd as u64) {
+            Ok(f) => crate::events::readiness(&f, events as u16 as u32) as i16,
+            Err(_) => 0x20,
         }
+    }
+}
+
+/// nanosleep that returns EINTR (writing the remaining time to `rem`) on a signal.
+fn interruptible_sleep(p: &Process, d: Duration, rem: u64) -> R<Flow> {
+    let end = std::time::Instant::now() + d;
+    loop {
+        let now = std::time::Instant::now();
+        if now >= end {
+            return ok(0);
+        }
+        if p.signal_pending() {
+            if rem != 0 {
+                write_val(&p.mem, rem, &ts(end - now))?;
+            }
+            return Err(EINTR);
+        }
+        std::thread::sleep((end - now).min(Duration::from_millis(10)));
     }
 }
 
@@ -671,7 +673,7 @@ fn rlimit(res: u64) -> Rlimit {
     }
 }
 
-fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
+fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
     let m = &p.mem;
     match nr {
         0 => {
@@ -759,21 +761,69 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             ok(0)
         }
         14 => {
-            let mut s = p.sig.lock().unwrap();
-            let old = s.mask;
+            let old = crate::signal::mask();
             if a[1] != 0 {
                 let set: u64 = read_val(m, a[1])?;
-                s.mask = match a[0] as u32 {
+                crate::signal::set_mask(match a[0] as u32 {
                     SIG_BLOCK => old | set,
                     SIG_UNBLOCK => old & !set,
                     SIG_SETMASK => set,
                     _ => return Err(EINVAL),
-                } & !(1 << 8 | 1 << 18); // SIGKILL, SIGSTOP unblockable
+                });
             }
             if a[2] != 0 {
                 write_val(m, a[2], &old)?;
             }
             ok(0)
+        }
+        15 => {
+            p.sigreturn(ctx)?;
+            Ok(Flow::Resume)
+        }
+        127 => {
+            write_val(m, a[0], &(p.pending_set() & crate::signal::mask()))?;
+            ok(0)
+        }
+        128 => {
+            // rt_sigtimedwait(set, info, timeout, size)
+            let set: u64 = read_val(m, a[0])?;
+            let timeout = if a[2] != 0 {
+                Some(read_ts(p, a[2])?)
+            } else {
+                None
+            };
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(si) = p.take_pending(set) {
+                    if a[1] != 0 {
+                        let mut b = [0u8; 128];
+                        b[0..4].copy_from_slice(&si.signo.to_le_bytes());
+                        b[8..12].copy_from_slice(&si.code.to_le_bytes());
+                        b[16..20].copy_from_slice(&si.pid.to_le_bytes());
+                        b[24..28].copy_from_slice(&si.status.to_le_bytes());
+                        write(m, a[1], &b)?;
+                    }
+                    return ok(si.signo as u64);
+                }
+                if p.signal_pending() {
+                    return Err(EINTR);
+                }
+                if timeout.is_some_and(|t| start.elapsed() >= t) {
+                    return Err(EAGAIN);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        130 => {
+            // rt_sigsuspend(mask): wait for a signal with a temporary mask
+            let tmp: u64 = read_val(m, a[0])?;
+            let old = crate::signal::mask();
+            crate::signal::set_mask(tmp);
+            while !p.signal_pending() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            crate::signal::set_suspend_restore(Some(old));
+            Err(EINTR)
         }
         16 => p.ioctl(a[0], a[1] as u32, a[2]),
         17 => {
@@ -913,15 +963,18 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             ok(a[1])
         }
         34 => {
-            std::thread::sleep(Duration::from_secs(u64::MAX >> 2));
+            while !p.signal_pending() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             Err(EINTR)
         }
         35 => {
-            std::thread::sleep(read_ts(p, a[0])?);
-            ok(0)
+            let d = read_ts(p, a[0])?;
+            interruptible_sleep(p, d, a[1])
         }
         37 | 38 => ok(0), // alarm, setitimer: no timers yet
-        39 | 186 => ok(p.pid),
+        39 => ok(p.pid),
+        186 => ok(crate::current_tid()),
         40 => {
             // sendfile(out, in, *off, count)
             let (out, inp) = (p.fd(a[0])?, p.fd(a[1])?);
@@ -939,9 +992,91 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             ok(w)
         }
         41 => Err(EAFNOSUPPORT),
+        53 => {
+            let ty = a[1] as u32;
+            if a[0] != 1 {
+                return Err(EAFNOSUPPORT); // AF_UNIX only
+            }
+            if !matches!(ty & 0xf, 1 | 2 | 5) {
+                return Err(EINVAL);
+            }
+            let ((r1, w1), (r2, w2)) = (crate::pipe::pipe()?, crate::pipe::pipe()?);
+            let fl = O_RDWR | (ty & O_NONBLOCK);
+            let cloexec = ty & O_CLOEXEC != 0;
+            let mk = |r, w| {
+                OpenFile::new(
+                    FileKind::SockPair {
+                        r,
+                        w: std::sync::Mutex::new(Some(w)),
+                    },
+                    fl,
+                )
+            };
+            let (fa, fb) = {
+                let mut t = p.fds.lock().unwrap();
+                (
+                    t.insert(mk(r2, w1), cloexec)?,
+                    t.insert(mk(r1, w2), cloexec)?,
+                )
+            };
+            write_val(m, a[3], &[fa, fb])?;
+            ok(0)
+        }
+        44 => {
+            let f = p.fd(a[0])?;
+            sock_only(&f)?;
+            ok(f.write(slice(m, a[1], a[2] as usize)?, None)?)
+        }
+        45 => {
+            let f = p.fd(a[0])?;
+            sock_only(&f)?;
+            let n = f.read(slice_mut(m, a[1], a[2] as usize)?, None)?;
+            if a[5] != 0 {
+                write_val(m, a[5], &0u32)?; // no peer address
+            }
+            ok(n)
+        }
+        46 | 47 => {
+            let f = p.fd(a[0])?;
+            sock_only(&f)?;
+            let (iov, cnt) = (
+                read_val::<u64>(m, a[1] + 16)?,
+                read_val::<u64>(m, a[1] + 24)?,
+            );
+            if nr == 47 {
+                write_val(m, a[1] + 8, &0u32)?; // msg_namelen
+                write_val(m, a[1] + 40, &0u64)?; // msg_controllen: no SCM_RIGHTS
+                write_val(m, a[1] + 48, &0i32)?; // msg_flags
+            }
+            p.rw_vec(a[0], iov, cnt, None, nr == 46)
+        }
+        48 => {
+            let f = p.fd(a[0])?;
+            match &f.kind {
+                FileKind::SockPair { w, .. } => {
+                    if a[1] != 0 {
+                        w.lock().unwrap().take(); // SHUT_WR / SHUT_RDWR: peer sees EOF
+                    }
+                    ok(0)
+                }
+                _ => Err(ENOTSOCK),
+            }
+        }
+        54 => {
+            sock_only(&*p.fd(a[0])?)?;
+            ok(0)
+        }
+        55 => {
+            sock_only(&*p.fd(a[0])?)?;
+            // SOL_SOCKET: SO_TYPE(3) -> SOCK_STREAM, SO_ERROR(4) -> 0, others 0
+            let v: i32 = if (a[1], a[2]) == (1, 3) { 1 } else { 0 };
+            write_val(m, a[3], &v)?;
+            write_val(m, a[4], &4u32)?;
+            ok(0)
+        }
         56 => {
             if a[0] & crate::fork::CLONE_THREAD != 0 {
-                return Err(ENOSYS); // threads: S2-02
+                return ok(clone_thread(p, ctx, a)?);
             }
             ok(crate::fork::fork(p, ctx, a[0], a[1], a[2], a[3], a[4])?)
         }
@@ -987,7 +1122,8 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             let envp = guest::str_array(m, envp)?;
             Ok(Flow::Exec(p.exec(&path, argv, envp)?))
         }
-        60 | 231 => Ok(Flow::Exit((a[0] & 0xff) as i32)),
+        60 => Ok(Flow::ThreadExit((a[0] & 0xff) as i32)),
+        231 => Ok(Flow::Exit((a[0] & 0xff) as i32)),
         61 => {
             let (pid, status) = crate::fork::wait(p, a[0] as i32, a[2] & 1 != 0)?;
             if a[1] != 0 && pid != 0 {
@@ -1028,8 +1164,20 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             if sig > 64 {
                 return Err(EINVAL);
             }
-            if pid == p.pid as i32 || pid == 0 || (nr != 62 && pid == 1 && p.pid == 1) {
-                return p.exit_by_signal(sig);
+            let to_self = pid == p.pid as i32
+                || pid == 0
+                || (nr != 62 && (pid as u32 == crate::current_tid() || pid == 1 && p.pid == 1));
+            if to_self || (nr == 234 && a[0] as u32 == p.pid) {
+                if sig != 0 {
+                    if nr == 62 {
+                        p.raise(crate::signal::SigInfo::user(sig as u32, p.pid));
+                    } else {
+                        // shortcut: tgkill/tkill to *another* thread of ours is delivered to the
+                        // calling thread (no cross-thread injection yet).
+                        crate::signal::raise_thread(sig as u32);
+                    }
+                }
+                return ok(0);
             }
             if pid == -1 || pid < 0 {
                 let kids: Vec<u32> = p.children.lock().unwrap().keys().copied().collect();
@@ -1274,10 +1422,7 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             ok(0)
         }
         131 => {
-            if a[1] != 0 {
-                write(m, a[1], &[0u8; 24])?;
-                write_val(m, a[1] + 8, &2i32)?; // SS_DISABLE
-            }
+            crate::signal::sigaltstack(p, a[0], a[1], ctx.regs.rsp)?;
             ok(0)
         }
         135 => ok(0), // personality
@@ -1381,19 +1526,7 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             }
             ok(t)
         }
-        202 => match a[1] & 0x7f {
-            0 | 9 => {
-                let cur: u32 = read_val(m, a[0])?;
-                if cur != a[2] as u32 {
-                    return Err(EAGAIN);
-                }
-                // shortcut: single-threaded until S3, so nobody can wake us; report a
-                // spurious wakeup instead of hanging.
-                Err(EAGAIN)
-            }
-            1 | 10 => ok(0),
-            _ => Err(ENOSYS),
-        },
+        202 => futex(p, a),
         204 => {
             let n = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -1411,7 +1544,10 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             ok(size)
         }
         217 => p.getdents64(a[0], a[1], a[2]),
-        218 => ok(p.pid),
+        218 => {
+            crate::set_clear_tid(a[0]);
+            ok(crate::current_tid())
+        }
         228 => {
             let d = match a[0] as u32 {
                 CLOCK_REALTIME | CLOCK_REALTIME_COARSE => now(),
@@ -1450,8 +1586,7 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             } else {
                 d
             };
-            std::thread::sleep(d);
-            ok(0)
+            interruptible_sleep(p, d, if a[1] & 1 != 0 { 0 } else { a[3] })
         }
         257 => p.openat(a[0], a[1], a[2] as u32, a[3] as u32),
         262 => {
@@ -1487,6 +1622,94 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             }
         }
         273 => ok(0),
+        213 | 291 => {
+            if nr == 291 && a[0] as u32 & !O_CLOEXEC != 0 {
+                return Err(EINVAL);
+            }
+            let f = OpenFile::new(FileKind::Epoll(Default::default()), O_RDWR);
+            ok(p.fds
+                .lock()
+                .unwrap()
+                .insert(f, nr == 291 && a[0] as u32 & O_CLOEXEC != 0)?)
+        }
+        233 => {
+            let (ep, op, fd) = (p.fd(a[0])?, a[1], a[2] as i32);
+            let FileKind::Epoll(e) = &ep.kind else {
+                return Err(EINVAL);
+            };
+            let target = p.fd(fd as u64)?;
+            if Arc::ptr_eq(&ep, &target) {
+                return Err(EINVAL);
+            }
+            let mut m = e.interest.lock().unwrap();
+            match op {
+                1 | 3 => {
+                    let ev: [u32; 3] = read_val(&p.mem, a[3])?; // struct epoll_event is packed: u32 + u64
+                    let data = ev[1] as u64 | (ev[2] as u64) << 32;
+                    if op == 1 && m.get(&fd).is_some_and(|(w, ..)| w.strong_count() > 0) {
+                        return Err(EEXIST);
+                    }
+                    if op == 3 && !m.contains_key(&fd) {
+                        return Err(ENOENT);
+                    }
+                    m.insert(fd, (Arc::downgrade(&target), ev[0], data));
+                }
+                2 => {
+                    m.remove(&fd).ok_or(ENOENT)?;
+                }
+                _ => return Err(EINVAL),
+            }
+            ok(0)
+        }
+        232 | 281 | 441 => {
+            let (ep, evs, max) = (p.fd(a[0])?, a[1], a[2] as i32);
+            let FileKind::Epoll(e) = &ep.kind else {
+                return Err(EINVAL);
+            };
+            if max <= 0 {
+                return Err(EINVAL);
+            }
+            let timeout = if nr == 441 {
+                if a[3] == 0 {
+                    None
+                } else {
+                    Some(read_ts(p, a[3])?)
+                }
+            } else {
+                (a[3] as i32 >= 0).then(|| Duration::from_millis(a[3] as i32 as u64))
+            };
+            let mut ready = Vec::new();
+            wait_ready(p, timeout, || {
+                ready = e.collect(max as usize);
+                Ok(ready.len() as u64)
+            })?;
+            for (i, (ev, data)) in ready.iter().enumerate() {
+                let rec = [*ev, *data as u32, (*data >> 32) as u32];
+                write_val(m, evs + i as u64 * 12, &rec)?;
+            }
+            ok(ready.len())
+        }
+        284 | 290 => {
+            let fl = if nr == 290 { a[1] as u32 } else { 0 };
+            let e = crate::events::EventFd {
+                count: std::sync::Mutex::new(a[0] as u32 as u64),
+                cv: Default::default(),
+                semaphore: fl & 1 != 0,
+            };
+            let f = OpenFile::new(FileKind::EventFd(e), O_RDWR | (fl & O_NONBLOCK));
+            ok(p.fds.lock().unwrap().insert(f, fl & O_CLOEXEC != 0)?)
+        }
+        125 => {
+            // capget: Docker's default capability set for root.
+            const DOCKER_CAPS: u64 = 0xa80425fb;
+            write_val(m, a[0], &0x2008_0522u32)?; // _LINUX_CAPABILITY_VERSION_3
+            if a[1] != 0 {
+                let d = [DOCKER_CAPS as u32, DOCKER_CAPS as u32, 0, 0, 0, 0];
+                write_val(m, a[1], &d)?;
+            }
+            ok(0)
+        }
+        126 => ok(0),
         285 => Err(EOPNOTSUPP),
         302 => {
             if a[3] != 0 {
@@ -1531,6 +1754,93 @@ fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
             }
             Err(ENOSYS)
         }
+    }
+}
+
+/// clone(CLONE_THREAD|CLONE_VM|...): new guest thread sharing everything.
+fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
+    use crate::fork::*;
+    const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+    let (flags, newsp, ptid, ctid, tls) = (a[0], a[1], a[2], a[3], a[4]);
+    if flags & CLONE_VM == 0 {
+        return Err(EINVAL);
+    }
+    let tid = p.next_tid.fetch_add(1, Ordering::Relaxed);
+    let mut c = ThreadCtx::new();
+    c.regs = ctx.regs.clone();
+    c.regs.rax = 0;
+    c.regs.r11 = c.regs.rflags; // what `syscall` returns in r11 (and enables the fast resume)
+    if newsp != 0 {
+        c.regs.rsp = newsp;
+    }
+    if flags & CLONE_SETTLS != 0 {
+        c.regs.fs_base = tls;
+    }
+    c.xsave.copy_from_slice(&ctx.xsave);
+    if flags & CLONE_PARENT_SETTID != 0 {
+        write_val(&p.mem, ptid, &tid)?;
+    }
+    if flags & CLONE_CHILD_SETTID != 0 {
+        write_val(&p.mem, ctid, &tid)?;
+    }
+    let clear = if flags & CLONE_CHILD_CLEARTID != 0 {
+        ctid
+    } else {
+        0
+    };
+    p.spawn_thread(c, tid, clear)?;
+    Ok(tid)
+}
+
+fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
+    use std::sync::atomic::AtomicU32;
+    let (addr, op, val) = (a[0], a[1] as u32, a[2] as u32);
+    if addr & 3 != 0 {
+        return Err(EINVAL);
+    }
+    slice_mut(&p.mem, addr, 4)?;
+    // SAFETY: the 4-byte aligned word is mapped writable (checked above); guest threads
+    // access it atomically as well.
+    let word = unsafe { AtomicU32::from_ptr(addr as *mut u32) };
+    let realtime = op & 256 != 0;
+    match op & 0x7f {
+        0 | 9 => {
+            let bitset = if op & 0x7f == 9 { a[5] as u32 } else { !0 };
+            let deadline = if a[3] == 0 {
+                None
+            } else {
+                let t = read_ts(p, a[3])?;
+                Some(if op & 0x7f == 0 {
+                    std::time::Instant::now() + t // FUTEX_WAIT: relative
+                } else {
+                    let now = if realtime {
+                        now()
+                    } else {
+                        p.start.elapsed() + Duration::from_secs(1000)
+                    };
+                    std::time::Instant::now() + t.saturating_sub(now)
+                })
+            };
+            p.futex
+                .wait(addr, word, val, deadline, bitset, &|| p.signal_pending())?;
+            ok(0)
+        }
+        1 => ok(p.futex.wake(addr, val, !0)),
+        10 => ok(p.futex.wake(addr, val, a[5] as u32)),
+        3 | 4 => {
+            let addr2 = a[4];
+            slice_mut(&p.mem, addr2, 4)?;
+            let cmp = (op & 0x7f == 4).then_some(a[5] as u32);
+            ok(p.futex.requeue(addr, word, cmp, val, addr2, a[3] as u32)?)
+        }
+        _ => Err(ENOSYS),
+    }
+}
+
+fn sock_only(f: &OpenFile) -> R<()> {
+    match f.kind {
+        FileKind::SockPair { .. } => Ok(()),
+        _ => Err(ENOTSOCK),
     }
 }
 

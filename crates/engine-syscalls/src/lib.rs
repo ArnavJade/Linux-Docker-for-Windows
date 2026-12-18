@@ -1,8 +1,11 @@
 //! Linux syscall personality on top of engine-cpu (execution) and engine-vfs (rootfs).
 //! One `Process` = one container init process (fork/threads arrive in S3).
+pub mod events;
 pub mod fork;
+pub mod futex;
 pub mod guest;
 pub mod pipe;
+pub mod signal;
 pub mod sys;
 pub mod vfs;
 
@@ -12,15 +15,15 @@ use engine_cpu::elf::{brk_base_after, build_stack, load_elf};
 use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend, ThreadCtx};
 use engine_vfs::Overlay;
 use engine_vfs::overlay::Comps;
+use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use vfs::{FdTable, FileKind, OpenFile, ProcInfo, Stdio, Target, VNode, Vfs, join};
 
 pub type R<T> = Result<T, i32>;
 
 pub struct Signals {
     pub actions: [KSigaction; 65],
-    pub mask: u64,
 }
 
 pub struct Process {
@@ -43,6 +46,16 @@ pub struct Process {
     pub children: Mutex<std::collections::BTreeMap<u32, std::process::Child>>,
     /// Opaque strings a forked child needs to re-mount the same rootfs (set by the CLI).
     pub mount_args: Vec<String>,
+    pub futex: futex::Futexes,
+    /// Live guest threads.
+    pub threads: AtomicUsize,
+    pub next_tid: AtomicU32,
+    /// Ends the whole host process when a non-main thread (or main with others
+    /// alive) exits the group: docker code for init, win code for forked children.
+    pub hard_exit: fn(Exit) -> !,
+    /// Process-directed pending signals (bit sig-1) and their siginfo.
+    pub sig_pending: std::sync::atomic::AtomicU64,
+    pub sig_info: Mutex<[Option<signal::SigInfo>; 65]>,
 }
 
 /// How the guest process ended.
@@ -72,9 +85,14 @@ impl Exit {
 /// What the run loop does after a syscall.
 pub enum Flow {
     Ret(u64),
+    /// exit_group
     Exit(i32),
+    /// SYS_exit (this thread only)
+    ThreadExit(i32),
     Killed(i32),
     Exec(Box<ThreadCtx>),
+    /// rt_sigreturn: registers were restored wholesale; do not touch rax.
+    Resume,
 }
 
 impl Process {
@@ -104,7 +122,6 @@ impl Process {
             umask: AtomicU32::new(0o022),
             sig: Mutex::new(Signals {
                 actions: [KSigaction::default(); 65],
-                mask: 0,
             }),
             hostname: hostname.as_bytes().to_vec(),
             strace,
@@ -113,6 +130,12 @@ impl Process {
             ppid: 0,
             children: Mutex::new(Default::default()),
             mount_args: Vec::new(),
+            futex: Default::default(),
+            threads: AtomicUsize::new(0),
+            next_tid: AtomicU32::new(1_000_000),
+            hard_exit: exit_docker,
+            sig_pending: Default::default(),
+            sig_info: Mutex::new([None; 65]),
         })
     }
 
@@ -170,6 +193,9 @@ impl Process {
             FileKind::Stdio(_) if f.is_tty() => b"/dev/pts/0".to_vec(),
             FileKind::Stdio(s) => format!("pipe:[{}]", *s as u32 + 1).into_bytes(),
             FileKind::Pipe(h) => format!("pipe:[{}]", h.raw()).into_bytes(),
+            FileKind::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
+            FileKind::SockPair { r, .. } => format!("socket:[{}]", r.raw()).into_bytes(),
+            FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
         }
     }
 
@@ -311,7 +337,58 @@ impl Process {
     }
 
     /// Runs the guest until it exits; returns the container exit status.
-    pub fn run(&self, mut ctx: Box<ThreadCtx>) -> Exit {
+    /// Runs the guest's main thread until the process exits; returns how it ended.
+    pub fn run(self: &Arc<Self>, ctx: Box<ThreadCtx>) -> Exit {
+        TID.set(self.pid);
+        self.threads.fetch_add(1, Ordering::SeqCst);
+        match self.thread_loop(ctx) {
+            ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => e,
+            ThreadEnd::Group(e) => (self.hard_exit)(e),
+            ThreadEnd::Thread(code) => {
+                // Main thread called SYS_exit: the process lives on until its last thread ends.
+                self.thread_exit();
+                while self.threads.load(Ordering::SeqCst) > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Exit::Code(code)
+            }
+        }
+    }
+
+    /// Starts a guest thread (clone with CLONE_THREAD) on a new host thread.
+    pub fn spawn_thread(self: &Arc<Self>, ctx: Box<ThreadCtx>, tid: u32, clear_tid: u64) -> R<()> {
+        let p = self.clone();
+        let mask = signal::mask();
+        self.threads.fetch_add(1, Ordering::SeqCst);
+        std::thread::Builder::new()
+            .name(format!("guest-{tid}"))
+            .stack_size(1 << 20)
+            .spawn(move || {
+                TID.set(tid);
+                CLEAR_TID.set(clear_tid);
+                signal::init_thread(mask);
+                match p.thread_loop(ctx) {
+                    ThreadEnd::Thread(_) => p.thread_exit(),
+                    ThreadEnd::Group(e) => (p.hard_exit)(e),
+                }
+            })
+            .map(|_| ())
+            .map_err(|_| {
+                self.threads.fetch_sub(1, Ordering::SeqCst);
+                EAGAIN
+            })
+    }
+
+    /// CLONE_CHILD_CLEARTID handling + live-thread accounting for an exiting thread.
+    fn thread_exit(&self) {
+        let ct = CLEAR_TID.get();
+        if ct != 0 && guest::write_val(&self.mem, ct, &0u32).is_ok() {
+            self.futex.wake(ct, 1, !0);
+        }
+        self.threads.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    fn thread_loop(self: &Arc<Self>, mut ctx: Box<ThreadCtx>) -> ThreadEnd {
         loop {
             match self.cpu.run_thread(&mut ctx) {
                 CpuStopReason::Syscall { nr, args } => {
@@ -319,9 +396,22 @@ impl Process {
                         Flow::Ret(v) => {
                             ctx.regs.rax = v;
                             ctx.regs.r11 = ctx.regs.rflags;
+                            if let Some(sig) = self.deliver_pending(&mut ctx) {
+                                return ThreadEnd::Group(Exit::Signal(sig as i32));
+                            }
                         }
-                        Flow::Exit(code) => return Exit::Code(code),
-                        Flow::Killed(sig) => return Exit::Signal(sig),
+                        Flow::Resume => {
+                            if let Some(sig) = self.deliver_pending(&mut ctx) {
+                                return ThreadEnd::Group(Exit::Signal(sig as i32));
+                            }
+                        }
+                        Flow::ThreadExit(code) if self.threads.load(Ordering::SeqCst) > 1 => {
+                            return ThreadEnd::Thread(code);
+                        }
+                        Flow::ThreadExit(code) | Flow::Exit(code) => {
+                            return ThreadEnd::Group(Exit::Code(code));
+                        }
+                        Flow::Killed(sig) => return ThreadEnd::Group(Exit::Signal(sig)),
                         Flow::Exec(new) => ctx = new,
                     }
                 }
@@ -331,6 +421,19 @@ impl Process {
                     access,
                     rip,
                 } => {
+                    let (sig, si_code) = signal::fault_signal(code, access);
+                    let info = signal::SigInfo {
+                        signo: sig as i32,
+                        code: si_code,
+                        pid: 0,
+                        status: 0,
+                        addr,
+                    };
+                    if signal::mask() & signal::bit(sig) == 0
+                        && self.deliver(&mut ctx, info) == signal::Delivery::Handler
+                    {
+                        continue; // guest handler (SIGSEGV-based runtimes: JVM, Go, wasm)
+                    }
                     let vma = |a: u64| {
                         self.mem
                             .vma_at(a)
@@ -338,16 +441,42 @@ impl Process {
                             .unwrap_or_else(|| "unmapped".into())
                     };
                     eprintln!(
-                        "winlinux: guest fault {code:#x} ({}) addr {addr:#x} [{}] at rip {rip:#x} [{}]",
+                        "winlinux: guest fault {code:#x} ({}) addr {addr:#x} [{}] at rip {rip:#x} [{}] (tid {})",
                         ["read", "write", "?", "?", "?", "?", "?", "?", "exec"]
                             .get(access as usize)
                             .unwrap_or(&"?"),
                         vma(addr),
-                        vma(rip)
+                        vma(rip),
+                        TID.get()
                     );
-                    return Exit::Signal(11);
+                    return ThreadEnd::Group(Exit::Signal(sig as i32));
                 }
             }
         }
     }
+}
+
+enum ThreadEnd {
+    /// SYS_exit: only this thread ends.
+    Thread(i32),
+    /// exit_group / fatal signal: the whole process ends.
+    Group(Exit),
+}
+
+thread_local! {
+    static TID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static CLEAR_TID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Linux tid of the calling guest thread.
+pub fn current_tid() -> u32 {
+    TID.get()
+}
+
+pub fn set_clear_tid(addr: u64) {
+    CLEAR_TID.set(addr);
+}
+
+fn exit_docker(e: Exit) -> ! {
+    std::process::exit(e.docker_code())
 }

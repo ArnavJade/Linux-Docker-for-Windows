@@ -77,7 +77,7 @@ impl Read for PipeR {
 
 /// Parent side of fork: returns the child's pid.
 pub fn fork(
-    p: &Process,
+    p: &Arc<Process>,
     ctx: &ThreadCtx,
     flags: u64,
     newsp: u64,
@@ -114,6 +114,7 @@ pub fn fork(
     if flags & CLONE_PARENT_SETTID != 0 {
         crate::guest::write_val(&p.mem, ptid, &pid)?;
     }
+    watch_child(p, &child, pid);
     p.children.lock().unwrap().insert(pid, child);
     Ok(pid)
 }
@@ -153,7 +154,7 @@ fn write_snapshot<T: Write>(
                 o.u64(v)?;
             }
         }
-        o.u64(s.mask)?;
+        o.u64(crate::signal::mask())?;
     }
     // files (shared open file descriptions are sent once)
     let fds: Vec<(i32, FdEntry)> = {
@@ -206,6 +207,14 @@ fn write_snapshot<T: Write>(
                 o.u64(5)?;
                 o.u64(h.raw())?;
             }
+            FileKind::SockPair { r, w } => {
+                o.u64(6)?;
+                o.u64(r.raw())?;
+                o.u64(w.lock().unwrap().as_ref().map_or(0, |h| h.raw()))?;
+            }
+            // shortcut: epoll/eventfd instances are not inherited across fork (the
+            // child sees the fd closed); fine for fork+exec, wrong for prefork servers.
+            FileKind::Epoll(_) | FileKind::EventFd(_) => o.u64(99)?,
         }
     }
     o.u64(fds.len() as u64)?;
@@ -222,6 +231,7 @@ fn write_snapshot<T: Write>(
     }
     let mut regs = ctx.regs.clone();
     regs.rax = 0;
+    regs.r11 = regs.rflags;
     if newsp != 0 {
         regs.rsp = newsp;
     }
@@ -339,7 +349,7 @@ pub fn child_main(
                 mask: i.u64().map_err(e)?,
             };
         }
-        s.mask = i.u64().map_err(e)?;
+        crate::signal::init_thread(i.u64().map_err(e)?);
     }
     // files
     let n = i.u64().map_err(e)?;
@@ -371,6 +381,13 @@ pub fn child_main(
             4 => {
                 let s = [Stdio::In, Stdio::Out, Stdio::Err][i.u64().map_err(e)? as usize % 3];
                 Some(OpenFile::new(FileKind::Stdio(s), flags))
+            }
+            99 => None,
+            6 => {
+                let r = Handle(i.u64().map_err(e)? as _);
+                let w = i.u64().map_err(e)?;
+                let w = std::sync::Mutex::new((w != 0).then(|| Handle(w as _)));
+                Some(OpenFile::new(FileKind::SockPair { r, w }, flags))
             }
             5 => Some(OpenFile::new(
                 FileKind::Pipe(Handle(i.u64().map_err(e)? as _)),
@@ -478,7 +495,12 @@ pub fn child_main(
     if ctid != 0 {
         let _ = crate::guest::write_val(&p.mem, ctid, &p.pid);
     }
-    Ok(p.run(ctx))
+    p.hard_exit = exit_win;
+    Ok(Arc::new(p).run(ctx))
+}
+
+fn exit_win(e: Exit) -> ! {
+    std::process::exit(e.win_code() as i32)
 }
 
 /// wait4(pid, ...): returns (pid, Linux wait status), or (0, 0) for WNOHANG with
@@ -521,6 +543,61 @@ pub fn wait(p: &Process, pid: i32, nohang: bool) -> R<(u32, i32)> {
         .map(|s| s.code().unwrap_or(0) as u32)
         .unwrap_or(0);
     Ok((cpid, wait_status(code)))
+}
+
+/// Raises SIGCHLD in `p` when the child exits (libuv, shells with job control).
+fn watch_child(p: &Arc<Process>, child: &std::process::Child, pid: u32) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    let mut h = std::ptr::null_mut();
+    // SAFETY: duplicating a live child handle into our own process; the watcher owns it.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            child.as_raw_handle() as _,
+            GetCurrentProcess(),
+            &mut h,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if ok == 0 {
+        return;
+    }
+    let h = Handle(h);
+    let weak = Arc::downgrade(p);
+    let _ = std::thread::Builder::new()
+        .name(format!("reaper-{pid}"))
+        .stack_size(64 << 10)
+        .spawn(move || {
+            let h = h; // capture the whole (Send) Handle, not its raw field
+            let mut code = 0u32;
+            // SAFETY: h is our own process handle.
+            unsafe {
+                WaitForSingleObject(h.0, INFINITE);
+                GetExitCodeProcess(h.0, &mut code);
+            }
+            let Some(p) = weak.upgrade() else { return };
+            let st = wait_status(code);
+            let (si_code, status) = if st & 0x7f == 0 {
+                (1, (st >> 8) & 0xff)
+            } else {
+                (2, st & 0x7f)
+            };
+            if p.sig.lock().unwrap().actions[crate::signal::SIGCHLD as usize].handler > 1 {
+                p.raise(crate::signal::SigInfo {
+                    signo: crate::signal::SIGCHLD as i32,
+                    code: si_code,
+                    pid,
+                    status,
+                    addr: 0,
+                });
+            }
+        });
 }
 
 /// Windows exit code of a winlinux child -> Linux wait(2) status.

@@ -200,6 +200,7 @@ fn run_container(
     let ctx = p
         .exec(exe.as_bytes(), argv, envp)
         .map_err(|e| format!("exec {exe}: errno {e}"))?;
+    let p = std::sync::Arc::new(p);
     let code = p.run(ctx).docker_code();
     drop(p);
     if !keep {

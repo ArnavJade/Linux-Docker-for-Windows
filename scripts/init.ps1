@@ -62,11 +62,19 @@ if ($Stage -ge 0) {
     Invoke-Expect 's1-debian-ls' ' bash$' { & $wl run debian:bookworm-slim /bin/ls -la /usr/bin }
     Invoke-Expect 's1-debian-bash' '^42$' { & $wl run debian:bookworm-slim bash -c 'echo $((6*7))' }
   }
+  if ($Stage -ge 2) {
+    # fixtures that end with a deliberate non-zero code map it to 0 when it is the expected one
+    Invoke-Expect 's2-threads-fixture' '^threads OK$' { & $wl run --host-elf target/fixtures/threads alpine:3.20; if ($LASTEXITCODE -eq 5) { $global:LASTEXITCODE = 0 } }
+    Invoke-Expect 's2-signals-fixture' '^signals OK$' { & $wl run --host-elf target/fixtures/signals alpine:3.20; if ($LASTEXITCODE -eq 7) { $global:LASTEXITCODE = 0 } }
+  }
   if ($Stage -ge 3) {
     Invoke-Expect 's3-fork-fixture' '^fork_pipe OK$' { & $wl run --host-elf target/fixtures/fork_pipe alpine:3.20 }
     Invoke-Expect 's3-alpine-pipeline' '^alpine-release$' { & $wl run alpine:3.20 sh -c 'ls /etc | head -1' }
     Invoke-Expect 's3-debian-pipeline' '^there$' { & $wl run debian:bookworm-slim bash -c 'echo hello-world | sed s/world/there/ | cut -d- -f2 | cat' }
     Invoke-Expect 's3-sigpipe' '^y$' { & $wl run alpine:3.20 sh -c 'yes | head -1' }
+    Invoke-Step 'pull-node' { & $wl pull node:22-alpine }
+    Invoke-Expect 's3-node-hello' '^42 v22' { & $wl run node:22-alpine node -e 'console.log(6*7, process.version)' }
+    Invoke-Expect 's3-node-child' '^exit 4$' { & $wl run node:22-alpine node -e 'require(`child_process`).spawn(`sh`,[`-c`,`exit 4`]).on(`exit`,x=>console.log(`exit`,x))' }
   }
 }
 Write-Host 'ALL GREEN'

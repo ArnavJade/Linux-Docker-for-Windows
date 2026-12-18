@@ -79,7 +79,23 @@ global_asm!(
     "xrstor64 [r11 + {xsave}]",
     "mov rax, [r11 + {fs}]",
     "wrfsbase rax",
-    // Build [rflags, rip] below the guest red zone, restore GPRs, popfq, jump.
+    // Fast path (resume after a syscall: rcx == rip && r11 == rflags, exactly what the
+    // syscall instruction leaves): never touches the guest stack, which may already be
+    // unmapped (musl __unmapself: munmap(own stack); exit).
+    "mov rax, [r11 + {rcx}]", "cmp rax, [r11 + {rip}]", "jne 2f",
+    "mov rax, [r11 + {r11}]", "cmp rax, [r11 + {rflags}]", "jne 2f",
+    "push qword ptr [r11 + {rflags}]",
+    "popfq",
+    "mov rax, [r11 + {rax}]", "mov rbx, [r11 + {rbx}]", "mov rdx, [r11 + {rdx}]",
+    "mov rsi, [r11 + {rsi}]", "mov rdi, [r11 + {rdi}]", "mov rbp, [r11 + {rbp}]", "mov r8, [r11 + {r8}]",
+    "mov r9, [r11 + {r9}]", "mov r10, [r11 + {r10}]", "mov r12, [r11 + {r12}]", "mov r13, [r11 + {r13}]",
+    "mov r14, [r11 + {r14}]", "mov r15, [r11 + {r15}]",
+    "mov rsp, [r11 + {rsp}]",
+    "mov rcx, [r11 + {rip}]",
+    "mov r11, [r11 + {r11}]",
+    "jmp rcx",
+    // General path: build [rflags, rip] below the guest red zone, restore GPRs, popfq, jump.
+    "2:",
     "mov rsp, [r11 + {rsp}]",
     "lea rsp, [rsp - 128]",
     "push qword ptr [r11 + {rip}]",
@@ -103,10 +119,10 @@ global_asm!(
     "mov [r11 + {rip}], rcx",
     "mov [r11 + {rcx}], rcx",
     "mov [r11 + {rsp}], rsp",
-    "lea rsp, [rsp - 128]",
+    // RFLAGS via the host stack: the guest stack may be gone (see fast path above).
+    "mov rsp, [r11 + {host_rsp}]",
     "pushfq",
     "pop rax",
-    "lea rsp, [rsp + 128]",
     "mov [r11 + {rflags}], rax",
     "mov [r11 + {r11}], rax",
     "mov eax, -1", "mov edx, -1",
