@@ -193,9 +193,11 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 2"
    ],
-   "verify_commands": [],
-   "passes": false,
-   "verified_commit": null
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 2"
+   ],
+   "passes": true,
+   "verified_commit": "a875e58"
   },
   {
    "id": "S2-03",
@@ -213,7 +215,8 @@
    ],
    "verify_commands": [],
    "passes": false,
-   "verified_commit": null
+   "verified_commit": "a875e58",
+   "notes": "delivery at syscall return/fault + EINTR waits done; missing: async injection into threads spinning in guest code (SuspendThread), cross-thread tgkill, cross-process kill with handlers, SA_RESTART restart, itimers/alarm"
   },
   {
    "id": "S2-04",
@@ -248,7 +251,7 @@
    "verify_commands": [],
    "passes": false,
    "verified_commit": null,
-   "notes": "pipes + polling poll/select done in ac9a99c; epoll/eventfd/timerfd/signalfd/inotify TODO"
+   "notes": "pipes, poll/select, epoll (LT; ET approximated), eventfd done (a875e58); readiness is polled (1-10ms backoff); timerfd/signalfd/inotify TODO"
   },
   {
    "id": "S3-02",

@@ -33,7 +33,10 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S1-03 syscall rewriter | DONE | `engine-cpu/src/rewrite.rs` |
 | S1-04 boot syscalls + run | DONE | `engine-syscalls` (~150 syscalls), `winlinux run [--strace]` |
 | S3-04 fork/execve/wait4 | DONE (no broker; §4 D16) | `engine-syscalls/src/fork.rs`, `pipe.rs`; `init.ps1 -Stage 3` |
-| S3-01 pipes/poll | PARTIAL | pipes + poll/select readiness (polling); epoll/eventfd/timerfd TODO |
+| S2-02 threads + futex | DONE | `lib.rs` spawn_thread/thread_loop, `futex.rs`; fixture `threads.rs` |
+| S2-03 signals | PARTIAL | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; no async injection yet |
+| S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd (polling readiness); timerfd/signalfd/inotify TODO |
+| S3-03 AF_UNIX | STUB | only `socketpair` as two pipes (§4 D19) |
 | S2-01 .. S6-03 (rest) | TODO | see `.harness/feature_list.json` + design doc §5 |
 
 Verified real-world results so far:
@@ -53,8 +56,12 @@ Verified real-world results so far:
   (raw fork+pipe+waitpid, copy-not-share memory, Rust `Command` via musl
   posix_spawn/CLONE_VM|CLONE_VFORK, stdin piping, exec failure, kill => signal 9).
   Cost ≈ 90 ms per fork+exec (new winlinux.exe + redb opens + memory copy).
-- Not working yet (expected, later tickets): threads (node, java, go runtime,
-  python threads), sockets, signals delivered to handlers, epoll, ttys/ConPTY.
+- **node:22-alpine works** (commit a875e58): `node -e`, timers, promises,
+  crypto, fs, worker_threads, `child_process.spawn/execSync` (SIGCHLD to libuv),
+  `process.on('SIGUSR1')`. Gate `init.ps1 -Stage 3` covers it.
+- Not working yet (expected, later tickets): sockets/networking (S3-02 — so no
+  `apk add`, `apt-get`, HTTP servers), AF_UNIX sockets, ttys/ConPTY, Go programs
+  that need async preemption signals, timers (alarm/setitimer/timerfd).
 
 ## 3. Environment & toolchain (READ — non-obvious)
 
@@ -147,6 +154,27 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   because the child only execs/exits). kill() only reaches our own children
   (never foreign Windows processes); every non-zero signal terminates them.
   The container init puts itself in a KILL_ON_JOB_CLOSE job object.
+* **D17** Threads: one host OS thread per guest thread (1 MiB host stack); tids
+  come from a counter starting at 1_000_000 (main thread tid = pid). SYS_exit of
+  the main thread keeps the process alive until the last thread exits;
+  exit_group from any thread with others alive calls `Process::hard_exit`
+  (std::process::exit with docker/win code — container dir cleanup is skipped
+  in that case). execve with several threads does NOT kill the other threads.
+* **D18** Signals: process-directed pending set + per-thread mask/pending/
+  altstack (thread_local). Delivered when the thread returns from a syscall or
+  faults (Windows exception -> SIGSEGV/SIGILL/SIGFPE/SIGTRAP/SIGBUS with si_addr).
+  Frame = kernel x86-64 rt_sigframe (pretcode, ucontext 304 B, siginfo 128 B,
+  XSAVE copy as fpstate); rt_sigreturn restores regs/flags/mask/xsave. Blocking
+  waits (poll/select/epoll, futex in 20 ms slices, nanosleep, pause,
+  sigsuspend, sigtimedwait) return EINTR when a signal is pending; blocking
+  pipe reads are not interrupted (= SA_RESTART behaviour). kill() to another
+  process still TerminateProcess()es it (no cross-process handlers yet).
+* **D19** socketpair(AF_UNIX) = two inheritable anonymous pipes (stream only,
+  no SCM_RIGHTS, no datagram boundaries) — enough for libuv child stdio.
+* **D20** epoll is level-triggered (EPOLLET treated as LT), EPOLLONESHOT
+  supported; readiness is computed by polling (1→10 ms backoff). Interest
+  entries hold Weak<OpenFile> so closing the last fd drops them.
+  epoll/eventfd fds are not inherited across fork (child sees them closed).
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -257,6 +285,14 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F14** Windows `std::process::Command` spawns with bInheritHandles=TRUE, so
   every inheritable handle (our pipe ends) reaches the child at the same value —
   the basis of pipe inheritance across fork.
+* **F15** musl's `pthread_exit` unmaps the thread's own stack and then calls
+  SYS_exit from asm (`__unmapself`). Any host code that touches the guest stack
+  between those syscalls crashes the host. The syscall entry now captures
+  RFLAGS on the host stack and resumes after syscalls without a stack frame
+  (rcx == rip && r11 == rflags fast path in `winlinux_enter_guest`).
+* **F16** libuv (node) needs: epoll, eventfd, socketpair(AF_UNIX) for child
+  stdio, SIGCHLD delivery for child exit, capget, /proc/stat per-CPU lines (for
+  `os.cpus()`); io_uring_setup returning ENOSYS is fine.
 * **F11** Startup cost: busybox `ls` ≈ 0.1 s end to end, debian `ls` ≈ 0.2 s
   (release build), dominated by redb layer opening + rewrite of libc.
 
@@ -294,6 +330,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   `init.ps1 -Stage 1` => ALL GREEN with real alpine + debian images.
 * S3-04 fork/pipes/wait (commit ac9a99c), fixture `fork_pipe.rs`,
   `init.ps1 -Stage 3` => ALL GREEN.
+* S2-02 threads/futex, S2-03 signal delivery, S3-01 epoll/eventfd, socketpair
+  (commit a875e58). Fixtures `threads.rs`, `signals.rs`. node:22-alpine runs.
 
 ## 9. How to continue (instructions for the next agent)
 
@@ -311,8 +349,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: S2-02 threads/futex (node, java, go, python),
-   S2-03 signals (handlers, sigreturn, fault->SIGSEGV), S3-01 epoll/eventfd,
-   S3-02 sockets (Winsock bridge), S3-03 AF_UNIX/ConPTY, then S5 Docker API.
+7. Recommended next order: S3-02 sockets (Winsock bridge: TCP/UDP, DNS via
+   /etc/resolv.conf -> host resolver; unlocks apk/apt/pip/npm and servers),
+   S3-03 AF_UNIX + ConPTY, S2-03 remainder (async signal injection via
+   SuspendThread/SetThreadContext for Go; itimers/alarm), then S5 Docker API.
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.
    Add a fixture per feature in `tests/fixtures/` and extend `run_fixtures.rs`.
