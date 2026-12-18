@@ -170,6 +170,24 @@ fn run_container(
         envs.push("HOME=/root".into());
     }
     envs.extend(env);
+    // Like Docker: generated resolv.conf / hosts / hostname (host network namespace).
+    let mut dns = engine_syscalls::net::host_dns();
+    if dns.is_empty() {
+        dns = vec!["8.8.8.8".into(), "8.8.4.4".into()]; // Docker's fallback
+    }
+    let resolv: String = dns.iter().map(|d| format!("nameserver {d}\n")).collect();
+    let hosts = format!(
+        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.1.1\t{id}\n"
+    );
+    for (path, data) in [
+        ("/etc/resolv.conf", resolv),
+        ("/etc/hosts", hosts),
+        ("/etc/hostname", format!("{id}\n")),
+    ] {
+        if let Err(e) = p.put_file(path.as_bytes(), data.as_bytes()) {
+            eprintln!("winlinux: warning: cannot write {path}: errno {e}");
+        }
+    }
     let wd = workdir
         .or_else(|| cfg["WorkingDir"].as_str().map(String::from))
         .filter(|w| !w.is_empty())

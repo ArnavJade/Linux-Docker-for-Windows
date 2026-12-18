@@ -4,6 +4,7 @@ pub mod events;
 pub mod fork;
 pub mod futex;
 pub mod guest;
+pub mod net;
 pub mod pipe;
 pub mod signal;
 pub mod sys;
@@ -22,6 +23,32 @@ use vfs::{FdTable, FileKind, OpenFile, ProcInfo, Stdio, Target, VNode, Vfs, join
 
 pub type R<T> = Result<T, i32>;
 
+/// [real, effective, saved] uid and gid + supplementary groups.
+#[derive(Default, Clone)]
+pub struct Cred {
+    pub uid: [u32; 3],
+    pub gid: [u32; 3],
+    pub groups: Vec<u32>,
+}
+
+impl Cred {
+    /// setres[ug]id semantics: u32::MAX = unchanged; unprivileged callers may only
+    /// pick among their current real/effective/saved ids.
+    pub fn set(&mut self, gid: bool, new: [u32; 3]) -> R<()> {
+        let privileged = self.uid[1] == 0;
+        let cur = if gid { &mut self.gid } else { &mut self.uid };
+        if !privileged && new.iter().any(|&v| v != u32::MAX && !cur.contains(&v)) {
+            return Err(EPERM);
+        }
+        for (c, v) in cur.iter_mut().zip(new) {
+            if v != u32::MAX {
+                *c = v;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Signals {
     pub actions: [KSigaction; 65],
 }
@@ -36,6 +63,9 @@ pub struct Process {
     pub cmdline: Mutex<Vec<u8>>,
     pub comm: Mutex<Vec<u8>>,
     pub umask: AtomicU32,
+    /// Credentials. shortcut: tracked and reported only; file permission checks are
+    /// not enforced (every process acts as root on the overlay).
+    pub cred: Mutex<Cred>,
     pub sig: Mutex<Signals>,
     pub hostname: Vec<u8>,
     pub strace: bool,
@@ -120,6 +150,7 @@ impl Process {
             cmdline: Mutex::new(Vec::new()),
             comm: Mutex::new(Vec::new()),
             umask: AtomicU32::new(0o022),
+            cred: Mutex::new(Cred::default()),
             sig: Mutex::new(Signals {
                 actions: [KSigaction::default(); 65],
             }),
@@ -137,6 +168,23 @@ impl Process {
             sig_pending: Default::default(),
             sig_info: Mutex::new([None; 65]),
         })
+    }
+
+    /// Creates or truncates a container file and writes `data` (resolv.conf etc.).
+    pub fn put_file(&self, path: &[u8], data: &[u8]) -> R<()> {
+        use engine_abi::flags::{O_TRUNC, O_WRONLY};
+        let f = match self.vfs.resolve(&[], path, true, &|| self.proc_info())? {
+            Target::Ov { comps, node } => self.vfs.open_node(comps, node, O_WRONLY | O_TRUNC)?,
+            Target::OvMissing { parent, name } => {
+                let node = self.vfs.create_file(&parent, &name, 0o644)?;
+                let mut comps = parent;
+                comps.push(name);
+                self.vfs.open_node(comps, node, O_WRONLY)?
+            }
+            Target::Virt { .. } => return Err(EROFS),
+        };
+        f.write(data, Some(0))?;
+        Ok(())
     }
 
     pub fn set_cwd(&self, path: &[u8]) -> R<()> {
@@ -195,6 +243,7 @@ impl Process {
             FileKind::Pipe(h) => format!("pipe:[{}]", h.raw()).into_bytes(),
             FileKind::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
             FileKind::SockPair { r, .. } => format!("socket:[{}]", r.raw()).into_bytes(),
+            FileKind::Socket(s) => format!("socket:[{}]", s.s).into_bytes(),
             FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
         }
     }
@@ -389,6 +438,7 @@ impl Process {
     }
 
     fn thread_loop(self: &Arc<Self>, mut ctx: Box<ThreadCtx>) -> ThreadEnd {
+        signal::bind_thread(self);
         loop {
             match self.cpu.run_thread(&mut ctx) {
                 CpuStopReason::Syscall { nr, args } => {

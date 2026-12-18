@@ -44,11 +44,18 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
     match r {
         Ok(f) => f,
         // Writing to a broken pipe raises SIGPIPE; its default action terminates.
+        // Writing to a broken pipe/socket raises SIGPIPE (not with MSG_NOSIGNAL).
         Err(EPIPE)
             if matches!(nr, 1 | 18 | 20 | 296 | 40)
-                && p.sig.lock().unwrap().actions[13].handler == 0 =>
+                || (nr == 44 || nr == 307) && a[3] & 0x4000 == 0
+                || nr == 46 && a[2] & 0x4000 == 0 =>
         {
-            Flow::Killed(13)
+            if p.sig.lock().unwrap().actions[13].handler == 0 {
+                Flow::Killed(13)
+            } else {
+                crate::signal::raise_thread(13);
+                Flow::Ret((-(EPIPE as i64)) as u64)
+            }
         }
         Err(e) => Flow::Ret((-(e as i64)) as u64),
     }
@@ -97,7 +104,7 @@ fn read_ts(p: &Process, addr: u64) -> R<Duration> {
 }
 
 impl Process {
-    fn fd(&self, fd: u64) -> R<Arc<OpenFile>> {
+    pub(crate) fn fd(&self, fd: u64) -> R<Arc<OpenFile>> {
         self.fds.lock().unwrap().get(fd as i32)
     }
 
@@ -121,7 +128,7 @@ impl Process {
                 s
             }
             FileKind::Dev(d) => virt_stat(&self.file_path(f), &VNode::Dev(*d)),
-            FileKind::SockPair { .. } => {
+            FileKind::SockPair { .. } | FileKind::Socket(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFSOCK | 0o777;
                 s
@@ -489,7 +496,7 @@ impl Process {
             TIOCSPGRP if tty => ok(0),
             FIONREAD => {
                 let left = match f.kind {
-                    FileKind::Pipe(_) => f.size(),
+                    FileKind::Pipe(_) | FileKind::Socket(_) | FileKind::SockPair { .. } => f.size(),
                     _ => f.size().saturating_sub(*f.pos.lock().unwrap()),
                 };
                 write_val(&self.mem, arg, &(left.min(i32::MAX as u64) as i32))?;
@@ -596,24 +603,25 @@ impl Process {
 
 /// Re-evaluates `check` (number of ready fds) until it is non-zero or `timeout`
 /// (None = forever) expires. shortcut: 1-10 ms polling, not event-driven (S3-01).
-fn wait_ready(
-    _p: &Process,
-    timeout: Option<Duration>,
-    mut check: impl FnMut() -> R<u64>,
-) -> R<u64> {
+fn wait_ready(p: &Process, timeout: Option<Duration>, mut check: impl FnMut() -> R<u64>) -> R<u64> {
     let start = std::time::Instant::now();
     let mut nap = Duration::from_millis(1);
     loop {
+        crate::net::wait_set_clear();
         let n = check()?;
         if n > 0 {
             return Ok(n);
+        }
+        if p.signal_pending() {
+            return Err(EINTR);
         }
         let left = match timeout {
             Some(t) if start.elapsed() >= t => return Ok(0),
             Some(t) => t - start.elapsed(),
             None => Duration::MAX,
         };
-        std::thread::sleep(nap.min(left));
+        // Sockets seen by `check` wake us at once; other fds are polled with backoff.
+        crate::net::wait_set_poll(nap.min(left));
         nap = (nap * 2).min(Duration::from_millis(10));
     }
 }
@@ -991,89 +999,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(w)
         }
-        41 => Err(EAFNOSUPPORT),
-        53 => {
-            let ty = a[1] as u32;
-            if a[0] != 1 {
-                return Err(EAFNOSUPPORT); // AF_UNIX only
-            }
-            if !matches!(ty & 0xf, 1 | 2 | 5) {
-                return Err(EINVAL);
-            }
-            let ((r1, w1), (r2, w2)) = (crate::pipe::pipe()?, crate::pipe::pipe()?);
-            let fl = O_RDWR | (ty & O_NONBLOCK);
-            let cloexec = ty & O_CLOEXEC != 0;
-            let mk = |r, w| {
-                OpenFile::new(
-                    FileKind::SockPair {
-                        r,
-                        w: std::sync::Mutex::new(Some(w)),
-                    },
-                    fl,
-                )
-            };
-            let (fa, fb) = {
-                let mut t = p.fds.lock().unwrap();
-                (
-                    t.insert(mk(r2, w1), cloexec)?,
-                    t.insert(mk(r1, w2), cloexec)?,
-                )
-            };
-            write_val(m, a[3], &[fa, fb])?;
-            ok(0)
-        }
-        44 => {
-            let f = p.fd(a[0])?;
-            sock_only(&f)?;
-            ok(f.write(slice(m, a[1], a[2] as usize)?, None)?)
-        }
-        45 => {
-            let f = p.fd(a[0])?;
-            sock_only(&f)?;
-            let n = f.read(slice_mut(m, a[1], a[2] as usize)?, None)?;
-            if a[5] != 0 {
-                write_val(m, a[5], &0u32)?; // no peer address
-            }
-            ok(n)
-        }
-        46 | 47 => {
-            let f = p.fd(a[0])?;
-            sock_only(&f)?;
-            let (iov, cnt) = (
-                read_val::<u64>(m, a[1] + 16)?,
-                read_val::<u64>(m, a[1] + 24)?,
-            );
-            if nr == 47 {
-                write_val(m, a[1] + 8, &0u32)?; // msg_namelen
-                write_val(m, a[1] + 40, &0u64)?; // msg_controllen: no SCM_RIGHTS
-                write_val(m, a[1] + 48, &0i32)?; // msg_flags
-            }
-            p.rw_vec(a[0], iov, cnt, None, nr == 46)
-        }
-        48 => {
-            let f = p.fd(a[0])?;
-            match &f.kind {
-                FileKind::SockPair { w, .. } => {
-                    if a[1] != 0 {
-                        w.lock().unwrap().take(); // SHUT_WR / SHUT_RDWR: peer sees EOF
-                    }
-                    ok(0)
-                }
-                _ => Err(ENOTSOCK),
-            }
-        }
-        54 => {
-            sock_only(&*p.fd(a[0])?)?;
-            ok(0)
-        }
-        55 => {
-            sock_only(&*p.fd(a[0])?)?;
-            // SOL_SOCKET: SO_TYPE(3) -> SOCK_STREAM, SO_ERROR(4) -> 0, others 0
-            let v: i32 = if (a[1], a[2]) == (1, 3) { 1 } else { 0 };
-            write_val(m, a[3], &v)?;
-            write_val(m, a[4], &4u32)?;
-            ok(0)
-        }
+        41..=55 | 288 | 299 | 307 => crate::net::call(p, nr, a),
         56 => {
             if a[0] & crate::fork::CLONE_THREAD != 0 {
                 return ok(clone_thread(p, ctx, a)?);
@@ -1265,7 +1191,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             } else {
                 (a[0], a[1], a[2])
             };
-            let (parent, name, exists) = p.parent_of(d, pp)?;
+            // "/" and virtual dirs (/proc, /dev) exist: EEXIST, which `mkdir -p` accepts
+            let (parent, name, exists) = p
+                .parent_of(d, pp)
+                .map_err(|e| if e == EBUSY || e == EPERM { EEXIST } else { e })?;
             if exists {
                 return Err(EEXIST);
             }
@@ -1410,14 +1339,74 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(p.start.elapsed().as_millis() as u64 / 10)
         }
         110 => ok(p.ppid),
-        102 | 104 | 107 | 108 => ok(0), // getuid getgid geteuid getegid getppid
-        105 | 106 | 113 | 114 | 117 | 119 | 116 => ok(0), // set*id, setgroups (root may)
+        102 => ok(p.cred.lock().unwrap().uid[0]),
+        107 => ok(p.cred.lock().unwrap().uid[1]),
+        104 => ok(p.cred.lock().unwrap().gid[0]),
+        108 => ok(p.cred.lock().unwrap().gid[1]),
+        105 | 106 => {
+            // setuid/setgid: privileged sets all three, otherwise only the effective id
+            let mut c = p.cred.lock().unwrap();
+            let v = a[0] as u32;
+            let new = if c.uid[1] == 0 {
+                [v; 3]
+            } else {
+                [u32::MAX, v, u32::MAX]
+            };
+            c.set(nr == 106, new)?;
+            ok(0)
+        }
+        113 | 114 => {
+            // setreuid/setregid: saved id follows the new effective id when real changes
+            let mut c = p.cred.lock().unwrap();
+            let (r, e) = (a[0] as u32, a[1] as u32);
+            let s = if r != u32::MAX || e != u32::MAX {
+                if e != u32::MAX { e } else { u32::MAX }
+            } else {
+                u32::MAX
+            };
+            c.set(nr == 114, [r, e, s])?;
+            ok(0)
+        }
+        117 | 119 => {
+            let new = [a[0] as u32, a[1] as u32, a[2] as u32];
+            p.cred.lock().unwrap().set(nr == 119, new)?;
+            ok(0)
+        }
+        116 => {
+            let mut c = p.cred.lock().unwrap();
+            if c.uid[1] != 0 {
+                return Err(EPERM);
+            }
+            if a[0] > 65536 {
+                return Err(EINVAL);
+            }
+            c.groups = (0..a[0])
+                .map(|i| read_val::<u32>(m, a[1] + i * 4))
+                .collect::<R<_>>()?;
+            ok(0)
+        }
+        115 => {
+            let c = p.cred.lock().unwrap();
+            let n = c.groups.len() as u64;
+            if a[0] != 0 {
+                if a[0] < n {
+                    return Err(EINVAL);
+                }
+                for (i, g) in c.groups.iter().enumerate() {
+                    write_val(m, a[1] + i as u64 * 4, g)?;
+                }
+            }
+            ok(n)
+        }
+        122 => ok(p.cred.lock().unwrap().uid[1]), // setfsuid: returns old fsuid (= euid)
+        123 => ok(p.cred.lock().unwrap().gid[1]),
         109 | 160 | 141 | 203 | 324 => ok(0), // setpgid setrlimit setpriority sched_setaffinity membarrier
         111 | 112 | 121 | 124 => ok(1),       // getpgrp setsid getpgid getsid
-        115 => ok(0),
         118 | 120 => {
-            for &at in &a[..3] {
-                write_val(m, at, &0u32)?;
+            let c = p.cred.lock().unwrap();
+            let ids = if nr == 118 { c.uid } else { c.gid };
+            for (&at, v) in a[..3].iter().zip(ids) {
+                write_val(m, at, &v)?;
             }
             ok(0)
         }
@@ -1834,13 +1823,6 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
             ok(p.futex.requeue(addr, word, cmp, val, addr2, a[3] as u32)?)
         }
         _ => Err(ENOSYS),
-    }
-}
-
-fn sock_only(f: &OpenFile) -> R<()> {
-    match f.kind {
-        FileKind::SockPair { .. } => Ok(()),
-        _ => Err(ENOTSOCK),
     }
 }
 

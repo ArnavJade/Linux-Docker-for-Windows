@@ -106,7 +106,7 @@ pub fn fork(
     drop(r);
     let pid = child.id();
     let mut out = W(BufWriter::with_capacity(1 << 20, PipeW(w)));
-    if let Err(e) = write_snapshot(p, ctx, &mut out, flags, newsp, ctid, tls) {
+    if let Err(e) = write_snapshot(p, ctx, &mut out, pid, flags, newsp, ctid, tls) {
         eprintln!("winlinux: fork: snapshot failed: {e}");
         return Err(EAGAIN);
     }
@@ -123,6 +123,7 @@ fn write_snapshot<T: Write>(
     p: &Process,
     ctx: &ThreadCtx,
     o: &mut W<T>,
+    child: u32,
     flags: u64,
     newsp: u64,
     ctid: u64,
@@ -147,6 +148,16 @@ fn write_snapshot<T: Write>(
     o.bytes(&p.cmdline.lock().unwrap())?;
     o.bytes(&p.comm.lock().unwrap())?;
     o.u64(p.umask.load(Ordering::Relaxed) as u64)?;
+    {
+        let c = p.cred.lock().unwrap();
+        for v in c.uid.iter().chain(&c.gid) {
+            o.u64(*v as u64)?;
+        }
+        o.u64(c.groups.len() as u64)?;
+        for g in &c.groups {
+            o.u64(*g as u64)?;
+        }
+    }
     {
         let s = p.sig.lock().unwrap();
         for a in &s.actions {
@@ -212,6 +223,15 @@ fn write_snapshot<T: Write>(
                 o.u64(r.raw())?;
                 o.u64(w.lock().unwrap().as_ref().map_or(0, |h| h.raw()))?;
             }
+            FileKind::Socket(sk) => match sk.duplicate_for(child) {
+                Some(info) => {
+                    o.u64(7)?;
+                    o.u64(sk.ty as u64)?;
+                    o.u64(sk.family as u64)?;
+                    o.bytes(&info)?;
+                }
+                None => o.u64(99)?,
+            },
             // shortcut: epoll/eventfd instances are not inherited across fork (the
             // child sees the fd closed); fine for fork+exec, wrong for prefork servers.
             FileKind::Epoll(_) | FileKind::EventFd(_) => o.u64(99)?,
@@ -340,6 +360,22 @@ pub fn child_main(
     *p.comm.lock().unwrap() = i.bytes().map_err(e)?;
     p.umask.store(i.u64().map_err(e)? as u32, Ordering::Relaxed);
     {
+        let mut c = p.cred.lock().unwrap();
+        for k in 0..6 {
+            let v = i.u64().map_err(e)? as u32;
+            if k < 3 {
+                c.uid[k] = v
+            } else {
+                c.gid[k - 3] = v
+            }
+        }
+        let n = i.u64().map_err(e)?.min(65536);
+        c.groups = (0..n)
+            .map(|_| i.u64().map(|g| g as u32))
+            .collect::<Result<_, _>>()
+            .map_err(e)?;
+    }
+    {
         let mut s = p.sig.lock().unwrap();
         for a in s.actions.iter_mut() {
             *a = KSigaction {
@@ -383,6 +419,13 @@ pub fn child_main(
                 Some(OpenFile::new(FileKind::Stdio(s), flags))
             }
             99 => None,
+            7 => {
+                let ty = i.u64().map_err(e)? as u32;
+                let fam = i.u64().map_err(e)? as u16;
+                let info = i.bytes().map_err(e)?;
+                crate::net::Sock::from_duplicate(&info, ty, fam)
+                    .map(|s| OpenFile::new(FileKind::Socket(s), flags))
+            }
             6 => {
                 let r = Handle(i.u64().map_err(e)? as _);
                 let w = i.u64().map_err(e)?;

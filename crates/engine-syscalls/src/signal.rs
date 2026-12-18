@@ -35,6 +35,29 @@ thread_local! {
     static SUSPEND_RESTORE: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
+thread_local! {
+    /// The process-wide pending set of the Process this thread runs (see `bind_thread`).
+    static PROC_PENDING: Cell<*const std::sync::atomic::AtomicU64> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Lets code without a `&Process` (blocking socket I/O) see pending signals.
+pub fn bind_thread(p: &Process) {
+    PROC_PENDING.set(&p.sig_pending);
+}
+
+/// Same as `Process::signal_pending` for the Process bound to this thread.
+pub fn interrupted() -> bool {
+    let pp = PROC_PENDING.get();
+    // SAFETY: set by bind_thread from the Arc<Process> that this thread's loop holds
+    // for as long as it runs guest code.
+    let proc = if pp.is_null() {
+        0
+    } else {
+        unsafe { (*pp).load(Ordering::SeqCst) }
+    };
+    (proc | TPENDING.get()) & !MASK.get() != 0
+}
+
 pub fn set_suspend_restore(m: Option<u64>) {
     SUSPEND_RESTORE.set(m);
 }
