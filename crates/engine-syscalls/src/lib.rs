@@ -7,8 +7,10 @@ pub mod guest;
 pub mod net;
 pub mod pipe;
 pub mod shm;
+pub mod sigbox;
 pub mod signal;
 pub mod sys;
+pub mod timer;
 pub mod tty;
 pub mod unix;
 pub mod vfs;
@@ -89,6 +91,9 @@ pub struct Process {
     /// Process-directed pending signals (bit sig-1) and their siginfo.
     pub sig_pending: std::sync::atomic::AtomicU64,
     pub sig_info: Mutex<[Option<signal::SigInfo>; 65]>,
+    pub timers: timer::Timers,
+    /// The main thread's signal mask (cross-process signals check it; sigbox.rs).
+    pub main_mask: std::sync::atomic::AtomicU64,
 }
 
 /// How the guest process ended.
@@ -170,6 +175,8 @@ impl Process {
             hard_exit: exit_docker,
             sig_pending: Default::default(),
             sig_info: Mutex::new([None; 65]),
+            timers: Default::default(),
+            main_mask: Default::default(),
         })
     }
 
@@ -262,6 +269,8 @@ impl Process {
             FileKind::Unix(u) => format!("socket:[{:p}]", u as *const _).into_bytes(),
             FileKind::Socket(s) => format!("socket:[{}]", s.s).into_bytes(),
             FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
+            FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
+            FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
         }
     }
 
@@ -383,6 +392,7 @@ impl Process {
                 }
             }
         }
+        self.timers.clear_posix();
         *self.exe.lock().unwrap() = canon;
         *self.cmdline.lock().unwrap() = argv
             .iter()
@@ -408,6 +418,7 @@ impl Process {
         TID.set(self.pid);
         self.threads.fetch_add(1, Ordering::SeqCst);
         crate::tty::attach(self);
+        crate::sigbox::listen(self);
         match self.thread_loop(ctx) {
             ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => e,
             ThreadEnd::Group(e) => (self.hard_exit)(e),
@@ -496,6 +507,7 @@ impl Process {
                         pid: 0,
                         status: 0,
                         addr,
+                        value: 0,
                     };
                     if signal::mask() & signal::bit(sig) == 0
                         && self.deliver(&mut ctx, info) == signal::Delivery::Handler

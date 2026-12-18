@@ -1,0 +1,245 @@
+// Timer fixture: alarm + pause, setitimer interval, POSIX timer_create with
+// SIGEV_SIGNAL + si_value, timerfd (relative, interval, absolute, poll), signalfd
+// (blocked signal read via fd), CLOCK_MONOTONIC consistent across fork, and
+// cross-process kill(): handler with si_pid, default-fatal while blocked in read,
+// ESRCH for an unknown pid.
+// Prints "timers OK" and exits 0.
+// The u8 pointer types are ABI-identical to the c_void ones libc declares.
+#![allow(suspicious_runtime_symbol_definitions)]
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::SeqCst};
+
+#[repr(C)]
+struct SigAction {
+    handler: usize,
+    mask: [u64; 16],
+    flags: i32,
+    restorer: usize,
+}
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Ts {
+    s: i64,
+    ns: i64,
+}
+#[repr(C)]
+struct SigEvent {
+    value: u64,
+    signo: i32,
+    notify: i32,
+    pad: [u64; 6],
+}
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    ev: i16,
+    rev: i16,
+}
+
+unsafe extern "C" {
+    fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+    fn sigprocmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
+    fn alarm(s: u32) -> u32;
+    fn pause() -> i32;
+    fn setitimer(w: i32, new: *const [i64; 4], old: *mut [i64; 4]) -> i32;
+    fn getitimer(w: i32, cur: *mut [i64; 4]) -> i32;
+    fn timer_create(clock: i32, ev: *mut SigEvent, id: *mut usize) -> i32;
+    fn timer_settime(id: usize, fl: i32, new: *const [Ts; 2], old: *mut [Ts; 2]) -> i32;
+    fn timer_delete(id: usize) -> i32;
+    fn timerfd_create(clock: i32, fl: i32) -> i32;
+    fn timerfd_settime(fd: i32, fl: i32, new: *const [Ts; 2], old: *mut [Ts; 2]) -> i32;
+    fn timerfd_gettime(fd: i32, cur: *mut [Ts; 2]) -> i32;
+    fn signalfd(fd: i32, mask: *const [u64; 16], fl: i32) -> i32;
+    fn clock_gettime(c: i32, t: *mut Ts) -> i32;
+    #[link_name = "read"]
+    fn sys_read(fd: i32, b: *mut u8, n: usize) -> isize;
+    fn poll(f: *mut PollFd, n: u64, ms: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn getpid() -> i32;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
+    fn usleep(us: u32) -> i32;
+    fn pipe(fds: *mut [i32; 2]) -> i32;
+    fn write(fd: i32, b: *const u8, n: usize) -> isize;
+    fn _exit(c: i32) -> !;
+    fn __errno_location() -> *mut i32;
+}
+
+static ALRM: AtomicI32 = AtomicI32::new(0);
+static TVAL: AtomicU64 = AtomicU64::new(0);
+static TCODE: AtomicI32 = AtomicI32::new(0);
+static FROM: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_alrm(_: i32) {
+    ALRM.fetch_add(1, SeqCst);
+}
+extern "C" fn on_timer(_: i32, info: *const u8, _: *const u8) {
+    // SAFETY: the kernel-layout siginfo the engine wrote for this handler.
+    unsafe {
+        TCODE.store(*(info.add(8) as *const i32), SeqCst);
+        TVAL.store(*(info.add(24) as *const u64), SeqCst);
+    }
+}
+
+extern "C" fn on_term(_: i32, info: *const u8, _: *const u8) {
+    // SAFETY: siginfo from the engine; si_pid at offset 16.
+    FROM.store(unsafe { *(info.add(16) as *const i32) }, SeqCst);
+}
+
+fn handle(sig: i32, f: usize, flags: i32) {
+    let a = SigAction { handler: f, mask: [0; 16], flags, restorer: 0 };
+    // SAFETY: valid sigaction struct (musl fills in the restorer).
+    assert_eq!(unsafe { sigaction(sig, &a, std::ptr::null_mut()) }, 0);
+}
+
+fn mono() -> Ts {
+    let mut t = Ts::default();
+    // SAFETY: valid out pointer.
+    assert_eq!(unsafe { clock_gettime(1, &mut t) }, 0);
+    t
+}
+
+fn ms(t: Ts) -> i64 {
+    t.s * 1000 + t.ns / 1_000_000
+}
+
+fn read_u64(fd: i32) -> (isize, u64) {
+    let mut v = 0u64;
+    // SAFETY: 8-byte buffer.
+    let n = unsafe { sys_read(fd, &mut v as *mut u64 as *mut u8, 8) };
+    (n, v)
+}
+
+fn main() {
+    // SAFETY: plain libc calls on valid local buffers throughout.
+    unsafe {
+        // 1. alarm + pause -> EINTR after the handler ran; alarm(0) returns the rest.
+        handle(14, on_alrm as extern "C" fn(i32) as usize, 0);
+        assert_eq!(alarm(1), 0);
+        let t0 = mono();
+        assert_eq!(pause(), -1);
+        assert_eq!(*__errno_location(), 4);
+        let dt = ms(mono()) - ms(t0);
+        assert!((900..2000).contains(&dt), "alarm took {dt} ms");
+        assert_eq!(ALRM.load(SeqCst), 1);
+        assert_eq!(alarm(5), 0);
+        let left = alarm(0);
+        assert!(left == 5 || left == 4, "alarm left {left}");
+
+        // 2. setitimer: 20 ms interval fires repeatedly; getitimer sees the interval.
+        let it = [0, 20_000, 0, 20_000];
+        assert_eq!(setitimer(0, &it, std::ptr::null_mut()), 0);
+        let mut cur = [0i64; 4];
+        assert_eq!(getitimer(0, &mut cur), 0);
+        assert_eq!(cur[1], 20_000);
+        for _ in 0..20 {
+            usleep(10_000);
+        }
+        assert_eq!(setitimer(0, &[0; 4], std::ptr::null_mut()), 0);
+        let n = ALRM.load(SeqCst);
+        assert!(n >= 4, "itimer fired {n} times");
+        usleep(60_000);
+        assert_eq!(ALRM.load(SeqCst), n, "disarmed itimer still fired");
+
+        // 3. POSIX timer, SIGEV_SIGNAL SIGUSR1 with a value; SA_SIGINFO sees SI_TIMER.
+        handle(10, on_timer as extern "C" fn(i32, *const u8, *const u8) as usize, 4);
+        let mut ev = SigEvent { value: 0xfeed, signo: 10, notify: 0, pad: [0; 6] };
+        let mut id = 0usize;
+        assert_eq!(timer_create(1, &mut ev, &mut id), 0);
+        let spec = [Ts::default(), Ts { s: 0, ns: 30_000_000 }];
+        assert_eq!(timer_settime(id, 0, &spec, std::ptr::null_mut()), 0);
+        for _ in 0..50 {
+            if TVAL.load(SeqCst) != 0 {
+                break;
+            }
+            usleep(5_000);
+        }
+        assert_eq!(TVAL.load(SeqCst), 0xfeed);
+        assert_eq!(TCODE.load(SeqCst), -2); // SI_TIMER
+        assert_eq!(timer_delete(id), 0);
+
+        // 4. timerfd: relative interval, gettime, absolute, poll, nonblock EAGAIN.
+        let fd = timerfd_create(1, 0o4000); // TFD_NONBLOCK
+        assert!(fd >= 0);
+        assert_eq!(read_u64(fd).0, -1);
+        assert_eq!(*__errno_location(), 11);
+        let spec = [Ts { s: 0, ns: 10_000_000 }, Ts { s: 0, ns: 10_000_000 }];
+        assert_eq!(timerfd_settime(fd, 0, &spec, std::ptr::null_mut()), 0);
+        let mut g = [Ts::default(); 2];
+        assert_eq!(timerfd_gettime(fd, &mut g), 0);
+        assert_eq!(g[0].ns, 10_000_000);
+        let mut pf = PollFd { fd, ev: 1, rev: 0 };
+        assert_eq!(poll(&mut pf, 1, 1000), 1);
+        usleep(35_000);
+        let (n, v) = read_u64(fd);
+        assert!(n == 8 && v >= 3, "timerfd expirations {v}");
+        let mut abs = mono();
+        abs.ns += 20_000_000;
+        if abs.ns >= 1_000_000_000 {
+            abs.s += 1;
+            abs.ns -= 1_000_000_000;
+        }
+        let t0 = mono();
+        assert_eq!(timerfd_settime(fd, 1, &[Ts::default(), abs], std::ptr::null_mut()), 0);
+        assert_eq!(poll(&mut pf, 1, 1000), 1);
+        let dt = ms(mono()) - ms(t0);
+        assert!((10..500).contains(&dt), "abs timerfd after {dt} ms");
+        assert_eq!(read_u64(fd), (8, 1));
+
+        // 5. signalfd: SIGUSR2 blocked, raised by kill(), read from the fd.
+        let mut set = [0u64; 16];
+        set[0] = 1 << (12 - 1);
+        assert_eq!(sigprocmask(0, &set, std::ptr::null_mut()), 0); // SIG_BLOCK
+        let sfd = signalfd(-1, &set, 0o4000);
+        assert!(sfd >= 0);
+        let mut buf = [0u8; 128];
+        assert_eq!(sys_read(sfd, buf.as_mut_ptr(), 128), -1);
+        assert_eq!(kill(getpid(), 12), 0);
+        let mut pf = PollFd { fd: sfd, ev: 1, rev: 0 };
+        assert_eq!(poll(&mut pf, 1, 1000), 1);
+        assert_eq!(sys_read(sfd, buf.as_mut_ptr(), 128), 128);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 12);
+        assert_eq!(u32::from_le_bytes(buf[12..16].try_into().unwrap()), getpid() as u32);
+
+        // 6. CLOCK_MONOTONIC is one clock for parent and child.
+        let before = ms(mono());
+        let pid = fork();
+        if pid == 0 {
+            _exit(if ms(mono()) >= before { 0 } else { 1 });
+        }
+        let mut st = 0;
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(st, 0, "child monotonic clock went backwards");
+
+        // 7. Cross-process kill: SIGTERM handler sees the sender's pid.
+        let mut p = [0i32; 2];
+        assert_eq!(pipe(&mut p), 0);
+        let me = getpid();
+        let pid = fork();
+        if pid == 0 {
+            handle(15, on_term as extern "C" fn(i32, *const u8, *const u8) as usize, 4);
+            write(p[1], b"r".as_ptr(), 1);
+            while FROM.load(SeqCst) == 0 {
+                pause();
+            }
+            _exit(if FROM.load(SeqCst) == me { 33 } else { 34 });
+        }
+        let mut b = 0u8;
+        assert_eq!(sys_read(p[0], &mut b, 1), 1);
+        assert_eq!(kill(pid, 15), 0);
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(st, 33 << 8, "SIGTERM handler in child");
+        // Default action while the child is blocked in a pipe read: killed by 15.
+        let pid = fork();
+        if pid == 0 {
+            sys_read(p[0], &mut b, 1);
+            _exit(0);
+        }
+        usleep(200_000);
+        assert_eq!(kill(pid, 15), 0);
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(st & 0x7f, 15, "blocked child not killed by SIGTERM");
+        assert_eq!(kill(0x7ff0_0000, 0), -1);
+        assert_eq!(*__errno_location(), 3); // ESRCH
+    }
+    println!("timers OK");
+}

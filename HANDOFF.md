@@ -34,8 +34,9 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S1-04 boot syscalls + run | DONE | `engine-syscalls` (~150 syscalls), `winlinux run [--strace]` |
 | S3-04 fork/execve/wait4 | DONE (no broker; §4 D16) | `engine-syscalls/src/fork.rs`, `pipe.rs`; `init.ps1 -Stage 3` |
 | S2-02 threads + futex | DONE | `lib.rs` spawn_thread/thread_loop, `futex.rs`; fixture `threads.rs` |
-| S2-03 signals | PARTIAL | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; no async injection yet |
-| S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd (polling readiness); timerfd/signalfd/inotify TODO |
+| S2-03 signals | PARTIAL | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; cross-process kill() with real handlers (`sigbox.rs`, D28); no async injection into threads spinning in guest code yet |
+| S2-04 clocks/timers | PARTIAL | `timer.rs` (D29): alarm/setitimer/getitimer, timer_create/settime/gettime/getoverrun/delete, clock_nanosleep, system-wide CLOCK_MONOTONIC; mountinfo/cgroup files are static stubs |
+| S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd, timerfd, signalfd (polling readiness); inotify TODO |
 | S3-02 sockets | DONE (no netlink) | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22) |
 | S3-03 AF_UNIX + PTY | PARTIAL: AF_UNIX DONE (081d62c), console tty DONE (see log); /dev/ptmx TODO | `unix.rs` (D26), `tty.rs` (D27); ptmx plan in §7 |
 | S2-01 full VMA + shared memory | DONE (d7afde4, 757a962) | MAP_SHARED via section views (anon, files, /dev/shm), fork-shared; memfd_create; /proc/self/maps; gaps in §4 D24 |
@@ -80,8 +81,20 @@ Verified real-world results so far:
   connect from a fork child); node `net` server/client on a path (libuv epoll);
   python asyncio unix server; `redis:7-alpine` with `--unixsocket`
   (daemonized) + `redis-cli -s` set/get/shutdown.
-- Not working yet (expected, later tickets): ttys/ConPTY, Go programs
-  that need async preemption signals, timers (alarm/setitimer/timerfd), netlink.
+- **Timers + cross-process signals work** (session 3): fixture `timers.rs`;
+  busybox `timeout 1 sleep 5` => 143 after 1 s, coreutils `timeout` => 124,
+  shell `trap ... TERM` in another process runs, a process blocked in a pipe
+  read dies of SIGTERM (143), python `signal.setitimer`/`signal.alarm`
+  interrupting `time.sleep`, `os.kill(child, SIGUSR1)` runs the child's
+  handler, `time.monotonic()` agrees between parent and subprocess.
+- **Interactive shell verified by the user** (session 3 start, real console):
+  `winlinux run alpine:3.20 sh` -> prompt, `ls`, `cd`, line editing; Ctrl-C at
+  the prompt gives a new prompt (shell survives, like Linux), Ctrl-D exits.
+  Cosmetic: after `^C` there is one extra blank line before the prompt (Linux
+  shows `^C` then the prompt directly). Not investigated yet.
+- Not working yet (expected, later tickets): /dev/ptmx, Go programs that need
+  async preemption signals, signals to a thread spinning in pure guest code
+  (python `while True: pass` + `signal.alarm` hangs), mkfifo (ENOSYS), netlink.
 
 ## 2a. Work in progress
 
@@ -314,6 +327,46 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   -icanon` (output staircases = real !OPOST), `stty sane`, `tty` ->
   /dev/pts/0, `stty size`. NOT verified (needs a human at the keyboard):
   interactive line editing, arrow keys in raw mode, Ctrl-C -> SIGINT.
+* **D28** Cross-process signals (`sigbox.rs`, S2-03 part). Every winlinux
+  process (in `Process::run`, once per OS process) creates a mailbox: a named
+  one-page pagefile section `Local\winlinux-sig-<container id>-<pid>` = {pending
+  u64 bitmap, sender pid per signal} + an auto-reset named event
+  `Local\winlinux-sigev-<container id>-<pid>`. kill/tkill/tgkill to another pid
+  opens the section (missing => ESRCH; this is also the kill(pid, 0) check),
+  ORs the bit, stores the sender pid and sets the event. The target's listener
+  thread swaps the bitmap and `raise()`s each signal (si_pid = sender), so the
+  normal delivery path runs guest handlers. SIGKILL = TerminateProcess
+  (PROCESS_TERMINATE) after the mailbox check. Scoped by container id, so a
+  container can never signal a foreign Windows process.
+  Rules: the container's init (pid 1) drops signals whose action is SIG_DFL
+  (Linux pid-namespace rule; `docker stop` relies on it). For a SIG_DFL signal
+  whose default is fatal and that the main thread does not block
+  (`Process::main_mask`, updated by `signal::set_mask` on the main thread), the
+  listener waits 200 ms; if the bit is still pending (a thread stuck in guest
+  code or an uninterruptible pipe read), it calls `hard_exit(Signal(sig))`.
+  kill(pid<0) still reaches only our children (no process groups); kill(0) =
+  self. A just-forked child without a mailbox yet falls back to
+  `fork::kill_child` (TerminateProcess). Listener holds a Weak<Process> (F24).
+* **D29** Timers (`timer.rs`, S2-04/S3-01). `timer::mono()` = QueryPerformanceCounter
+  time since boot, used for CLOCK_MONOTONIC/BOOTTIME, futex/clock_nanosleep
+  absolute deadlines, sysinfo uptime and /proc/uptime (it used to be
+  per-process `start.elapsed()+1000 s`, so a forked child's clock went
+  backwards relative to its parent). `Process::timers` holds ITIMER_REAL/
+  VIRTUAL/PROF (keys -1/-2/-3; SIGALRM/SIGVTALRM/SIGPROF, si_code SI_KERNEL) and
+  POSIX timers (ids >= 0, si_code SI_TIMER with si_timerid/si_overrun/si_value).
+  One host thread per process (started on first arm) waits on a Condvar until
+  the earliest deadline and raises process-directed signals; it holds only a
+  Weak<Process>. POSIX timers are cleared on execve, itimers survive (Linux);
+  neither is inherited by fork. timerfd = FileKind::TimerFd, expirations
+  computed lazily from (next, interval) - no thread; read blocks in 10 ms
+  slices (EINTR on signal); TFD_TIMER_ABSTIME converts via the clock's now.
+  signalfd = FileKind::SignalFd(mask): read claims pending signals in the mask
+  via `signal::take_bound` (signal.rs now keeps a thread-local pointer to the
+  bound Process, not only its pending word); poll/epoll readiness =
+  `signal::pending_in(mask)`. timerfd/signalfd are not inherited across fork
+  (like eventfd). Shortcuts: ITIMER_VIRTUAL/PROF count wall time;
+  SIGEV_THREAD_ID raises a process-directed signal; TFD_IOC_SET_TICKS and
+  cancel-on-set are ignored.
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -465,6 +518,19 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   it is created, even before ConnectNamedPipe. ConnectNamedPipe then reports
   ERROR_PIPE_CONNECTED. A write larger than the server's buffer size stays
   pending until the reader drains it.
+* **F24** A helper host thread (signal listener, timer thread) must not hold an
+  `Arc<Process>`: the fork child's main returns and drops its Arc expecting the
+  Process (and its FdTable) to drop, which closes sockets gracefully. With an
+  extra Arc alive, ExitProcess tears Winsock down with the sockets still open
+  and the peer gets ECONNRESET instead of the data + FIN (net fixture failed
+  3/3). Hold a Weak and upgrade only while raising.
+* **F25** busybox `timeout` forks a watcher grandchild that signals its
+  *grandparent* (the process that execs the command), so kill() must reach
+  non-children. ash gives a background job stdin = /dev/null in non-interactive
+  shells, even with `<&0` (dup it to another fd first to test a blocked read).
+* **F26** CPython only runs Python-level signal handlers from its eval loop
+  after the C-level handler set a flag, so a signal to a thread busy in
+  bytecode without syscalls is never seen until async injection exists.
 * **F11** Startup cost: busybox `ls` ≈ 0.1 s end to end, debian `ls` ≈ 0.2 s
   (release build), dominated by redb layer opening + rewrite of libc.
 
@@ -503,6 +569,16 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
      ConPTY bridge reduces to step 1 for the local console, and to step 2's
      line discipline for the S5 Docker API `-t` streams.
 * No netlink (AF_NETLINK -> EAFNOSUPPORT): `ip addr`, getifaddrs fail.
+* mkfifo/mknod S_IFIFO => ENOSYS (named FIFOs not implemented; could map to a
+  named pipe pair like D25 with the pipe name in the inode's Data::Inline).
+* No process groups/sessions: setpgid/getpgrp are fake, kill(-pgid) reaches
+  only the caller's direct children, Ctrl-C goes to every console process.
+* Async signal injection (rest of S2-03): plan = when a process-directed signal
+  is raised and no thread is in a syscall/wait, SuspendThread a guest thread,
+  GetThreadContext; if RIP is in guest code (inside a guest VMA, not host code),
+  build the rt_sigframe from that CONTEXT (needs ThreadCtx <-> CONTEXT +
+  XSAVE conversion) and SetThreadContext to the handler; else let the syscall
+  return path deliver it. Repro: python `signal.alarm(1); while True: pass`.
 * Blocking pipe reads are not interrupted by signals (sockets are).
 * Stdin is read via Rust std (blocking); console raw mode / termios are faked
   (TCSETS succeeds without effect) until ConPTY work (S3-03).
@@ -549,9 +625,19 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * S3-03 part 2: console tty (D27), commit after 081d62c ("host console as
   the container tty"). Gate ALL GREEN.
 
+### Session 3 (2026-12-18)
+* User verified the interactive console shell (see §2). 
+* S2-04/S3-01 timers (D29): `timer.rs`; alarm/setitimer/getitimer, timer_*,
+  timerfd, signalfd; system-wide monotonic clock.
+* S2-03 cross-process signals (D28): `sigbox.rs`; busybox `timeout` fixed (F25).
+  Hit and fixed F24 (net fixture regression from an Arc held by the listener).
+* Fixture `tests/fixtures/timers.rs` + gate steps `s3-timers-fixture`,
+  `s3-busybox-timeout`, `s3-coreutils-timeout`. `init.ps1 -Stage 3` => ALL
+  GREEN (31 steps).
+
 ## 9. How to continue (instructions for the next agent)
 
-0. Check §2a for uncommitted work in progress (none at the end of session 2).
+0. Check §2a for uncommitted work in progress (none at the end of session 3).
 1. `git log --oneline -n 10`, read §2 status + §7 open issues + latest §8 entry.
 2. Run `powershell -NoProfile -File scripts/init.ps1` (fmt, clippy, fixtures,
    unit tests). It must print `ALL GREEN`. Fix regressions first.
@@ -566,9 +652,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: ask the user to try an interactive shell
-   (`winlinux run alpine:3.20 sh`, `debian:bookworm-slim bash`) and fix what
-   they report; rest of S3-03 = software /dev/ptmx (plan in §7, step 2), S2-03 remainder (async signal injection via
-   SuspendThread/SetThreadContext for Go; itimers/alarm), then S5 Docker API.
+7. Recommended next order: S2-03 remainder = async signal injection (plan in
+   §7; repro python `signal.alarm(1); while True: pass`; also unblocks Go
+   SIGURG preemption), then mkfifo, rest of S3-03 = software /dev/ptmx (plan in
+   §7, step 2), the extra blank line after ^C (§2), then S5 Docker API.
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.
    Add a fixture per feature in `tests/fixtures/` and extend `run_fixtures.rs`.

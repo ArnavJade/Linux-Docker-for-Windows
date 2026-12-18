@@ -134,9 +134,13 @@ fn encode_file<T: Write>(
                 o.u64(put_h(sk.s as u64))?;
             }
         },
-        // shortcut: epoll/eventfd instances are not inherited across fork (the
-        // child sees the fd closed); fine for fork+exec, wrong for prefork servers.
-        FileKind::Epoll(_) | FileKind::EventFd(_) => o.u64(99)?,
+        // shortcut: epoll/eventfd/timerfd/signalfd instances are not inherited
+        // across fork (the child sees the fd closed); fine for fork+exec, wrong
+        // for prefork servers.
+        FileKind::Epoll(_)
+        | FileKind::EventFd(_)
+        | FileKind::TimerFd(_)
+        | FileKind::SignalFd(_) => o.u64(99)?,
     }
     Ok(())
 }
@@ -756,6 +760,7 @@ fn watch_child(p: &Arc<Process>, child: &std::process::Child, pid: u32) {
                     pid,
                     status,
                     addr: 0,
+                    value: 0,
                 });
             }
         });
@@ -778,7 +783,8 @@ pub fn kill_child(p: &Process, pid: u32, sig: u64) -> R<()> {
     let c = p.children.lock().unwrap();
     let ch = c.get(&pid).ok_or(ESRCH)?;
     if sig != 0 {
-        // shortcut: no signal delivery across processes yet (S2-03); every signal kills.
+        // Fallback for a child whose signal mailbox (sigbox.rs) is not up yet: every
+        // signal kills it.
         // SAFETY: live child process handle.
         unsafe {
             windows_sys::Win32::System::Threading::TerminateProcess(

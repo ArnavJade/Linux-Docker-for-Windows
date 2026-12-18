@@ -75,6 +75,9 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-net-fixture' '^net OK$' { & $wl run --host-elf target/fixtures/net alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
+    Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
+    Invoke-Expect 's3-busybox-timeout' '^rc=143$' { & $wl run alpine:3.20 sh -c 'timeout 1 sleep 5; echo rc=$?' }
+    Invoke-Expect 's3-coreutils-timeout' '^rc=124$' { & $wl run debian:bookworm-slim bash -c 'timeout 0.3 sleep 3; echo rc=$?' }
     Invoke-Step 'pull-python' { & $wl pull python:3.12-slim }
     Invoke-Expect 's3-python-mp-pool' '^\[1, 4, 9\]$' { & $wl run python:3.12-slim python3 -c 'import multiprocessing as m; print(m.Pool(2).map(abs,[-1,-4,-9]))' }
     Invoke-Expect 's3-mkdir-p-root' '^ok$' { & $wl run alpine:3.20 sh -c 'mkdir -p /proc /tmp/a/b && echo ok' }

@@ -219,7 +219,7 @@
    "verify_commands": [],
    "passes": false,
    "verified_commit": "a875e58",
-   "notes": "delivery at syscall return/fault + EINTR waits done; missing: async injection into threads spinning in guest code (SuspendThread), cross-thread tgkill, cross-process kill with handlers, SA_RESTART restart, itimers/alarm"
+   "notes": "cross-process delivery via sigbox.rs mailboxes (D28); remaining: async injection into threads spinning in guest code (SIGURG/Go, python busy loop + alarm)"
   },
   {
    "id": "S2-04",
@@ -234,9 +234,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 2"
    ],
-   "verify_commands": [],
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
+   ],
    "passes": false,
-   "verified_commit": null
+   "verified_commit": null,
+   "notes": "timers done (alarm/setitimer/getitimer, timer_*, clock_nanosleep, system-wide CLOCK_MONOTONIC; D29); mountinfo/cgroup files are static"
   },
   {
    "id": "S3-01",
@@ -251,10 +254,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 3"
    ],
-   "verify_commands": [],
+   "verify_commands": [
+    "winlinux run --host-elf target/fixtures/timers alpine:3.20"
+   ],
    "passes": false,
    "verified_commit": null,
-   "notes": "pipes, poll/select, epoll (LT; ET approximated), eventfd done (a875e58); readiness is polled (1-10ms backoff); timerfd/signalfd/inotify TODO"
+   "notes": "timerfd + signalfd done (D29); remaining: inotify, event-driven epoll"
   },
   {
    "id": "S3-02",

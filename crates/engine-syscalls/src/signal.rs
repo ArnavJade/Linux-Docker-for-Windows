@@ -36,26 +36,56 @@ thread_local! {
 }
 
 thread_local! {
-    /// The process-wide pending set of the Process this thread runs (see `bind_thread`).
-    static PROC_PENDING: Cell<*const std::sync::atomic::AtomicU64> = const { Cell::new(std::ptr::null()) };
+    /// The Process this thread runs (see `bind_thread`).
+    static PROC: Cell<*const Process> = const { Cell::new(std::ptr::null()) };
 }
 
-/// Lets code without a `&Process` (blocking socket I/O) see pending signals.
+/// Lets code without a `&Process` (blocking socket I/O, signalfd) see signals.
 pub fn bind_thread(p: &Process) {
-    PROC_PENDING.set(&p.sig_pending);
+    PROC.set(p);
+}
+
+fn bound() -> Option<&'static Process> {
+    let pp = PROC.get();
+    // SAFETY: set by bind_thread from the Arc<Process> that this thread's loop holds
+    // for as long as it runs guest code (the only time these helpers are called).
+    (!pp.is_null()).then(|| unsafe { &*pp })
 }
 
 /// Same as `Process::signal_pending` for the Process bound to this thread.
 pub fn interrupted() -> bool {
-    let pp = PROC_PENDING.get();
-    // SAFETY: set by bind_thread from the Arc<Process> that this thread's loop holds
-    // for as long as it runs guest code.
-    let proc = if pp.is_null() {
-        0
-    } else {
-        unsafe { (*pp).load(Ordering::SeqCst) }
-    };
-    (proc | TPENDING.get()) & !MASK.get() != 0
+    bound().is_some_and(|p| p.signal_pending()) || TPENDING.get() & !MASK.get() != 0
+}
+
+/// signalfd: signals in `set` pending for this thread (blocked or not).
+pub fn pending_in(set: u64) -> bool {
+    bound().map_or(TPENDING.get(), |p| p.pending_set()) & set != 0
+}
+
+/// signalfd read: claims one pending signal in `set`.
+pub fn take_bound(set: u64) -> Option<SigInfo> {
+    bound()?.take_pending(set)
+}
+
+impl SigInfo {
+    /// struct signalfd_siginfo (128 bytes).
+    pub fn signalfd_bytes(&self) -> [u8; 128] {
+        let mut b = [0u8; 128];
+        let mut put = |off: usize, v: &[u8]| b[off..off + v.len()].copy_from_slice(v);
+        put(0, &self.signo.to_le_bytes());
+        put(8, &self.code.to_le_bytes());
+        if self.code == crate::timer::SI_TIMER {
+            put(24, &self.pid.to_le_bytes()); // ssi_tid = timer id
+            put(32, &(self.status as u32).to_le_bytes()); // ssi_overrun
+        } else {
+            put(12, &self.pid.to_le_bytes());
+            put(40, &self.status.to_le_bytes());
+        }
+        put(44, &(self.value as i32).to_le_bytes()); // ssi_int
+        put(48, &self.value.to_le_bytes()); // ssi_ptr
+        put(72, &self.addr.to_le_bytes());
+        b
+    }
 }
 
 pub fn set_suspend_restore(m: Option<u64>) {
@@ -67,7 +97,11 @@ pub fn mask() -> u64 {
 }
 
 pub fn set_mask(m: u64) {
-    MASK.set(m & !(bit(SIGKILL) | bit(SIGSTOP)));
+    let m = m & !(bit(SIGKILL) | bit(SIGSTOP));
+    MASK.set(m);
+    if let Some(p) = bound().filter(|p| crate::current_tid() == p.pid) {
+        p.main_mask.store(m, Ordering::SeqCst);
+    }
 }
 
 pub fn bit(sig: u32) -> u64 {
@@ -91,6 +125,8 @@ pub struct SigInfo {
     pub pid: u32,
     pub status: i32,
     pub addr: u64,
+    /// si_value (POSIX timers, sigqueue)
+    pub value: u64,
 }
 
 impl SigInfo {
@@ -101,13 +137,19 @@ impl SigInfo {
             pid,
             status: 0,
             addr: 0,
+            value: 0,
         } // SI_USER
     }
     fn bytes(&self) -> [u8; SIGINFO_SIZE as usize] {
         let mut b = [0u8; SIGINFO_SIZE as usize];
         b[0..4].copy_from_slice(&self.signo.to_le_bytes());
         b[8..12].copy_from_slice(&self.code.to_le_bytes());
-        if self.addr != 0 {
+        if self.code == crate::timer::SI_TIMER {
+            // si_tid, si_overrun, si_value
+            b[16..20].copy_from_slice(&self.pid.to_le_bytes());
+            b[20..24].copy_from_slice(&self.status.to_le_bytes());
+            b[24..32].copy_from_slice(&self.value.to_le_bytes());
+        } else if self.addr != 0 {
             b[16..24].copy_from_slice(&self.addr.to_le_bytes()); // si_addr (SIGSEGV/SIGBUS/SIGILL/SIGFPE)
         } else {
             b[16..20].copy_from_slice(&self.pid.to_le_bytes());

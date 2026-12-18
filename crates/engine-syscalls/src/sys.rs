@@ -153,7 +153,10 @@ impl Process {
                 s.st_mode = S_IFSOCK | 0o777;
                 s
             }
-            FileKind::Epoll(_) | FileKind::EventFd(_) => {
+            FileKind::Epoll(_)
+            | FileKind::EventFd(_)
+            | FileKind::TimerFd(_)
+            | FileKind::SignalFd(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = 0o600;
                 s
@@ -716,6 +719,26 @@ fn interruptible_sleep(p: &Process, d: Duration, rem: u64) -> R<Flow> {
     }
 }
 
+fn read_itimerspec(p: &Process, addr: u64) -> R<(Duration, Duration)> {
+    Ok((read_ts(p, addr + 16)?, read_ts(p, addr)?))
+}
+
+/// struct itimerspec {interval, value}
+fn write_itimerspec(p: &Process, addr: u64, (v, iv): crate::timer::Setting) -> R<Flow> {
+    write_val(&p.mem, addr, &[ts(iv), ts(v)])?;
+    ok(0)
+}
+
+/// struct itimerval {interval, value} (timevals; usecs rounded up like Linux)
+fn write_itimerval(p: &Process, addr: u64, (v, iv): crate::timer::Setting) -> R<Flow> {
+    let tv = |d: Duration| Timeval {
+        tv_sec: d.as_secs() as i64,
+        tv_usec: d.subsec_nanos().div_ceil(1000) as i64,
+    };
+    write_val(&p.mem, addr, &[tv(iv), tv(v)])?;
+    ok(0)
+}
+
 pub(crate) fn console_size() -> (u16, u16) {
     use windows_sys::Win32::System::Console::*;
     let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
@@ -1046,7 +1069,127 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let d = read_ts(p, a[0])?;
             interruptible_sleep(p, d, a[1])
         }
-        37 | 38 => ok(0), // alarm, setitimer: no timers yet
+        36 => {
+            let s = p.timers.get(-(a[0] as i32) - 1)?;
+            write_itimerval(p, a[1], s)
+        }
+        37 => {
+            let (left, _) = p.timers.set_itimer(
+                p,
+                0,
+                Duration::from_secs(a[0] as u32 as u64),
+                Duration::ZERO,
+            )?;
+            // Linux rounds the old value to the nearest second, but never to 0 if armed.
+            let secs = (left + Duration::from_millis(500)).as_secs();
+            ok(if secs == 0 && !left.is_zero() {
+                1
+            } else {
+                secs
+            })
+        }
+        38 => {
+            let tv: [Timeval; 2] = read_val(m, a[1])?;
+            let d = |t: Timeval| -> R<Duration> {
+                if t.tv_sec < 0 || !(0..1_000_000).contains(&t.tv_usec) {
+                    return Err(EINVAL);
+                }
+                Ok(Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000))
+            };
+            let old = p.timers.set_itimer(p, a[0] as u32, d(tv[1])?, d(tv[0])?)?;
+            if a[2] != 0 {
+                write_itimerval(p, a[2], old)?;
+            }
+            ok(0)
+        }
+        222 => {
+            // timer_create(clock, sigevent*, *id): SIGEV_SIGNAL 0, NONE 1, THREAD_ID 4
+            if a[0] as u32 > 11 {
+                return Err(EINVAL);
+            }
+            let (sig, value) = if a[1] == 0 {
+                (14, None)
+            } else {
+                let ev: [u64; 2] = read_val(m, a[1])?;
+                let (signo, notify) = (ev[1] as u32, (ev[1] >> 32) as u32);
+                match notify {
+                    1 => (0, Some(ev[0])),
+                    0 | 4 if (1..=64).contains(&signo) => (signo, Some(ev[0])),
+                    _ => return Err(EINVAL),
+                }
+            };
+            let id = p.timers.create(a[0] as u32, sig, value)?;
+            write_val(m, a[2], &id)?;
+            ok(0)
+        }
+        223 => {
+            let (v, iv) = read_itimerspec(p, a[2])?;
+            let old = p.timers.settime(p, a[0] as i32, a[1] & 1 != 0, v, iv)?;
+            if a[3] != 0 {
+                write_itimerspec(p, a[3], old)?;
+            }
+            ok(0)
+        }
+        224 => {
+            let s = p.timers.get(a[0] as i32)?;
+            write_itimerspec(p, a[1], s)
+        }
+        225 => ok(p.timers.overrun(a[0] as i32)?),
+        226 => {
+            p.timers.delete(a[0] as i32)?;
+            ok(0)
+        }
+        283 => {
+            // timerfd_create(clock, flags): TFD_NONBLOCK/TFD_CLOEXEC = O_ flags
+            if !matches!(a[0] as u32, 0 | 1 | 7 | 8 | 9)
+                || a[1] as u32 & !(O_CLOEXEC | O_NONBLOCK) != 0
+            {
+                return Err(EINVAL);
+            }
+            let t = crate::timer::TimerFd::new(a[0] as u32);
+            let f = OpenFile::new(FileKind::TimerFd(t), O_RDWR | (a[1] as u32 & O_NONBLOCK));
+            ok(p.fds
+                .lock()
+                .unwrap()
+                .insert(f, a[1] as u32 & O_CLOEXEC != 0)?)
+        }
+        286 | 287 => {
+            let f = p.fd(a[0])?;
+            let FileKind::TimerFd(t) = &f.kind else {
+                return Err(EINVAL);
+            };
+            if nr == 287 {
+                return write_itimerspec(p, a[1], t.get());
+            }
+            let (v, iv) = read_itimerspec(p, a[2])?;
+            let old = t.set(a[1] & 1 != 0, v, iv);
+            if a[3] != 0 {
+                write_itimerspec(p, a[3], old)?;
+            }
+            ok(0)
+        }
+        282 | 289 => {
+            // signalfd(fd, *mask, sizemask[, flags]); fd -1 creates, else updates
+            let flags = if nr == 289 { a[3] as u32 } else { 0 };
+            if a[2] != 8 || flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+                return Err(EINVAL);
+            }
+            let mask =
+                read_val::<u64>(m, a[1])? & !(crate::signal::bit(9) | crate::signal::bit(19));
+            if a[0] as i32 != -1 {
+                let f = p.fd(a[0])?;
+                let FileKind::SignalFd(cur) = &f.kind else {
+                    return Err(EINVAL);
+                };
+                cur.store(mask, Ordering::Relaxed);
+                return ok(a[0] as i32 as u64);
+            }
+            let f = OpenFile::new(
+                FileKind::SignalFd(mask.into()),
+                O_RDONLY | (flags & O_NONBLOCK),
+            );
+            ok(p.fds.lock().unwrap().insert(f, flags & O_CLOEXEC != 0)?)
+        }
         39 => ok(p.pid),
         186 => ok(crate::current_tid()),
         40 => {
@@ -1171,14 +1314,26 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 }
                 return ok(0);
             }
-            if pid == -1 || pid < 0 {
+            // Another process of the container: its mailbox; a just-forked child
+            // without one yet is terminated the old way.
+            let send = |pid: u32| {
+                crate::sigbox::send(p, pid, sig as u32).or_else(|e| {
+                    if p.children.lock().unwrap().contains_key(&pid) {
+                        crate::fork::kill_child(p, pid, sig)
+                    } else {
+                        Err(e)
+                    }
+                })
+            };
+            if pid < 0 {
+                // shortcut: no process groups; -1 and -pgid reach our children only.
                 let kids: Vec<u32> = p.children.lock().unwrap().keys().copied().collect();
                 for k in kids {
-                    let _ = crate::fork::kill_child(p, k, sig);
+                    let _ = send(k);
                 }
                 return ok(0);
             }
-            crate::fork::kill_child(p, pid as u32, sig)?;
+            send(if nr == 234 { a[0] as u32 } else { pid as u32 })?;
             ok(0)
         }
         63 => {
@@ -1405,7 +1560,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         99 => {
             let si = Sysinfo {
-                uptime: p.start.elapsed().as_secs() as i64 + 1000,
+                uptime: crate::timer::mono().as_secs() as i64,
                 totalram: 16 << 30,
                 freeram: 8 << 30,
                 procs: 1,
@@ -1624,7 +1779,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let d = match a[0] as u32 {
                 CLOCK_REALTIME | CLOCK_REALTIME_COARSE => now(),
                 CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
-                    p.start.elapsed() + Duration::from_secs(1000)
+                    crate::timer::mono()
                 }
                 CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => p.start.elapsed(),
                 _ => return Err(EINVAL),
@@ -1652,7 +1807,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 let base = if a[0] as u32 == CLOCK_REALTIME {
                     now()
                 } else {
-                    p.start.elapsed() + Duration::from_secs(1000)
+                    crate::timer::mono()
                 };
                 d.saturating_sub(base)
             } else {
@@ -1888,7 +2043,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
                     let now = if realtime {
                         now()
                     } else {
-                        p.start.elapsed() + Duration::from_secs(1000)
+                        crate::timer::mono()
                     };
                     std::time::Instant::now() + t.saturating_sub(now)
                 })

@@ -97,6 +97,20 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
                     0
                 })
         }
+        FileKind::TimerFd(t) => {
+            if t.ready() {
+                events & EPOLLIN
+            } else {
+                0
+            }
+        }
+        FileKind::SignalFd(m) => {
+            if crate::signal::pending_in(m.load(std::sync::atomic::Ordering::Relaxed)) {
+                events & EPOLLIN
+            } else {
+                0
+            }
+        }
         FileKind::Epoll(ep) => {
             if ep.collect(1).is_empty() {
                 0

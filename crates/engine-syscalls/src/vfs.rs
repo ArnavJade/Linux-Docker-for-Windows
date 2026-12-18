@@ -73,6 +73,9 @@ pub enum FileKind {
     Pipe(crate::pipe::Handle),
     Epoll(crate::events::Epoll),
     EventFd(crate::events::EventFd),
+    TimerFd(crate::timer::TimerFd),
+    /// signalfd: the signal mask it reads.
+    SignalFd(std::sync::atomic::AtomicU64),
     /// AF_UNIX socket (software, over named pipes; see unix.rs).
     Unix(crate::unix::Unix),
     /// AF_INET/AF_INET6 socket on Winsock.
@@ -172,6 +175,39 @@ impl OpenFile {
                 buf[..8].copy_from_slice(&e.read(self.nonblock())?.to_le_bytes());
                 return Ok(8);
             }
+            FileKind::TimerFd(t) => {
+                if buf.len() < 8 {
+                    return Err(EINVAL);
+                }
+                buf[..8].copy_from_slice(&t.read(self.nonblock())?.to_le_bytes());
+                return Ok(8);
+            }
+            FileKind::SignalFd(mask) => {
+                if buf.len() < 128 {
+                    return Err(EINVAL);
+                }
+                let mut n = 0;
+                loop {
+                    let set = mask.load(Ordering::Relaxed);
+                    while n + 128 <= buf.len() {
+                        let Some(i) = crate::signal::take_bound(set) else {
+                            break;
+                        };
+                        buf[n..n + 128].copy_from_slice(&i.signalfd_bytes());
+                        n += 128;
+                    }
+                    if n > 0 {
+                        return Ok(n);
+                    }
+                    if self.nonblock() {
+                        return Err(EAGAIN);
+                    }
+                    if crate::signal::interrupted() {
+                        return Err(EINTR);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
             FileKind::Epoll(_) | FileKind::Socket(_) => return Err(EINVAL),
             FileKind::Dir { .. } => return Err(EISDIR),
         };
@@ -215,7 +251,10 @@ impl OpenFile {
                 e.write(u64::from_le_bytes(v))?;
                 8
             }
-            FileKind::Epoll(_) | FileKind::Socket(_) => return Err(EINVAL),
+            FileKind::Epoll(_)
+            | FileKind::Socket(_)
+            | FileKind::TimerFd(_)
+            | FileKind::SignalFd(_) => return Err(EINVAL),
             FileKind::Dev(Dev::Full) => return Err(ENOSPC),
             FileKind::Dev(_) => buf.len(),
             FileKind::Dir { .. } => return Err(EISDIR),
@@ -674,7 +713,10 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 }
                 [b"cpuinfo"] => VNode::File(cpuinfo()),
                 [b"meminfo"] => VNode::File(b"MemTotal:       16777216 kB\nMemFree:         8388608 kB\nMemAvailable:    8388608 kB\n".to_vec()),
-                [b"uptime"] => VNode::File(b"1000.00 1000.00\n".to_vec()),
+                [b"uptime"] => {
+                    let t = crate::timer::mono().as_secs_f64();
+                    VNode::File(format!("{t:.2} {t:.2}\n").into_bytes())
+                }
                 [b"version"] => VNode::File(b"Linux version 6.6.0-winlinux (winlinux) #1 SMP\n".to_vec()),
                 [b"filesystems"] => VNode::File(b"nodev\tproc\nnodev\ttmpfs\n\toverlay\n".to_vec()),
                 [b"stat"] => VNode::File(proc_stat()),
