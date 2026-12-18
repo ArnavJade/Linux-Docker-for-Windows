@@ -38,7 +38,7 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd (polling readiness); timerfd/signalfd/inotify TODO |
 | S3-02 sockets | DONE (no netlink) | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22) |
 | S3-03 AF_UNIX | STUB | only `socketpair` as two pipes (§4 D19) |
-| S2-01 shared memory | IN PROGRESS (uncommitted, see §2a) | section-backed MAP_SHARED + real /dev/shm written, builds; not yet verified |
+| S2-01 full VMA + shared memory | DONE (d7afde4, 757a962) | MAP_SHARED via section views (anon, files, /dev/shm), fork-shared; memfd_create; /proc/self/maps; gaps in §4 D24 |
 | S2-01 .. S6-03 (rest) | TODO | see `.harness/feature_list.json` + design doc §5 |
 
 Verified real-world results so far:
@@ -68,79 +68,19 @@ Verified real-world results so far:
   (`curl http://127.0.0.1:PORT` ≈ 3–4 ms/request); busybox `nc -lk -e` forking
   server (~85 ms/connection); python:3.12-alpine and python:3.12-slim: threads,
   subprocess, sqlite3, `urllib` HTTPS.
-- Not working yet (expected, later tickets): MAP_SHARED / /dev/shm (python
-  multiprocessing fails in sem_open), AF_UNIX sockets, ttys/ConPTY, Go programs
+- **Shared memory works** (session 2, commits d7afde4 + 757a962): python
+  `multiprocessing` Pool.map / Queue+Process / `mp.Value` with `get_lock()`
+  across 3 processes (600 increments) / `shared_memory.SharedMemory` across
+  processes; fixture `shm.rs` (anon MAP_SHARED + fork, file mapping coherent
+  with pread/pwrite, /dev/shm file mapped by 2 processes + unlink while mapped,
+  cross-process futex, memfd_create, poll while another thread reads a pipe).
+- Not working yet (expected, later tickets): AF_UNIX sockets, ttys/ConPTY, Go programs
   that need async preemption signals, timers (alarm/setitimer/timerfd), netlink.
 
-## 2a. WORK IN PROGRESS at end of session 1 (uncommitted — start here)
+## 2a. Work in progress
 
-Goal: real MAP_SHARED memory + writable /dev/shm so python `multiprocessing`
-(sem_open -> /dev/shm/sem.* + MAP_SHARED + futex), postgres, nginx work.
-State: all code below is written and `cargo build --release` passed before the
-last edit; the last edit (exact-size views, below) was applied but NOT built.
-`git status` shows the changed files. Nothing of this is committed.
-
-What was changed:
-* `engine-cpu/src/mem.rs`: `Vma.shared: bool`; `pub struct View {size, offset,
-  section, access}`; `Inner.views: BTreeMap<base, View>`. Shared views live in a
-  dedicated window `SHARED_BASE = 0x3000_0000_0000` (+1 TiB), 64 KiB-aligned
-  bases (MapViewOfFileEx needs that; offset rounded down to 64 KiB, guest addr =
-  base + delta). New API: `map_shared(section, offset, len, prot, access, name)`
-  (takes ownership of the handle), `views()`, `restore_view(base, View)`,
-  `restore_shared_vma(start, end, prot, name)`. `unmap` on shared VMAs =
-  VirtualProtect NOACCESS + `drop_unused_views` (UnmapViewOfFile + CloseHandle
-  when no VMA remains). `protect` on shared VMAs = VirtualProtect (EACCES if the
-  view access does not allow it). `remap` grow of shared -> ENOMEM. Drop
-  unmaps views. LAST EDIT: `View.size` is now the exact byte count (delta+len,
-  not page-rounded) because Windows refuses a view larger than a file section
-  (a 0x6994-byte file mapped MAP_SHARED failed with ENOMEM); protections use
-  `page_up(size)`.
-* `engine-syscalls/src/shm.rs` (new): `anon_section(size)` (pagefile section,
-  PAGE_EXECUTE_READWRITE, access `ACCESS_ALL`), `file_section(&File, writable)`
-  (PAGE_READWRITE/READONLY over the host file, size 0 = whole file).
-* `sys.rs` mmap: MAP_SHARED and not FIXED -> anon / `/dev/zero` -> anon section;
-  `FileKind::Host` with off < size -> file section, mapping stops at EOF
-  (`len.min(size-off)`), PROT_WRITE on a read-only fd -> EACCES. Everything else
-  (MAP_FIXED shared, virtual files, past EOF) still falls back to private copy.
-  New helper `mmap_exec` (rewrites PROT_EXEC shared mappings). madvise
-  DONTNEED no longer zero-fills shared VMAs. FUTEX_WAIT on a shared VMA without
-  FUTEX_PRIVATE_FLAG passes `cross_process=true`.
-* `futex.rs`: `wait(..., interrupted, cross_process)`; cross-process waits poll
-  the word every 2 ms and return Ok on change (wakers in other processes cannot
-  reach our queue). Unit tests updated.
-* `fork.rs`: snapshot writes views first (base, size, offset, access, section
-  handle DuplicateHandle'd into the child via the child's process handle, which
-  `write_snapshot` now receives as `(pid, child_h)`), then each VMA has a
-  `shared` flag; shared VMAs carry no page data (child calls
-  `restore_view` + `restore_shared_vma`).
-* `vfs.rs` resolve: `/dev/shm/...` is redirected out of the virtual /dev mount
-  into the overlay's real `/dev/shm` (flag `dev_real` disables the `dev` mount
-  for the rest of that resolution). `/dev` virtual listing still shows `shm`.
-* `lib.rs`: `Process::ensure_dir(comps, mode)`; CLI creates `/dev/shm` mode
-  1777 at container start. Verified: `ls -ld /dev/shm` = drwxrwxrwt, create +
-  cat a file there works.
-
-Next steps:
-1. `cargo build --release -p cli-runner`, then rerun the python test
-   (python:3.12-slim already pulled):
-   `winlinux run python:3.12-slim python3 -c '<Pool.map, Queue+Process,
-   mp.Value with get_lock() incremented by 3 processes>'`. Before the last edit
-   it failed in `SemLock` with ENOMEM (the view-size bug above). Use
-   `--strace` > .harness/logs/sem.log and grep `mmap(.*0x1)` for MAP_SHARED.
-2. Likely next problems: unlink of a /dev/shm file that is mapped (overlay
-   remove -> host file delete while a section exists; Rust opens files with
-   FILE_SHARE_DELETE, POSIX delete semantics should allow it — verify),
-   ftruncate of a mapped file (Windows refuses: ERROR_USER_MAPPED_FILE),
-   sem_open's link() of the temp file.
-3. Add fixture `tests/fixtures/shm.rs` (MAP_SHARED|MAP_ANONYMOUS shared with a
-   fork child, file MAP_SHARED write visible via read(), /dev/shm file mapped
-   in two processes, futex wake across processes) + gate step in init.ps1
-   Stage 3; run `init.ps1 -Stage 3` (must be ALL GREEN), commit
-   `feat(S2-01): MAP_SHARED via section views, /dev/shm`, update this file
-   (§2, D/F entries, §8) and feature_list.json.
-4. Do NOT put `rm` inside `sh -c '...'` test commands in the Bash tool: a
-   Claude Code safety check blocks the whole command (it cannot tell guest
-   paths from host paths). Exercise unlink from fixtures instead.
+None. Everything is committed. (Session 1 left S2-01 uncommitted; session 2
+finished, verified and committed it. Its design is now in §4 D24 and §5.)
 
 ## 3. Environment & toolchain (READ — non-obvious)
 
@@ -210,8 +150,7 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
 * **D11** No vDSO is mapped (no AT_SYSINFO_EHDR). musl and glibc fall back to
   real syscalls for clock_gettime/gettimeofday/getcpu; fine for correctness,
   slower for time-heavy workloads. Add a tiny vDSO image when perf matters.
-* **D12** `MAP_SHARED` file mappings are private copies (no write-back).
-  `shortcut:` comment in `sys.rs::mmap`.
+* **D12** (superseded by D24) `MAP_SHARED` file mappings used to be private copies.
 * **D13** Stage-1 stubs (replace in their tickets): signals are recorded but
   never delivered (kill/tgkill to self with default action => exit 128+sig);
   futex WAIT returns EAGAIN (single thread); poll/select report every fd ready;
@@ -274,6 +213,37 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   process and inherited by fork, so privilege drops (apt's `_apt`, `su`) see
   the ids they set. Permission checks are NOT enforced on the overlay
   (`shortcut:` on Process::cred).
+* **D24** Shared memory (S2-01): a MAP_SHARED mapping is a view of a Windows
+  section object. Anonymous / `/dev/zero` = pagefile section
+  (`shm.rs::anon_section`); host-backed overlay files = file section over the
+  upper/lower data file (`shm.rs::file_section`). Views live in their own window
+  `SHARED_BASE = 0x3000_0000_0000` (+1 TiB) at 64 KiB-aligned bases (a
+  MapViewOfFileEx requirement; the file offset is rounded down to 64 KiB and the
+  guest address is base + delta). `View.size` is the exact byte count, because
+  Windows refuses a view larger than a file section; protections use
+  `page_up(size)`. A file mapping stops at EOF. munmap of a shared VMA =
+  VirtualProtect NOACCESS, and the view is unmapped once no VMA uses it.
+  fork: the snapshot carries each view (base, size, offset, access) and its
+  section handle, DuplicateHandle'd into the child; the child maps the same
+  section at the same base, so both processes share pages.
+  /dev/shm is a real directory of the overlay (mode 1777, created at container
+  start); `vfs.rs` resolve redirects `/dev/shm/...` out of the virtual /dev.
+  memfd_create = a file created in /dev/shm and unlinked at once (seals are
+  accepted but not enforced). Cross-process futex: FUTEX_WAIT on a shared VMA
+  without FUTEX_PRIVATE_FLAG polls the word every 2 ms (wakers in other
+  processes cannot reach our in-process queue).
+  Gaps (`shortcut:` in `sys.rs::mmap`): MAP_SHARED|MAP_FIXED, shared mappings
+  of virtual files (/proc, /dev except zero) and past EOF fall back to a
+  private copy; mremap growth of a shared mapping => ENOMEM; ftruncate that
+  SHRINKS a mapped file fails with EIO (Windows ERROR_USER_MAPPED_FILE; Linux
+  allows it). Growing a mapped file works.
+* **D25** Guest pipes (pipe2, socketpair, the fork snapshot pipe) are
+  overlapped *named* pipes (`\\.\pipe\winlinux-<pid>-<n>`, one instance,
+  remote clients rejected), not CreatePipe anonymous pipes; see F20. Reads and
+  writes go through `pipe::io` (OVERLAPPED + a per-thread event +
+  GetOverlappedResult). Host std handles stay synchronous and use
+  `pipe::read_std` / `write_std` (an OVERLAPPED on a sync *file* handle would
+  pin the file offset).
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -324,6 +294,9 @@ crates/engine-syscalls lib.rs      Process {mem, cpu, vfs, fds, cwd, exe, cmdlin
                                    hostname, strace}; exec() (shebang up to 4 levels, PT_INTERP,
                                    point-of-no-return teardown, CLOEXEC, handler reset); run() loop
                                    (Flow::Ret/Exit/Exec; faults print VMA names, exit 139)
+                       shm.rs      section objects for MAP_SHARED: anon_section / file_section (D24)
+                       pipe.rs     overlapped named-pipe pairs, pipe::io / read / write (+ _std) (D25)
+                       futex.rs    in-process futex queues; cross-process waits poll the word
                        guest.rs    the only unsafe guest-memory accessors: slice/slice_mut/read_val/
                                    write_val/cstr/path/str_array, all VMA-checked (EFAULT)
                        vfs.rs      Vfs = Overlay + virtual mounts /dev /proc /sys (mount hook of
@@ -402,6 +375,20 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F19** `timeout N winlinux.exe ...` from Git Bash does not always kill the
   native process tree (a node server stayed alive and locked winlinux.exe for
   the next `cargo build`). Kill leftovers with `taskkill //PID <pid> //F`.
+* **F20** `PeekNamedPipe` on a *synchronous* pipe handle blocks while another
+  thread (or another process sharing the inherited handle) is inside a blocking
+  `ReadFile` on the same handle: synchronous I/O is serialized per file object.
+  Symptom: python `multiprocessing.Pool` hung at exit. Its worker-handler
+  thread polled the outqueue pipe while the result-handler thread was blocked
+  reading it. Fixed by D25 (overlapped pipes); covered by `shm.rs` step 5.
+* **F21** Debugging hangs: `--strace` now also prints an entry line
+  `name(args) ...` for syscalls that can block (read, poll, select, futex,
+  wait4, nanosleep, epoll_wait, accept, recvfrom, ...). A thread whose last line
+  ends in `...` is blocked there. Each strace line is one write, so the output
+  of several processes no longer interleaves mid-line.
+* **F22** Python `multiprocessing` sem_open path: glibc creates
+  `/dev/shm/sem.XXXXXX` temp file, ftruncate, MAP_SHARED, `link()` to
+  `sem.<name>`, unlink temp; sem_wait is a shared FUTEX_WAIT_BITSET (op 0x109).
 * **F11** Startup cost: busybox `ls` ≈ 0.1 s end to end, debian `ls` ≈ 0.2 s
   (release build), dominated by redb layer opening + rewrite of libc.
 
@@ -421,14 +408,12 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * `fstat` on `/proc/self/fd` listing misses the directory fd itself (cosmetic).
 * Mount points (/proc,/dev,/sys) only work if the image has those directories
   (all tested images do); make `is_mount` match before lookup if one doesn't.
-* **Shared memory (next ticket)**: MAP_SHARED mappings are private copies and
-  /dev is read-only virtual (no /dev/shm, `mkdir /dev/x` = ENOENT). Needed by
-  python multiprocessing (sem_open -> /dev/shm/sem.*), postgres, nginx.
-  Plan: /dev/shm as a tmpfs-like dir backed by host files in the container dir;
-  MAP_SHARED of files/shm/anon via Windows section objects mapped into the
-  arena with placeholders (VirtualAlloc2 MEM_RESERVE_PLACEHOLDER +
-  MapViewOfFile3 MEM_REPLACE_PLACEHOLDER), and the section handle passed to
-  fork children so both processes map the same pages.
+* Shared-memory gaps: see D24 (MAP_SHARED|MAP_FIXED, shrinking a mapped file,
+  shared mremap growth). Cross-process futex wake latency is up to 2 ms
+  (polling); a named-event-per-word scheme would remove it if postgres needs it.
+* Blocking pipe reads are now overlapped (D25), so signal interruption of
+  pipe reads is easy to add: wait on the event in slices and CancelIoEx on a
+  pending signal (`pipe::io`). Not done yet.
 * No netlink (AF_NETLINK -> EAFNOSUPPORT): `ip addr`, getifaddrs fail.
 * Blocking pipe reads are not interrupted by signals (sockets are).
 * Stdin is read via Rust std (blocking); console raw mode / termios are faked
@@ -456,9 +441,19 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Started S2-01 shared memory (uncommitted; see §2a). Session ended by the
   user's request at this point (context/session limits).
 
+### Session 2 (2026-12-18)
+* Built and verified session 1's uncommitted S2-01 work. `mp.Value` and
+  `mp.Queue` across processes worked at once. `mp.Pool` hung at shutdown,
+  diagnosed with the new strace entry lines (F21) as F20. Switched guest pipes
+  to overlapped named pipes (D25).
+* Added `memfd_create`, F_ADD_SEALS/F_GET_SEALS (accepted, not enforced).
+* Fixture `tests/fixtures/shm.rs`; gate steps `s3-shm-fixture`, `pull-python`,
+  `s3-python-mp-pool`. `init.ps1 -Stage 3` => ALL GREEN. Commits d7afde4,
+  757a962.
+
 ## 9. How to continue (instructions for the next agent)
 
-0. FIRST: finish the uncommitted shared-memory work described in §2a.
+0. Check §2a for uncommitted work in progress (none at the end of session 2).
 1. `git log --oneline -n 10`, read §2 status + §7 open issues + latest §8 entry.
 2. Run `powershell -NoProfile -File scripts/init.ps1` (fmt, clippy, fixtures,
    unit tests). It must print `ALL GREEN`. Fix regressions first.
@@ -473,8 +468,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: shared memory (MAP_SHARED + /dev/shm, see §7),
-   S3-03 AF_UNIX + ConPTY, S2-03 remainder (async signal injection via
+7. Recommended next order: S3-03 AF_UNIX sockets (real ones: stream +
+   datagram, abstract names, SCM_RIGHTS; postgres/nginx/docker tooling need
+   them) + ConPTY, S2-03 remainder (async signal injection via
    SuspendThread/SetThreadContext for Go; itimers/alarm), then S5 Docker API.
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.
    Add a fixture per feature in `tests/fixtures/` and extend `run_fixtures.rs`.

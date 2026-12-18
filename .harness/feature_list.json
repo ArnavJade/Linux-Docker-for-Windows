@@ -176,9 +176,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 2"
    ],
-   "verify_commands": [],
-   "passes": false,
-   "verified_commit": null
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
+   ],
+   "passes": true,
+   "verified_commit": "757a962",
+   "notes": "MAP_SHARED via section views (anon/file//dev/shm), fork-shared; memfd_create; gaps: MAP_SHARED|MAP_FIXED, shrinking a mapped file (HANDOFF D24)"
   },
   {
    "id": "S2-02",
