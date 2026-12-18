@@ -119,7 +119,11 @@ thread_local! {
 /// One ReadFile/WriteFile; `ov` = the handle is overlapped (our pipes), else synchronous
 /// (host std handles, which may be files: an OVERLAPPED there would pin the offset).
 /// Returns bytes transferred or the Win32 error.
-fn io(h: HANDLE, ov: bool, op: impl FnOnce(*mut u32, *mut OVERLAPPED) -> i32) -> Result<u32, u32> {
+pub(crate) fn io(
+    h: HANDLE,
+    ov: bool,
+    op: impl FnOnce(*mut u32, *mut OVERLAPPED) -> i32,
+) -> Result<u32, u32> {
     use windows_sys::Win32::System::IO::GetOverlappedResult;
     let mut n = 0u32;
     if !ov {

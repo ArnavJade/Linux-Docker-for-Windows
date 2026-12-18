@@ -148,7 +148,7 @@ impl Process {
                 s
             }
             FileKind::Dev(d) => virt_stat(&self.file_path(f), &VNode::Dev(*d)),
-            FileKind::SockPair { .. } | FileKind::Socket(_) => {
+            FileKind::Unix(_) | FileKind::Socket(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFSOCK | 0o777;
                 s
@@ -564,7 +564,7 @@ impl Process {
             TIOCSPGRP if tty => ok(0),
             FIONREAD => {
                 let left = match f.kind {
-                    FileKind::Pipe(_) | FileKind::Socket(_) | FileKind::SockPair { .. } => f.size(),
+                    FileKind::Pipe(_) | FileKind::Socket(_) | FileKind::Unix(_) => f.size(),
                     _ => f.size().saturating_sub(*f.pos.lock().unwrap()),
                 };
                 write_val(&self.mem, arg, &(left.min(i32::MAX as u64) as i32))?;

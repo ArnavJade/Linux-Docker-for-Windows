@@ -9,6 +9,7 @@ pub mod pipe;
 pub mod shm;
 pub mod signal;
 pub mod sys;
+pub mod unix;
 pub mod vfs;
 
 use engine_abi::KSigaction;
@@ -257,7 +258,7 @@ impl Process {
             FileKind::Stdio(s) => format!("pipe:[{}]", *s as u32 + 1).into_bytes(),
             FileKind::Pipe(h) => format!("pipe:[{}]", h.raw()).into_bytes(),
             FileKind::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
-            FileKind::SockPair { r, .. } => format!("socket:[{}]", r.raw()).into_bytes(),
+            FileKind::Unix(u) => format!("socket:[{:p}]", u as *const _).into_bytes(),
             FileKind::Socket(s) => format!("socket:[{}]", s.s).into_bytes(),
             FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
         }

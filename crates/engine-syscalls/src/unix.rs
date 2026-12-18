@@ -1,0 +1,1093 @@
+//! AF_UNIX sockets in software (design §2.6: Windows AF_UNIX lacks SOCK_DGRAM,
+//! SOCK_SEQPACKET and SCM_RIGHTS). There is no broker (HANDOFF D16), so every
+//! connection is one duplex, overlapped, *message-mode* named pipe between the two
+//! processes, and every pipe message is a `Hdr` + payload: datagram boundaries,
+//! sender credentials and passed fds travel with the data.
+//!
+//! Names: bind(path) creates an S_IFSOCK inode whose inline data is the pipe name;
+//! abstract names (`\0name`) hash to a pipe name scoped by the container hostname.
+//! A listening (or bound datagram) socket serves its name with a per-process
+//! `Pump` thread that queues accepted connections / received datagrams. A process
+//! that inherits such a socket starts its own pump only once it accepts, receives
+//! or polls, so idle children do not steal connections.
+//!
+//! SCM_RIGHTS: the sender duplicates each handle into itself and sends its value;
+//! the receiver pulls it with DUPLICATE_CLOSE_SOURCE (see `fork::files_to_bytes`).
+// HANDLEs are opaque kernel values typed as pointers; they are never dereferenced.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+use crate::pipe::{self, Handle};
+use crate::vfs::{FileKind, OpenFile, Target};
+use crate::{Process, R};
+use engine_abi::errno::*;
+use engine_abi::flags::*;
+use engine_vfs::inode::{Data, Inode};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::*;
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Pipes::*;
+use windows_sys::Win32::System::Threading::*;
+
+pub const STREAM: u32 = 1;
+pub const DGRAM: u32 = 2;
+pub const SEQPACKET: u32 = 5;
+const HDR: usize = 32;
+const KIND_DATA: u32 = 0;
+const KIND_HELLO: u32 = 1;
+const KIND_EOF: u32 = 2;
+/// Largest datagram (Linux default wmem_max-ish); stream writes are chunked to this.
+const MAX_MSG: usize = 212_992;
+const SCM_RIGHTS: i32 = 1;
+const SCM_CREDENTIALS: i32 = 2;
+const MSG_PEEK: u32 = 2;
+const MSG_TRUNC: u32 = 0x20;
+const MSG_CTRUNC: u32 = 8;
+const MSG_DONTWAIT: u32 = 0x40;
+const MSG_WAITALL: u32 = 0x100;
+const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
+
+/// Linux (pid, euid, egid) of a process.
+pub type Cred = [u32; 3];
+
+pub fn cred_of(p: &Process) -> Cred {
+    let c = p.cred.lock().unwrap();
+    [p.pid, c.uid[1], c.gid[1]]
+}
+
+/// One received pipe message, parsed.
+struct Msg {
+    data: Vec<u8>,
+    off: usize,
+    fds: Vec<Arc<OpenFile>>,
+    from: Vec<u8>,
+    cred: Cred,
+}
+
+#[derive(Default)]
+struct St {
+    /// sun_path bytes (no trailing NUL; abstract names start with 0); empty = unbound.
+    local: Vec<u8>,
+    peer: Vec<u8>,
+    /// Pipe name this socket serves (bound).
+    name: Option<String>,
+    /// First instance of an abstract name (FILE_FLAG_FIRST_PIPE_INSTANCE = EADDRINUSE check).
+    reserve: Option<Handle>,
+    backlog: Option<usize>,
+    conn: Option<Arc<Handle>>,
+    /// Datagram sendto() connection cache: (pipe name, client handle).
+    dest: Option<(String, Handle)>,
+    pump: Option<Arc<Pump>>,
+    shut_wr: bool,
+    peer_cred: Option<Cred>,
+}
+
+#[derive(Default)]
+struct Rx {
+    pending: Option<Msg>,
+    eof: bool,
+}
+
+pub struct Unix {
+    /// SOCK_STREAM / SOCK_DGRAM / SOCK_SEQPACKET
+    pub ty: u32,
+    st: Mutex<St>,
+    /// Serializes readers and holds a partly read (stream) or peeked message.
+    rx: Mutex<Rx>,
+    passcred: AtomicBool,
+    /// Credentials of the owning process, for sends that come without a Process (write()).
+    me: Mutex<Cred>,
+}
+
+impl Drop for Unix {
+    fn drop(&mut self) {
+        if let Some(pump) = &self.st.get_mut().unwrap().pump {
+            pump.stop.store(true, Ordering::Relaxed);
+            pump.cv.notify_all();
+        }
+    }
+}
+
+enum Item {
+    Conn(Handle),
+    Dgram(Vec<u8>),
+}
+
+/// Serves a pipe name: queues connections (stream/seqpacket) or datagrams.
+struct Pump {
+    q: Mutex<VecDeque<Item>>,
+    cv: Condvar,
+    stop: AtomicBool,
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+fn inheritable(h: HANDLE, on: bool) {
+    // SAFETY: valid handle we own.
+    unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, on as u32) };
+}
+
+/// A new server instance of `name` (not inheritable until it is accepted).
+fn instance(name: &str, first: bool) -> Result<Handle, u32> {
+    let w = wide(name);
+    let mut open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if first {
+        open |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    // SAFETY: w is NUL-terminated; default security, not inheritable.
+    let h = unsafe {
+        CreateNamedPipeW(
+            w.as_ptr(),
+            open,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            // >= MAX_MSG + HDR: a write blocks once the peer's buffer quota is full,
+            // and Linux buffers ~208 KiB per socket before it blocks.
+            1 << 18,
+            1 << 18,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        // SAFETY: trivially safe.
+        return Err(unsafe { GetLastError() });
+    }
+    Ok(Handle(h))
+}
+
+/// Client end of `name` (inheritable, message read mode).
+fn open_client(name: &str) -> Result<Handle, u32> {
+    let w = wide(name);
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: w is NUL-terminated; sa is a valid local.
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            &sa,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        // SAFETY: trivially safe.
+        return Err(unsafe { GetLastError() });
+    }
+    let mode = PIPE_READMODE_MESSAGE;
+    // SAFETY: valid pipe handle; mode is a local.
+    unsafe { SetNamedPipeHandleState(h, &mode, std::ptr::null(), std::ptr::null()) };
+    Ok(Handle(h))
+}
+
+/// Waits for a client on server instance `h`; false if `stop` was raised or it failed.
+fn connect_wait(h: &Handle, stop: &AtomicBool) -> bool {
+    // SAFETY: event creation; OVERLAPPED is plain data and outlives the operation
+    // (we always wait for it to finish or cancel it before returning).
+    unsafe {
+        let ev = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        let _ev = Handle(ev);
+        let mut o: OVERLAPPED = std::mem::zeroed();
+        o.hEvent = ev;
+        if ConnectNamedPipe(h.0, &mut o) != 0 {
+            return true;
+        }
+        match GetLastError() {
+            ERROR_PIPE_CONNECTED => return true,
+            ERROR_IO_PENDING => {}
+            _ => return false,
+        }
+        loop {
+            if WaitForSingleObject(ev, 200) == WAIT_OBJECT_0 {
+                break;
+            }
+            if stop.load(Ordering::Relaxed) {
+                CancelIoEx(h.0, &o);
+                break;
+            }
+        }
+        let mut n = 0;
+        GetOverlappedResult(h.0, &o, &mut n, 1) != 0
+    }
+}
+
+impl Pump {
+    fn start(name: String, dgram: bool, backlog: usize, mut first: Option<Handle>) -> Arc<Pump> {
+        let pump = Arc::new(Pump {
+            q: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+        });
+        let pm = pump.clone();
+        std::thread::spawn(move || {
+            while !pm.stop.load(Ordering::Relaxed) {
+                if !dgram {
+                    // Like a listen backlog: keep at most `backlog` unaccepted connections.
+                    let q = pm.q.lock().unwrap();
+                    if q.len() >= backlog {
+                        drop(pm.cv.wait_timeout(q, Duration::from_millis(200)).unwrap());
+                        continue;
+                    }
+                }
+                let h = match first.take().map_or_else(|| instance(&name, false), Ok) {
+                    Ok(h) => h,
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                };
+                if !connect_wait(&h, &pm.stop) {
+                    continue;
+                }
+                if dgram {
+                    let pr = pm.clone();
+                    std::thread::spawn(move || {
+                        let h = h; // capture the whole Handle (Send), not its raw field
+                        while let Ok(Some(m)) = read_msg(h.0, false) {
+                            if pr.stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if m.len() >= HDR && u32_at(&m, 0) == KIND_DATA {
+                                pr.q.lock().unwrap().push_back(Item::Dgram(m));
+                                pr.cv.notify_all();
+                            }
+                        }
+                    });
+                } else {
+                    pm.q.lock().unwrap().push_back(Item::Conn(h));
+                    pm.cv.notify_all();
+                }
+            }
+        });
+        pump
+    }
+
+    /// Pops the next item, waiting unless `nonblock`; EINTR when `intr()` says so.
+    fn pop(&self, nonblock: bool, intr: &dyn Fn() -> bool) -> R<Item> {
+        let mut q = self.q.lock().unwrap();
+        loop {
+            if let Some(it) = q.pop_front() {
+                self.cv.notify_all();
+                return Ok(it);
+            }
+            if nonblock {
+                return Err(EAGAIN);
+            }
+            if intr() {
+                return Err(EINTR);
+            }
+            q = self
+                .cv
+                .wait_timeout(q, Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+    }
+}
+
+fn u32_at(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
+}
+
+/// Reads one whole pipe message; None = the peer closed the pipe.
+fn read_msg(h: HANDLE, nonblock: bool) -> R<Option<Vec<u8>>> {
+    if nonblock {
+        match pipe::available(h) {
+            Some(0) => return Err(EAGAIN),
+            None => return Ok(None),
+            Some(_) => {}
+        }
+    }
+    let mut buf = vec![0u8; 1 << 16];
+    let mut got = 0;
+    loop {
+        let (p, len) = (buf[got..].as_mut_ptr(), (buf.len() - got) as u32);
+        // SAFETY: buf[got..] is valid for len bytes until `io` returns.
+        match pipe::io(h, true, |n, o| unsafe { ReadFile(h, p, len, n, o) }) {
+            Ok(n) => {
+                got += n as usize;
+                break;
+            }
+            Err(ERROR_MORE_DATA) => {
+                // Message mode: the buffer was filled; fetch the rest of this message.
+                got = buf.len();
+                let mut left = 0u32;
+                // SAFETY: valid pipe handle; out-pointer is a local.
+                unsafe {
+                    PeekNamedPipe(
+                        h,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut left,
+                    )
+                };
+                buf.resize(got + (left as usize).max(1 << 16), 0);
+            }
+            Err(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_HANDLE_EOF) => {
+                return Ok(None);
+            }
+            Err(_) => return Err(EIO),
+        }
+    }
+    buf.truncate(got);
+    Ok(Some(buf))
+}
+
+/// Header + from + fds + data as one pipe message.
+fn frame(kind: u32, cred: Cred, from: &[u8], fds: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut m = Vec::with_capacity(HDR + from.len() + fds.len() + data.len());
+    // SAFETY: trivially safe.
+    let win_pid = unsafe { GetCurrentProcessId() };
+    for v in [
+        kind,
+        win_pid,
+        cred[0],
+        cred[1],
+        cred[2],
+        from.len() as u32,
+        fds.len() as u32,
+        0,
+    ] {
+        m.extend_from_slice(&v.to_le_bytes());
+    }
+    m.extend_from_slice(from);
+    m.extend_from_slice(fds);
+    m.extend_from_slice(data);
+    m
+}
+
+/// Pipe name for a socket address (`addr` = sun_path bytes).
+fn resolve(p: &Process, addr: &[u8], ty: u32) -> R<String> {
+    if addr.first() == Some(&0) {
+        // shortcut: a type mismatch on an abstract name reads as ECONNREFUSED, not EPROTOTYPE
+        return Ok(typed(abstract_name(p, addr), ty));
+    }
+    match p.lookup(AT_FDCWD, addr, true)? {
+        Target::Ov { node, .. } if node.inode.kind() == S_IFSOCK => match &node.inode.data {
+            Data::Inline(n) => {
+                let n = String::from_utf8_lossy(n).into_owned();
+                if !n.ends_with(&format!("-t{ty}")) {
+                    return Err(EPROTOTYPE);
+                }
+                Ok(n)
+            }
+            _ => Err(ECONNREFUSED),
+        },
+        Target::Ov { .. } | Target::Virt { .. } => Err(ECONNREFUSED),
+        Target::OvMissing { .. } => Err(ENOENT),
+    }
+}
+
+/// The type suffix of every served pipe name: connect checks it (EPROTOTYPE).
+fn typed(name: String, ty: u32) -> String {
+    format!("{name}-t{ty}")
+}
+
+fn abstract_name(p: &Process, addr: &[u8]) -> String {
+    // FNV-1a: Windows pipe names are limited to 256 characters.
+    let h = addr.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    });
+    format!(
+        r"\\.\pipe\winlinux-a-{}-{h:016x}",
+        String::from_utf8_lossy(&p.hostname)
+    )
+}
+
+/// sockaddr_un bytes -> sun_path (EINVAL for a bad family/length).
+pub fn parse_addr(sa: &[u8]) -> R<Vec<u8>> {
+    if sa.len() < 2 || u16::from_le_bytes([sa[0], sa[1]]) != 1 || sa.len() > 110 {
+        return Err(EINVAL);
+    }
+    let path = &sa[2..];
+    if path.first() == Some(&0) {
+        return Ok(path.to_vec());
+    }
+    let end = path.iter().position(|&b| b == 0).unwrap_or(path.len());
+    Ok(path[..end].to_vec())
+}
+
+/// sun_path -> sockaddr_un bytes (pathnames get their NUL; unbound = family only).
+pub fn sockaddr(path: &[u8]) -> Vec<u8> {
+    let mut v = 1u16.to_le_bytes().to_vec();
+    v.extend_from_slice(path);
+    if !path.is_empty() && path[0] != 0 {
+        v.push(0);
+    }
+    v
+}
+
+impl Unix {
+    pub fn new(ty: u32, me: Cred) -> Unix {
+        Unix {
+            ty,
+            st: Mutex::new(St::default()),
+            rx: Mutex::new(Rx::default()),
+            passcred: AtomicBool::new(false),
+            me: Mutex::new(me),
+        }
+    }
+
+    fn connected(ty: u32, h: Handle, me: Cred) -> Unix {
+        let u = Unix::new(ty, me);
+        u.st.lock().unwrap().conn = Some(Arc::new(h));
+        u
+    }
+
+    /// socketpair(): two connected sockets over one fresh pipe.
+    pub fn pair(ty: u32, me: Cred) -> R<(Unix, Unix)> {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            r"\\.\pipe\winlinux-p-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        );
+        let s = instance(&name, true).map_err(|_| EMFILE)?;
+        let c = open_client(&name).map_err(|_| EMFILE)?;
+        inheritable(s.0, true);
+        let (a, b) = (Unix::connected(ty, s, me), Unix::connected(ty, c, me));
+        a.st.lock().unwrap().peer_cred = Some(me);
+        b.st.lock().unwrap().peer_cred = Some(me);
+        Ok((a, b))
+    }
+
+    pub fn bind(&self, p: &Process, addr: &[u8]) -> R<()> {
+        let mut st = self.st.lock().unwrap();
+        if !st.local.is_empty() || addr.is_empty() {
+            return Err(EINVAL);
+        }
+        let name = if addr[0] == 0 {
+            let name = typed(abstract_name(p, addr), self.ty);
+            st.reserve = Some(instance(&name, true).map_err(|_| EADDRINUSE)?);
+            name
+        } else {
+            static N: AtomicU32 = AtomicU32::new(0);
+            let name = typed(
+                format!(
+                    r"\\.\pipe\winlinux-u-{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                ),
+                self.ty,
+            );
+            let (parent, file) = match p.lookup(AT_FDCWD, addr, false)? {
+                Target::OvMissing { parent, name } => (parent, name),
+                _ => return Err(EADDRINUSE),
+            };
+            let umask = p.umask.load(Ordering::Relaxed);
+            let inode = Inode {
+                mode: S_IFSOCK | (0o777 & !umask),
+                nlink: 1,
+                data: Data::Inline(name.clone().into_bytes()),
+                ..Default::default()
+            };
+            p.vfs.ov.create(&parent, &file, inode)?;
+            name
+        };
+        st.local = addr.to_vec();
+        st.name = Some(name.clone());
+        if self.ty == DGRAM {
+            st.pump = Some(Pump::start(name, true, 0, st.reserve.take()));
+        }
+        Ok(())
+    }
+
+    pub fn listen(&self, backlog: usize) -> R<()> {
+        if self.ty == DGRAM {
+            return Err(EOPNOTSUPP);
+        }
+        let mut st = self.st.lock().unwrap();
+        let Some(name) = st.name.clone() else {
+            return Err(EINVAL); // shortcut: no autobind of unbound listeners
+        };
+        let backlog = backlog.clamp(1, 128);
+        st.backlog = Some(backlog);
+        if st.pump.is_none() {
+            let first = st.reserve.take();
+            st.pump = Some(Pump::start(name, false, backlog, first));
+        }
+        Ok(())
+    }
+
+    /// The pump of a listening / bound datagram socket, started on first use in
+    /// this process (fork children and SCM_RIGHTS receivers).
+    fn pump(&self) -> Option<Arc<Pump>> {
+        let mut st = self.st.lock().unwrap();
+        if st.pump.is_none() {
+            let name = st.name.clone()?;
+            let dgram = self.ty == DGRAM;
+            if !dgram && st.backlog.is_none() {
+                return None;
+            }
+            let first = st.reserve.take();
+            st.pump = Some(Pump::start(name, dgram, st.backlog.unwrap_or(0), first));
+        }
+        st.pump.clone()
+    }
+
+    pub fn connect(&self, p: &Process, addr: &[u8], nonblock: bool) -> R<()> {
+        let name = resolve(p, addr, self.ty)?;
+        if self.st.lock().unwrap().conn.is_some() && self.ty != DGRAM {
+            return Err(EISCONN);
+        }
+        let h = loop {
+            match open_client(&name) {
+                Ok(h) => break h,
+                Err(ERROR_PIPE_BUSY) if !nonblock => {
+                    if p.signal_pending() {
+                        return Err(EINTR);
+                    }
+                    let w = wide(&name);
+                    // SAFETY: w is NUL-terminated.
+                    unsafe { WaitNamedPipeW(w.as_ptr(), 50) };
+                }
+                Err(ERROR_PIPE_BUSY) => return Err(EAGAIN),
+                Err(_) => return Err(ECONNREFUSED),
+            }
+        };
+        let me = cred_of(p);
+        if self.ty != DGRAM {
+            pipe::write(h.0, &frame(KIND_HELLO, me, &[], &[], &[]))?;
+        }
+        let mut st = self.st.lock().unwrap();
+        st.conn = Some(Arc::new(h));
+        st.peer = addr.to_vec();
+        *self.me.lock().unwrap() = me;
+        Ok(())
+    }
+
+    pub fn accept(&self, p: &Process, nonblock: bool) -> R<Unix> {
+        let pump = self.pump().ok_or(EINVAL)?;
+        let h = match pump.pop(nonblock, &|| p.signal_pending())? {
+            Item::Conn(h) => h,
+            Item::Dgram(_) => return Err(EINVAL),
+        };
+        inheritable(h.0, true);
+        let me = cred_of(p);
+        // Our credentials for the client's SO_PEERCRED; a dead client is the reader's problem.
+        let _ = pipe::write(h.0, &frame(KIND_HELLO, me, &[], &[], &[]));
+        let u = Unix::connected(self.ty, h, me);
+        u.st.lock().unwrap().local = self.st.lock().unwrap().local.clone();
+        Ok(u)
+    }
+
+    /// Sends one message (stream data is chunked). `fds` = SCM_RIGHTS payload.
+    pub fn send(
+        &self,
+        p: Option<&Process>,
+        data: &[u8],
+        fds: &[u8],
+        to: Option<&[u8]>,
+        nonblock: bool,
+    ) -> R<usize> {
+        let me = match p {
+            Some(p) => {
+                let c = cred_of(p);
+                *self.me.lock().unwrap() = c;
+                c
+            }
+            None => *self.me.lock().unwrap(),
+        };
+        let from = self.st.lock().unwrap().local.clone();
+        if self.ty != STREAM && data.len() > MAX_MSG {
+            return Err(EMSGSIZE);
+        }
+        let h = match to {
+            Some(addr) if self.ty == DGRAM => {
+                let p = p.ok_or(EDESTADDRREQ)?;
+                let name = resolve(p, addr, DGRAM)?;
+                let mut st = self.st.lock().unwrap();
+                if st.dest.as_ref().is_none_or(|(n, _)| *n != name) {
+                    let h = open_client(&name).map_err(|e| match e {
+                        ERROR_PIPE_BUSY if nonblock => EAGAIN,
+                        _ => ECONNREFUSED,
+                    })?;
+                    inheritable(h.0, false);
+                    st.dest = Some((name, h));
+                }
+                let h = st.dest.as_ref().unwrap().1.0;
+                let m = frame(KIND_DATA, me, &from, fds, data);
+                return match pipe::write(h, &m) {
+                    Ok(_) => Ok(data.len()),
+                    Err(e) => {
+                        st.dest = None; // receiver went away: reconnect next time
+                        Err(if e == EPIPE { ECONNREFUSED } else { e })
+                    }
+                };
+            }
+            _ => {
+                let st = self.st.lock().unwrap();
+                if st.shut_wr {
+                    return Err(EPIPE);
+                }
+                match &st.conn {
+                    Some(h) => h.clone(),
+                    None if self.ty == DGRAM => return Err(EDESTADDRREQ),
+                    None => return Err(ENOTCONN),
+                }
+            }
+        };
+        if self.ty != STREAM || data.is_empty() {
+            pipe::write(h.0, &frame(KIND_DATA, me, &from, fds, data))?;
+            return Ok(data.len());
+        }
+        let mut done = 0;
+        for (i, c) in data.chunks(MAX_MSG).enumerate() {
+            let f = if i == 0 { fds } else { &[] };
+            match pipe::write(h.0, &frame(KIND_DATA, me, &from, f, c)) {
+                Ok(_) => done += c.len(),
+                Err(_) if done > 0 => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(done)
+    }
+
+    /// Next message from the connection or the pump; None = EOF.
+    fn next(&self, p: Option<&Process>, nonblock: bool) -> R<Option<Msg>> {
+        loop {
+            let raw = if self.ty == DGRAM && self.st.lock().unwrap().name.is_some() {
+                let pump = self.pump().ok_or(EINVAL)?;
+                let intr = || p.is_some_and(|p| p.signal_pending());
+                match pump.pop(nonblock, &intr)? {
+                    Item::Dgram(m) => Some(m),
+                    Item::Conn(_) => continue,
+                }
+            } else {
+                let h = self.st.lock().unwrap().conn.clone();
+                match h {
+                    Some(h) => read_msg(h.0, nonblock)?,
+                    None if self.st.lock().unwrap().backlog.is_some() => return Err(EINVAL),
+                    None => return Err(ENOTCONN),
+                }
+            };
+            let Some(m) = raw else { return Ok(None) };
+            if m.len() < HDR {
+                continue;
+            }
+            let cred = [u32_at(&m, 8), u32_at(&m, 12), u32_at(&m, 16)];
+            let (flen, dlen) = (u32_at(&m, 20) as usize, u32_at(&m, 24) as usize);
+            match u32_at(&m, 0) {
+                KIND_HELLO => {
+                    self.st.lock().unwrap().peer_cred = Some(cred);
+                    continue;
+                }
+                KIND_EOF => return Ok(None),
+                _ => {}
+            }
+            if HDR + flen + dlen > m.len() {
+                continue;
+            }
+            let from = m[HDR..HDR + flen].to_vec();
+            let blob = &m[HDR + flen..HDR + flen + dlen];
+            let fds = match (blob.is_empty(), p) {
+                (true, _) => Vec::new(),
+                (false, Some(p)) => take_fds(p, u32_at(&m, 4), blob),
+                // shortcut: fds that arrive through read() (no Process) are dropped,
+                // and their duplicates leak in the sender.
+                (false, None) => Vec::new(),
+            };
+            let data = m[HDR + flen + dlen..].to_vec();
+            return Ok(Some(Msg {
+                data,
+                off: 0,
+                fds,
+                from,
+                cred,
+            }));
+        }
+    }
+
+    /// recv: fills `buf`; returns (bytes, full message length, fds, sender addr, cred).
+    pub fn recv(&self, p: Option<&Process>, buf: &mut [u8], flags: u32, nonblock: bool) -> R<Recv> {
+        let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+        let mut rx = self.rx.lock().unwrap();
+        let mut out = Recv::default();
+        loop {
+            if rx.eof {
+                return Ok(out);
+            }
+            let mut m = match rx.pending.take() {
+                Some(m) => m,
+                None => match self.next(p, nonblock && out.n == 0) {
+                    Ok(Some(m)) => m,
+                    Ok(None) => {
+                        if self.ty == STREAM {
+                            rx.eof = true;
+                        }
+                        return Ok(out);
+                    }
+                    Err(EAGAIN | EINTR) if out.n > 0 => return Ok(out),
+                    Err(e) => return Err(e),
+                },
+            };
+            let avail = &m.data[m.off..];
+            let n = avail.len().min(buf.len() - out.n);
+            buf[out.n..out.n + n].copy_from_slice(&avail[..n]);
+            out.full = avail.len();
+            out.from = m.from.clone();
+            out.cred = m.cred;
+            if flags & MSG_PEEK != 0 {
+                out.fds.extend(m.fds.iter().cloned());
+                out.n += n;
+                rx.pending = Some(m);
+                return Ok(out);
+            }
+            out.fds.append(&mut m.fds);
+            out.n += n;
+            if self.ty == STREAM && m.off + n < m.data.len() {
+                m.off += n;
+                rx.pending = Some(m);
+            }
+            let more = self.ty == STREAM && flags & MSG_WAITALL != 0 && out.n < buf.len();
+            if !more {
+                return Ok(out);
+            }
+        }
+    }
+
+    pub fn shutdown(&self, how: u64) -> R<()> {
+        let mut st = self.st.lock().unwrap();
+        let conn = st.conn.clone().ok_or(ENOTCONN)?;
+        if how != 0 && !st.shut_wr {
+            st.shut_wr = true;
+            let me = *self.me.lock().unwrap();
+            let _ = pipe::write(conn.0, &frame(KIND_EOF, me, &[], &[], &[]));
+        }
+        Ok(())
+    }
+
+    /// Consumes leading hello messages so they do not count as readable data.
+    fn drain_hello(&self, h: HANDLE) {
+        loop {
+            let mut hdr = [0u8; 4];
+            let mut got = 0u32;
+            // SAFETY: valid pipe handle; buffers are locals.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    h,
+                    hdr.as_mut_ptr().cast(),
+                    4,
+                    &mut got,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || got < 4 || u32::from_le_bytes(hdr) != KIND_HELLO {
+                return;
+            }
+            match read_msg(h, true) {
+                Ok(Some(m)) if m.len() >= HDR => {
+                    self.st.lock().unwrap().peer_cred =
+                        Some([u32_at(&m, 8), u32_at(&m, 12), u32_at(&m, 16)]);
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// poll/epoll readiness (POLLIN 1, POLLOUT 4, POLLHUP 0x10).
+    pub fn poll(&self, events: u32) -> u32 {
+        // A reader blocked in recv holds `rx`; never wait for it here.
+        let rx_ready = match self.rx.try_lock() {
+            Ok(rx) => rx.pending.is_some() || rx.eof,
+            Err(_) => false,
+        };
+        let (conn, bound_dgram, listening) = {
+            let st = self.st.lock().unwrap();
+            (
+                st.conn.clone(),
+                self.ty == DGRAM && st.name.is_some(),
+                st.backlog.is_some(),
+            )
+        };
+        let mut r = events & 4;
+        if rx_ready {
+            return r | (events & 1);
+        }
+        if bound_dgram || listening {
+            if let Some(pump) = self.pump()
+                && !pump.q.lock().unwrap().is_empty()
+            {
+                r |= events & 1;
+            }
+            return if listening { r & !4 } else { r };
+        }
+        if let Some(h) = conn {
+            self.drain_hello(h.0);
+            match pipe::available(h.0) {
+                Some(0) => {}
+                Some(_) => r |= events & 1,
+                None => r |= (events & 1) | 0x10,
+            }
+        }
+        r
+    }
+
+    /// FIONREAD.
+    pub fn available(&self) -> u64 {
+        if let Ok(rx) = self.rx.try_lock()
+            && let Some(m) = &rx.pending
+        {
+            return (m.data.len() - m.off) as u64;
+        }
+        let conn = self.st.lock().unwrap().conn.clone();
+        conn.and_then(|h| pipe::available(h.0))
+            .unwrap_or(0)
+            .saturating_sub(HDR as u32) as u64
+    }
+
+    pub fn name(&self, peer: bool) -> Vec<u8> {
+        let st = self.st.lock().unwrap();
+        sockaddr(if peer { &st.peer } else { &st.local })
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.st.lock().unwrap().conn.is_some()
+    }
+
+    pub fn getopt(&self, level: u64, opt: u64) -> R<Vec<u8>> {
+        if level != 1 {
+            return Ok(0i32.to_le_bytes().to_vec());
+        }
+        let int = |v: i32| Ok(v.to_le_bytes().to_vec());
+        match opt {
+            3 => int(self.ty as i32),                                    // SO_TYPE
+            16 => int(self.passcred.load(Ordering::Relaxed) as i32),     // SO_PASSCRED
+            30 => int(self.st.lock().unwrap().backlog.is_some() as i32), // SO_ACCEPTCONN
+            39 => int(1),                                                // SO_DOMAIN
+            7 | 8 => int(MAX_MSG as i32),                                // SO_SNDBUF/RCVBUF
+            17 => {
+                // SO_PEERCRED: struct ucred {pid, uid, gid}
+                let conn = self.st.lock().unwrap().conn.clone();
+                if let Some(h) = conn {
+                    self.drain_hello(h.0);
+                }
+                let c = self
+                    .st
+                    .lock()
+                    .unwrap()
+                    .peer_cred
+                    .unwrap_or([0, u32::MAX, u32::MAX]);
+                Ok(c.iter().flat_map(|v| v.to_le_bytes()).collect())
+            }
+            _ => int(0),
+        }
+    }
+
+    pub fn setopt(&self, level: u64, opt: u64, val: &[u8]) {
+        if level == 1 && opt == 16 {
+            self.passcred
+                .store(val.iter().any(|&b| b != 0), Ordering::Relaxed);
+        }
+    }
+
+    pub fn passcred(&self) -> bool {
+        self.passcred.load(Ordering::Relaxed)
+    }
+
+    /// For fork / SCM_RIGHTS (see `fork::encode_file`). Pending received data and
+    /// the pump are per process and do not travel.
+    pub fn to_bytes(&self, put_h: &dyn Fn(u64) -> u64) -> Vec<u8> {
+        let st = self.st.lock().unwrap();
+        let mut o = Vec::new();
+        let mut put = |b: &[u8]| {
+            o.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            o.extend_from_slice(b);
+        };
+        put(&self.ty.to_le_bytes());
+        put(&st.local);
+        put(&st.peer);
+        put(st.name.as_deref().unwrap_or("").as_bytes());
+        put(&st.backlog.map_or(0u64, |b| b as u64 + 1).to_le_bytes());
+        put(&st.conn.as_ref().map_or(0, |h| put_h(h.raw())).to_le_bytes());
+        put(&[st.shut_wr as u8, self.passcred() as u8]);
+        let pc = st.peer_cred.map_or(Vec::new(), |c| {
+            c.iter().flat_map(|v| v.to_le_bytes()).collect()
+        });
+        put(&pc);
+        o
+    }
+
+    pub fn from_bytes(b: &[u8], p: &Process, get_h: &dyn Fn(u64) -> u64) -> Option<Unix> {
+        let mut parts = Vec::new();
+        let mut i = 0;
+        while i + 4 <= b.len() {
+            let n = u32_at(b, i) as usize;
+            parts.push(b.get(i + 4..i + 4 + n)?);
+            i += 4 + n;
+        }
+        let [ty, local, peer, name, backlog, conn, fl, pc] = parts[..] else {
+            return None;
+        };
+        let u = Unix::new(u32::from_le_bytes(ty.try_into().ok()?), cred_of(p));
+        {
+            let mut st = u.st.lock().unwrap();
+            st.local = local.to_vec();
+            st.peer = peer.to_vec();
+            st.name = (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned());
+            st.backlog = match u64::from_le_bytes(backlog.try_into().ok()?) {
+                0 => None,
+                n => Some(n as usize - 1),
+            };
+            let h = u64::from_le_bytes(conn.try_into().ok()?);
+            if h != 0 {
+                match get_h(h) {
+                    0 => return None,
+                    h => st.conn = Some(Arc::new(Handle(h as _))),
+                }
+            }
+            st.shut_wr = fl.first() == Some(&1);
+            u.passcred.store(fl.get(1) == Some(&1), Ordering::Relaxed);
+            if pc.len() == 12 {
+                st.peer_cred = Some([u32_at(pc, 0), u32_at(pc, 4), u32_at(pc, 8)]);
+            }
+        }
+        Some(u)
+    }
+}
+
+#[derive(Default)]
+pub struct Recv {
+    pub n: usize,
+    /// Length of the (first) message, for MSG_TRUNC.
+    pub full: usize,
+    pub fds: Vec<Arc<OpenFile>>,
+    pub from: Vec<u8>,
+    pub cred: Cred,
+}
+
+/// SCM_RIGHTS send side: duplicates each handle into ourselves (the receiver
+/// takes it with DUPLICATE_CLOSE_SOURCE).
+pub fn give_fds(files: &[Arc<OpenFile>]) -> Vec<u8> {
+    crate::fork::files_to_bytes(files, &|h| {
+        let mut out: HANDLE = std::ptr::null_mut();
+        // SAFETY: duplicating one of our own handles within our process.
+        unsafe {
+            let me = GetCurrentProcess();
+            DuplicateHandle(me, h as HANDLE, me, &mut out, 0, 0, DUPLICATE_SAME_ACCESS);
+        }
+        out as u64
+    })
+}
+
+/// SCM_RIGHTS receive side: pulls the handles out of the sender (Windows pid `win_pid`).
+fn take_fds(p: &Process, win_pid: u32, blob: &[u8]) -> Vec<Arc<OpenFile>> {
+    // SAFETY: plain process open; the handle is closed below.
+    let src = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, win_pid) };
+    let _src = (!src.is_null()).then(|| Handle(src));
+    let files = crate::fork::files_from_bytes(blob, p, &|v| {
+        if src.is_null() {
+            return 0; // shortcut: the sender exited before we received; its fds are lost
+        }
+        let mut out: HANDLE = std::ptr::null_mut();
+        // SAFETY: valid process handle; failure leaves `out` null.
+        unsafe {
+            DuplicateHandle(
+                src,
+                v as HANDLE,
+                GetCurrentProcess(),
+                &mut out,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
+            )
+        };
+        out as u64
+    });
+    files.into_iter().flatten().collect()
+}
+
+/// Ancillary data of a sendmsg: the files of its SCM_RIGHTS messages.
+pub fn cmsg_fds(p: &Process, ctl: &[u8]) -> R<Vec<Arc<OpenFile>>> {
+    let mut files = Vec::new();
+    let mut i = 0;
+    while i + 16 <= ctl.len() {
+        let len = u64::from_le_bytes(ctl[i..i + 8].try_into().unwrap()) as usize;
+        if len < 16 || i + len > ctl.len() {
+            return Err(EINVAL);
+        }
+        let (level, ty) = (u32_at(ctl, i + 8) as i32, u32_at(ctl, i + 12) as i32);
+        if level == 1 && ty == SCM_RIGHTS {
+            for c in ctl[i + 16..i + len].as_chunks::<4>().0 {
+                files.push(p.fd(u32::from_le_bytes(*c) as u64)?);
+            }
+        }
+        i += (len + 7) & !7;
+    }
+    Ok(files)
+}
+
+/// Builds recvmsg ancillary data into `cap` bytes; returns (bytes, msg_flags).
+/// Received files are installed in the fd table.
+pub fn cmsg_build(
+    p: &Process,
+    r: &Recv,
+    passcred: bool,
+    cap: usize,
+    flags: u32,
+) -> R<(Vec<u8>, u32)> {
+    let mut out = Vec::new();
+    let mut mflags = 0;
+    let push = |ty: i32, data: &[u8], out: &mut Vec<u8>| -> bool {
+        let len = 16 + data.len();
+        if out.len() + len > cap {
+            return false;
+        }
+        out.extend_from_slice(&(len as u64).to_le_bytes());
+        out.extend_from_slice(&1i32.to_le_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+        out.extend_from_slice(data);
+        out.resize((out.len() + 7) & !7, 0);
+        true
+    };
+    if passcred {
+        let c: Vec<u8> = r.cred.iter().flat_map(|v| v.to_le_bytes()).collect();
+        if !push(SCM_CREDENTIALS, &c, &mut out) {
+            mflags |= MSG_CTRUNC;
+        }
+    }
+    if !r.fds.is_empty() {
+        let room = cap.saturating_sub(out.len() + 16) / 4;
+        let take = r.fds.len().min(room);
+        if take < r.fds.len() {
+            mflags |= MSG_CTRUNC; // the rest are closed, like Linux
+        }
+        if take > 0 {
+            let mut t = p.fds.lock().unwrap();
+            let mut data = Vec::new();
+            for f in &r.fds[..take] {
+                let fd = t.insert(f.clone(), flags & MSG_CMSG_CLOEXEC != 0)?;
+                data.extend_from_slice(&fd.to_le_bytes());
+            }
+            drop(t);
+            push(SCM_RIGHTS, &data, &mut out);
+        }
+    }
+    if r.full > r.n {
+        mflags |= MSG_TRUNC;
+    }
+    Ok((out, mflags))
+}
+
+/// socket(AF_UNIX, ...)
+pub fn socket(p: &Process, ty: u32) -> R<Arc<OpenFile>> {
+    if !matches!(ty & 0xf, STREAM | DGRAM | SEQPACKET) {
+        return Err(EINVAL);
+    }
+    let u = Unix::new(ty & 0xf, cred_of(p));
+    Ok(OpenFile::new(FileKind::Unix(u), O_RDWR | (ty & O_NONBLOCK)))
+}

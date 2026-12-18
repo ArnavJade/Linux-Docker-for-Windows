@@ -3,7 +3,7 @@
 //! listening on :80 listens on the host's :80. The Windows socket is always
 //! non-blocking; Linux blocking semantics (and SO_RCVTIMEO/SO_SNDTIMEO, EINTR) are
 //! emulated with WSAPoll so a blocked thread still notices signals.
-//! socketpair(AF_UNIX) is the pipe pair from vfs (FileKind::SockPair).
+//! AF_UNIX sockets are in unix.rs; `call` routes them to `unix_call`.
 use crate::guest::{read_val, slice, slice_mut, write, write_val};
 use crate::vfs::{FileKind, OpenFile};
 use crate::{Flow, Process, R};
@@ -18,6 +18,7 @@ const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
 const WIN_AF_INET6: u16 = 23;
 const MSG_DONTWAIT: u32 = 0x40;
+const MSG_TRUNC: u32 = 0x20;
 const MSG_WAITALL: u32 = 0x100;
 const WSAEWOULDBLOCK: i32 = 10035;
 const POLLRD: i16 = 0x100; // POLLRDNORM
@@ -200,7 +201,7 @@ impl Sock {
         Ok(sock)
     }
 
-    fn wrap(s: ws::SOCKET, ty: u32, family: u16) -> Sock {
+    pub(crate) fn wrap(s: ws::SOCKET, ty: u32, family: u16) -> Sock {
         let mut on = 1u32;
         // SAFETY: valid socket.
         unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut on) };
@@ -530,7 +531,6 @@ fn read_addr(p: &Process, a: u64, len: u64) -> R<Vec<u8>> {
 fn sock_of(f: &OpenFile) -> R<&Sock> {
     match &f.kind {
         FileKind::Socket(s) => Ok(s),
-        FileKind::SockPair { .. } => Err(EOPNOTSUPP),
         _ => Err(ENOTSOCK),
     }
 }
@@ -593,7 +593,26 @@ fn sendmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
             };
             s.send(&data, flags, f.nonblock(), to.as_deref())
         }
-        FileKind::SockPair { .. } => f.write(&data, None),
+        FileKind::Unix(u) => {
+            let to = if name != 0 && namelen != 0 {
+                Some(crate::unix::parse_addr(slice(m, name, namelen as usize)?)?)
+            } else {
+                None
+            };
+            let (ctl, ctllen): (u64, u64) = (read_val(m, msg + 32)?, read_val(m, msg + 40)?);
+            let files = if ctl != 0 && ctllen != 0 {
+                crate::unix::cmsg_fds(p, slice(m, ctl, ctllen.min(1 << 16) as usize)?)?
+            } else {
+                Vec::new()
+            };
+            let blob = if files.is_empty() {
+                Vec::new()
+            } else {
+                crate::unix::give_fds(&files)
+            };
+            let nb = f.nonblock() || flags & MSG_DONTWAIT != 0;
+            u.send(Some(p), &data, &blob, to.as_deref(), nb)
+        }
         _ => Err(ENOTSOCK),
     }
 }
@@ -609,7 +628,26 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
     let mut from = Vec::new();
     let n = match &f.kind {
         FileKind::Socket(s) => s.recv(&mut buf, flags, f.nonblock(), Some(&mut from))?,
-        FileKind::SockPair { .. } => f.read(&mut buf, None)?,
+        FileKind::Unix(u) => {
+            let r = u.recv(Some(p), &mut buf, flags, f.nonblock())?;
+            scatter(p, iov, cnt, &buf[..r.n])?;
+            if name != 0 && !r.from.is_empty() {
+                put_addr(p, name, msg + 8, &crate::unix::sockaddr(&r.from))?;
+            } else {
+                write_val(m, msg + 8, &0u32)?;
+            }
+            let (ctl, cap): (u64, u64) = (read_val(m, msg + 32)?, read_val(m, msg + 40)?);
+            let cap = if ctl == 0 {
+                0
+            } else {
+                cap.min(1 << 16) as usize
+            };
+            let (c, mflags) = crate::unix::cmsg_build(p, &r, u.passcred(), cap, flags)?;
+            write(m, ctl, &c)?;
+            write_val(m, msg + 40, &(c.len() as u64))?;
+            write_val(m, msg + 48, &mflags)?;
+            return Ok(if flags & MSG_TRUNC != 0 { r.full } else { r.n });
+        }
         _ => return Err(ENOTSOCK),
     };
     scatter(p, iov, cnt, &buf[..n])?;
@@ -626,12 +664,18 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
 /// Socket syscalls: 41-55, accept4 288, recvmmsg 299, sendmmsg 307.
 pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
     let m = &p.mem;
+    if matches!(nr, 42..=45 | 48..=52 | 54 | 55 | 288) {
+        let f = p.fd(a[0])?;
+        if let FileKind::Unix(u) = &f.kind {
+            return unix_call(p, nr, a, &f, u);
+        }
+    }
     match nr {
         41 => {
             let ty = a[1] as u32;
             if a[0] == AF_UNIX {
-                // shortcut: AF_UNIX sockets other than socketpair are S3-03.
-                return Err(EAFNOSUPPORT);
+                let f = crate::unix::socket(p, ty)?;
+                return ok(p.fds.lock().unwrap().insert(f, ty & O_CLOEXEC != 0)?);
             }
             let s = Sock::new(a[0], ty, a[2] as i32)?;
             let f = OpenFile::new(FileKind::Socket(s), O_RDWR | (ty & O_NONBLOCK));
@@ -714,7 +758,6 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                     };
                     ok(s.send(buf, a[3] as u32, f.nonblock(), to.as_deref())?)
                 }
-                FileKind::SockPair { .. } => ok(f.write(buf, None)?),
                 _ => Err(ENOTSOCK),
             }
         }
@@ -726,13 +769,6 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                     let mut from = Vec::new();
                     let n = s.recv(buf, a[3] as u32, f.nonblock(), Some(&mut from))?;
                     put_addr(p, a[4], a[5], &from)?;
-                    ok(n)
-                }
-                FileKind::SockPair { .. } => {
-                    let n = f.read(buf, None)?;
-                    if a[5] != 0 {
-                        write_val(m, a[5], &0u32)?; // no peer address
-                    }
                     ok(n)
                 }
                 _ => Err(ENOTSOCK),
@@ -772,12 +808,6 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                     }
                     ok(0)
                 }
-                FileKind::SockPair { w, .. } => {
-                    if a[1] != 0 {
-                        w.lock().unwrap().take(); // SHUT_WR / SHUT_RDWR: peer sees EOF
-                    }
-                    ok(0)
-                }
                 _ => Err(ENOTSOCK),
             }
         }
@@ -804,7 +834,6 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let f = p.fd(a[0])?;
             let name = match &f.kind {
                 FileKind::Socket(s) => s.name(nr == 52)?,
-                FileKind::SockPair { .. } => (AF_UNIX as u16).to_le_bytes().to_vec(),
                 _ => return Err(ENOTSOCK),
             };
             put_addr(p, a[1], a[2], &name)?;
@@ -818,7 +847,6 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                     s.setopt(a[1], a[2], slice(m, a[3], (a[4] as usize).min(256))?)?;
                     ok(0)
                 }
-                FileKind::SockPair { .. } => ok(0),
                 _ => Err(ENOTSOCK),
             }
         }
@@ -826,10 +854,6 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let f = p.fd(a[0])?;
             let v = match &f.kind {
                 FileKind::Socket(s) => s.getopt(a[1], a[2])?,
-                // SOL_SOCKET SO_TYPE -> SOCK_STREAM, everything else 0
-                FileKind::SockPair { .. } => (if (a[1], a[2]) == (1, 3) { 1i32 } else { 0 })
-                    .to_le_bytes()
-                    .to_vec(),
                 _ => return Err(ENOTSOCK),
             };
             let cap: u32 = read_val(m, a[4])?;
@@ -850,27 +874,96 @@ fn socketpair(p: &Process, a: [u64; 6]) -> R<Flow> {
     if !matches!(ty & 0xf, 1 | 2 | 5) {
         return Err(EINVAL);
     }
-    let ((r1, w1), (r2, w2)) = (crate::pipe::pipe()?, crate::pipe::pipe()?);
+    let (ua, ub) = crate::unix::Unix::pair(ty & 0xf, crate::unix::cred_of(p))?;
     let fl = O_RDWR | (ty & O_NONBLOCK);
     let cloexec = ty & O_CLOEXEC != 0;
-    let mk = |r, w| {
-        OpenFile::new(
-            FileKind::SockPair {
-                r,
-                w: std::sync::Mutex::new(Some(w)),
-            },
-            fl,
-        )
-    };
     let (fa, fb) = {
         let mut t = p.fds.lock().unwrap();
         (
-            t.insert(mk(r2, w1), cloexec)?,
-            t.insert(mk(r1, w2), cloexec)?,
+            t.insert(OpenFile::new(FileKind::Unix(ua), fl), cloexec)?,
+            t.insert(OpenFile::new(FileKind::Unix(ub), fl), cloexec)?,
         )
     };
     write_val(&p.mem, a[3], &[fa, fb])?;
     ok(0)
+}
+
+/// AF_UNIX socket syscalls (sendmsg/recvmsg go through `sendmsg`/`recvmsg`).
+fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::Unix) -> R<Flow> {
+    let m = &p.mem;
+    let addr = |ptr: u64, len: u64| -> R<Vec<u8>> {
+        if len > 110 {
+            return Err(EINVAL);
+        }
+        crate::unix::parse_addr(slice(m, ptr, len as usize)?)
+    };
+    match nr {
+        42 => {
+            u.connect(p, &addr(a[1], a[2])?, f.nonblock())?;
+            ok(0)
+        }
+        43 | 288 => {
+            let flags = if nr == 288 { a[3] as u32 } else { 0 };
+            let nu = u.accept(p, f.nonblock())?;
+            put_addr(p, a[1], a[2], &nu.name(true))?;
+            let nf = OpenFile::new(FileKind::Unix(nu), O_RDWR | (flags & O_NONBLOCK));
+            ok(p.fds.lock().unwrap().insert(nf, flags & O_CLOEXEC != 0)?)
+        }
+        44 => {
+            let buf = slice(m, a[1], a[2] as usize)?;
+            let to = if a[4] != 0 && a[5] != 0 {
+                Some(addr(a[4], a[5])?)
+            } else {
+                None
+            };
+            let nb = f.nonblock() || a[3] as u32 & MSG_DONTWAIT != 0;
+            ok(u.send(Some(p), buf, &[], to.as_deref(), nb)?)
+        }
+        45 => {
+            let buf = slice_mut(m, a[1], a[2] as usize)?;
+            let r = u.recv(Some(p), buf, a[3] as u32, f.nonblock())?;
+            if a[4] != 0 {
+                put_addr(p, a[4], a[5], &crate::unix::sockaddr(&r.from))?;
+            }
+            ok(if a[3] as u32 & MSG_TRUNC != 0 {
+                r.full
+            } else {
+                r.n
+            })
+        }
+        48 => {
+            u.shutdown(a[1])?;
+            ok(0)
+        }
+        49 => {
+            u.bind(p, &addr(a[1], a[2])?)?;
+            ok(0)
+        }
+        50 => {
+            u.listen(a[1] as usize)?;
+            ok(0)
+        }
+        51 | 52 => {
+            if nr == 52 && !u.is_connected() {
+                return Err(ENOTCONN);
+            }
+            put_addr(p, a[1], a[2], &u.name(nr == 52))?;
+            ok(0)
+        }
+        54 => {
+            u.setopt(a[1], a[2], slice(m, a[3], (a[4] as usize).min(256))?);
+            ok(0)
+        }
+        55 => {
+            let v = u.getopt(a[1], a[2])?;
+            let cap: u32 = read_val(m, a[4])?;
+            let n = (cap as usize).min(v.len());
+            write(m, a[3], &v[..n])?;
+            write_val(m, a[4], &(n as u32))?;
+            ok(0)
+        }
+        _ => Err(ENOSYS),
+    }
 }
 
 /// Host DNS servers (IPv4) for the container's /etc/resolv.conf.

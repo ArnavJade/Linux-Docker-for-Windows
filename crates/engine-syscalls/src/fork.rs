@@ -75,6 +75,166 @@ impl Read for PipeR {
     }
 }
 
+/// Serializes one open file description for another process. `child` = the fork
+/// child's pid (Winsock sockets then travel via WSADuplicateSocketW); `put_h`
+/// turns one of our handles into the value the receiver will pass to `get_h`
+/// (fork: identity, the child inherits handles; SCM_RIGHTS: a duplicate).
+fn encode_file<T: Write>(
+    o: &mut W<T>,
+    f: &OpenFile,
+    child: Option<u32>,
+    put_h: &dyn Fn(u64) -> u64,
+) -> std::io::Result<()> {
+    o.u64(f.flags.load(Ordering::Relaxed) as u64)?;
+    o.u64(*f.pos.lock().unwrap())?;
+    match &f.kind {
+        FileKind::Host { comps, .. } | FileKind::Empty { comps, .. } => {
+            o.u64(0)?;
+            o.bytes(&join(comps))?;
+        }
+        FileKind::Dir { comps, .. } => {
+            o.u64(1)?;
+            o.bytes(&join(comps))?;
+        }
+        FileKind::Mem { data, path } => {
+            o.u64(2)?;
+            o.bytes(data)?;
+            o.bytes(path)?;
+        }
+        FileKind::Dev(d) => {
+            o.u64(3)?;
+            o.u64(*d as u64)?;
+        }
+        FileKind::Stdio(s) => {
+            o.u64(4)?;
+            o.u64(*s as u64)?;
+        }
+        FileKind::Pipe(h) => {
+            o.u64(5)?;
+            o.u64(put_h(h.raw()))?;
+        }
+        FileKind::Unix(u) => {
+            o.u64(6)?;
+            o.bytes(&u.to_bytes(put_h))?;
+        }
+        FileKind::Socket(sk) => match child {
+            Some(child) => match sk.duplicate_for(child) {
+                Some(info) => {
+                    o.u64(7)?;
+                    o.u64(sk.ty as u64)?;
+                    o.u64(sk.family as u64)?;
+                    o.bytes(&info)?;
+                }
+                None => o.u64(99)?,
+            },
+            None => {
+                o.u64(8)?;
+                o.u64(sk.ty as u64)?;
+                o.u64(sk.family as u64)?;
+                o.u64(put_h(sk.s as u64))?;
+            }
+        },
+        // shortcut: epoll/eventfd instances are not inherited across fork (the
+        // child sees the fd closed); fine for fork+exec, wrong for prefork servers.
+        FileKind::Epoll(_) | FileKind::EventFd(_) => o.u64(99)?,
+    }
+    Ok(())
+}
+
+/// Inverse of `encode_file`; None = the file could not be recreated (the fd is
+/// dropped). `get_h` returns 0 for a handle that could not be obtained.
+fn decode_file<T: Read>(
+    i: &mut Rd<T>,
+    p: &Process,
+    get_h: &dyn Fn(u64) -> u64,
+) -> Result<Option<Arc<OpenFile>>, String> {
+    let e = |e: std::io::Error| format!("file snapshot: {e}");
+    let flags = i.u64().map_err(e)? as u32;
+    let pos = i.u64().map_err(e)?;
+    let kind = i.u64().map_err(e)?;
+    let reopen = |path: &[u8]| -> Option<Arc<OpenFile>> {
+        let fl = flags & !(O_CREAT | O_EXCL | O_TRUNC);
+        match p.vfs.resolve(&[], path, true, &|| p.proc_info()).ok()? {
+            Target::Ov { comps, node } => p.vfs.open_node(comps, node, fl).ok(),
+            Target::Virt { path, node } => p.vfs.open_virt(path, node, fl).ok(),
+            Target::OvMissing { .. } => None,
+        }
+    };
+    let f = match kind {
+        0 | 1 => reopen(&i.bytes().map_err(e)?),
+        2 => {
+            let data = i.bytes().map_err(e)?;
+            let path = i.bytes().map_err(e)?;
+            Some(OpenFile::new(FileKind::Mem { data, path }, flags))
+        }
+        3 => {
+            let d = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random, Dev::Tty]
+                [i.u64().map_err(e)? as usize % 5];
+            Some(OpenFile::new(FileKind::Dev(d), flags))
+        }
+        4 => {
+            let s = [Stdio::In, Stdio::Out, Stdio::Err][i.u64().map_err(e)? as usize % 3];
+            Some(OpenFile::new(FileKind::Stdio(s), flags))
+        }
+        5 => match get_h(i.u64().map_err(e)?) {
+            0 => None,
+            h => Some(OpenFile::new(FileKind::Pipe(Handle(h as _)), flags)),
+        },
+        6 => crate::unix::Unix::from_bytes(&i.bytes().map_err(e)?, p, get_h)
+            .map(|u| OpenFile::new(FileKind::Unix(u), flags)),
+        7 => {
+            let ty = i.u64().map_err(e)? as u32;
+            let fam = i.u64().map_err(e)? as u16;
+            let info = i.bytes().map_err(e)?;
+            crate::net::Sock::from_duplicate(&info, ty, fam)
+                .map(|s| OpenFile::new(FileKind::Socket(s), flags))
+        }
+        8 => {
+            let ty = i.u64().map_err(e)? as u32;
+            let fam = i.u64().map_err(e)? as u16;
+            match get_h(i.u64().map_err(e)?) {
+                0 => None,
+                h => Some(OpenFile::new(
+                    FileKind::Socket(crate::net::Sock::wrap(h as _, ty, fam)),
+                    flags,
+                )),
+            }
+        }
+        99 => None,
+        _ => return Err("bad file kind in snapshot".into()),
+    };
+    if let Some(f) = &f {
+        *f.pos.lock().unwrap() = pos;
+    }
+    Ok(f)
+}
+
+/// SCM_RIGHTS payload: the files, with handles translated by `put_h`.
+pub(crate) fn files_to_bytes(files: &[Arc<OpenFile>], put_h: &dyn Fn(u64) -> u64) -> Vec<u8> {
+    let mut o = W(Vec::new());
+    for f in files {
+        encode_file(&mut o, f, None, put_h).expect("writing to a Vec cannot fail");
+    }
+    o.0
+}
+
+/// Inverse of `files_to_bytes` (stops at the first corrupt entry).
+pub(crate) fn files_from_bytes(
+    b: &[u8],
+    p: &Process,
+    get_h: &dyn Fn(u64) -> u64,
+) -> Vec<Option<Arc<OpenFile>>> {
+    let mut i = Rd(b);
+    let mut out = Vec::new();
+    while !i.0.is_empty() {
+        match decode_file(&mut i, p, get_h) {
+            Ok(f) => out.push(f),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
 /// Parent side of fork: returns the child's pid.
 pub fn fork(
     p: &Arc<Process>,
@@ -194,52 +354,7 @@ fn write_snapshot<T: Write>(
     }
     o.u64(files.len() as u64)?;
     for f in &files {
-        o.u64(f.flags.load(Ordering::Relaxed) as u64)?;
-        o.u64(*f.pos.lock().unwrap())?;
-        match &f.kind {
-            FileKind::Host { comps, .. } | FileKind::Empty { comps, .. } => {
-                o.u64(0)?;
-                o.bytes(&join(comps))?;
-            }
-            FileKind::Dir { comps, .. } => {
-                o.u64(1)?;
-                o.bytes(&join(comps))?;
-            }
-            FileKind::Mem { data, path } => {
-                o.u64(2)?;
-                o.bytes(data)?;
-                o.bytes(path)?;
-            }
-            FileKind::Dev(d) => {
-                o.u64(3)?;
-                o.u64(*d as u64)?;
-            }
-            FileKind::Stdio(s) => {
-                o.u64(4)?;
-                o.u64(*s as u64)?;
-            }
-            FileKind::Pipe(h) => {
-                o.u64(5)?;
-                o.u64(h.raw())?;
-            }
-            FileKind::SockPair { r, w } => {
-                o.u64(6)?;
-                o.u64(r.raw())?;
-                o.u64(w.lock().unwrap().as_ref().map_or(0, |h| h.raw()))?;
-            }
-            FileKind::Socket(sk) => match sk.duplicate_for(child) {
-                Some(info) => {
-                    o.u64(7)?;
-                    o.u64(sk.ty as u64)?;
-                    o.u64(sk.family as u64)?;
-                    o.bytes(&info)?;
-                }
-                None => o.u64(99)?,
-            },
-            // shortcut: epoll/eventfd instances are not inherited across fork (the
-            // child sees the fd closed); fine for fork+exec, wrong for prefork servers.
-            FileKind::Epoll(_) | FileKind::EventFd(_) => o.u64(99)?,
-        }
+        encode_file(o, f, Some(child), &|h| h)?;
     }
     o.u64(fds.len() as u64)?;
     for ((fd, e), i) in fds.iter().zip(idx) {
@@ -422,57 +537,7 @@ pub fn child_main(
     let n = i.u64().map_err(e)?;
     let mut files: Vec<Option<Arc<OpenFile>>> = Vec::new();
     for _ in 0..n {
-        let flags = i.u64().map_err(e)? as u32;
-        let pos = i.u64().map_err(e)?;
-        let kind = i.u64().map_err(e)?;
-        let reopen = |path: &[u8]| -> Option<Arc<OpenFile>> {
-            let fl = flags & !(O_CREAT | O_EXCL | O_TRUNC);
-            match p.vfs.resolve(&[], path, true, &|| p.proc_info()).ok()? {
-                Target::Ov { comps, node } => p.vfs.open_node(comps, node, fl).ok(),
-                Target::Virt { path, node } => p.vfs.open_virt(path, node, fl).ok(),
-                Target::OvMissing { .. } => None,
-            }
-        };
-        let f = match kind {
-            0 | 1 => reopen(&i.bytes().map_err(e)?),
-            2 => {
-                let data = i.bytes().map_err(e)?;
-                let path = i.bytes().map_err(e)?;
-                Some(OpenFile::new(FileKind::Mem { data, path }, flags))
-            }
-            3 => {
-                let d = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random, Dev::Tty]
-                    [i.u64().map_err(e)? as usize % 5];
-                Some(OpenFile::new(FileKind::Dev(d), flags))
-            }
-            4 => {
-                let s = [Stdio::In, Stdio::Out, Stdio::Err][i.u64().map_err(e)? as usize % 3];
-                Some(OpenFile::new(FileKind::Stdio(s), flags))
-            }
-            99 => None,
-            7 => {
-                let ty = i.u64().map_err(e)? as u32;
-                let fam = i.u64().map_err(e)? as u16;
-                let info = i.bytes().map_err(e)?;
-                crate::net::Sock::from_duplicate(&info, ty, fam)
-                    .map(|s| OpenFile::new(FileKind::Socket(s), flags))
-            }
-            6 => {
-                let r = Handle(i.u64().map_err(e)? as _);
-                let w = i.u64().map_err(e)?;
-                let w = std::sync::Mutex::new((w != 0).then(|| Handle(w as _)));
-                Some(OpenFile::new(FileKind::SockPair { r, w }, flags))
-            }
-            5 => Some(OpenFile::new(
-                FileKind::Pipe(Handle(i.u64().map_err(e)? as _)),
-                flags,
-            )),
-            _ => return Err("bad file kind in fork snapshot".into()),
-        };
-        if let Some(f) = &f {
-            *f.pos.lock().unwrap() = pos;
-        }
-        files.push(f);
+        files.push(decode_file(&mut i, &p, &|h| h)?);
     }
     {
         let mut t = p.fds.lock().unwrap();

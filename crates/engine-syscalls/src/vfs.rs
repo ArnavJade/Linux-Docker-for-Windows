@@ -73,13 +73,8 @@ pub enum FileKind {
     Pipe(crate::pipe::Handle),
     Epoll(crate::events::Epoll),
     EventFd(crate::events::EventFd),
-    /// One end of socketpair(AF_UNIX): a pipe in each direction.
-    /// shortcut: stream semantics only (no datagram boundaries, no SCM_RIGHTS); the
-    /// real AF_UNIX implementation is S3-03.
-    SockPair {
-        r: crate::pipe::Handle,
-        w: Mutex<Option<crate::pipe::Handle>>,
-    },
+    /// AF_UNIX socket (software, over named pipes; see unix.rs).
+    Unix(crate::unix::Unix),
     /// AF_INET/AF_INET6 socket on Winsock.
     Socket(crate::net::Sock),
 }
@@ -160,7 +155,7 @@ impl OpenFile {
                 crate::pipe::read_std(std_handle(Stdio::In), buf, self.nonblock())?
             }
             FileKind::Pipe(h) => crate::pipe::read(h.0, buf, self.nonblock())?,
-            FileKind::SockPair { r, .. } => crate::pipe::read(r.0, buf, self.nonblock())?,
+            FileKind::Unix(u) => u.recv(None, buf, 0, self.nonblock())?.n,
             FileKind::EventFd(e) => {
                 if buf.len() < 8 {
                     return Err(EINVAL);
@@ -205,10 +200,7 @@ impl OpenFile {
             FileKind::Stdio(s) => crate::pipe::write_std(std_handle(*s), buf)?,
             FileKind::Dev(Dev::Tty) => crate::pipe::write_std(std_handle(Stdio::Err), buf)?,
             FileKind::Pipe(h) => crate::pipe::write(h.0, buf)?,
-            FileKind::SockPair { w, .. } => match &*w.lock().unwrap() {
-                Some(h) => crate::pipe::write(h.0, buf)?,
-                None => return Err(EPIPE),
-            },
+            FileKind::Unix(u) => u.send(None, buf, &[], None, self.nonblock())?,
             FileKind::EventFd(e) => {
                 let v: [u8; 8] = buf.get(..8).and_then(|b| b.try_into().ok()).ok_or(EINVAL)?;
                 e.write(u64::from_le_bytes(v))?;
@@ -228,7 +220,7 @@ impl OpenFile {
             FileKind::Host { file, .. } => file.metadata().map(|m| m.len()).unwrap_or(0),
             FileKind::Mem { data, .. } => data.len() as u64,
             FileKind::Pipe(h) => crate::pipe::available(h.0).unwrap_or(0) as u64,
-            FileKind::SockPair { r, .. } => crate::pipe::available(r.0).unwrap_or(0) as u64,
+            FileKind::Unix(u) => u.available(),
             FileKind::Socket(s) => s.available(),
             _ => 0,
         }
