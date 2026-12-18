@@ -72,7 +72,7 @@ fn put_bytes(dst: &[AtomicU8], src: &[u8]) -> usize {
     n
 }
 
-fn alive(winpid: u32) -> bool {
+pub(crate) fn alive(winpid: u32) -> bool {
     // SAFETY: query-only handle, closed before return.
     unsafe {
         let h = OpenProcess(

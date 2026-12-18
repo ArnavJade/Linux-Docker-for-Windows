@@ -98,6 +98,8 @@ fn encode_file<T: Write>(
             let (sec, mtx) = sh.map_or((0, 0), |(s, m)| (put_h(s as u64), put_h(m as u64)));
             o.u64(sec)?;
             o.u64(mtx)?;
+            // OFD/flock locks belong to the description, which the receiver shares
+            o.u64(f.lock.share(child))?;
         }
         FileKind::Dir { comps, .. } => {
             o.u64(1)?;
@@ -205,6 +207,10 @@ fn decode_file<T: Read>(
         0 => {
             let f = reopen(&i.bytes().map_err(e)?);
             let (sec, mtx) = (get_h(i.u64().map_err(e)?), get_h(i.u64().map_err(e)?));
+            let desc = i.u64().map_err(e)?;
+            if let Some(f) = &f {
+                f.lock.adopt(desc);
+            }
             if sec != 0 && mtx != 0 {
                 match &f {
                     Some(f) => f.pos.adopt(sec as usize, mtx as usize),

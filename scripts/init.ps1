@@ -77,6 +77,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
     Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
     Invoke-Expect 's3-restart-fixture' '^restart OK$' { & $wl run --host-elf target/fixtures/restart alpine:3.20 }
+    Invoke-Expect 's3-locks-fixture' '^locks OK$' { & $wl run --host-elf target/fixtures/locks alpine:3.20 }
     # mkfifo: reader-first, writer-first (blocks until a reader), O_RDWR open
     # fork children share the parent's file offset (fpos.rs)
     Invoke-Expect 's3-shared-offset' '^abcd$' { & $wl run alpine:3.20 sh -c 'exec 4>/tmp/f; echo a >&4; sh -c ''echo b >&4''; (echo c >&4); echo d >&4; tr -d ''\n'' </tmp/f; echo' }

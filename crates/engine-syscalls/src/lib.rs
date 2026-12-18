@@ -5,6 +5,7 @@ pub mod fork;
 pub mod fpos;
 pub mod futex;
 pub mod guest;
+pub mod locks;
 pub mod net;
 pub mod netlink;
 pub mod pipe;
@@ -423,8 +424,10 @@ impl Process {
         {
             let mut t = self.fds.lock().unwrap();
             for e in t.fds.iter_mut() {
-                if e.as_ref().is_some_and(|e| e.cloexec) {
-                    *e = None;
+                if e.as_ref().is_some_and(|e| e.cloexec)
+                    && let Some(e) = e.take()
+                {
+                    crate::locks::fd_closed(&e.file);
                 }
             }
         }
@@ -465,6 +468,7 @@ impl Process {
         crate::tty::attach(self);
         crate::sigbox::listen(self);
         crate::proctab::register(self);
+        crate::locks::init(&self.hostname, self.pid);
         match self.thread_loop(ctx) {
             ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => e,
             ThreadEnd::Group(e) => (self.hard_exit)(e),

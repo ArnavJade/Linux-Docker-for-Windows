@@ -104,6 +104,8 @@ pub struct OpenFile {
     /// Bumped whenever an I/O call on this file returns EAGAIN: re-arms EPOLLET
     /// interests (an edge-triggered user only waits after draining to EAGAIN).
     pub eagain: AtomicU32,
+    /// Identity for OFD/flock locks (locks.rs).
+    pub lock: crate::locks::Desc,
 }
 
 impl OpenFile {
@@ -113,6 +115,7 @@ impl OpenFile {
             flags: AtomicU32::new(flags),
             pos: crate::fpos::Pos::new(0),
             eagain: AtomicU32::new(0),
+            lock: Default::default(),
         })
     }
     fn acc(&self) -> u32 {
@@ -363,14 +366,18 @@ impl FdTable {
         if self.fds.len() <= i {
             self.fds.resize(i + 1, None);
         }
-        self.fds[i] = Some(e);
+        if let Some(old) = self.fds[i].replace(e) {
+            crate::locks::fd_closed(&old.file);
+        }
     }
     pub fn close(&mut self, fd: i32) -> R<()> {
         let e = usize::try_from(fd)
             .ok()
             .and_then(|i| self.fds.get_mut(i))
             .ok_or(EBADF)?;
-        e.take().map(|_| ()).ok_or(EBADF)
+        let e = e.take().ok_or(EBADF)?;
+        crate::locks::fd_closed(&e.file);
+        Ok(())
     }
 }
 

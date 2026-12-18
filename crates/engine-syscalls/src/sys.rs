@@ -617,8 +617,74 @@ impl Process {
         }
     }
 
+    /// F_GETLK/F_SETLK/F_SETLKW and the OFD variants 36/37/38 (locks.rs).
+    fn record_lock(&self, f: &OpenFile, cmd: u32, arg: u64) -> R<Flow> {
+        // struct flock { i16 l_type, l_whence; i64 l_start, l_len; i32 l_pid }
+        let mut fl: [u8; 32] = read_val(&self.mem, arg)?;
+        let typ = i16::from_le_bytes([fl[0], fl[1]]);
+        let whence = i16::from_le_bytes([fl[2], fl[3]]);
+        let start = i64::from_le_bytes(fl[8..16].try_into().unwrap());
+        let len = i64::from_le_bytes(fl[16..24].try_into().unwrap());
+        let ofd = (36..=38).contains(&cmd);
+        if ofd && i32::from_le_bytes(fl[24..28].try_into().unwrap()) != 0 {
+            return Err(EINVAL);
+        }
+        let base = match whence as u32 {
+            SEEK_SET => 0,
+            SEEK_CUR => *f.pos.lock().unwrap() as i64,
+            SEEK_END => f.size() as i64,
+            _ => return Err(EINVAL),
+        };
+        let s = base.checked_add(start).ok_or(EOVERFLOW)?;
+        let (lo, hi) = match len {
+            0 => (s, None),
+            l if l > 0 => (s, Some(s.checked_add(l).ok_or(EOVERFLOW)?)),
+            l => (s + l, Some(s)),
+        };
+        if lo < 0 {
+            return Err(EINVAL);
+        }
+        let (lo, hi) = (lo as u64, hi.map_or(crate::locks::EOF, |h| h as u64));
+        let wr = match typ {
+            0 => Some(false), // F_RDLCK
+            1 => Some(true),  // F_WRLCK
+            2 => None,        // F_UNLCK
+            _ => return Err(EINVAL),
+        };
+        if cmd == F_GETLK || cmd == 36 {
+            let Some(w) = wr else { return Err(EINVAL) };
+            match crate::locks::get(f, ofd, w, lo, hi)? {
+                None => fl[0..2].copy_from_slice(&2i16.to_le_bytes()),
+                Some(c) => {
+                    fl[0..2].copy_from_slice(&(c.wr as i16).to_le_bytes());
+                    fl[2..4].copy_from_slice(&0i16.to_le_bytes());
+                    fl[8..16].copy_from_slice(&(c.start as i64).to_le_bytes());
+                    let l = if c.end == crate::locks::EOF {
+                        0
+                    } else {
+                        c.end - c.start
+                    };
+                    fl[16..24].copy_from_slice(&(l as i64).to_le_bytes());
+                    fl[24..28].copy_from_slice(&c.pid.to_le_bytes());
+                }
+            }
+            write_val(&self.mem, arg, &fl)?;
+            return ok(0);
+        }
+        // a read lock needs the file open for reading, a write lock for writing
+        if wr == Some(false) && !f.readable() || wr == Some(true) && !f.writable() {
+            return Err(EBADF);
+        }
+        let wait = cmd == F_SETLKW || cmd == 38;
+        crate::locks::set(f, false, ofd, wr, lo, hi, wait)?;
+        ok(0)
+    }
+
     fn fcntl(&self, fd: u64, cmd: u32, arg: u64) -> R<Flow> {
         let f = self.fd(fd)?;
+        if matches!(cmd, F_GETLK | F_SETLK | F_SETLKW | 36..=38) {
+            return self.record_lock(&f, cmd, arg); // never under the fd table lock: may block
+        }
         let mut t = self.fds.lock().unwrap();
         match cmd {
             F_DUPFD | F_DUPFD_CLOEXEC => ok(t.insert_from(
@@ -644,12 +710,6 @@ impl Process {
                 );
                 ok(0)
             }
-            F_GETLK => {
-                // struct flock: l_type (i16) = F_UNLCK (2): no conflicting lock.
-                write_val(&self.mem, arg, &2i16)?;
-                ok(0)
-            }
-            F_SETLK | F_SETLKW => ok(0),
             1031 | 1032 => ok(0), // F_SETPIPE_SZ / F_GETPIPE_SZ
             1033 | 1034 => ok(0), // F_ADD_SEALS / F_GET_SEALS: shortcut: seals are not enforced
             // F_SETOWN/F_GETOWN/F_SETSIG/F_GETSIG/F_SETOWN_EX/F_GETOWN_EX. shortcut: no
@@ -1429,7 +1489,36 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         72 => p.fcntl(a[0], a[1] as u32, a[2]),
-        73 | 74 | 75 | 162 | 306 | 277 | 221 | 187 => ok(0), // flock fsync fdatasync sync syncfs sync_file_range fadvise readahead
+        73 => {
+            // flock(fd, LOCK_SH 1 | LOCK_EX 2 | LOCK_UN 8, LOCK_NB 4)
+            let f = p.fd(a[0])?;
+            let wr = match a[1] & !4 {
+                1 => Some(false),
+                2 => Some(true),
+                8 => None,
+                _ => return Err(EINVAL),
+            };
+            crate::locks::set(&f, true, false, wr, 0, crate::locks::EOF, a[1] & 4 == 0)?;
+            ok(0)
+        }
+        74 | 75 => {
+            // fsync/fdatasync: FlushFileBuffers on the host file (durability for databases)
+            let f = p.fd(a[0])?;
+            if let FileKind::Host { file, .. } = &f.kind
+                && f.writable()
+            {
+                let r = if nr == 74 {
+                    file.sync_all()
+                } else {
+                    file.sync_data()
+                };
+                r.map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+            }
+            ok(0)
+        }
+        // shortcut: sync/syncfs/sync_file_range don't flush (would need every open
+        // upper file); fadvise/readahead are hints
+        162 | 306 | 277 | 221 | 187 => ok(0),
         76 => {
             let comps = p.ov_comps(AT_FDCWD as u64, a[0], true, false)?;
             let node = p.vfs.ov.walk(&comps)?;
@@ -2151,8 +2240,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                         if let Some(e) = slot.as_mut() {
                             e.cloexec = true;
                         }
-                    } else {
-                        *slot = None;
+                    } else if let Some(e) = slot.take() {
+                        crate::locks::fd_closed(&e.file);
                     }
                 }
             }
