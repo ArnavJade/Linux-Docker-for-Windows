@@ -222,7 +222,9 @@ fn run_container(
         .exec(exe.as_bytes(), argv, envp)
         .map_err(|e| format!("exec {exe}: errno {e}"))?;
     let p = std::sync::Arc::new(p);
+    engine_syscalls::tty::save_console();
     let code = p.run(ctx).docker_code();
+    engine_syscalls::tty::restore_console();
     drop(p);
     if !keep {
         let _ = std::fs::remove_dir_all(store.container_dir(&id));

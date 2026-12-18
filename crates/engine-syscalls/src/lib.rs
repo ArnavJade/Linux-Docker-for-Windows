@@ -9,6 +9,7 @@ pub mod pipe;
 pub mod shm;
 pub mod signal;
 pub mod sys;
+pub mod tty;
 pub mod unix;
 pub mod vfs;
 
@@ -406,6 +407,7 @@ impl Process {
     pub fn run(self: &Arc<Self>, ctx: Box<ThreadCtx>) -> Exit {
         TID.set(self.pid);
         self.threads.fetch_add(1, Ordering::SeqCst);
+        crate::tty::attach(self);
         match self.thread_loop(ctx) {
             ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => e,
             ThreadEnd::Group(e) => (self.hard_exit)(e),
@@ -544,5 +546,6 @@ pub fn set_clear_tid(addr: u64) {
 }
 
 fn exit_docker(e: Exit) -> ! {
+    crate::tty::restore_console();
     std::process::exit(e.docker_code())
 }

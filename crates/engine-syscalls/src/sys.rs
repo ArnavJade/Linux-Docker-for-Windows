@@ -529,20 +529,13 @@ impl Process {
         let tty = f.is_tty();
         match req {
             TCGETS if tty => {
-                let mut t = Termios {
-                    c_iflag: 0o400 | 0o2000,
-                    c_oflag: 0o1 | 0o4,
-                    c_cflag: 0o17 | 0o60 | 0o200,
-                    c_lflag: 0o1 | 0o2 | 0o10 | 0o20 | 0o40 | 0o1000 | 0o4000 | 0o100000,
-                    ..Default::default()
-                };
-                t.c_cc[..17].copy_from_slice(&[
-                    3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0,
-                ]);
-                write_val(&self.mem, arg, &t)?;
+                write_val(&self.mem, arg, &crate::tty::get())?;
                 ok(0)
             }
-            TCSETS | TCSETSW | TCSETSF if tty => ok(0),
+            TCSETS | TCSETSW | TCSETSF if tty => {
+                crate::tty::set(&read_val::<Termios>(&self.mem, arg)?);
+                ok(0)
+            }
             TIOCGWINSZ if tty => {
                 let (rows, cols) = console_size();
                 write_val(
@@ -723,7 +716,7 @@ fn interruptible_sleep(p: &Process, d: Duration, rem: u64) -> R<Flow> {
     }
 }
 
-fn console_size() -> (u16, u16) {
+pub(crate) fn console_size() -> (u16, u16) {
     use windows_sys::Win32::System::Console::*;
     let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
     // SAFETY: plain Win32 query into a local struct.

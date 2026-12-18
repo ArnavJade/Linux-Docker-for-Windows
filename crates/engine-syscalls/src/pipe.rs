@@ -174,6 +174,7 @@ fn read_any(h: HANDLE, buf: &mut [u8], nonblock: bool, ov: bool) -> Result<usize
     }) {
         Ok(n) => Ok(n as usize),
         Err(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_HANDLE_EOF) => Ok(0),
+        Err(ERROR_OPERATION_ABORTED) => Err(EINTR), // console read cut by Ctrl-C
         Err(_) => Err(EIO),
     }
 }

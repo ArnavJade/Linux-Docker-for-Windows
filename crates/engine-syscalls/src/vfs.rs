@@ -152,7 +152,16 @@ impl OpenFile {
             // Raw ReadFile, never Rust's buffered stdin: bytes buffered here would be
             // lost to forked children sharing the same stdin.
             FileKind::Stdio(_) | FileKind::Dev(Dev::Tty) => {
-                crate::pipe::read_std(std_handle(Stdio::In), buf, self.nonblock())?
+                let h = std_handle(Stdio::In);
+                let n = crate::pipe::read_std(h, buf, self.nonblock())?;
+                if crate::tty::is_console(h) {
+                    if n == 0 && !buf.is_empty() && crate::tty::empty_read_interrupted() {
+                        return Err(EINTR);
+                    }
+                    crate::tty::fix_input(buf, n)
+                } else {
+                    n
+                }
             }
             FileKind::Pipe(h) => crate::pipe::read(h.0, buf, self.nonblock())?,
             FileKind::Unix(u) => u.recv(None, buf, 0, self.nonblock())?.n,
@@ -632,7 +641,9 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             [b"stdout"] => VNode::Symlink(b"/proc/self/fd/1".to_vec()),
             [b"stderr"] => VNode::Symlink(b"/proc/self/fd/2".to_vec()),
             [b"fd"] => VNode::Symlink(b"/proc/self/fd".to_vec()),
-            [b"pts"] => VNode::Dir(Vec::new()),
+            // the console tty; /proc/self/fd/N of console stdio points here (ttyname)
+            [b"pts"] => dir(&[("0", 2)]),
+            [b"pts", b"0"] => VNode::Dev(Dev::Tty),
             _ => return Err(ENOENT),
         }),
         b"proc" => {
