@@ -38,7 +38,7 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd (polling readiness); timerfd/signalfd/inotify TODO |
 | S3-02 sockets | DONE (no netlink) | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22) |
 | S3-03 AF_UNIX | STUB | only `socketpair` as two pipes (§4 D19) |
-| S2-01 shared memory | TODO (next) | MAP_SHARED is a private copy; no /dev/shm — breaks python multiprocessing, postgres, nginx shm zones (§7) |
+| S2-01 shared memory | IN PROGRESS (uncommitted, see §2a) | section-backed MAP_SHARED + real /dev/shm written, builds; not yet verified |
 | S2-01 .. S6-03 (rest) | TODO | see `.harness/feature_list.json` + design doc §5 |
 
 Verified real-world results so far:
@@ -71,6 +71,76 @@ Verified real-world results so far:
 - Not working yet (expected, later tickets): MAP_SHARED / /dev/shm (python
   multiprocessing fails in sem_open), AF_UNIX sockets, ttys/ConPTY, Go programs
   that need async preemption signals, timers (alarm/setitimer/timerfd), netlink.
+
+## 2a. WORK IN PROGRESS at end of session 1 (uncommitted — start here)
+
+Goal: real MAP_SHARED memory + writable /dev/shm so python `multiprocessing`
+(sem_open -> /dev/shm/sem.* + MAP_SHARED + futex), postgres, nginx work.
+State: all code below is written and `cargo build --release` passed before the
+last edit; the last edit (exact-size views, below) was applied but NOT built.
+`git status` shows the changed files. Nothing of this is committed.
+
+What was changed:
+* `engine-cpu/src/mem.rs`: `Vma.shared: bool`; `pub struct View {size, offset,
+  section, access}`; `Inner.views: BTreeMap<base, View>`. Shared views live in a
+  dedicated window `SHARED_BASE = 0x3000_0000_0000` (+1 TiB), 64 KiB-aligned
+  bases (MapViewOfFileEx needs that; offset rounded down to 64 KiB, guest addr =
+  base + delta). New API: `map_shared(section, offset, len, prot, access, name)`
+  (takes ownership of the handle), `views()`, `restore_view(base, View)`,
+  `restore_shared_vma(start, end, prot, name)`. `unmap` on shared VMAs =
+  VirtualProtect NOACCESS + `drop_unused_views` (UnmapViewOfFile + CloseHandle
+  when no VMA remains). `protect` on shared VMAs = VirtualProtect (EACCES if the
+  view access does not allow it). `remap` grow of shared -> ENOMEM. Drop
+  unmaps views. LAST EDIT: `View.size` is now the exact byte count (delta+len,
+  not page-rounded) because Windows refuses a view larger than a file section
+  (a 0x6994-byte file mapped MAP_SHARED failed with ENOMEM); protections use
+  `page_up(size)`.
+* `engine-syscalls/src/shm.rs` (new): `anon_section(size)` (pagefile section,
+  PAGE_EXECUTE_READWRITE, access `ACCESS_ALL`), `file_section(&File, writable)`
+  (PAGE_READWRITE/READONLY over the host file, size 0 = whole file).
+* `sys.rs` mmap: MAP_SHARED and not FIXED -> anon / `/dev/zero` -> anon section;
+  `FileKind::Host` with off < size -> file section, mapping stops at EOF
+  (`len.min(size-off)`), PROT_WRITE on a read-only fd -> EACCES. Everything else
+  (MAP_FIXED shared, virtual files, past EOF) still falls back to private copy.
+  New helper `mmap_exec` (rewrites PROT_EXEC shared mappings). madvise
+  DONTNEED no longer zero-fills shared VMAs. FUTEX_WAIT on a shared VMA without
+  FUTEX_PRIVATE_FLAG passes `cross_process=true`.
+* `futex.rs`: `wait(..., interrupted, cross_process)`; cross-process waits poll
+  the word every 2 ms and return Ok on change (wakers in other processes cannot
+  reach our queue). Unit tests updated.
+* `fork.rs`: snapshot writes views first (base, size, offset, access, section
+  handle DuplicateHandle'd into the child via the child's process handle, which
+  `write_snapshot` now receives as `(pid, child_h)`), then each VMA has a
+  `shared` flag; shared VMAs carry no page data (child calls
+  `restore_view` + `restore_shared_vma`).
+* `vfs.rs` resolve: `/dev/shm/...` is redirected out of the virtual /dev mount
+  into the overlay's real `/dev/shm` (flag `dev_real` disables the `dev` mount
+  for the rest of that resolution). `/dev` virtual listing still shows `shm`.
+* `lib.rs`: `Process::ensure_dir(comps, mode)`; CLI creates `/dev/shm` mode
+  1777 at container start. Verified: `ls -ld /dev/shm` = drwxrwxrwt, create +
+  cat a file there works.
+
+Next steps:
+1. `cargo build --release -p cli-runner`, then rerun the python test
+   (python:3.12-slim already pulled):
+   `winlinux run python:3.12-slim python3 -c '<Pool.map, Queue+Process,
+   mp.Value with get_lock() incremented by 3 processes>'`. Before the last edit
+   it failed in `SemLock` with ENOMEM (the view-size bug above). Use
+   `--strace` > .harness/logs/sem.log and grep `mmap(.*0x1)` for MAP_SHARED.
+2. Likely next problems: unlink of a /dev/shm file that is mapped (overlay
+   remove -> host file delete while a section exists; Rust opens files with
+   FILE_SHARE_DELETE, POSIX delete semantics should allow it — verify),
+   ftruncate of a mapped file (Windows refuses: ERROR_USER_MAPPED_FILE),
+   sem_open's link() of the temp file.
+3. Add fixture `tests/fixtures/shm.rs` (MAP_SHARED|MAP_ANONYMOUS shared with a
+   fork child, file MAP_SHARED write visible via read(), /dev/shm file mapped
+   in two processes, futex wake across processes) + gate step in init.ps1
+   Stage 3; run `init.ps1 -Stage 3` (must be ALL GREEN), commit
+   `feat(S2-01): MAP_SHARED via section views, /dev/shm`, update this file
+   (§2, D/F entries, §8) and feature_list.json.
+4. Do NOT put `rm` inside `sh -c '...'` test commands in the Bash tool: a
+   Claude Code safety check blocks the whole command (it cannot tell guest
+   paths from host paths). Exercise unlink from fixtures instead.
 
 ## 3. Environment & toolchain (READ — non-obvious)
 
@@ -383,9 +453,12 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   (commit a875e58). Fixtures `threads.rs`, `signals.rs`. node:22-alpine runs.
 * S3-02 Winsock sockets, DNS files, credentials, mkdir EEXIST (commit
   1b58e0a). Fixture `net.rs`. apk/apt/curl/wget/node http/python verified.
+* Started S2-01 shared memory (uncommitted; see §2a). Session ended by the
+  user's request at this point (context/session limits).
 
 ## 9. How to continue (instructions for the next agent)
 
+0. FIRST: finish the uncommitted shared-memory work described in §2a.
 1. `git log --oneline -n 10`, read §2 status + §7 open issues + latest §8 entry.
 2. Run `powershell -NoProfile -File scripts/init.ps1` (fmt, clippy, fixtures,
    unit tests). It must print `ALL GREEN`. Fix regressions first.
