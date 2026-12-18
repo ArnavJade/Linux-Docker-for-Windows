@@ -37,7 +37,7 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S2-03 signals | PARTIAL | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; no async injection yet |
 | S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd (polling readiness); timerfd/signalfd/inotify TODO |
 | S3-02 sockets | DONE (no netlink) | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22) |
-| S3-03 AF_UNIX | STUB | only `socketpair` as two pipes (§4 D19) |
+| S3-03 AF_UNIX + PTY | AF_UNIX DONE (081d62c); PTY TODO | `unix.rs` (§4 D26). PTY/termios still faked: see §7 PTY plan |
 | S2-01 full VMA + shared memory | DONE (d7afde4, 757a962) | MAP_SHARED via section views (anon, files, /dev/shm), fork-shared; memfd_create; /proc/self/maps; gaps in §4 D24 |
 | S2-01 .. S6-03 (rest) | TODO | see `.harness/feature_list.json` + design doc §5 |
 
@@ -74,7 +74,13 @@ Verified real-world results so far:
   processes; fixture `shm.rs` (anon MAP_SHARED + fork, file mapping coherent
   with pread/pwrite, /dev/shm file mapped by 2 processes + unlink while mapped,
   cross-process futex, memfd_create, poll while another thread reads a pipe).
-- Not working yet (expected, later tickets): AF_UNIX sockets, ttys/ConPTY, Go programs
+- **AF_UNIX works** (commit 081d62c): fixture `unix.rs`; python socket API
+  (socketpair stream/dgram, path + abstract listen/accept, SO_PEERCRED,
+  `send_fds`/`recv_fds`, datagram `recvfrom` sender address, shutdown EOF,
+  connect from a fork child); node `net` server/client on a path (libuv epoll);
+  python asyncio unix server; `redis:7-alpine` with `--unixsocket`
+  (daemonized) + `redis-cli -s` set/get/shutdown.
+- Not working yet (expected, later tickets): ttys/ConPTY, Go programs
   that need async preemption signals, timers (alarm/setitimer/timerfd), netlink.
 
 ## 2a. Work in progress
@@ -187,8 +193,7 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   sigsuspend, sigtimedwait) return EINTR when a signal is pending; blocking
   pipe reads are not interrupted (= SA_RESTART behaviour). kill() to another
   process still TerminateProcess()es it (no cross-process handlers yet).
-* **D19** socketpair(AF_UNIX) = two inheritable anonymous pipes (stream only,
-  no SCM_RIGHTS, no datagram boundaries) — enough for libuv child stdio.
+* **D19** (superseded by D26) socketpair(AF_UNIX) used to be two anonymous pipes.
 * **D20** epoll is level-triggered (EPOLLET treated as LT), EPOLLONESHOT
   supported; readiness is computed by polling (1→10 ms backoff). Interest
   entries hold Weak<OpenFile> so closing the last fd drops them.
@@ -244,6 +249,46 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   GetOverlappedResult). Host std handles stay synchronous and use
   `pipe::read_std` / `write_std` (an OVERLAPPED on a sync *file* handle would
   pin the file offset).
+* **D26** AF_UNIX (S3-03) is software, in `unix.rs`. There is no broker (D16),
+  so the processes talk directly. Each connection is ONE duplex, overlapped,
+  message-mode named pipe. Each pipe message = 32-byte header {kind
+  (0 data / 1 hello / 2 eof), sender Windows pid, Linux pid, euid, egid,
+  from_len, fds_len, 0} + sender sun_path + SCM_RIGHTS blob + data. So
+  DGRAM/SEQPACKET boundaries, SCM_CREDENTIALS and passed fds travel with the
+  data. Stream reads return at most one message (short reads); leftover bytes
+  stay in `Rx.pending`. Stream writes are chunked at 212992 bytes. Pipe
+  buffers are 256 KiB, so writes up to ~208 KiB do not block (like Linux).
+  - Names: bind(path) creates an S_IFSOCK inode (mode 0777 & ~umask) whose
+    `Data::Inline` is the pipe name `\\.\pipe\winlinux-u-<winpid>-<n>-t<type>`.
+    connect resolves the path: missing => ENOENT, not a socket => ECONNREFUSED,
+    type suffix mismatch => EPROTOTYPE, no server => ECONNREFUSED. Abstract
+    names => `winlinux-a-<hostname>-<fnv64(name)>-t<type>`, reserved with
+    FILE_FLAG_FIRST_PIPE_INSTANCE (second bind => EADDRINUSE). unlink of the
+    path makes later connects fail (ENOENT); a fresh bind gets a new pipe name.
+  - `Pump`: a listening (or bound DGRAM) socket's per-process thread keeps
+    one pending server instance (ConnectNamedPipe), queues connected handles
+    up to the backlog (1..128), or for DGRAM spawns a reader thread per
+    sender connection that queues datagrams. Pumps start in listen()/bind();
+    a process that inherits the socket (fork, SCM_RIGHTS) starts its own only
+    on accept/recv/poll, so children that never accept do not steal
+    connections. Stopped (200 ms tick) when the socket is dropped.
+  - hello: connect() sends the client's creds, accept() sends the server's;
+    readers consume hellos (also in poll, `drain_hello`) -> SO_PEERCRED.
+  - SCM_RIGHTS: `fork::encode_file`/`decode_file` (shared with the fork
+    snapshot) with a handle hook. The sender DuplicateHandle()s each handle
+    into itself. The receiver OpenProcess(PROCESS_DUP_HANDLE, sender) and
+    pulls it with DUPLICATE_CLOSE_SOURCE. Winsock sockets travel as raw
+    handles (tag 8) here, via WSADuplicateSocketW (tag 7) on fork. Files are
+    re-opened by path (offset copied, not shared). Shortcuts: if the sender
+    exited before recvmsg, its fds are lost; fds that arrive via plain read()
+    are dropped (their duplicates leak in the sender); MSG_CTRUNC closes the
+    excess fds.
+  - fork carries ty, names, backlog, conn handle (inherited), shut_wr,
+    passcred, peer cred. Unread buffered bytes (`Rx.pending`) do not travel.
+  - Gaps: nonblocking send when the peer's buffer is full still blocks;
+    unbound listen() => EINVAL (no autobind); POLLOUT is always reported; a
+    stream connect to a bound-but-not-listening socket succeeds when it is
+    abstract (the reserved instance accepts it).
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -389,6 +434,12 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F22** Python `multiprocessing` sem_open path: glibc creates
   `/dev/shm/sem.XXXXXX` temp file, ftruncate, MAP_SHARED, `link()` to
   `sem.<name>`, unlink temp; sem_wait is a shared FUTEX_WAIT_BITSET (op 0x109).
+* **F23** Message-mode named pipes: when ReadFile returns ERROR_MORE_DATA the
+  buffer was filled completely. PeekNamedPipe's lpBytesLeftThisMessage gives
+  the rest. A pipe instance accepts a client (CreateFile succeeds) as soon as
+  it is created, even before ConnectNamedPipe. ConnectNamedPipe then reports
+  ERROR_PIPE_CONNECTED. A write larger than the server's buffer size stays
+  pending until the reader drains it.
 * **F11** Startup cost: busybox `ls` ≈ 0.1 s end to end, debian `ls` ≈ 0.2 s
   (release build), dominated by redb layer opening + rewrite of libc.
 
@@ -414,6 +465,26 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Blocking pipe reads are now overlapped (D25), so signal interruption of
   pipe reads is easy to add: wait on the event in slices and CancelIoEx on a
   pending signal (`pipe::io`). Not done yet.
+* **PTY plan (rest of S3-03)**. Today /dev/tty and console stdio are faked:
+  TCGETS returns fixed termios, TCSETS does nothing, so raw mode never
+  reaches the console. Order:
+  1. Console tty: map termios to SetConsoleMode on the host stdin/stdout:
+     ICANON -> ENABLE_LINE_INPUT, ECHO -> ENABLE_ECHO_INPUT, ISIG ->
+     ENABLE_PROCESSED_INPUT, !ICANON -> ENABLE_VIRTUAL_TERMINAL_INPUT, output
+     ENABLE_VIRTUAL_TERMINAL_PROCESSING (+ DISABLE_NEWLINE_AUTO_RETURN when
+     !ONLCR). Derive TCGETS from GetConsoleMode, so every process attached to
+     the console sees the same state (like one kernel tty). Ctrl-C: a
+     SetConsoleCtrlHandler that raises SIGINT in the guest instead of letting
+     Windows kill us. SIGWINCH: a thread polling the console size.
+     Restore the original console mode at exit.
+  2. /dev/ptmx + /dev/pts/N in software (tmux, script, sshd, expect): an
+     N_TTY line discipline (canonical edit, echo, ISIG, OPOST/ONLCR, VMIN)
+     between a master and a slave. Cross-process state (termios, winsize,
+     pgrp) needs a shared section + named pipes, like D26.
+  3. ConPTY (CreatePseudoConsole) is only needed if a *Windows* console
+     program must be hosted; Linux guests already speak VT. The design doc's
+     ConPTY bridge reduces to step 1 for the local console, and to step 2's
+     line discipline for the S5 Docker API `-t` streams.
 * No netlink (AF_NETLINK -> EAFNOSUPPORT): `ip addr`, getifaddrs fail.
 * Blocking pipe reads are not interrupted by signals (sockets are).
 * Stdin is read via Rust std (blocking); console raw mode / termios are faked
@@ -451,6 +522,13 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   `s3-python-mp-pool`. `init.ps1 -Stage 3` => ALL GREEN. Commits d7afde4,
   757a962.
 
+### Session 2, part 2 (2026-12-18)
+* S3-03 AF_UNIX (D26, F23): `unix.rs`, fork per-file encode/decode refactor
+  (`encode_file`/`decode_file`, also used by SCM_RIGHTS), FileKind::SockPair
+  replaced by FileKind::Unix. Fixture `unix.rs` + gate step `s3-unix-fixture`.
+  `init.ps1 -Stage 3` => ALL GREEN. Commit 081d62c. Verified with python,
+  node, asyncio, redis (see §2).
+
 ## 9. How to continue (instructions for the next agent)
 
 0. Check §2a for uncommitted work in progress (none at the end of session 2).
@@ -468,9 +546,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: S3-03 AF_UNIX sockets (real ones: stream +
-   datagram, abstract names, SCM_RIGHTS; postgres/nginx/docker tooling need
-   them) + ConPTY, S2-03 remainder (async signal injection via
+7. Recommended next order: rest of S3-03 = PTY (plan in §7, console tty
+   first), S2-03 remainder (async signal injection via
    SuspendThread/SetThreadContext for Go; itimers/alarm), then S5 Docker API.
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.
    Add a fixture per feature in `tests/fixtures/` and extend `run_fixtures.rs`.
