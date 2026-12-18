@@ -1,0 +1,143 @@
+//! On-disk data root: content-addressed blobs, layer DBs, image records, containers.
+//! Layout (default `%LOCALAPPDATA%\winlinux`, override with `WINLINUX_ROOT`):
+//!   blobs/sha256/<xx>/<hex>   file payloads, deduplicated across all images
+//!   layers/<hex>.redb          immutable per-layer POSIX metadata (keyed by layer digest)
+//!   images/<name>.json         image record (manifest digest, config, layer list)
+//!   containers/<id>/           upper.redb + upper/<ino_hex> writable layer
+//!   tmp/                       staging for downloads / blob writes
+use crate::inode::Sha256;
+use sha2::{Digest, Sha256 as Hasher};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Clone, Debug)]
+pub struct Store {
+    pub root: PathBuf,
+}
+
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn parse_hex32(s: &str) -> Option<Sha256> {
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(s.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+impl Store {
+    pub fn open_default() -> io::Result<Store> {
+        let root = match std::env::var_os("WINLINUX_ROOT") {
+            Some(r) => PathBuf::from(r),
+            None => PathBuf::from(
+                std::env::var_os("LOCALAPPDATA")
+                    .ok_or_else(|| io::Error::other("LOCALAPPDATA unset"))?,
+            )
+            .join("winlinux"),
+        };
+        Store::new(root)
+    }
+
+    pub fn new(root: impl Into<PathBuf>) -> io::Result<Store> {
+        let root = root.into();
+        for d in ["blobs/sha256", "layers", "images", "containers", "tmp"] {
+            fs::create_dir_all(root.join(d))?;
+        }
+        Ok(Store { root })
+    }
+
+    pub fn blob_path(&self, h: &Sha256) -> PathBuf {
+        let x = hex(h);
+        self.root.join("blobs/sha256").join(&x[..2]).join(x)
+    }
+
+    pub fn layer_db_path(&self, digest_hex: &str) -> PathBuf {
+        self.root.join("layers").join(format!("{digest_hex}.redb"))
+    }
+
+    pub fn image_record_path(&self, name: &str) -> PathBuf {
+        let safe: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.root.join("images").join(format!("{safe}.json"))
+    }
+
+    pub fn container_dir(&self, id: &str) -> PathBuf {
+        self.root.join("containers").join(id)
+    }
+
+    /// Fresh unique path in tmp/ (not created).
+    pub fn tmp_path(&self, tag: &str) -> PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        self.root
+            .join("tmp")
+            .join(format!("{tag}-{}-{t}-{n}", std::process::id()))
+    }
+
+    /// Streams `r` into the blob store; returns (sha256, size). Deduplicates.
+    pub fn put_blob(&self, r: &mut impl Read) -> io::Result<(Sha256, u64)> {
+        let tmp = self.tmp_path("blob");
+        let mut f = File::create(&tmp)?;
+        let (h, n) = copy_hashing(r, &mut f)?;
+        drop(f);
+        let dst = self.blob_path(&h);
+        if dst.exists() {
+            fs::remove_file(&tmp)?;
+        } else {
+            fs::create_dir_all(dst.parent().unwrap())?;
+            if let Err(e) = fs::rename(&tmp, &dst) {
+                let _ = fs::remove_file(&tmp);
+                if !dst.exists() {
+                    return Err(e);
+                }
+            }
+        }
+        Ok((h, n))
+    }
+}
+
+/// Copies all of `r` into `w`, returning (sha256, byte count).
+pub fn copy_hashing(r: &mut impl Read, w: &mut impl Write) -> io::Result<(Sha256, u64)> {
+    let mut hasher = Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut n = 0u64;
+    loop {
+        let k = match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..k]);
+        w.write_all(&buf[..k])?;
+        n += k as u64;
+    }
+    Ok((hasher.finalize().into(), n))
+}
+
+pub fn sha256_bytes(b: &[u8]) -> Sha256 {
+    Hasher::digest(b).into()
+}
+
+pub fn exists(p: &Path) -> bool {
+    p.try_exists().unwrap_or(false)
+}

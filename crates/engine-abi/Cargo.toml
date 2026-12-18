@@ -1,0 +1,9 @@
+[package]
+name = "engine-abi"
+description = "Linux x86-64 ABI definitions (syscall numbers, errno, structs, flags). No dependencies."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

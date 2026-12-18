@@ -2,3 +2,5 @@
 reports/
 research_notes/
 .mcp.json
+/target
+/.harness/logs

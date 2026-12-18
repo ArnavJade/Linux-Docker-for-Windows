@@ -1,0 +1,19 @@
+[package]
+name = "cli-runner"
+description = "winlinux.exe: pull / images / inspect-fs / run Linux containers natively on Windows."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "winlinux"
+path = "src/main.rs"
+
+[dependencies]
+engine-abi.workspace = true
+engine-vfs.workspace = true
+clap = { version = "4", features = ["derive"] }
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_Foundation"] }
+
+[lints]
+workspace = true

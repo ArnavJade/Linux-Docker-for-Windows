@@ -1,0 +1,468 @@
+{
+ "project": "winlinux-engine",
+ "schema_version": 1,
+ "tickets": [
+  {
+   "id": "S0-01",
+   "stage": 0,
+   "title": "Workspace, frozen ABI crate, harness files, init.ps1",
+   "crates_in_scope": [
+    "crates/engine-abi"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 0"
+   ],
+   "verify_commands": [
+    "cargo test -p engine-abi"
+   ],
+   "passes": true,
+   "verified_commit": null
+  },
+  {
+   "id": "S0-02",
+   "stage": 0,
+   "title": "OCI puller: index->linux/amd64, token auth, SHA-256 verified blobs, gzip/zstd",
+   "crates_in_scope": [
+    "crates/engine-vfs"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 0"
+   ],
+   "verify_commands": [
+    "cargo test -p engine-vfs",
+    "winlinux pull alpine:3.20"
+   ],
+   "passes": true,
+   "verified_commit": null
+  },
+  {
+   "id": "S0-03",
+   "stage": 0,
+   "title": "Tar -> content-addressed blobs + redb layer metadata (PAX xattrs, whiteouts, ZipSlip guard)",
+   "crates_in_scope": [
+    "crates/engine-vfs"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 0"
+   ],
+   "verify_commands": [
+    "cargo test -p engine-vfs --test overlay_tests"
+   ],
+   "passes": true,
+   "verified_commit": null
+  },
+  {
+   "id": "S0-04",
+   "stage": 0,
+   "title": "OverlayVfs (ELOOP 40, copy-up, MultiWriter upper) + pull/images/inspect-fs; host bind mounts pending",
+   "crates_in_scope": [
+    "crates/engine-vfs",
+    "crates/cli-runner"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 0"
+   ],
+   "verify_commands": [
+    "cargo test -p engine-vfs",
+    "winlinux inspect-fs alpine:3.20 /bin"
+   ],
+   "passes": true,
+   "verified_commit": null
+  },
+  {
+   "id": "S1-01",
+   "stage": 1,
+   "title": "Guest memory manager (4 KiB VMA over reserved arena) + ELF64/PT_INTERP/#! loader + auxv/stack + vDSO",
+   "crates_in_scope": [
+    "crates/engine-cpu"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 1"
+   ],
+   "verify_commands": [
+    "cargo test -p engine-cpu"
+   ],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S1-02",
+   "stage": 1,
+   "title": "SysV<->Win64 syscall trampoline + VEH (FS_BASE repair, ud2 syscall sites, fault reporting)",
+   "crates_in_scope": [
+    "crates/engine-cpu"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 1"
+   ],
+   "verify_commands": [
+    "cargo test -p engine-cpu"
+   ],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S1-03",
+   "stage": 1,
+   "title": "iced-x86 load-time / PROT_EXEC syscall rewriter (jmp stubs + ud2 fallback)",
+   "crates_in_scope": [
+    "crates/engine-cpu"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 1"
+   ],
+   "verify_commands": [
+    "cargo test -p engine-cpu --test rewriter_tests"
+   ],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S1-04",
+   "stage": 1,
+   "title": "Path router (/dev,/proc/self,/etc), FD table, ~55 boot syscalls, winlinux run --strace",
+   "crates_in_scope": [
+    "crates/engine-syscalls",
+    "crates/cli-runner"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 1"
+   ],
+   "verify_commands": [
+    "scripts/init.ps1 -Stage 1"
+   ],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S2-01",
+   "stage": 2,
+   "title": "Full VMA (MAP_FIXED, partial munmap/mprotect, mremap, MADV_DONTNEED zeroing, memfd, /proc/self/maps)",
+   "crates_in_scope": [
+    "crates/engine-cpu",
+    "crates/engine-syscalls"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 2"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S2-02",
+   "stage": 2,
+   "title": "clone/clone3 threads + sharded futexes",
+   "crates_in_scope": [
+    "crates/engine-syscalls"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 2"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S2-03",
+   "stage": 2,
+   "title": "rt_sigframe/ucontext signals, rt_sigreturn, VEH fault->signal, SIGURG preemption",
+   "crates_in_scope": [
+    "crates/engine-syscalls",
+    "crates/engine-cpu"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 2"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S2-04",
+   "stage": 2,
+   "title": "clocks/timers + /proc/self/mountinfo + /sys/fs/cgroup",
+   "crates_in_scope": [
+    "crates/engine-syscalls"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 2"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S3-01",
+   "stage": 3,
+   "title": "Virtual epoll + poll/select + eventfd/pipe/timerfd/signalfd/inotify",
+   "crates_in_scope": [
+    "crates/engine-net"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 3"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S3-02",
+   "stage": 3,
+   "title": "Winsock2 TCP/UDP bridge + NETLINK_ROUTE",
+   "crates_in_scope": [
+    "crates/engine-net"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 3"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S3-03",
+   "stage": 3,
+   "title": "Virtual AF_UNIX + SCM_RIGHTS + ConPTY /dev/ptmx",
+   "crates_in_scope": [
+    "crates/engine-net"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 3"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S3-04",
+   "stage": 3,
+   "title": "Broker: fork/vfork/execve/wait4, PID 1, process groups, advisory locks",
+   "crates_in_scope": [
+    "crates/engine-broker"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 3"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S4-01",
+   "stage": 4,
+   "title": "Job Objects (limits, kill-on-close)",
+   "crates_in_scope": [
+    "crates/engine-broker"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 4"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S4-02",
+   "stage": 4,
+   "title": "AppContainer / restricted token sandbox",
+   "crates_in_scope": [
+    "crates/engine-broker"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 4"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S4-03",
+   "stage": 4,
+   "title": "Brokered host I/O + quotas",
+   "crates_in_scope": [
+    "crates/engine-broker"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 4"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S5-01",
+   "stage": 5,
+   "title": "Docker API daemon: _ping/version/info/events/images",
+   "crates_in_scope": [
+    "crates/docker-api-daemon"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 5"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S5-02",
+   "stage": 5,
+   "title": "containers/exec endpoints + 101 UPGRADED stream framing",
+   "crates_in_scope": [
+    "crates/docker-api-daemon"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 5"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S5-03",
+   "stage": 5,
+   "title": "-p publishing, -v bind mounts, compose DNS",
+   "crates_in_scope": [
+    "crates/docker-api-daemon"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 5"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S5-04",
+   "stage": 5,
+   "title": "containerd shim + remote snapshotter",
+   "crates_in_scope": [
+    "crates/containerd-shim-winlinux-v1"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 5"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S6-01",
+   "stage": 6,
+   "title": "Basic-block DBT backend",
+   "crates_in_scope": [
+    "crates/engine-cpu"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 6"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S6-02",
+   "stage": 6,
+   "title": "linux/arm64 backend",
+   "crates_in_scope": [
+    "crates/engine-cpu"
+   ],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 6"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  },
+  {
+   "id": "S6-03",
+   "stage": 6,
+   "title": "gVisor + LTP conformance CI",
+   "crates_in_scope": [],
+   "read_first": [
+    "HANDOFF.md"
+   ],
+   "acceptance_criteria": [
+    "see design doc \u00a75 Stage 6"
+   ],
+   "verify_commands": [],
+   "passes": false,
+   "verified_commit": null
+  }
+ ]
+}

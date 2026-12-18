@@ -1,0 +1,14 @@
+# Local replacement for windows-link 0.2.1 (see HANDOFF.md "Toolchain").
+# Upstream windows-link always uses raw-dylib. On the windows-gnu toolchain here
+# that needs dlltool, and llvm-dlltool import libs collide on
+# __IMPORT_DESCRIPTOR_<dll>, which leaves unpatched IAT slots (crash at call).
+# This version links the prebuilt GNU import library from windows_x86_64_gnu 0.53.
+[package]
+name = "windows-link"
+version = "0.2.1"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "windows-link shim: windows-targets 0.53 import lib instead of raw-dylib"
+
+[dependencies]
+windows_x86_64_gnu = "0.53"

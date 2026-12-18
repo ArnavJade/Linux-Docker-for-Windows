@@ -1,0 +1,394 @@
+//! One filesystem layer = a redb B+tree of POSIX inodes + directory entries.
+//! Lower (image) layers are immutable and opened read-only; the container upper
+//! layer uses the same schema and is writable (file bytes in `upper/<ino_hex>`).
+use crate::inode::{Data, Inode};
+use crate::store::Store;
+use engine_abi::flags::*;
+use redb::{
+    Builder, ConcurrencyMode, Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase,
+    ReadableTable, Table, TableDefinition,
+};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+pub const INODES: TableDefinition<u64, &[u8]> = TableDefinition::new("inodes");
+/// (parent ino, raw name bytes) -> child ino; WHITEOUT marks an overlay tombstone.
+pub const DIRENTS: TableDefinition<(u64, &[u8]), u64> = TableDefinition::new("dirents");
+pub const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+pub const ROOT_INO: u64 = 1;
+pub const WHITEOUT: u64 = 0;
+
+pub(crate) fn dberr(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
+    io::Error::other(e)
+}
+
+enum Db {
+    Ro(ReadOnlyDatabase),
+    Rw(Database),
+}
+
+pub struct Layer {
+    db: Db,
+    /// Upper layers only: directory holding file bytes named by inode hex.
+    pub upper_dir: Option<PathBuf>,
+}
+
+impl Layer {
+    pub fn open_ro(path: &Path) -> io::Result<Layer> {
+        Ok(Layer {
+            db: Db::Ro(ReadOnlyDatabase::open(path).map_err(dberr)?),
+            upper_dir: None,
+        })
+    }
+
+    /// Creates (or opens) a writable layer DB. `upper_dir` is where Data::Upper bytes live.
+    pub fn open_rw(path: &Path, upper_dir: Option<PathBuf>) -> io::Result<Layer> {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let mut b = Builder::new();
+        b.set_concurrency_mode(ConcurrencyMode::MultiWriter);
+        let db = b.create(path).map_err(dberr)?;
+        if let Some(d) = &upper_dir {
+            std::fs::create_dir_all(d)?;
+        }
+        let l = Layer {
+            db: Db::Rw(db),
+            upper_dir,
+        };
+        l.write(|w| {
+            if w.inode(ROOT_INO)?.is_none() {
+                w.put_inode(ROOT_INO, &Inode::dir(0o755))?;
+            }
+            Ok(())
+        })?;
+        Ok(l)
+    }
+
+    fn rtx(&self) -> io::Result<ReadTransaction> {
+        match &self.db {
+            Db::Ro(d) => d.begin_read(),
+            Db::Rw(d) => d.begin_read(),
+        }
+        .map_err(dberr)
+    }
+
+    pub fn inode(&self, ino: u64) -> io::Result<Option<Inode>> {
+        let t = self.rtx()?.open_table(INODES).map_err(dberr)?;
+        let r = t.get(ino).map_err(dberr)?;
+        Ok(r.and_then(|g| Inode::decode(g.value())))
+    }
+
+    pub fn lookup(&self, parent: u64, name: &[u8]) -> io::Result<Option<u64>> {
+        let t = self.rtx()?.open_table(DIRENTS).map_err(dberr)?;
+        let r = t.get((parent, name)).map_err(dberr)?;
+        Ok(r.map(|g| g.value()))
+    }
+
+    /// Entries of `parent` sorted by name (whiteouts included as WHITEOUT).
+    pub fn list(&self, parent: u64) -> io::Result<Vec<(Vec<u8>, u64)>> {
+        let t = self.rtx()?.open_table(DIRENTS).map_err(dberr)?;
+        let lo: (u64, &[u8]) = (parent, &[]);
+        let hi: (u64, &[u8]) = (parent + 1, &[]);
+        let mut out = Vec::new();
+        for e in t.range(lo..hi).map_err(dberr)? {
+            let (k, v) = e.map_err(dberr)?;
+            out.push((k.value().1.to_vec(), v.value()));
+        }
+        Ok(out)
+    }
+
+    pub fn write<R>(&self, f: impl FnOnce(&mut Writer) -> io::Result<R>) -> io::Result<R> {
+        let Db::Rw(db) = &self.db else {
+            return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
+        };
+        let tx = db.begin_write().map_err(dberr)?;
+        let r = {
+            let mut w = Writer {
+                inodes: tx.open_table(INODES).map_err(dberr)?,
+                dirents: tx.open_table(DIRENTS).map_err(dberr)?,
+                meta: tx.open_table(META).map_err(dberr)?,
+            };
+            f(&mut w)?
+        };
+        tx.commit().map_err(dberr)?;
+        Ok(r)
+    }
+}
+
+pub struct Writer<'t> {
+    inodes: Table<'t, u64, &'static [u8]>,
+    dirents: Table<'t, (u64, &'static [u8]), u64>,
+    meta: Table<'t, &'static str, u64>,
+}
+
+impl Writer<'_> {
+    pub fn inode(&self, ino: u64) -> io::Result<Option<Inode>> {
+        Ok(self
+            .inodes
+            .get(ino)
+            .map_err(dberr)?
+            .and_then(|g| Inode::decode(g.value())))
+    }
+    pub fn put_inode(&mut self, ino: u64, n: &Inode) -> io::Result<()> {
+        self.inodes
+            .insert(ino, n.encode().as_slice())
+            .map_err(dberr)?;
+        Ok(())
+    }
+    pub fn remove_inode(&mut self, ino: u64) -> io::Result<()> {
+        self.inodes.remove(ino).map_err(dberr)?;
+        Ok(())
+    }
+    pub fn lookup(&self, parent: u64, name: &[u8]) -> io::Result<Option<u64>> {
+        Ok(self
+            .dirents
+            .get((parent, name))
+            .map_err(dberr)?
+            .map(|g| g.value()))
+    }
+    pub fn set_dirent(&mut self, parent: u64, name: &[u8], ino: u64) -> io::Result<()> {
+        self.dirents.insert((parent, name), ino).map_err(dberr)?;
+        Ok(())
+    }
+    pub fn remove_dirent(&mut self, parent: u64, name: &[u8]) -> io::Result<()> {
+        self.dirents.remove((parent, name)).map_err(dberr)?;
+        Ok(())
+    }
+    pub fn has_children(&self, parent: u64) -> io::Result<bool> {
+        let lo: (u64, &[u8]) = (parent, &[]);
+        let hi: (u64, &[u8]) = (parent + 1, &[]);
+        Ok(self.dirents.range(lo..hi).map_err(dberr)?.next().is_some())
+    }
+    pub fn alloc_ino(&mut self) -> io::Result<u64> {
+        let next = self
+            .meta
+            .get("next_ino")
+            .map_err(dberr)?
+            .map(|g| g.value())
+            .unwrap_or(ROOT_INO + 1);
+        self.meta.insert("next_ino", next + 1).map_err(dberr)?;
+        Ok(next)
+    }
+}
+
+/// Splits a tar path into components, dropping "" and "."; rejects ".." (ZipSlip).
+pub fn split_path(p: &[u8]) -> io::Result<Vec<&[u8]>> {
+    let mut out = Vec::new();
+    for c in p.split(|&b| b == b'/') {
+        match c {
+            b"" | b"." => {}
+            b".." => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("path escapes root: {}", String::from_utf8_lossy(p)),
+                ));
+            }
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+pub fn makedev(major: u64, minor: u64) -> u64 {
+    ((major & 0xffff_f000) << 32)
+        | ((major & 0xfff) << 8)
+        | ((minor & 0xffff_ff00) << 12)
+        | (minor & 0xff)
+}
+
+#[derive(Debug, Default)]
+pub struct ExtractStats {
+    pub entries: u64,
+    pub whiteouts: u64,
+    pub bytes: u64,
+    pub skipped: Vec<String>,
+}
+
+/// Walks existing directories from root without creating anything.
+fn walk(w: &Writer, comps: &[&[u8]]) -> io::Result<Option<u64>> {
+    let mut cur = ROOT_INO;
+    for c in comps {
+        match w.lookup(cur, c)? {
+            Some(i) if i != WHITEOUT => cur = i,
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(cur))
+}
+
+fn mkdir_p(w: &mut Writer, comps: &[&[u8]]) -> io::Result<u64> {
+    let mut cur = ROOT_INO;
+    for c in comps {
+        cur = match w.lookup(cur, c)? {
+            Some(i) if i != WHITEOUT && w.inode(i)?.is_some_and(|n| n.is_dir()) => i,
+            _ => {
+                let i = w.alloc_ino()?;
+                w.put_inode(i, &Inode::dir(0o755))?;
+                w.set_dirent(cur, c, i)?;
+                i
+            }
+        };
+    }
+    Ok(cur)
+}
+
+/// Extracts an uncompressed OCI layer tar stream into a new layer DB at `db_path`
+/// (written to a temp file then renamed, so a crash never leaves a half layer).
+/// Regular file payloads go to the content-addressed blob store.
+pub fn extract_tar(store: &Store, stream: impl Read, db_path: &Path) -> io::Result<ExtractStats> {
+    let tmp = store.tmp_path("layer");
+    let layer = Layer::open_rw(&tmp, None)?;
+    let stats = layer.write(|w| extract_into(store, stream, w))?;
+    drop(layer);
+    std::fs::rename(&tmp, db_path)?;
+    Ok(stats)
+}
+
+fn extract_into(store: &Store, stream: impl Read, w: &mut Writer) -> io::Result<ExtractStats> {
+    let mut st = ExtractStats::default();
+    let mut ar = tar::Archive::new(stream);
+    for ent in ar.entries()? {
+        let mut ent = ent?;
+        st.entries += 1;
+        let path = ent.path_bytes().into_owned();
+        let comps = split_path(&path)?;
+        let hdr = ent.header().clone();
+        let et = hdr.entry_type();
+        let mut node = Inode {
+            uid: hdr.uid().unwrap_or(0) as u32,
+            gid: hdr.gid().unwrap_or(0) as u32,
+            mtime: hdr.mtime().unwrap_or(0) as i64,
+            nlink: 1,
+            ..Default::default()
+        };
+        if let Some(exts) = ent.pax_extensions()? {
+            for ext in exts {
+                let ext = ext?;
+                let (k, v) = (ext.key_bytes(), ext.value_bytes());
+                let num = || {
+                    std::str::from_utf8(v)
+                        .ok()
+                        .and_then(|s| s.parse::<u32>().ok())
+                };
+                if let Some(x) = k.strip_prefix(b"SCHILY.xattr.") {
+                    node.xattrs.push((x.to_vec(), v.to_vec()));
+                } else if k == b"uid" {
+                    node.uid = num().unwrap_or(node.uid);
+                } else if k == b"gid" {
+                    node.gid = num().unwrap_or(node.gid);
+                } else if k == b"mtime" {
+                    let s = String::from_utf8_lossy(v);
+                    let (sec, frac) = s.split_once('.').unwrap_or((&s, ""));
+                    node.mtime = sec.parse().unwrap_or(node.mtime);
+                    let f9: String = frac.chars().chain(std::iter::repeat('0')).take(9).collect();
+                    node.mtime_nsec = f9.parse().unwrap_or(0);
+                }
+            }
+        }
+        let perm = hdr.mode().unwrap_or(0o644) & 0o7777;
+        let Some((name, dirs)) = comps.split_last() else {
+            // "./" itself: root directory metadata
+            if et.is_dir() {
+                let mut root = w.inode(ROOT_INO)?.unwrap_or_else(|| Inode::dir(0o755));
+                (root.mode, root.uid, root.gid, root.mtime) =
+                    (S_IFDIR | perm, node.uid, node.gid, node.mtime);
+                w.put_inode(ROOT_INO, &root)?;
+            }
+            continue;
+        };
+        let parent = mkdir_p(w, dirs)?;
+        if *name == b".wh..wh..opq" {
+            let mut p = w.inode(parent)?.unwrap_or_else(|| Inode::dir(0o755));
+            p.opaque = true;
+            w.put_inode(parent, &p)?;
+            st.whiteouts += 1;
+            continue;
+        }
+        if let Some(target) = name.strip_prefix(b".wh.") {
+            // An entry of the same name in this layer wins over the tombstone.
+            if w.lookup(parent, target)?.is_none() {
+                w.set_dirent(parent, target, WHITEOUT)?;
+            }
+            st.whiteouts += 1;
+            continue;
+        }
+        let existing = w.lookup(parent, name)?.filter(|&i| i != WHITEOUT);
+        use tar::EntryType as E;
+        match et {
+            E::Directory => {
+                node.mode = S_IFDIR | perm;
+                node.nlink = 2;
+                if let Some(i) = existing
+                    && let Some(old) = w.inode(i)?
+                    && old.is_dir()
+                {
+                    node.opaque = old.opaque;
+                    w.put_inode(i, &node)?;
+                    continue;
+                }
+            }
+            E::Regular | E::Continuous => {
+                node.mode = S_IFREG | perm;
+                node.size = hdr.size()?;
+                if node.size > 0 {
+                    let (h, n) = store.put_blob(&mut ent)?;
+                    node.data = Data::Blob(h);
+                    node.size = n;
+                    st.bytes += n;
+                }
+            }
+            E::Symlink => {
+                let t = ent
+                    .link_name_bytes()
+                    .map(|c| c.into_owned())
+                    .unwrap_or_default();
+                node.mode = S_IFLNK | 0o777;
+                node.size = t.len() as u64;
+                node.data = Data::Inline(t);
+            }
+            E::Link => {
+                let t = ent
+                    .link_name_bytes()
+                    .map(|c| c.into_owned())
+                    .unwrap_or_default();
+                let target = walk(w, &split_path(&t)?)?;
+                match target.map(|i| (i, w.inode(i))) {
+                    Some((i, Ok(Some(mut n)))) if !n.is_dir() => {
+                        n.nlink += 1;
+                        w.put_inode(i, &n)?;
+                        w.set_dirent(parent, name, i)?;
+                    }
+                    // shortcut: hardlink to a file in a lower layer is skipped; resolve against lower layers if an image needs it.
+                    _ => st.skipped.push(format!(
+                        "hardlink {} -> {}",
+                        String::from_utf8_lossy(&path),
+                        String::from_utf8_lossy(&t)
+                    )),
+                }
+                continue;
+            }
+            E::Char | E::Block | E::Fifo => {
+                node.mode = perm
+                    | match et {
+                        E::Char => S_IFCHR,
+                        E::Block => S_IFBLK,
+                        _ => S_IFIFO,
+                    };
+                node.rdev = makedev(
+                    hdr.device_major()?.unwrap_or(0) as u64,
+                    hdr.device_minor()?.unwrap_or(0) as u64,
+                );
+            }
+            _ => {
+                st.skipped
+                    .push(format!("{:?} {}", et, String::from_utf8_lossy(&path)));
+                continue;
+            }
+        }
+        let ino = w.alloc_ino()?;
+        w.put_inode(ino, &node)?;
+        w.set_dirent(parent, name, ino)?;
+    }
+    Ok(st)
+}
