@@ -157,7 +157,7 @@ impl Process {
                 s
             }
             FileKind::Dev(d) => virt_stat(&self.file_path(f), &VNode::Dev(*d)),
-            FileKind::Unix(_) | FileKind::Socket(_) => {
+            FileKind::Unix(_) | FileKind::Socket(_) | FileKind::Netlink(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFSOCK | 0o777;
                 s
@@ -539,6 +539,14 @@ impl Process {
     fn ioctl(&self, fd: u64, req: u32, arg: u64) -> R<Flow> {
         let f = self.fd(fd)?;
         let tty = f.is_tty();
+        if (0x8910..=0x8950).contains(&req)
+            && matches!(
+                f.kind,
+                FileKind::Socket(_) | FileKind::Netlink(_) | FileKind::Unix(_)
+            )
+        {
+            return crate::netlink::ifreq_ioctl(self, req, arg).map(Flow::Ret);
+        }
         match req {
             TCGETS if tty => {
                 write_val(&self.mem, arg, &crate::tty::get())?;

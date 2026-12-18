@@ -81,6 +81,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-fifo' '^got-line-ok$' { & $wl run alpine:3.20 sh -c 'mkfifo /tmp/f && test -p /tmp/f && echo hello > /tmp/f & sleep 0.2; read y < /tmp/f; echo line > /tmp/f & read x < /tmp/f; exec 3<>/tmp/f; echo got-$x-ok' }
     # proctab: pgrep sees the child, kill 0 reaches the group, init ignores its own SIGTERM
     Invoke-Expect 's3-pgroup-kill0' '^alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 30 & pgrep sleep >/dev/null && kill 0; wait $!; echo alive-$?' }
+    Invoke-Expect 's3-ip-addr' 'inet 127\.0\.0\.1/8 scope host lo' { & $wl run alpine:3.20 ip addr show lo }
     Invoke-Expect 's3-busybox-timeout' '^rc=143$' { & $wl run alpine:3.20 sh -c 'timeout 1 sleep 5; echo rc=$?' }
     Invoke-Expect 's3-coreutils-timeout' '^rc=124$' { & $wl run debian:bookworm-slim bash -c 'timeout 0.3 sleep 3; echo rc=$?' }
     # D32: a pending signal interrupts wait (trap handler runs while waiting).
@@ -93,6 +94,8 @@ if ($Stage -ge 0) {
     Invoke-Step 'pull-node' { & $wl pull node:22-alpine }
     Invoke-Expect 's3-node-hello' '^42 v22' { & $wl run node:22-alpine node -e 'console.log(6*7, process.version)' }
     Invoke-Expect 's3-node-http-loopback' '^got hi$' { & $wl run node:22-alpine node -e 'const h=require(`http`);const s=h.createServer((q,r)=>r.end(`hi`)).listen(0,()=>h.get(`http://127.0.0.1:`+s.address().port,r=>{r.on(`data`,d=>{console.log(`got `+d);s.close()})}))' }
+    # netlink (S3-02): getifaddrs via RTM_GETLINK/GETADDR dumps
+    Invoke-Expect 's3-node-ifaces' '^lo 127\.0\.0\.1$' { & $wl run node:22-alpine node -e 'const o=require(`os`).networkInterfaces();console.log(`lo`,o.lo[0].address)' }
     Invoke-Expect 's3-node-child' '^exit 4$' { & $wl run node:22-alpine node -e 'require(`child_process`).spawn(`sh`,[`-c`,`exit 4`]).on(`exit`,x=>console.log(`exit`,x))' }
   }
 }

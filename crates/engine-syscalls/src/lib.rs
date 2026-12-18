@@ -5,6 +5,7 @@ pub mod fork;
 pub mod futex;
 pub mod guest;
 pub mod net;
+pub mod netlink;
 pub mod pipe;
 pub mod proctab;
 pub mod shm;
@@ -290,6 +291,7 @@ impl Process {
             FileKind::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
             FileKind::Unix(u) => format!("socket:[{:p}]", u as *const _).into_bytes(),
             FileKind::Socket(s) => format!("socket:[{}]", s.s).into_bytes(),
+            FileKind::Netlink(n) => format!("socket:[{:p}]", n as *const _).into_bytes(),
             FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
             FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
             FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),

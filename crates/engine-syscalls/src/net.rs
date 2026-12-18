@@ -19,6 +19,7 @@ const AF_INET6: u64 = 10;
 const WIN_AF_INET6: u16 = 23;
 const MSG_DONTWAIT: u32 = 0x40;
 const MSG_TRUNC: u32 = 0x20;
+const MSG_PEEK: u32 = 2;
 const MSG_WAITALL: u32 = 0x100;
 const WSAEWOULDBLOCK: i32 = 10035;
 const POLLRD: i16 = 0x100; // POLLRDNORM
@@ -664,10 +665,15 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
 /// Socket syscalls: 41-55, accept4 288, recvmmsg 299, sendmmsg 307.
 pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
     let m = &p.mem;
-    if matches!(nr, 42..=45 | 48..=52 | 54 | 55 | 288) {
+    if matches!(nr, 42..=55 | 288) {
         let f = p.fd(a[0])?;
-        if let FileKind::Unix(u) = &f.kind {
+        if let FileKind::Unix(u) = &f.kind
+            && !matches!(nr, 46 | 47 | 53)
+        {
             return unix_call(p, nr, a, &f, u);
+        }
+        if let FileKind::Netlink(n) = &f.kind {
+            return netlink_call(p, nr, a, n);
         }
     }
     match nr {
@@ -675,6 +681,14 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let ty = a[1] as u32;
             if a[0] == AF_UNIX {
                 let f = crate::unix::socket(p, ty)?;
+                return ok(p.fds.lock().unwrap().insert(f, ty & O_CLOEXEC != 0)?);
+            }
+            if a[0] == crate::netlink::AF_NETLINK {
+                if a[2] != 0 {
+                    return Err(EPROTONOSUPPORT); // only NETLINK_ROUTE
+                }
+                let n = crate::netlink::Netlink::new(p.pid);
+                let f = OpenFile::new(FileKind::Netlink(n), O_RDWR | (ty & O_NONBLOCK));
                 return ok(p.fds.lock().unwrap().insert(f, ty & O_CLOEXEC != 0)?);
             }
             let s = Sock::new(a[0], ty, a[2] as i32)?;
@@ -863,6 +877,66 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             ok(0)
         }
         _ => Err(ENOSYS),
+    }
+}
+
+/// Socket calls on an AF_NETLINK socket (netlink.rs).
+fn netlink_call(p: &Process, nr: u64, a: [u64; 6], n: &crate::netlink::Netlink) -> R<Flow> {
+    let m = &p.mem;
+    let kernel = crate::netlink::Netlink::sockaddr(0);
+    match nr {
+        44 => ok(n.send(slice(m, a[1], a[2] as usize)?)?), // sendto (to the kernel)
+        46 => {
+            let data = gather(p, read_val(m, a[1] + 16)?, read_val(m, a[1] + 24)?)?;
+            ok(n.send(&data)?)
+        }
+        45 => {
+            // recvfrom(fd, buf, len, flags, addr, alen)
+            let buf = slice_mut(m, a[1], a[2] as usize)?;
+            let (k, full) = n.recv(buf, a[3] as u32 & MSG_PEEK != 0)?;
+            put_addr(p, a[4], a[5], &kernel)?;
+            ok(if a[3] as u32 & MSG_TRUNC != 0 {
+                full
+            } else {
+                k
+            })
+        }
+        47 => {
+            let msg = a[1];
+            let flags = a[2] as u32;
+            let (name, iov, cnt): (u64, u64, u64) = (
+                read_val(m, msg)?,
+                read_val(m, msg + 16)?,
+                read_val(m, msg + 24)?,
+            );
+            let mut buf = vec![0u8; iov_total(p, iov, cnt)?];
+            let (k, full) = n.recv(&mut buf, flags & MSG_PEEK != 0)?;
+            scatter(p, iov, cnt, &buf[..k])?;
+            if name != 0 {
+                put_addr(p, name, msg + 8, &kernel)?;
+            }
+            write_val(m, msg + 40, &0u64)?;
+            write_val(m, msg + 48, &(if full > k { MSG_TRUNC as i32 } else { 0 }))?;
+            ok(if flags & MSG_TRUNC != 0 { full } else { k })
+        }
+        49 | 54 => ok(0), // bind (port = pid), setsockopt (buffer sizes, groups) accepted
+        51 => {
+            put_addr(p, a[1], a[2], &crate::netlink::Netlink::sockaddr(n.port))?;
+            ok(0)
+        }
+        55 => {
+            // getsockopt: SO_RCVBUF/SO_SNDBUF etc. report a plain int
+            let v = match (a[1], a[2]) {
+                (1, 3) => 1,   // SO_TYPE: SOCK_DGRAM-like (SOCK_RAW = 3)
+                (1, 39) => 16, // SO_DOMAIN: AF_NETLINK
+                _ => 212992i32,
+            };
+            write_val(m, a[3], &{ v })?;
+            write_val(m, a[4], &4u32)?;
+            ok(0)
+        }
+        52 => Err(ENOTCONN),
+        _ => Err(EOPNOTSUPP),
     }
 }
 

@@ -80,6 +80,8 @@ pub enum FileKind {
     Unix(crate::unix::Unix),
     /// AF_INET/AF_INET6 socket on Winsock.
     Socket(crate::net::Sock),
+    /// AF_NETLINK (NETLINK_ROUTE) socket, synthesized (netlink.rs).
+    Netlink(crate::netlink::Netlink),
 }
 
 /// Win32 std handle for a Stdio stream.
@@ -174,6 +176,7 @@ impl OpenFile {
             }
             FileKind::Pipe(h) => crate::pipe::read(h.0, buf, self.nonblock())?,
             FileKind::Unix(u) => u.recv(None, buf, 0, self.nonblock())?.n,
+            FileKind::Netlink(n) => n.recv(buf, false)?.0,
             FileKind::EventFd(e) => {
                 if buf.len() < 8 {
                     return Err(EINVAL);
@@ -264,6 +267,7 @@ impl OpenFile {
             FileKind::Dev(Dev::Tty) => crate::pipe::write_std(std_handle(Stdio::Err), buf)?,
             FileKind::Pipe(h) => crate::pipe::write(h.0, buf)?,
             FileKind::Unix(u) => u.send(None, buf, &[], None, self.nonblock())?,
+            FileKind::Netlink(n) => n.send(buf)?,
             FileKind::EventFd(e) => {
                 let v: [u8; 8] = buf.get(..8).and_then(|b| b.try_into().ok()).ok_or(EINVAL)?;
                 e.write(u64::from_le_bytes(v))?;
@@ -758,6 +762,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                         ("mounts", 10),
                         ("sys", 4),
                         ("loadavg", 8),
+                        ("net", 4),
                     ]);
                     if let VNode::Dir(v) = &mut d {
                         let mut pids: Vec<u32> =
@@ -837,6 +842,16 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"filesystems"] => VNode::File(b"nodev\tproc\nnodev\ttmpfs\n\toverlay\n".to_vec()),
                 [b"stat"] => VNode::File(proc_stat()),
                 [b"sys"] => VNode::Dir(Vec::new()),
+                [b"net"] | [b"self", b"net"] => dir(&[("dev", 8), ("route", 8), ("if_inet6", 8)]),
+                [b"net", b"dev"] | [b"self", b"net", b"dev"] => {
+                    VNode::File(crate::netlink::proc_net_dev())
+                }
+                [b"net", b"route"] | [b"self", b"net", b"route"] => {
+                    VNode::File(crate::netlink::proc_net_route())
+                }
+                [b"net", b"if_inet6"] | [b"self", b"net", b"if_inet6"] => {
+                    VNode::File(crate::netlink::proc_net_if_inet6())
+                }
                 _ => return Err(ENOENT),
             })
         }

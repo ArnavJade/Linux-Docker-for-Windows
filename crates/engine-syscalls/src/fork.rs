@@ -140,7 +140,8 @@ fn encode_file<T: Write>(
         FileKind::Epoll(_)
         | FileKind::EventFd(_)
         | FileKind::TimerFd(_)
-        | FileKind::SignalFd(_) => o.u64(99)?,
+        | FileKind::SignalFd(_)
+        | FileKind::Netlink(_) => o.u64(99)?,
     }
     Ok(())
 }

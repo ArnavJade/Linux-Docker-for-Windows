@@ -109,6 +109,9 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
     match &f.kind {
         FileKind::Pipe(h) if f.readable() => pipe_in(h.0),
         FileKind::Unix(u) => u.poll(events),
+        FileKind::Netlink(n) => {
+            (if n.readable() { events & EPOLLIN } else { 0 }) | (events & EPOLLOUT)
+        }
         FileKind::Socket(s) => s.poll_now(events),
         FileKind::Stdio(Stdio::In) if !f.is_tty() => pipe_in(std_handle(Stdio::In)),
         FileKind::EventFd(e) => {
