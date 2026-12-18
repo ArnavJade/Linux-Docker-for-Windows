@@ -624,6 +624,7 @@ impl Process {
             }
             F_SETLK | F_SETLKW => ok(0),
             1031 | 1032 => ok(0), // F_SETPIPE_SZ / F_GETPIPE_SZ
+            1033 | 1034 => ok(0), // F_ADD_SEALS / F_GET_SEALS: shortcut: seals are not enforced
             _ => Err(EINVAL),
         }
     }
@@ -1274,6 +1275,23 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             i.mtime = crate::vfs::now_secs();
             p.vfs.ov.create(&parent, &name, i)?;
             ok(0)
+        }
+        319 => {
+            // memfd_create: an unlinked file in /dev/shm (MFD_CLOEXEC = 1).
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = vec![b"dev".to_vec(), b"shm".to_vec()];
+            let name = format!(
+                ".memfd-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            )
+            .into_bytes();
+            let node = p.vfs.create_file(&dir, &name, 0o600)?;
+            let mut comps = dir.clone();
+            comps.push(name.clone());
+            let f = p.vfs.open_node(comps, node, O_RDWR)?;
+            p.vfs.ov.remove(&dir, &name, false)?;
+            ok(p.fds.lock().unwrap().insert(f, a[1] & 1 != 0)?)
         }
         84 | 87 | 263 => {
             let (d, pp, dir) = match nr {

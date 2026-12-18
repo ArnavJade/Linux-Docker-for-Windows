@@ -1,6 +1,6 @@
 // Shared memory fixture: MAP_SHARED anonymous memory across fork, MAP_SHARED file
 // mappings coherent with read()/write(), a /dev/shm file mapped by two processes
-// (and unlinked while mapped), a cross-process futex wake, and poll() on a pipe
+// (and unlinked while mapped), a cross-process futex wake, memfd_create, and poll() on a pipe
 // while another thread is blocked reading it. Run with
 // `winlinux run --host-elf target/fixtures/shm alpine:3.20`.
 use std::ffi::{c_char, c_void};
@@ -113,6 +113,18 @@ fn main() {
         let mut st = 0;
         assert_eq!(waitpid(pid, &mut st, 0), pid);
         assert_eq!((st, done.load(SeqCst)), (0, 1), "cross-process futex");
+
+        // 6. memfd_create: anonymous file, write() then MAP_SHARED, shared with a child
+        let mfd = syscall(319, c"buf".as_ptr(), 1 /* MFD_CLOEXEC */) as i32;
+        assert!(mfd >= 0, "memfd_create");
+        assert_eq!(pwrite(mfd, b"memfd".as_ptr(), 5, 0), 5);
+        assert_eq!(ftruncate(mfd, 4096), 0);
+        let m = mmap(std::ptr::null_mut(), 4096, PROT_RW, MAP_SHARED, mfd, 0);
+        assert!(m as isize > 0);
+        assert_eq!(std::slice::from_raw_parts(m, 5), b"memfd");
+        in_child(|| *m = b'M');
+        assert_eq!(*m, b'M', "memfd mapping shared with the child");
+        close(mfd);
 
         // 5. poll() must not block while another thread sits in read() on the same pipe
         let mut p = [0i32; 2];
