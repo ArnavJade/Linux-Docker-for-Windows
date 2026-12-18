@@ -289,9 +289,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 3"
    ],
-   "verify_commands": [],
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
+   ],
    "passes": false,
-   "verified_commit": null
+   "verified_commit": null,
+   "notes": "AF_UNIX done (081d62c, HANDOFF D26); console tty done (D27); /dev/ptmx software pty TODO -> passes stays false"
   },
   {
    "id": "S3-04",

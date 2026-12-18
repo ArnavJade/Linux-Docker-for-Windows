@@ -37,7 +37,7 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S2-03 signals | PARTIAL | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; no async injection yet |
 | S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd (polling readiness); timerfd/signalfd/inotify TODO |
 | S3-02 sockets | DONE (no netlink) | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22) |
-| S3-03 AF_UNIX + PTY | AF_UNIX DONE (081d62c); PTY TODO | `unix.rs` (§4 D26). PTY/termios still faked: see §7 PTY plan |
+| S3-03 AF_UNIX + PTY | PARTIAL: AF_UNIX DONE (081d62c), console tty DONE (see log); /dev/ptmx TODO | `unix.rs` (D26), `tty.rs` (D27); ptmx plan in §7 |
 | S2-01 full VMA + shared memory | DONE (d7afde4, 757a962) | MAP_SHARED via section views (anon, files, /dev/shm), fork-shared; memfd_create; /proc/self/maps; gaps in §4 D24 |
 | S2-01 .. S6-03 (rest) | TODO | see `.harness/feature_list.json` + design doc §5 |
 
@@ -289,6 +289,31 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
     unbound listen() => EINVAL (no autobind); POLLOUT is always reported; a
     stream connect to a bound-but-not-listening socket succeeds when it is
     abstract (the reserved instance accepts it).
+* **D27** Console tty (`tty.rs`, S3-03 part 1). When stdin or stdout is a
+  Windows console, `Process::run` calls `tty::attach`. The guest termios lives
+  in a named pagefile section `Local\winlinux-tty-<hostname>` shared by every
+  process of the container (one tty, like the kernel's; the first process
+  writes the Linux defaults and switches the console to UTF-8, CP 65001).
+  TCGETS reads it. TCSETS stores it and applies console modes: ICANON ->
+  ENABLE_LINE_INPUT, ECHO (only with ICANON; Windows cannot echo without
+  line input) -> ENABLE_ECHO_INPUT, ISIG -> ENABLE_PROCESSED_INPUT, !ICANON ->
+  ENABLE_VIRTUAL_TERMINAL_INPUT, output always VT processing, plus
+  DISABLE_NEWLINE_AUTO_RETURN unless OPOST|ONLCR. Console reads: cooked mode
+  CRLF -> LF and a line that is only ^D = EOF; ICRNL maps CR -> LF in raw
+  mode; an empty read followed by a pending signal = EINTR (Ctrl-C), else EOF
+  (Ctrl-Z). SetConsoleCtrlHandler turns Ctrl-C/Ctrl-Break into SIGINT/SIGQUIT
+  for every winlinux process on the console (Linux sends it to the
+  foreground pgrp only). A 250 ms thread raises SIGWINCH on resize. The CLI
+  saves the console modes/code pages and restores them at exit (also on the
+  exit_group hard-exit path). `/dev/pts/0` = the console (so ttyname/`tty`
+  work; console stdio's /proc/self/fd link already pointed there).
+  Gaps: VMIN/VTIME are ignored (reads return what the console has, >= 1
+  byte); TIOCSPGRP/TIOCGPGRP are still fake (pgrp 1); no job control
+  (SIGTSTP on ^Z).
+  Verified in a real console (terminal tab): `stty -a`, `stty raw -echo
+  -icanon` (output staircases = real !OPOST), `stty sane`, `tty` ->
+  /dev/pts/0, `stty size`. NOT verified (needs a human at the keyboard):
+  interactive line editing, arrow keys in raw mode, Ctrl-C -> SIGINT.
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -468,15 +493,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **PTY plan (rest of S3-03)**. Today /dev/tty and console stdio are faked:
   TCGETS returns fixed termios, TCSETS does nothing, so raw mode never
   reaches the console. Order:
-  1. Console tty: map termios to SetConsoleMode on the host stdin/stdout:
-     ICANON -> ENABLE_LINE_INPUT, ECHO -> ENABLE_ECHO_INPUT, ISIG ->
-     ENABLE_PROCESSED_INPUT, !ICANON -> ENABLE_VIRTUAL_TERMINAL_INPUT, output
-     ENABLE_VIRTUAL_TERMINAL_PROCESSING (+ DISABLE_NEWLINE_AUTO_RETURN when
-     !ONLCR). Derive TCGETS from GetConsoleMode, so every process attached to
-     the console sees the same state (like one kernel tty). Ctrl-C: a
-     SetConsoleCtrlHandler that raises SIGINT in the guest instead of letting
-     Windows kill us. SIGWINCH: a thread polling the console size.
-     Restore the original console mode at exit.
+  1. Console tty: DONE (D27).
   2. /dev/ptmx + /dev/pts/N in software (tmux, script, sshd, expect): an
      N_TTY line discipline (canonical edit, echo, ISIG, OPOST/ONLCR, VMIN)
      between a master and a slave. Cross-process state (termios, winsize,
@@ -529,6 +546,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   `init.ps1 -Stage 3` => ALL GREEN. Commit 081d62c. Verified with python,
   node, asyncio, redis (see §2).
 
+* S3-03 part 2: console tty (D27), commit after 081d62c ("host console as
+  the container tty"). Gate ALL GREEN.
+
 ## 9. How to continue (instructions for the next agent)
 
 0. Check §2a for uncommitted work in progress (none at the end of session 2).
@@ -546,8 +566,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: rest of S3-03 = PTY (plan in §7, console tty
-   first), S2-03 remainder (async signal injection via
+7. Recommended next order: ask the user to try an interactive shell
+   (`winlinux run alpine:3.20 sh`, `debian:bookworm-slim bash`) and fix what
+   they report; rest of S3-03 = software /dev/ptmx (plan in §7, step 2), S2-03 remainder (async signal injection via
    SuspendThread/SetThreadContext for Go; itimers/alarm), then S5 Docker API.
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.
    Add a fixture per feature in `tests/fixtures/` and extend `run_fixtures.rs`.
