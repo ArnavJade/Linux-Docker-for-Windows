@@ -99,6 +99,9 @@ pub struct OpenFile {
     /// O_ACCMODE | O_APPEND | O_NONBLOCK ...
     pub flags: AtomicU32,
     pub pos: Mutex<u64>,
+    /// Bumped whenever an I/O call on this file returns EAGAIN: re-arms EPOLLET
+    /// interests (an edge-triggered user only waits after draining to EAGAIN).
+    pub eagain: AtomicU32,
 }
 
 impl OpenFile {
@@ -107,6 +110,7 @@ impl OpenFile {
             kind,
             flags: AtomicU32::new(flags),
             pos: Mutex::new(0),
+            eagain: AtomicU32::new(0),
         })
     }
     fn acc(&self) -> u32 {
@@ -130,8 +134,10 @@ impl OpenFile {
         if let FileKind::Socket(s) = &self.kind {
             return s.recv(buf, 0, self.nonblock(), None); // no pos lock: full duplex
         }
-        let mut pos = self.pos.lock().unwrap();
-        let at = off.unwrap_or(*pos);
+        // Only seekable files take the position lock: a stream read may block
+        // forever, and fork's snapshot needs `pos` of every file (F32 deadlock).
+        let mut pos = self.seekable().then(|| self.pos.lock().unwrap());
+        let at = off.unwrap_or(pos.as_deref().copied().unwrap_or(0));
         let n = match &self.kind {
             FileKind::Host { file, .. } => file
                 .seek_read(buf, at)
@@ -211,10 +217,22 @@ impl OpenFile {
             FileKind::Epoll(_) | FileKind::Socket(_) => return Err(EINVAL),
             FileKind::Dir { .. } => return Err(EISDIR),
         };
-        if off.is_none() {
-            *pos = at + n as u64;
+        if let (None, Some(p)) = (off, pos.as_deref_mut()) {
+            *p = at + n as u64;
         }
         Ok(n)
+    }
+
+    /// Files with a meaningful position (everything else is a stream).
+    fn seekable(&self) -> bool {
+        matches!(
+            self.kind,
+            FileKind::Host { .. }
+                | FileKind::Empty { .. }
+                | FileKind::Mem { .. }
+                | FileKind::Dir { .. }
+                | FileKind::Dev(Dev::Null | Dev::Zero | Dev::Full | Dev::Random)
+        )
     }
 
     pub fn write(&self, buf: &[u8], off: Option<u64>) -> R<usize> {
@@ -224,9 +242,9 @@ impl OpenFile {
         if let FileKind::Socket(s) = &self.kind {
             return s.send(buf, 0, self.nonblock(), None);
         }
-        let mut pos = self.pos.lock().unwrap();
         let n = match &self.kind {
             FileKind::Host { file, .. } => {
+                let mut pos = self.pos.lock().unwrap();
                 let at = match off {
                     Some(o) => o,
                     None if self.flags.load(Ordering::Relaxed) & O_APPEND != 0 => {

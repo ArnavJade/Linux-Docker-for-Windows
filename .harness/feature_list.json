@@ -58,7 +58,8 @@
     "cargo test -p engine-vfs --test overlay_tests"
    ],
    "passes": true,
-   "verified_commit": "1f222c5"
+   "verified_commit": "1f222c5",
+   "notes": "writable layer transactions serialized per container by a named mutex (D33, F31)"
   },
   {
    "id": "S0-04",
@@ -216,10 +217,13 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 2"
    ],
-   "verify_commands": [],
-   "passes": false,
-   "verified_commit": "a875e58",
-   "notes": "cross-process delivery via sigbox.rs mailboxes (D28); remaining: async injection into threads spinning in guest code (SIGURG/Go, python busy loop + alarm)"
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 3",
+    "cargo test -p engine-cpu --test cpu_tests"
+   ],
+   "passes": true,
+   "verified_commit": "PENDING",
+   "notes": "async injection by RIP redirect (D30), thread-directed tgkill, fs: rewrite (D31), interruptible wait (D32); Go build + SIGURG preemption verified. Gaps in HANDOFF \u00a77: pipe-read EINTR, SA_RESTART, guest faults still dispatched on the guest stack (F27)"
   },
   {
    "id": "S2-04",
@@ -259,7 +263,7 @@
    ],
    "passes": false,
    "verified_commit": null,
-   "notes": "timerfd + signalfd done (D29); remaining: inotify, event-driven epoll"
+   "notes": "timerfd + signalfd done (D29); EPOLLET emulated (D34); remaining: inotify, event-driven epoll"
   },
   {
    "id": "S3-02",
@@ -319,7 +323,7 @@
    ],
    "passes": true,
    "verified_commit": "ac9a99c",
-   "notes": "fork = new winlinux.exe process restored from a streamed snapshot (no broker yet); process groups/sessions and advisory locks still stubs"
+   "notes": "fork = new winlinux.exe process restored from a streamed snapshot (no broker yet); fd handles DuplicateHandle'd into the child (F30); process groups/sessions and advisory locks still stubs"
   },
   {
    "id": "S4-01",

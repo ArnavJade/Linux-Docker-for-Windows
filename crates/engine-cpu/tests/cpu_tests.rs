@@ -147,12 +147,14 @@ fn ud2_fallback_for_tiny_stub() {
 
 #[test]
 fn fs_base_survives_preemption() {
-    // 300M fs:[0] reads; Windows resets FS_BASE on every context switch, the VEH repairs it.
+    // 3e9 fs:[0] reads across many context switches (Windows resets FS_BASE on each).
+    // The rewriter moves the fs: read into a stub that reads the guest FS base from
+    // a TEB slot, so it never faults (no VEH repair, no exception on the guest stack).
     let tls = mem()
         .map(0, 0x1000, PROT_READ | PROT_WRITE, false, false, "tls")
         .unwrap();
     unsafe { *(tls as *mut u64) = 0x75F5_F5F5 };
-    let (entry, _) = code(|a| {
+    let (entry, st) = code(|a| {
         let mut top = a.create_label();
         let mut bad = a.create_label();
         a.mov(rcx, 3_000_000_000u64)?;
@@ -171,6 +173,7 @@ fn fs_base_survives_preemption() {
         a.syscall()?;
         Ok(())
     });
+    assert_eq!(st.fs_patched, 1, "{st:?}");
     let mut t = thread(entry);
     t.regs.fs_base = tls;
     match run(&mut t) {
@@ -180,11 +183,7 @@ fn fs_base_survives_preemption() {
         r => panic!("{r:?}"),
     }
     let n = engine_cpu::cpu::FS_REPAIRS.load(std::sync::atomic::Ordering::Relaxed);
-    eprintln!("fs repairs: {n}");
-    assert!(
-        n > 0,
-        "expected at least one preemption-induced FS_BASE repair"
-    );
+    assert_eq!(n, 0, "rewritten fs: reads must never need the VEH repair");
 }
 
 #[test]
@@ -259,4 +258,96 @@ fn vector_state_preserved_across_host() {
         }
         r => panic!("{r:?}"),
     }
+}
+
+#[test]
+fn interrupt_stops_spinning_guest_and_resumes() {
+    // Guest spins on `inc rbx` until rbx >= rcx without syscalls; another thread
+    // interrupts it. The stop must preserve every register, and resuming continues.
+    let (entry, _) = code(|a| {
+        let mut top = a.create_label();
+        a.mov(rbx, 0u64)?;
+        a.mov(rcx, 3_000_000_000u64)?;
+        a.mov(r12, 0x1212u64)?;
+        a.set_label(&mut top)?;
+        a.inc(rbx)?;
+        a.cmp(rbx, rcx)?;
+        a.jb(top)?;
+        a.mov(eax, 39)?; // getpid: the run ends at this syscall
+        a.syscall()?;
+        Ok(())
+    });
+    let mut t = thread(entry);
+    let tp = &mut *t as *mut ThreadCtx as usize;
+    let me = engine_cpu::cpu::current_thread_handle() as usize;
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        loop {
+            // SAFETY: `me` is the test thread, which runs `tp` until the stop.
+            match unsafe { engine_cpu::cpu::interrupt(me as _, tp as *mut ThreadCtx) } {
+                engine_cpu::cpu::Kick::Armed => return,
+                _ => std::thread::sleep(std::time::Duration::from_millis(1)),
+            }
+        }
+    });
+    assert!(matches!(run(&mut t), CpuStopReason::Interrupted));
+    h.join().unwrap();
+    let n = t.regs.rbx;
+    assert!(n > 0 && n < 3_000_000_000, "stopped mid-loop at {n}");
+    assert_eq!((t.regs.rcx, t.regs.r12), (3_000_000_000, 0x1212));
+    assert_eq!(t.regs.rflags & 0x100, 0, "TF leaked into guest flags");
+    // Finish the loop quickly: resume with rbx near the end.
+    t.regs.rbx = 2_999_999_990;
+    match run(&mut t) {
+        CpuStopReason::Syscall { nr: 39, .. } => {}
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(t.regs.rbx, 3_000_000_000);
+}
+
+#[test]
+fn fs_operand_forms_rewritten() {
+    // fs:[base], fs:[base+index*8+disp], fs: store, cmp with fs: (flags kept for jne),
+    // using the registers the expansion would like as scratch (r11, r10).
+    let tls = mem()
+        .map(0, 0x1000, PROT_READ | PROT_WRITE, false, false, "tls2")
+        .unwrap();
+    unsafe {
+        *((tls + 0x10) as *mut u64) = 0xAAAA;
+        *((tls + 0x48) as *mut u64) = 0xBBBB;
+    }
+    let (entry, st) = code(|a| {
+        let mut bad = a.create_label();
+        a.mov(r11, 0x10u64)?;
+        a.mov(r11, qword_ptr(r11).fs())?; // fs:[r11] -> 0xAAAA
+        a.cmp(r11, 0xAAAAi32)?;
+        a.jne(bad)?;
+        a.mov(r10, 8u64)?;
+        a.mov(rdx, 3u64)?;
+        a.mov(r10, qword_ptr(r10 + rdx * 8 + 0x28).fs())?; // fs:[8+24+0x28=0x48]
+        a.cmp(r10, 0xBBBBi32)?;
+        a.jne(bad)?;
+        a.mov(rdx, 0x1234u64)?;
+        a.mov(qword_ptr(0x100).fs(), rdx)?; // store
+        a.mov(rbx, 0x1234u64)?;
+        a.cmp(rbx, qword_ptr(0x100).fs())?;
+        a.jne(bad)?;
+        a.xor(edi, edi)?;
+        a.mov(eax, 60)?;
+        a.syscall()?;
+        a.set_label(&mut bad)?;
+        a.mov(edi, 1)?;
+        a.mov(eax, 60)?;
+        a.syscall()?;
+        Ok(())
+    });
+    assert_eq!(st.fs_patched, st.fs_sites, "{st:?}");
+    assert_eq!(st.fs_sites, 4);
+    let mut t = thread(entry);
+    t.regs.fs_base = tls;
+    match run(&mut t) {
+        CpuStopReason::Syscall { nr: 60, args } => assert_eq!(args[0], 0, "wrong fs: value"),
+        r => panic!("{r:?}"),
+    }
+    assert_eq!(unsafe { *((tls + 0x100) as *const u64) }, 0x1234);
 }

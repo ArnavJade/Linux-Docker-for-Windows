@@ -1,6 +1,6 @@
 //! Frozen execution-backend contract (design doc §1). The native rewriter backend
 //! is the only implementation today; a DBT / arm64 backend must fit the same trait.
-use crate::cpu::{self, STOP_FAULT, STOP_SYSCALL, ThreadCtx};
+use crate::cpu::{self, STOP_ASYNC, STOP_FAULT, STOP_SYSCALL, ThreadCtx};
 use crate::mem::GuestMemory;
 
 /// Guest general-purpose state. Field order is relied on by the asm in cpu.rs
@@ -43,6 +43,8 @@ pub enum CpuStopReason {
         access: u64,
         rip: u64,
     },
+    /// Stopped by `cpu::interrupt` between guest instructions (all state in ctx).
+    Interrupted,
 }
 
 pub trait CpuBackend: Send + Sync {
@@ -78,6 +80,7 @@ impl CpuBackend for NativeRewriterBackend {
                 access: ctx.fault_access,
                 rip: ctx.regs.rip,
             },
+            STOP_ASYNC => CpuStopReason::Interrupted,
             s => unreachable!("bad stop code {s}"),
         }
     }

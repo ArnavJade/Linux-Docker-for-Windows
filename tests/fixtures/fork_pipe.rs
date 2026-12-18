@@ -14,6 +14,7 @@ unsafe extern "C" {
     fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
     fn write(fd: i32, buf: *const u8, n: usize) -> isize;
     fn close(fd: i32) -> i32;
+    fn alarm(s: u32) -> u32;
 }
 
 use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
@@ -64,6 +65,31 @@ fn main() {
     let mut c = Command::new("/bin/sleep").arg("10").spawn().unwrap();
     c.kill().unwrap();
     assert_eq!(c.wait().unwrap().signal(), Some(9));
+
+    // F32: fork while another thread is blocked reading a pipe. The fork snapshot
+    // used to wait for that read's position lock: a hang here (SIGALRM after 10 s).
+    // SAFETY: plain libc calls on our own fds.
+    unsafe {
+        alarm(10);
+        let mut fds = [0i32; 2];
+        assert_eq!(pipe(fds.as_mut_ptr()), 0);
+        let r = fds[0];
+        let reader = std::thread::spawn(move || {
+            let mut b = [0u8; 4];
+            read(r, b.as_mut_ptr(), 4)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100)); // reader is blocked now
+        let pid = fork();
+        if pid == 0 {
+            _exit(3);
+        }
+        let mut st = 0;
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!((st >> 8) & 0xff, 3);
+        assert_eq!(write(fds[1], b"done".as_ptr(), 4), 4);
+        assert_eq!(reader.join().unwrap(), 4);
+        alarm(0);
+    }
 
     println!("fork_pipe OK");
 }

@@ -1,8 +1,8 @@
 //! fork/vfork/clone (without CLONE_THREAD) as a new Windows process.
 //!
 //! The parent spawns `winlinux.exe __fork <handle>` and streams a snapshot over an
-//! inherited anonymous pipe: mount spec, process state, FD table (pipes travel as
-//! inherited handle values), CPU state, rewriter state, and every VMA with its
+//! inherited pipe: mount spec, process state, FD table (pipe handles are
+//! DuplicateHandle'd into the child, F30), CPU state, rewriter state, and every VMA with its
 //! non-zero pages. The child maps everything at the same addresses (patched code
 //! and stubs included, so no re-rewriting) and resumes with rax = 0.
 use crate::pipe::{self, Handle};
@@ -78,7 +78,7 @@ impl Read for PipeR {
 /// Serializes one open file description for another process. `child` = the fork
 /// child's pid (Winsock sockets then travel via WSADuplicateSocketW); `put_h`
 /// turns one of our handles into the value the receiver will pass to `get_h`
-/// (fork: identity, the child inherits handles; SCM_RIGHTS: a duplicate).
+/// (fork: a duplicate in the child; SCM_RIGHTS: a duplicate in ourselves).
 fn encode_file<T: Write>(
     o: &mut W<T>,
     f: &OpenFile,
@@ -250,12 +250,13 @@ pub fn fork(
     tls: u64,
 ) -> R<u32> {
     let (r, w) = pipe::pipe()?;
-    // SAFETY: w is our own handle; the child must only inherit the read end.
+    // SAFETY: r is our own handle. It is the only guest-side handle the child
+    // inherits; every fd handle is duplicated into it explicitly (F30).
     unsafe {
         windows_sys::Win32::Foundation::SetHandleInformation(
-            w.0,
+            r.0,
             windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
-            0,
+            windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
         )
     };
     let exe = std::env::current_exe().map_err(|_| ENOENT)?;
@@ -275,7 +276,12 @@ pub fn fork(
         child.as_raw_handle() as usize
     };
     if let Err(e) = write_snapshot(p, ctx, &mut out, (pid, child_h), flags, newsp, ctid, tls) {
-        eprintln!("winlinux: fork: snapshot failed: {e}");
+        // The child died while reading: say how (exit code / NTSTATUS) for diagnosis.
+        let mut child = child;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let st = child.try_wait().ok().flatten().and_then(|s| s.code());
+        eprintln!("winlinux: fork: snapshot failed: {e}; child exit {st:x?}");
+        let _ = child.kill();
         return Err(EAGAIN);
     }
     drop(out);
@@ -358,7 +364,7 @@ fn write_snapshot<T: Write>(
     }
     o.u64(files.len() as u64)?;
     for f in &files {
-        encode_file(o, f, Some(child), &|h| h)?;
+        encode_file(o, f, Some(child), &|h| dup_into(child_h, h))?;
     }
     o.u64(fds.len() as u64)?;
     for ((fd, e), i) in fds.iter().zip(idx) {
@@ -664,50 +670,92 @@ pub fn child_main(
     Ok(Arc::new(p).run(ctx))
 }
 
+/// Duplicates our handle `h` into process `target`; 0 on failure (the child then
+/// sees the fd closed).
+fn dup_into(target: usize, h: u64) -> u64 {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut out = std::ptr::null_mut();
+    // SAFETY: duplicating one of our own handles into a process handle we hold.
+    unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            h as _,
+            target as _,
+            &mut out,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    out as u64
+}
+
 fn exit_win(e: Exit) -> ! {
     std::process::exit(e.win_code() as i32)
 }
 
 /// wait4(pid, ...): returns (pid, Linux wait status), or (0, 0) for WNOHANG with
 /// nothing ready.
-pub fn wait(p: &Process, pid: i32, nohang: bool) -> R<(u32, i32)> {
+/// wait4/waitid for `pid` (<= 0: any child). `nowait` (WNOWAIT) reports the child
+/// without reaping it. Blocking waits poll in 50 ms slices and return EINTR when a
+/// signal is pending (bash `trap ... TERM; wait $child` relies on it).
+pub fn wait(p: &Process, pid: i32, nohang: bool, nowait: bool) -> R<(u32, i32)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
-    let (pids, handles): (Vec<u32>, Vec<_>) = {
-        let c = p.children.lock().unwrap();
-        c.iter()
-            .filter(|(k, _)| pid <= 0 || **k == pid as u32)
-            .map(|(k, ch)| (*k, ch.as_raw_handle()))
-            .unzip()
-    };
-    if pids.is_empty() {
-        return Err(ECHILD);
-    }
-    // shortcut: at most 64 children waited on at once (WaitForMultipleObjects limit).
-    let n = pids.len().min(64);
-    // SAFETY: handles are live child process handles owned by `p.children`.
-    let r = unsafe {
-        WaitForMultipleObjects(
-            n as u32,
-            handles.as_ptr() as _,
-            0,
-            if nohang { 0 } else { u32::MAX },
-        )
-    };
-    if r as usize >= n {
-        return if nohang && r == 0x102 {
-            Ok((0, 0))
-        } else {
-            Err(EINTR)
+    loop {
+        let (pids, handles): (Vec<u32>, Vec<_>) = {
+            let c = p.children.lock().unwrap();
+            c.iter()
+                .filter(|(k, _)| pid <= 0 || **k == pid as u32)
+                .map(|(k, ch)| (*k, ch.as_raw_handle()))
+                .unzip()
         };
+        if pids.is_empty() {
+            return Err(ECHILD);
+        }
+        // shortcut: at most 64 children waited on at once (WaitForMultipleObjects limit).
+        let n = pids.len().min(64);
+        // SAFETY: handles come from `p.children`. A sibling waiter (pid <= 0) may reap
+        // and close one meanwhile: the wait then fails (EINTR, caller retries) or
+        // `remove` below misses and we loop; no memory is touched through it.
+        let r = unsafe {
+            WaitForMultipleObjects(
+                n as u32,
+                handles.as_ptr() as _,
+                0,
+                if nohang { 0 } else { 50 },
+            )
+        };
+        if r as usize >= n {
+            if r != 0x102 {
+                return Err(EINTR); // WAIT_FAILED: a sibling thread reaped it meanwhile
+            }
+            if nohang {
+                return Ok((0, 0));
+            }
+            if p.signal_pending() {
+                return Err(EINTR);
+            }
+            continue;
+        }
+        let cpid = pids[r as usize];
+        let mut c = p.children.lock().unwrap();
+        let code = if nowait {
+            let Some(ch) = c.get_mut(&cpid) else { continue };
+            ch.try_wait()
+                .ok()
+                .flatten()
+                .and_then(|s| s.code())
+                .unwrap_or(0) as u32
+        } else {
+            let Some(mut ch) = c.remove(&cpid) else {
+                continue;
+            };
+            ch.wait().map(|s| s.code().unwrap_or(0) as u32).unwrap_or(0)
+        };
+        return Ok((cpid, wait_status(code)));
     }
-    let cpid = pids[r as usize];
-    let mut child = p.children.lock().unwrap().remove(&cpid).unwrap();
-    let code = child
-        .wait()
-        .map(|s| s.code().unwrap_or(0) as u32)
-        .unwrap_or(0);
-    Ok((cpid, wait_status(code)))
 }
 
 /// Raises SIGCHLD in `p` when the child exits (libuv, shells with job control).

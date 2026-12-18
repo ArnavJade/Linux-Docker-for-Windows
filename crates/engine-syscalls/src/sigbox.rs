@@ -86,8 +86,7 @@ fn receive(p: &Arc<Process>, sig: u32, from: u32) {
         return;
     }
     p.raise(SigInfo::user(sig, from));
-    if !dfl || !fatal_by_default(sig) || p.main_mask.load(Ordering::SeqCst) & signal::bit(sig) != 0
-    {
+    if !dfl || !fatal_by_default(sig) || p.blocked_everywhere(sig) {
         return;
     }
     // A thread at a syscall boundary or in an interruptible wait delivers it and

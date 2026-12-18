@@ -325,3 +325,45 @@ fn copy_up_create_unlink_rename() {
         .unwrap();
     assert_eq!(found(&o, "/etc").unwrap().inode.mode & 0o7777, 0o700);
 }
+
+/// F31: two handles on one upper layer (like two processes) used from several
+/// threads at once. Every write must land and be
+/// visible through the other handle, without deadlock (a hang fails the gate).
+#[test]
+fn upper_layer_gate_two_handles_many_threads() {
+    let d = std::env::temp_dir().join(format!("winlinux-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let db = d.join("upper.redb");
+    let a = std::sync::Arc::new(Layer::open_rw(&db, Some(d.join("upper"))).unwrap());
+    let b = std::sync::Arc::new(Layer::open_rw(&db, Some(d.join("upper"))).unwrap());
+    let nt = 6u64;
+    let hs: Vec<_> = (0..nt)
+        .map(|t| {
+            let (w, r) = if t % 2 == 0 {
+                (a.clone(), b.clone())
+            } else {
+                (b.clone(), a.clone())
+            };
+            std::thread::spawn(move || {
+                for i in 0..40u64 {
+                    let name = format!("t{t}-{i}");
+                    let ino = w
+                        .write(|x| {
+                            let ino = x.alloc_ino()?;
+                            x.put_inode(ino, &Inode::dir(0o755))?;
+                            x.set_dirent(1, name.as_bytes(), ino)?;
+                            Ok(ino)
+                        })
+                        .unwrap();
+                    assert_eq!(r.lookup(1, name.as_bytes()).unwrap(), Some(ino));
+                    assert!(r.inode(ino).unwrap().is_some());
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    assert_eq!(a.list(1).unwrap().len() as u64, 40 * nt);
+}

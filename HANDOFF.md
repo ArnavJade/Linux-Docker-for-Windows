@@ -34,7 +34,7 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S1-04 boot syscalls + run | DONE | `engine-syscalls` (~150 syscalls), `winlinux run [--strace]` |
 | S3-04 fork/execve/wait4 | DONE (no broker; §4 D16) | `engine-syscalls/src/fork.rs`, `pipe.rs`; `init.ps1 -Stage 3` |
 | S2-02 threads + futex | DONE | `lib.rs` spawn_thread/thread_loop, `futex.rs`; fixture `threads.rs` |
-| S2-03 signals | PARTIAL | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; cross-process kill() with real handlers (`sigbox.rs`, D28); no async injection into threads spinning in guest code yet |
+| S2-03 signals | DONE (gaps in §7) | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; cross-process kill() (`sigbox.rs`, D28); async injection into threads spinning in guest code + thread-directed tgkill (D30); fs: rewrite (D31); interruptible wait (D32) |
 | S2-04 clocks/timers | PARTIAL | `timer.rs` (D29): alarm/setitimer/getitimer, timer_create/settime/gettime/getoverrun/delete, clock_nanosleep, system-wide CLOCK_MONOTONIC; mountinfo/cgroup files are static stubs |
 | S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd, timerfd, signalfd (polling readiness); inotify TODO |
 | S3-02 sockets | DONE (no netlink) | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22) |
@@ -92,9 +92,15 @@ Verified real-world results so far:
   the prompt gives a new prompt (shell survives, like Linux), Ctrl-D exits.
   Cosmetic: after `^C` there is one extra blank line before the prompt (Linux
   shows `^C` then the prompt directly). Not investigated yet.
-- Not working yet (expected, later tickets): /dev/ptmx, Go programs that need
-  async preemption signals, signals to a thread spinning in pure guest code
-  (python `while True: pass` + `signal.alarm` hangs), mkfifo (ENOSYS), netlink.
+- **Go toolchain works** (session 3, part 2): golang:1.23-alpine `go build`
+  (~27–30 s cold, ~13 concurrent compile processes) and the built binary
+  (goroutine preemption via SIGURG, runtime.GC with spinning goroutines).
+- **Async signals work** (session 3, part 2): SIGALRM interrupts a python
+  loop with no syscalls; tgkill to a spinning thread runs the handler on that
+  thread (fixture `timers.rs` §8); bash `trap h TERM; wait $child` runs the
+  handler at once; Go toolchain no longer corrupts goroutine stacks (F27).
+- Not working yet: see the §7 "Known gaps that WILL bite" list (/dev/ptmx,
+  mkfifo, netlink, pipe-read EINTR, SA_RESTART, ...).
 
 ## 2a. Work in progress
 
@@ -340,8 +346,8 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   container can never signal a foreign Windows process.
   Rules: the container's init (pid 1) drops signals whose action is SIG_DFL
   (Linux pid-namespace rule; `docker stop` relies on it). For a SIG_DFL signal
-  whose default is fatal and that the main thread does not block
-  (`Process::main_mask`, updated by `signal::set_mask` on the main thread), the
+  whose default is fatal and that is not blocked by every thread
+  (`Process::blocked_everywhere`, over the D30 thread registry), the
   listener waits 200 ms; if the bit is still pending (a thread stuck in guest
   code or an uninterruptible pipe read), it calls `hard_exit(Signal(sig))`.
   kill(pid<0) still reaches only our children (no process groups); kill(0) =
@@ -367,6 +373,69 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   (like eventfd). Shortcuts: ITIMER_VIRTUAL/PROF count wall time;
   SIGEV_THREAD_ID raises a process-directed signal; TFD_IOC_SET_TICKS and
   cancel-on-set are ignored.
+* **D30** Async signal injection (S2-03 remainder). The design doc's plan
+  (SuspendThread, build the rt_sigframe from a CONTEXT, SetThreadContext to the
+  handler) was replaced by a simpler **RIP redirect**: `cpu::interrupt(thread,
+  ctx)` suspends the thread and reads CONTEXT_CONTROL|INTEGER. If
+  `ctx.in_guest` is set and RIP is not in a MEM_IMAGE region (`is_host_code`,
+  VirtualQuery), it stores the guest RIP and R11 in the ThreadCtx, sets RIP =
+  `winlinux_async_entry` and R11 = ctx, and resumes. That asm saves all other
+  GPRs + rflags + XSAVE exactly like a syscall entry and exits to the host with
+  `STOP_ASYNC` (=> `CpuStopReason::Interrupted`). The host loop then runs the
+  normal `deliver_pending` path, so frame building is shared with syscall-return
+  delivery. Results: `Kick::Armed` (redirected), `InHost` (thread is in a
+  syscall or host code: the syscall-return path will deliver), `Retry` (RIP in
+  a stub/trampoline window or the context read failed). Why not TF/single-step
+  or an exception: every Windows user exception is dispatched on the *current
+  (guest) stack* (F27), which corrupts Go goroutine stacks.
+  Signal state is now per thread: `thread_local TSIG: Arc<ThreadSig{pending,
+  mask}>`; `Process::gthreads: Mutex<BTreeMap<tid, GThread{handle, ctx,
+  sig}>>` registers every guest thread (main included; `thread_loop` guard
+  unregisters before ctx is freed; exec updates the ctx pointer).
+  `Process::raise(sig)` = set the process pending bit + `kick(sig, None)`:
+  up to 50 passes, each interrupting every registered thread other than the
+  caller that does not block `sig`; stops at the first `Armed`, when the
+  signal is no longer pending, or when no thread said `Retry` (else sleep
+  1 ms). `raise_tid(tid, sig)` (tkill/tgkill to an own thread) targets that
+  thread's ThreadSig. `blocked_everywhere(sig)` replaces `main_mask` (D28).
+  Shortcut: kick retries up to 50 x 1 ms, then gives up (the signal stays
+  pending for the next syscall return).
+* **D31** `fs:` instruction rewriting (F27 consequence). Every guest
+  instruction with an FS memory operand is rewritten at load time, like a
+  syscall site, into a stub that does not use the stack or change flags:
+  `mov gs:[scratch], rT; mov rT, gs:[fs_slot]; [lea rT, [rT+base]]; <op with
+  the fs: operand turned into [rT+idx*s+disp]>; mov rT, gs:[scratch]`. rT is a
+  register the instruction does not use (R11, R10, R9, ... order). moffs forms
+  (`mov rax, fs:[imm]`) are converted to ModRM form. The thread's FS base lives
+  in TEB TLS slot **62** and the scratch in slot **63** (`reserve_slot`
+  TlsAllocs up to that index at startup and asserts it got it). Fixed indices
+  matter: fork children copy the already-patched code bytes, so the slot
+  displacements baked into stubs must be the same in every winlinux process
+  (with TlsAlloc'd indices a fork child crashed in host code). `run()`
+  `TlsSetValue(fs_index, fs_base)` before entering guest code. Sites that cannot
+  be expanded (rip-relative or VSIB fs: operands, branch-target conflicts,
+  stub space) stay unpatched and still go through the VEH FS repair.
+  `RewriteStats.fs_patched/fs_sites` count them. Cost: ~2.8x on a tight loop
+  that only does fs: loads (3e9 iterations 0.76 s -> 2.1 s); real programs touch
+  fs: rarely (TLS, stack canary), no measurable change seen in the gate.
+* **D32** wait4/waitid (`fork::wait(p, pid, nohang, nowait)`): waits in 50 ms
+  `WaitForMultipleObjects` slices and returns EINTR when a signal is pending
+  (bash `trap ... TERM; wait $child` works); waitid honours WNOWAIT (peek with
+  `try_wait`, keep the child). Go calls waitid(WNOWAIT) then wait4 (F28).
+* **D33** `engine-vfs/src/gate.rs`: named mutex `Local\winlinux-db-<fnv64 of
+  canonical db path>` around every transaction of a writable layer (reads,
+  writes, open + root-inode write). Recursive per thread (a write closure may
+  call read helpers), abandoned mutex = holder died, carry on. Lower (image)
+  layers are immutable and ungated. Cost: lookups of all processes of a
+  container are serialized (microseconds each). Measured A/B vs b09aa5b:
+  debian `ls /` unchanged (~310–330 ms both; F11's 0.2 s is older drift),
+  `find /usr | wc -l` ~5–8% slower (~530 -> ~570 ms).
+* **D34** EPOLLET emulation (`events.rs`): each interest remembers the bits it
+  last reported (`last`) and the file's EAGAIN counter (`seen`). An ET bit fires
+  when it newly becomes ready, or again after any read/write/recv/send/accept/
+  connect on that file returned EAGAIN/EINPROGRESS (`OpenFile::eagain`, bumped
+  in `sys::dispatch`): ET users only wait after draining to EAGAIN, so no
+  wakeup is lost. Fixture `timers.rs` §9.
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -531,6 +600,58 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F26** CPython only runs Python-level signal handlers from its eval loop
   after the C-level handler set a flag, so a signal to a thread busy in
   bytecode without syscalls is never seen until async injection exists.
+* **F27** Windows dispatches *every* user-mode exception (AV, ud2, single-step)
+  on the thread's current stack, i.e. the guest stack, writing ~2–5 KiB below
+  RSP (F3 measured only that the red zone survives). Go goroutine stacks are
+  small and adjacent, so a VEH FS repair inside a goroutine overwrote the
+  neighbouring goroutine's frames: the Go toolchain failed with
+  `unexpected return pc ... called from 0x7ff6...` (a host return address on a
+  goroutine stack) and random sha256 slice panics, even with
+  GODEBUG=asyncpreemptoff=1. Fix: D31 removes FS repairs from hot paths, D30
+  injects signals without an exception. Still on the guest stack: ud2 syscall
+  fallback sites, unpatchable fs: sites, genuine guest faults (SIGSEGV
+  handlers, Go nil-pointer panics) — see §7.
+* **F28** Go 1.23 `os/exec` calls `pidfd_open` (ENOSYS => falls back), then
+  `waitid(P_PID, pid, WEXITED|WNOWAIT)` and then `wait4`. A waitid that reaps
+  makes the wait4 fail with ECHILD ("wait: no child processes").
+* **F29** CPython 3.12: `signal.alarm(1); while True: x += 1` gets the handler's
+  exception at once, but `while True: pass` still printed an uncaught
+  TimeoutError traceback here. Believed to be CPython (the bare JUMP_BACKWARD
+  loop is not covered by the try's exception table), not a winlinux bug;
+  **not verified against real Linux**.
+* **F30** Fork used to pass guest fds by *handle inheritance*
+  (`CreateProcess(bInheritHandles=TRUE)` + handle values in the snapshot). With
+  many concurrent forks (Go runs ~13 at once) that is racy twice over: (1) a
+  handle value closed and reused between the spawn and the snapshot maps the
+  child's fd to the wrong pipe (Go saw empty `compile -V=full` output); (2) every
+  inheritable pipe end of the parent leaks into every child, so EOF never
+  arrives while any child lives. Now guest handles (pipes, AF_UNIX) are created
+  non-inheritable and `write_snapshot` DuplicateHandle's each fd's handle into
+  the child (`dup_into`); only the snapshot pipe's read end is inherited.
+* **F31** redb 5 `MultiWriter` across processes: during the Go build hangs a
+  process sat in `commit()` holding the writer lock forever (instrumented:
+  "body done", never released) while all others waited in `begin_write`/open.
+  Root cause not isolated (an in-process two-handle stress test does not
+  reproduce it, and F32 was found later in the same hunt). Defence: every
+  transaction on a writable layer runs under a named mutex per database file
+  (`engine-vfs/src/gate.rs`, D33). A *file-lock* gate (std `File::lock`)
+  deadlocked by itself: a blocking LockFileEx on a synchronous handle shared by
+  threads holds the file object, so the holder's UnlockFileEx waits behind it
+  (same mechanism as F20); with FILE_FLAG_OVERLAPPED std's wait completed early.
+* **F32** `OpenFile::read/write` held the file's `pos` mutex across *blocking*
+  stream reads (pipe, console, AF_UNIX, eventfd, timerfd, signalfd). Fork's
+  `encode_file` locks `pos` of every fd, so a fork while another thread blocks in
+  a pipe read waited for that read; with two concurrent forks whose children
+  feed each other's pipes this deadlocked (the Go build hang). Only seekable
+  files take `pos` now (`OpenFile::seekable`); fixture `fork_pipe.rs` covers it.
+* **F33** Go's netpoller registers every fd EPOLLET. Level-triggered reporting
+  (old shortcut) made `epoll_pwait(-1)` return the always-writable pipe end
+  forever: one thread spinning at 100% CPU (530 MB of strace in 2 min). EPOLLET
+  is now emulated (D34).
+* **F34** Debugging hangs without a debugger: `scripts/stackscan.ps1 -ProcessId N`
+  suspends each thread, scans its stack for return addresses into winlinux.exe
+  and symbolizes them with llvm-nm (the gnu release exe keeps ~23k symbols).
+  Stale values appear too; read the first frames per thread. This found F32.
 * **F11** Startup cost: busybox `ls` ≈ 0.1 s end to end, debian `ls` ≈ 0.2 s
   (release build), dominated by redb layer opening + rewrite of libc.
 
@@ -553,9 +674,6 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Shared-memory gaps: see D24 (MAP_SHARED|MAP_FIXED, shrinking a mapped file,
   shared mremap growth). Cross-process futex wake latency is up to 2 ms
   (polling); a named-event-per-word scheme would remove it if postgres needs it.
-* Blocking pipe reads are now overlapped (D25), so signal interruption of
-  pipe reads is easy to add: wait on the event in slices and CancelIoEx on a
-  pending signal (`pipe::io`). Not done yet.
 * **PTY plan (rest of S3-03)**. Today /dev/tty and console stdio are faked:
   TCGETS returns fixed termios, TCSETS does nothing, so raw mode never
   reaches the console. Order:
@@ -573,13 +691,42 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   named pipe pair like D25 with the pipe name in the inode's Data::Inline).
 * No process groups/sessions: setpgid/getpgrp are fake, kill(-pgid) reaches
   only the caller's direct children, Ctrl-C goes to every console process.
-* Async signal injection (rest of S2-03): plan = when a process-directed signal
-  is raised and no thread is in a syscall/wait, SuspendThread a guest thread,
-  GetThreadContext; if RIP is in guest code (inside a guest VMA, not host code),
-  build the rt_sigframe from that CONTEXT (needs ThreadCtx <-> CONTEXT +
-  XSAVE conversion) and SetThreadContext to the handler; else let the syscall
-  return path deliver it. Repro: python `signal.alarm(1); while True: pass`.
-* Blocking pipe reads are not interrupted by signals (sockets are).
+* **Known gaps that WILL bite (session 3 list — check here first when a real
+  program misbehaves):**
+  - Exceptions still dispatched on the guest stack (F27): ud2 syscall
+    fallback sites, fs: sites the rewriter could not expand (VEH FS repair),
+    and real guest faults. A Go program that relies on nil-pointer panics
+    (SIGSEGV -> runtime.sigpanic) or a JIT that traps on purpose can still have
+    a neighbouring goroutine stack overwritten. Fix idea: in the VEH, switch to
+    a per-thread host stack before calling anything big (the exception record
+    itself is already written by then, so this needs Windows' behaviour
+    measured first), or make the ud2 fallback rarer (bigger stub windows).
+  - Blocking pipe reads are not interrupted by signals (no EINTR, no
+    SA_RESTART); console reads only partly. Pipes are overlapped (D25), so:
+    wait on the event in slices, CancelIoEx on a pending signal (`pipe::io`).
+    Symptom: `trap` handler runs late in a shell blocked on `read` from a pipe.
+  - SA_RESTART is not honoured anywhere: interrupted syscalls return EINTR
+    even when the handler was installed with SA_RESTART (glibc/Go retry
+    most, but not all callers do).
+  - `pidfd_open`/`pidfd_send_signal` are ENOSYS (Go and systemd fall back).
+  - kick gives up after 50 x 1 ms Retry passes (D30); the signal then waits
+    for the next syscall return.
+  - ITIMER_VIRTUAL/PROF count wall time, not CPU time; SIGEV_THREAD_ID is
+    delivered process-wide (D29).
+  - epoll/eventfd/timerfd/signalfd fds are not inherited across fork.
+  - fs: stub overhead ~2.8x on fs:-heavy loops (D31).
+  - F31 root cause (redb MultiWriter commit hang across processes) is not
+    isolated; D33 serializes all upper-layer transactions as a defence. If a
+    container ever hangs with a process inside redb, look here first, and
+    consider replacing multi-process redb access by a per-container metadata
+    server process.
+  - Fork is still CreateProcess + full snapshot (~90 ms); a fork racing with
+    other threads that mutate memory copies a torn view (POSIX only promises
+    the forking thread's state, so this is legal but can surprise).
+  - epoll readiness is still polled (1–10 ms backoff), not event-driven.
+  - mkfifo ENOSYS, no process groups, no /dev/ptmx, no netlink, no inotify
+    (items below).
+  - Cosmetic: extra blank line after ^C at an interactive prompt (§2).
 * Stdin is read via Rust std (blocking); console raw mode / termios are faked
   (TCSETS succeeds without effect) until ConPTY work (S3-03).
 
@@ -635,6 +782,24 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   `s3-busybox-timeout`, `s3-coreutils-timeout`. `init.ps1 -Stage 3` => ALL
   GREEN (31 steps).
 
+### Session 3, part 2 (2026-12-18)
+* S2-03 remainder: async signal injection by RIP redirect (D30), per-thread
+  signal state + thread registry, tgkill to own threads.
+* Chasing Go toolchain crashes found F27 (exceptions run on the guest stack);
+  fixed by rewriting fs: instructions (D31) with fixed TLS slots 62/63 (fork
+  children run copied stubs). engine-cpu tests `interrupt_stops_spinning_guest_and_resumes`,
+  `fs_operand_forms_rewritten`; `fs_base_survives_preemption` now asserts 0 VEH repairs.
+* wait4/waitid interruptible + WNOWAIT (D32, F28).
+* Go build hunt (golang:1.23-alpine, `go build` of a 30-line program): fixed in
+  order EPOLLET spin (F33, D34), fork handle inheritance races (F30), redb
+  multi-process hang defence (F31, D33), fork vs blocking-read `pos` deadlock
+  (F32). Wrote `scripts/stackscan.ps1` (F34) to find the last one.
+  Result: `go build` + run of a program with spinning goroutines and
+  runtime.GC() works, ~27–30 s cold (3/3).
+* Gate steps `s3-trap-wait`, `s3-alarm-spin`; fixtures `timers.rs` §8–9,
+  `fork_pipe.rs` fork-during-blocked-read; engine-vfs test
+  `upper_layer_gate_two_handles_many_threads`.
+
 ## 9. How to continue (instructions for the next agent)
 
 0. Check §2a for uncommitted work in progress (none at the end of session 3).
@@ -652,9 +817,10 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: S2-03 remainder = async signal injection (plan in
-   §7; repro python `signal.alarm(1); while True: pass`; also unblocks Go
-   SIGURG preemption), then mkfifo, rest of S3-03 = software /dev/ptmx (plan in
+7. Recommended next order: pipe-read EINTR + SA_RESTART (§7 gaps; shells
+   and Go rely on them), mkfifo, rest of S3-03 = software /dev/ptmx (plan in
    §7, step 2), the extra blank line after ^C (§2), then S5 Docker API.
+   Debugging a hang: `scripts/stackscan.ps1 -ProcessId <pid>` (F34) on each
+   winlinux.exe of the container, plus `--strace` entry lines (F21).
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.
    Add a fixture per feature in `tests/fixtures/` and extend `run_fixtures.rs`.

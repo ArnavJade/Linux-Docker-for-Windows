@@ -22,6 +22,8 @@ use windows_sys::Win32::System::Threading::{TlsAlloc, TlsGetValue, TlsSetValue};
 
 pub const STOP_SYSCALL: u64 = 1;
 pub const STOP_FAULT: u64 = 2;
+/// Stopped by `interrupt` (async signal injection) between two guest instructions.
+pub const STOP_ASYNC: u64 = 3;
 pub const XSAVE_SIZE: usize = 0x3000;
 
 #[repr(C, align(64))]
@@ -141,6 +143,24 @@ global_asm!(
     "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx",
     "ret",
 
+    // Entered by `interrupt` redirecting a suspended guest thread: R11 = ctx, and the
+    // guest RIP and R11 were already stored in ctx. Touches no guest memory.
+    ".globl winlinux_async_entry",
+    "winlinux_async_entry:",
+    "mov [r11 + {rax}], rax", "mov [r11 + {rbx}], rbx", "mov [r11 + {rcx}], rcx", "mov [r11 + {rdx}], rdx",
+    "mov [r11 + {rsi}], rsi", "mov [r11 + {rdi}], rdi", "mov [r11 + {rbp}], rbp", "mov [r11 + {r8}], r8",
+    "mov [r11 + {r9}], r9", "mov [r11 + {r10}], r10", "mov [r11 + {r12}], r12", "mov [r11 + {r13}], r13",
+    "mov [r11 + {r14}], r14", "mov [r11 + {r15}], r15",
+    "mov [r11 + {rsp}], rsp",
+    "mov rsp, [r11 + {host_rsp}]",
+    "pushfq",
+    "pop rax",
+    "mov [r11 + {rflags}], rax",
+    "mov eax, -1", "mov edx, -1",
+    "xsave64 [r11 + {xsave}]",
+    "mov qword ptr [r11 + {stop}], 3",
+    "jmp winlinux_exit_to_host",
+
     // Entered via VEH redirect after a guest fault; GPRs already copied by the VEH.
     ".globl winlinux_fault_entry",
     "winlinux_fault_entry:",
@@ -163,10 +183,14 @@ unsafe extern "win64" {
     fn winlinux_enter_guest(ctx: *mut ThreadCtx);
     fn winlinux_syscall_entry();
     fn winlinux_fault_entry();
+    fn winlinux_async_entry();
 }
 
 struct Globals {
     tls_index: u32,
+    /// TEB TLS slots read by rewritten `fs:` instructions: guest FS base, scratch.
+    fs_index: u32,
+    scratch_index: u32,
     /// Runtime stub: `mov r11, gs:[TlsSlots+idx*8]; jmp winlinux_syscall_entry`.
     entry_stub: u64,
     ud2_sites: RwLock<HashSet<u64>>,
@@ -221,10 +245,70 @@ fn g() -> &'static Globals {
         }
         Globals {
             tls_index: idx,
+            fs_index: reserve_slot(FS_SLOT),
+            scratch_index: reserve_slot(SCRATCH_SLOT),
             entry_stub: page as u64,
             ud2_sites: RwLock::new(HashSet::new()),
         }
     })
+}
+
+/// Fixed TEB TLS slots for rewritten `fs:` instructions. Fixed, not TlsAlloc'd:
+/// the rewritten code is copied into fork children, which must agree on them.
+const FS_SLOT: u32 = 62;
+const SCRATCH_SLOT: u32 = 63;
+
+/// Claims TLS index `want` (TlsAlloc hands out the lowest free index, so take and
+/// release the ones below it).
+fn reserve_slot(want: u32) -> u32 {
+    use windows_sys::Win32::System::Threading::TlsFree;
+    let mut below = Vec::new();
+    let got = loop {
+        // SAFETY: plain Win32 TLS calls.
+        let i = unsafe { TlsAlloc() };
+        if i >= want {
+            break i;
+        }
+        below.push(i);
+    };
+    for i in below {
+        // SAFETY: indices allocated just above and never used.
+        unsafe { TlsFree(i) };
+    }
+    assert_eq!(
+        got, want,
+        "TLS slot {want} is already taken in this process"
+    );
+    got
+}
+
+/// gs: displacement of the TEB slot holding the running guest thread's FS base.
+pub fn fs_slot_disp() -> u32 {
+    0x1480 + g().fs_index * 8
+}
+
+/// gs: displacement of a per-thread scratch slot for rewritten `fs:` instructions.
+pub fn scratch_slot_disp() -> u32 {
+    0x1480 + g().scratch_index * 8
+}
+
+/// A real handle to the calling thread (for `interrupt` from another thread).
+pub fn current_thread_handle() -> HANDLE {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    let mut h: HANDLE = std::ptr::null_mut();
+    // SAFETY: duplicates the pseudo-handle of this thread into a real handle.
+    unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            GetCurrentThread(),
+            GetCurrentProcess(),
+            &mut h,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        );
+    }
+    h
 }
 
 /// One-time init; returns the address guest patch stubs jump to.
@@ -261,6 +345,7 @@ pub fn run(ctx: &mut ThreadCtx) -> u64 {
     // SAFETY: binds this OS thread to ctx; enter_guest only returns via exit_to_host.
     unsafe {
         TlsSetValue(gl.tls_index, ctx as *mut ThreadCtx as _);
+        TlsSetValue(gl.fs_index, ctx.regs.fs_base as _);
         ctx.stop = 0;
         winlinux_enter_guest(ctx);
     }
@@ -285,6 +370,76 @@ fn uses_fs_segment(rip: u64) -> bool {
     let bytes = unsafe { std::slice::from_raw_parts(rip as *const u8, 15) };
     let ins = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE).decode();
     ins.segment_prefix() == Register::FS || ins.memory_segment() == Register::FS
+}
+
+/// Code of a loaded PE image (winlinux.exe, ntdll, ...). Guest code is never
+/// image-backed (private or section memory), so this tells host from guest RIP.
+fn is_host_code(rip: u64) -> bool {
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: VirtualQuery only reads the address-space map into a local.
+    let n = unsafe { VirtualQuery(rip as _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    n == 0 || mbi.Type == MEM_IMAGE
+}
+
+/// Outcome of `interrupt`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Kick {
+    /// Redirected: the thread stops with STOP_ASYNC before its next guest instruction.
+    Armed,
+    /// The thread is in host code for a syscall (or not running guest code): it
+    /// delivers pending signals itself when that syscall returns.
+    InHost,
+    /// Caught in a host/guest transition; try again shortly.
+    Retry,
+}
+
+#[repr(C, align(16))]
+struct AlignedContext(CONTEXT);
+
+/// Async signal injection: stops `thread` (whose guest context is `ctx`) before its
+/// next guest instruction, making `run` return STOP_ASYNC. The thread is redirected
+/// (SetThreadContext) to `winlinux_async_entry` rather than trapped, because a
+/// Windows exception would be dispatched on the guest stack (fatal for Go's small
+/// goroutine stacks).
+/// # Safety
+/// `thread` must be a live thread handle with SUSPEND_RESUME | GET_CONTEXT |
+/// SET_CONTEXT access, and `ctx` the ThreadCtx it runs (or null if none yet).
+pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
+    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+    if ctx.is_null() {
+        return Kick::InHost;
+    }
+    // SAFETY: per the contract; the thread is suspended between Suspend and Resume,
+    // and GetThreadContext waits until the suspension has taken effect. While a
+    // thread runs guest code the host never touches its ctx.regs, so writing rip/r11
+    // there is race-free.
+    unsafe {
+        if SuspendThread(thread) == u32::MAX {
+            return Kick::InHost;
+        }
+        let mut c: AlignedContext = std::mem::zeroed();
+        c.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
+        let r = if GetThreadContext(thread, &mut c.0) == 0 {
+            Kick::Retry
+        } else if std::ptr::read_volatile(&(*ctx).in_guest) == 0 {
+            Kick::InHost
+        } else if is_host_code(c.0.Rip) {
+            Kick::Retry // enter/exit asm, the VEH, or an exception dispatch
+        } else {
+            let (rip, r11) = (c.0.Rip, c.0.R11);
+            c.0.Rip = winlinux_async_entry as *const () as u64;
+            c.0.R11 = ctx as u64;
+            (*ctx).regs.rip = rip;
+            (*ctx).regs.r11 = r11;
+            if SetThreadContext(thread, &c.0) == 0 {
+                Kick::Retry
+            } else {
+                Kick::Armed
+            }
+        };
+        ResumeThread(thread);
+        r
+    }
 }
 
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {

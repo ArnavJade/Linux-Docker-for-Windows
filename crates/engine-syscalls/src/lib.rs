@@ -92,8 +92,8 @@ pub struct Process {
     pub sig_pending: std::sync::atomic::AtomicU64,
     pub sig_info: Mutex<[Option<signal::SigInfo>; 65]>,
     pub timers: timer::Timers,
-    /// The main thread's signal mask (cross-process signals check it; sigbox.rs).
-    pub main_mask: std::sync::atomic::AtomicU64,
+    /// Live guest threads by tid (signal targeting, async injection).
+    pub gthreads: Mutex<std::collections::BTreeMap<u32, signal::GThread>>,
 }
 
 /// How the guest process ended.
@@ -176,7 +176,7 @@ impl Process {
             sig_pending: Default::default(),
             sig_info: Mutex::new([None; 65]),
             timers: Default::default(),
-            main_mask: Default::default(),
+            gthreads: Default::default(),
         })
     }
 
@@ -468,6 +468,23 @@ impl Process {
 
     fn thread_loop(self: &Arc<Self>, mut ctx: Box<ThreadCtx>) -> ThreadEnd {
         signal::bind_thread(self);
+        let tid = TID.get();
+        self.gthreads.lock().unwrap().insert(
+            tid,
+            signal::GThread {
+                handle: engine_cpu::cpu::current_thread_handle() as usize,
+                ctx: &mut *ctx as *mut ThreadCtx as usize,
+                sig: signal::thread_sig(),
+            },
+        );
+        // Unregisters (under the lock) before `ctx` is freed: locals drop before args.
+        struct Unregister<'a>(&'a Process, u32);
+        impl Drop for Unregister<'_> {
+            fn drop(&mut self) {
+                self.0.gthreads.lock().unwrap().remove(&self.1);
+            }
+        }
+        let _reg = Unregister(self, tid);
         loop {
             match self.cpu.run_thread(&mut ctx) {
                 CpuStopReason::Syscall { nr, args } => {
@@ -491,7 +508,17 @@ impl Process {
                             return ThreadEnd::Group(Exit::Code(code));
                         }
                         Flow::Killed(sig) => return ThreadEnd::Group(Exit::Signal(sig)),
-                        Flow::Exec(new) => ctx = new,
+                        Flow::Exec(mut new) => {
+                            if let Some(e) = self.gthreads.lock().unwrap().get_mut(&tid) {
+                                e.ctx = &mut *new as *mut ThreadCtx as usize;
+                            }
+                            ctx = new; // the old ctx is freed after the registry moved on
+                        }
+                    }
+                }
+                CpuStopReason::Interrupted => {
+                    if let Some(sig) = self.deliver_pending(&mut ctx) {
+                        return ThreadEnd::Group(Exit::Signal(sig as i32));
                     }
                 }
                 CpuStopReason::Fault {

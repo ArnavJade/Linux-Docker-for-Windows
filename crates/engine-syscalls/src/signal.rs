@@ -9,7 +9,8 @@ use engine_abi::KSigaction;
 use engine_abi::errno::*;
 use engine_cpu::ThreadCtx;
 use std::cell::Cell;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SIGKILL: u32 = 9;
 pub const SIGSTOP: u32 = 19;
@@ -26,9 +27,16 @@ const UC_MCONTEXT: u64 = 40;
 const UC_SIGMASK: u64 = 296;
 const SIGINFO_SIZE: u64 = 128;
 
+/// Per-thread signal state, shared with the process's thread registry so other
+/// threads can direct signals here (tgkill) and see the mask (async injection).
+#[derive(Default)]
+pub struct ThreadSig {
+    pub pending: AtomicU64,
+    pub mask: AtomicU64,
+}
+
 thread_local! {
-    static MASK: Cell<u64> = const { Cell::new(0) };
-    static TPENDING: Cell<u64> = const { Cell::new(0) };
+    static TSIG: Arc<ThreadSig> = Arc::new(ThreadSig::default());
     /// sigaltstack: (sp, size, flags)
     static ALTSTACK: Cell<(u64, u64, i32)> = const { Cell::new((0, 0, SS_DISABLE)) };
     /// rt_sigsuspend: the mask to restore after the handler (saved in the frame).
@@ -54,12 +62,12 @@ fn bound() -> Option<&'static Process> {
 
 /// Same as `Process::signal_pending` for the Process bound to this thread.
 pub fn interrupted() -> bool {
-    bound().is_some_and(|p| p.signal_pending()) || TPENDING.get() & !MASK.get() != 0
+    bound().is_some_and(|p| p.signal_pending()) || tp() & !mask() != 0
 }
 
 /// signalfd: signals in `set` pending for this thread (blocked or not).
 pub fn pending_in(set: u64) -> bool {
-    bound().map_or(TPENDING.get(), |p| p.pending_set()) & set != 0
+    bound().map_or(tp(), |p| p.pending_set()) & set != 0
 }
 
 /// signalfd read: claims one pending signal in `set`.
@@ -93,15 +101,25 @@ pub fn set_suspend_restore(m: Option<u64>) {
 }
 
 pub fn mask() -> u64 {
-    MASK.get()
+    TSIG.with(|t| t.mask.load(Ordering::Relaxed))
 }
 
 pub fn set_mask(m: u64) {
     let m = m & !(bit(SIGKILL) | bit(SIGSTOP));
-    MASK.set(m);
-    if let Some(p) = bound().filter(|p| crate::current_tid() == p.pid) {
-        p.main_mask.store(m, Ordering::SeqCst);
-    }
+    TSIG.with(|t| t.mask.store(m, Ordering::SeqCst));
+}
+
+/// This thread's signal state (registered in `Process::gthreads`).
+pub fn thread_sig() -> Arc<ThreadSig> {
+    TSIG.with(|t| t.clone())
+}
+
+fn tp() -> u64 {
+    TSIG.with(|t| t.pending.load(Ordering::SeqCst))
+}
+
+fn tp_clear(sig: u32) {
+    TSIG.with(|t| t.pending.fetch_and(!bit(sig), Ordering::SeqCst));
 }
 
 pub fn bit(sig: u32) -> u64 {
@@ -159,20 +177,102 @@ impl SigInfo {
     }
 }
 
+/// A live guest thread, for signal targeting and async injection.
+pub struct GThread {
+    /// Real thread handle (SUSPEND_RESUME | GET/SET_CONTEXT), closed on drop.
+    pub handle: usize,
+    /// The ThreadCtx it runs; updated before an old one is freed (execve).
+    pub ctx: usize,
+    pub sig: Arc<ThreadSig>,
+}
+
+impl Drop for GThread {
+    fn drop(&mut self) {
+        // SAFETY: handle from cpu::current_thread_handle, owned by this entry.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle as _) };
+    }
+}
+
 impl Process {
-    /// Marks a process-directed signal pending (kill, SIGCHLD).
+    /// Marks a process-directed signal pending (kill, SIGCHLD, timers) and makes a
+    /// thread that does not block it notice even if it spins in guest code.
     pub fn raise(&self, info: SigInfo) {
         let sig = info.signo as u32;
         self.sig_info.lock().unwrap()[sig as usize] = Some(info);
         self.sig_pending.fetch_or(bit(sig), Ordering::SeqCst);
+        self.kick(sig, None);
+    }
+
+    /// tgkill/tkill to thread `tid` of this process.
+    pub fn raise_tid(&self, tid: u32, sig: u32) -> R<()> {
+        if tid == crate::current_tid() {
+            raise_thread(sig);
+            return Ok(());
+        }
+        let g = self.gthreads.lock().unwrap();
+        let t = g.get(&tid).ok_or(engine_abi::errno::ESRCH)?;
+        t.sig.pending.fetch_or(bit(sig), Ordering::SeqCst);
+        drop(g);
+        self.kick(sig, Some(tid));
+        Ok(())
+    }
+
+    /// Every live thread blocks `sig` (then a process-directed one waits).
+    pub fn blocked_everywhere(&self, sig: u32) -> bool {
+        let g = self.gthreads.lock().unwrap();
+        !g.is_empty()
+            && g.values()
+                .all(|t| t.sig.mask.load(Ordering::SeqCst) & bit(sig) != 0)
+    }
+
+    /// Async injection: stops a thread that can take pending `sig` (`tid` or any)
+    /// at its next guest instruction so the run loop delivers it. Threads inside a
+    /// syscall deliver on return by themselves. Never targets the calling thread.
+    pub fn kick(&self, sig: u32, tid: Option<u32>) {
+        use engine_cpu::cpu::{Kick, interrupt};
+        let me = crate::current_tid();
+        for _ in 0..50 {
+            let mut retry = false;
+            {
+                let g = self.gthreads.lock().unwrap();
+                let still = match tid {
+                    Some(t) => g
+                        .get(&t)
+                        .is_some_and(|e| e.sig.pending.load(Ordering::SeqCst) & bit(sig) != 0),
+                    None => self.sig_pending.load(Ordering::SeqCst) & bit(sig) != 0,
+                };
+                if !still {
+                    return;
+                }
+                for (t, e) in g.iter() {
+                    if *t == me
+                        || tid.is_some_and(|x| x != *t)
+                        || e.sig.mask.load(Ordering::SeqCst) & bit(sig) != 0
+                    {
+                        continue;
+                    }
+                    // SAFETY: entries are removed (under this lock) before their
+                    // thread exits or frees its ctx, so handle and ctx are live.
+                    match unsafe { interrupt(e.handle as _, e.ctx as *mut ThreadCtx) } {
+                        Kick::Armed => return,
+                        Kick::Retry => retry = true,
+                        Kick::InHost => {}
+                    }
+                }
+            }
+            if !retry {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// Claims a pending signal in `set` without running its handler (sigtimedwait).
     pub fn take_pending(&self, set: u64) -> Option<SigInfo> {
-        let tp = TPENDING.get() & set;
+        let tp = tp() & set;
         if tp != 0 {
             let sig = tp.trailing_zeros() + 1;
-            TPENDING.set(TPENDING.get() & !bit(sig));
+            tp_clear(sig);
             return Some(SigInfo::user(sig, self.pid));
         }
         loop {
@@ -192,23 +292,23 @@ impl Process {
     }
 
     pub fn pending_set(&self) -> u64 {
-        self.sig_pending.load(Ordering::SeqCst) | TPENDING.get()
+        self.sig_pending.load(Ordering::SeqCst) | tp()
     }
 
     /// A deliverable (unblocked) signal is pending for the calling thread.
     pub fn signal_pending(&self) -> bool {
-        (self.sig_pending.load(Ordering::SeqCst) | TPENDING.get()) & !MASK.get() != 0
+        (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask() != 0
     }
 
     /// Delivers at most one pending signal to the calling thread's `ctx`.
     /// Returns Some(sig) if its default action terminates the process.
     pub fn deliver_pending(&self, ctx: &mut ThreadCtx) -> Option<u32> {
         loop {
-            let tp = TPENDING.get() & !MASK.get();
-            let pp = self.sig_pending.load(Ordering::SeqCst) & !MASK.get();
+            let tp = tp() & !mask();
+            let pp = self.sig_pending.load(Ordering::SeqCst) & !mask();
             let (sig, info) = if tp != 0 {
                 let sig = tp.trailing_zeros() + 1;
-                TPENDING.set(TPENDING.get() & !bit(sig));
+                tp_clear(sig);
                 (sig, SigInfo::user(sig, self.pid))
             } else if pp != 0 {
                 let sig = pp.trailing_zeros() + 1;
@@ -302,18 +402,18 @@ impl Process {
             0x2b_0000_0000_0033, // cs=0x33, gs=0, fs=0, ss=0x2b
             0,
             if info.addr != 0 { 14 } else { 0 }, // trapno (#PF) for faults
-            MASK.get(),
+            mask(),
             info.addr, // cr2
             fpstate,
         ];
         u[(UC_MCONTEXT / 8) as usize..(UC_MCONTEXT / 8) as usize + mc.len()].copy_from_slice(&mc);
-        u[(UC_SIGMASK / 8) as usize] = SUSPEND_RESTORE.take().unwrap_or(MASK.get());
+        u[(UC_SIGMASK / 8) as usize] = SUSPEND_RESTORE.take().unwrap_or(mask());
         // SAFETY: plain u64 array viewed as bytes.
         let ub = unsafe { std::slice::from_raw_parts(u.as_ptr() as *const u8, UC_SIZE as usize) };
         write(m, uc, ub)?;
         write(m, si, &info.bytes())?;
         let sig = info.signo as u32;
-        let mut newmask = MASK.get() | act.mask;
+        let mut newmask = mask() | act.mask;
         if act.flags & SA_NODEFER == 0 {
             newmask |= bit(sig);
         }
@@ -385,14 +485,14 @@ pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
 
 /// tgkill/tkill to the calling thread itself.
 pub fn raise_thread(sig: u32) {
-    TPENDING.set(TPENDING.get() | bit(sig));
+    TSIG.with(|t| t.pending.fetch_or(bit(sig), Ordering::SeqCst));
 }
 
 /// Fork child / new thread: reset per-thread state (altstack is not inherited by
 /// threads; the mask is).
 pub fn init_thread(mask: u64) {
     set_mask(mask);
-    TPENDING.set(0);
+    TSIG.with(|t| t.pending.store(0, Ordering::SeqCst));
     ALTSTACK.set((0, 0, SS_DISABLE));
 }
 

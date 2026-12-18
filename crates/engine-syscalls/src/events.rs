@@ -1,7 +1,6 @@
 //! epoll and eventfd. Readiness is computed on demand (no host event plumbing yet),
-//! so waiters poll with a short backoff. shortcut: EPOLLET is treated as
-//! level-triggered (spurious wakeups are legal; correct ET users then see EAGAIN);
-//! upgrade to event-driven readiness when latency matters (S3-01 follow-up).
+//! so waiters poll with a short backoff. EPOLLET is emulated (see `Epoll::collect`).
+//! shortcut: readiness is polled, not event-driven; upgrade when latency matters.
 use crate::vfs::{FileKind, OpenFile, Stdio, std_handle};
 use engine_abi::errno::*;
 use std::collections::BTreeMap;
@@ -11,9 +10,17 @@ pub const EPOLLIN: u32 = 0x1;
 pub const EPOLLOUT: u32 = 0x4;
 pub const EPOLLHUP: u32 = 0x10;
 pub const EPOLLONESHOT: u32 = 1 << 30;
+pub const EPOLLET: u32 = 1 << 31;
 
-/// (open file, requested events, user data)
-pub type Interest = (Weak<OpenFile>, u32, u64);
+pub struct Interest {
+    pub file: Weak<OpenFile>,
+    pub events: u32,
+    pub data: u64,
+    /// EPOLLET: bits reported and still ready since then.
+    pub last: u32,
+    /// EPOLLET: `file.eagain` when `last` was set.
+    pub seen: u32,
+}
 
 #[derive(Default)]
 pub struct Epoll {
@@ -25,18 +32,34 @@ impl Epoll {
     pub fn collect(&self, max: usize) -> Vec<(u32, u64)> {
         let mut out = Vec::new();
         let mut m = self.interest.lock().unwrap();
-        m.retain(|_, (w, ..)| w.strong_count() > 0);
-        for (w, ev, data) in m.values_mut() {
+        m.retain(|_, i| i.file.strong_count() > 0);
+        for i in m.values_mut() {
             if out.len() >= max {
                 break;
             }
-            let Some(f) = w.upgrade() else { continue };
-            let r = readiness(&f, *ev | EPOLLHUP);
-            if r != 0 {
-                out.push((r, *data));
-                if *ev & EPOLLONESHOT != 0 {
-                    *ev = 0; // disarmed until EPOLL_CTL_MOD
+            let Some(f) = i.file.upgrade() else { continue };
+            let r = readiness(&f, i.events | EPOLLHUP);
+            if i.events & EPOLLET != 0 {
+                // Edge emulation: a bit fires when it newly became ready, or again
+                // after the app hit EAGAIN on the file (Linux would see new data
+                // arrive then). Level reporting made Go's netpoller spin forever.
+                let now = f.eagain.load(std::sync::atomic::Ordering::Relaxed);
+                if now != i.seen {
+                    i.seen = now;
+                    i.last = 0;
                 }
+                i.last &= r;
+                let new = r & !i.last;
+                if new == 0 {
+                    continue;
+                }
+                i.last |= r;
+            } else if r == 0 {
+                continue;
+            }
+            out.push((r, i.data));
+            if i.events & EPOLLONESHOT != 0 {
+                i.events = 0; // disarmed until EPOLL_CTL_MOD
             }
         }
         out

@@ -410,7 +410,7 @@ impl Overlay {
         }
         if n.is_dir() {
             // Only whiteout tombstones can remain in an empty upper dir.
-            for (name, _) in self.layers[0].list(ino)? {
+            for (name, _) in w.list(ino)? {
                 w.remove_dirent(ino, &name)?;
             }
         }

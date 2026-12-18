@@ -1,5 +1,5 @@
-//! Linux pipes as inheritable, overlapped Windows named pipes, so they survive fork (a
-//! forked child is a new Windows process that inherits handles by value).
+//! Linux pipes as overlapped Windows named pipes. They are not inheritable: fork
+//! duplicates each fd's handle into the child explicitly (F30).
 // HANDLEs are opaque kernel values typed as pointers; they are never dereferenced.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 use engine_abi::errno::*;
@@ -9,7 +9,7 @@ use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
-/// An owned, inheritable Win32 handle (closed on drop).
+/// An owned Win32 handle (closed on drop).
 #[derive(Debug)]
 pub struct Handle(pub HANDLE);
 
@@ -30,7 +30,7 @@ impl Handle {
     }
 }
 
-/// (read end, write end), both inheritable and overlapped. A named pipe, not
+/// (read end, write end), both overlapped and not inheritable. A named pipe, not
 /// CreatePipe: on a synchronous pipe, PeekNamedPipe (poll readiness) blocks
 /// while another thread or process sits in ReadFile on the same handle.
 pub fn pipe() -> Result<(Handle, Handle), i32> {
@@ -46,7 +46,7 @@ pub fn pipe() -> Result<(Handle, Handle), i32> {
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: std::ptr::null_mut(),
-        bInheritHandle: 1,
+        bInheritHandle: 0, // fork duplicates explicitly (F30)
     };
     let name: Vec<u16> = format!(
         r"\\.\pipe\winlinux-{}-{}",

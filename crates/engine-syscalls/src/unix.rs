@@ -127,11 +127,6 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
-fn inheritable(h: HANDLE, on: bool) {
-    // SAFETY: valid handle we own.
-    unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, on as u32) };
-}
-
 /// A new server instance of `name` (not inheritable until it is accepted).
 fn instance(name: &str, first: bool) -> Result<Handle, u32> {
     let w = wide(name);
@@ -161,13 +156,13 @@ fn instance(name: &str, first: bool) -> Result<Handle, u32> {
     Ok(Handle(h))
 }
 
-/// Client end of `name` (inheritable, message read mode).
+/// Client end of `name` (message read mode; fork duplicates it explicitly, F30).
 fn open_client(name: &str) -> Result<Handle, u32> {
     let w = wide(name);
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: std::ptr::null_mut(),
-        bInheritHandle: 1,
+        bInheritHandle: 0,
     };
     // SAFETY: w is NUL-terminated; sa is a valid local.
     let h = unsafe {
@@ -457,7 +452,6 @@ impl Unix {
         );
         let s = instance(&name, true).map_err(|_| EMFILE)?;
         let c = open_client(&name).map_err(|_| EMFILE)?;
-        inheritable(s.0, true);
         let (a, b) = (Unix::connected(ty, s, me), Unix::connected(ty, c, me));
         a.st.lock().unwrap().peer_cred = Some(me);
         b.st.lock().unwrap().peer_cred = Some(me);
@@ -575,7 +569,6 @@ impl Unix {
             Item::Conn(h) => h,
             Item::Dgram(_) => return Err(EINVAL),
         };
-        inheritable(h.0, true);
         let me = cred_of(p);
         // Our credentials for the client's SO_PEERCRED; a dead client is the reader's problem.
         let _ = pipe::write(h.0, &frame(KIND_HELLO, me, &[], &[], &[]));
@@ -615,7 +608,6 @@ impl Unix {
                         ERROR_PIPE_BUSY if nonblock => EAGAIN,
                         _ => ECONNREFUSED,
                     })?;
-                    inheritable(h.0, false);
                     st.dest = Some((name, h));
                 }
                 let h = st.dest.as_ref().unwrap().1.0;

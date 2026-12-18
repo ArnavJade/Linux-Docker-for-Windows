@@ -39,6 +39,14 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
         let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
     }
     let r = call(p, ctx, nr, a);
+    // read/write/readv/writev/sendto/recvfrom/sendmsg/recvmsg/accept/accept4/connect:
+    // EAGAIN re-arms edge-triggered epoll interests in this file (events.rs).
+    if matches!(r, Err(EAGAIN) | Err(EINPROGRESS))
+        && matches!(nr, 0 | 1 | 19 | 20 | 42 | 43 | 44 | 45 | 46 | 47 | 288)
+        && let Ok(f) = p.fd(a[0])
+    {
+        f.eagain.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if p.strace {
         let name = engine_abi::sysno::name(nr).unwrap_or("?");
         let ret = match &r {
@@ -1260,7 +1268,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         60 => Ok(Flow::ThreadExit((a[0] & 0xff) as i32)),
         231 => Ok(Flow::Exit((a[0] & 0xff) as i32)),
         61 => {
-            let (pid, status) = crate::fork::wait(p, a[0] as i32, a[2] & 1 != 0)?;
+            let (pid, status) = crate::fork::wait(p, a[0] as i32, a[2] & 1 != 0, false)?;
             if a[1] != 0 && pid != 0 {
                 write_val(m, a[1], &status)?;
             }
@@ -1272,7 +1280,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         247 => {
             // waitid(idtype, id, infop, options): P_ALL=0, P_PID=1
             let pid = if a[0] == 1 { a[1] as i32 } else { -1 };
-            let (cpid, status) = crate::fork::wait(p, pid, a[3] & 1 != 0)?;
+            let (cpid, status) = crate::fork::wait(p, pid, a[3] & 1 != 0, a[3] & 0x100_0000 != 0)?;
             if a[2] != 0 {
                 let mut si = [0u8; 128];
                 if cpid != 0 {
@@ -1299,7 +1307,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if sig > 64 {
                 return Err(EINVAL);
             }
-            let to_self = pid == p.pid as i32
+            let own_thread = nr != 62 && p.gthreads.lock().unwrap().contains_key(&(pid as u32));
+            let to_self = own_thread
+                || pid == p.pid as i32
                 || pid == 0
                 || (nr != 62 && (pid as u32 == crate::current_tid() || pid == 1 && p.pid == 1));
             if to_self || (nr == 234 && a[0] as u32 == p.pid) {
@@ -1307,9 +1317,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     if nr == 62 {
                         p.raise(crate::signal::SigInfo::user(sig as u32, p.pid));
                     } else {
-                        // shortcut: tgkill/tkill to *another* thread of ours is delivered to the
-                        // calling thread (no cross-thread injection yet).
-                        crate::signal::raise_thread(sig as u32);
+                        let tid = if nr == 234 { a[1] } else { a[0] } as u32;
+                        p.raise_tid(tid, sig as u32)?;
                     }
                 }
                 return ok(0);
@@ -1873,13 +1882,22 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 1 | 3 => {
                     let ev: [u32; 3] = read_val(&p.mem, a[3])?; // struct epoll_event is packed: u32 + u64
                     let data = ev[1] as u64 | (ev[2] as u64) << 32;
-                    if op == 1 && m.get(&fd).is_some_and(|(w, ..)| w.strong_count() > 0) {
+                    if op == 1 && m.get(&fd).is_some_and(|i| i.file.strong_count() > 0) {
                         return Err(EEXIST);
                     }
                     if op == 3 && !m.contains_key(&fd) {
                         return Err(ENOENT);
                     }
-                    m.insert(fd, (Arc::downgrade(&target), ev[0], data));
+                    m.insert(
+                        fd,
+                        crate::events::Interest {
+                            file: Arc::downgrade(&target),
+                            events: ev[0],
+                            data,
+                            last: 0,
+                            seen: target.eagain.load(std::sync::atomic::Ordering::Relaxed),
+                        },
+                    );
                 }
                 2 => {
                     m.remove(&fd).ok_or(ENOENT)?;

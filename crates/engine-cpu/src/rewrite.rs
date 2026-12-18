@@ -11,6 +11,15 @@
 //! * ud2 path: otherwise the 2 syscall bytes become `ud2` (0F 0B) and the VEH
 //!   redirects that exact address to the syscall entry.
 //!
+//! * fs: sites: every instruction with an explicit `fs:` memory operand (TLS:
+//!   Go's `fs:[-8]`, glibc's stack canary `fs:[0x28]`, musl's `fs:[0]`) is moved
+//!   into a stub the same way and expanded to read the guest FS base from a TEB
+//!   TLS slot (`expand_fs`). Windows resets the FS base on context switches (F2);
+//!   without this every first TLS access after a switch faulted, and the VEH
+//!   repair ran Windows exception dispatch ON THE GUEST STACK, which overwrote
+//!   neighbouring goroutine stacks in Go programs (F27). Unpatched fs: sites
+//!   still fall back to the VEH repair.
+//!
 //! shortcut: linear-sweep decoding. Data embedded in .text that happens to decode
 //! as `syscall` would be patched (corrupting the data), and a real syscall hidden
 //! by a misaligned sweep would run unpatched. The Stage 6 DBT backend closes this.
@@ -18,8 +27,9 @@ use crate::cpu;
 use crate::mem::{GuestMemory, PAGE};
 use engine_abi::flags::*;
 use iced_x86::{
-    BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, FlowControl, Instruction,
-    InstructionBlock, Mnemonic,
+    BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, Encoder, FlowControl,
+    Instruction, InstructionBlock, InstructionInfoFactory, MemoryOperand, Mnemonic, OpKind,
+    Register,
 };
 use std::collections::HashSet;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
@@ -30,9 +40,12 @@ pub struct RewriteStats {
     pub syscalls: usize,
     pub jmp_patched: usize,
     pub ud2_patched: usize,
+    /// `fs:` instructions moved into stubs (the rest keep using the VEH repair).
+    pub fs_patched: usize,
+    pub fs_sites: usize,
 }
 
-const STUB_MAX: usize = 128;
+const STUB_MAX: usize = 192;
 
 fn is_padding(i: &Instruction) -> bool {
     matches!(i.mnemonic(), Mnemonic::Nop | Mnemonic::Int3 | Mnemonic::Ud2)
@@ -46,7 +59,7 @@ pub fn plan_window(
     targets: &HashSet<u64>,
 ) -> Option<(usize, usize)> {
     let is_target = |i: &Instruction| targets.contains(&i.ip());
-    let (mut lo, mut size) = (idx, 2usize);
+    let (mut lo, mut size) = (idx, ins[idx].len());
     while size < 5 && lo > 0 && !is_target(&ins[lo]) {
         let p = &ins[lo - 1];
         if p.flow_control() != FlowControl::Next || is_padding(p) || p.next_ip() != ins[lo].ip() {
@@ -88,23 +101,126 @@ fn jmp_abs(out: &mut Vec<u8>, target: u64) {
     out.extend_from_slice(&target.to_le_bytes());
 }
 
-/// Stub bytes for window [lo, hi] containing syscall `idx`, placed at `ip`.
+/// Guest instruction with an explicit `fs:` memory operand we can expand.
+pub fn is_fs_site(i: &Instruction) -> bool {
+    let reg_ok = |r: Register| r == Register::None || r.is_gpr64();
+    i.memory_segment() == Register::FS
+        && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory)
+        && !i.is_ip_rel_memory_operand()
+        && !i.is_vsib()
+        && reg_ok(i.memory_base())
+        && reg_ok(i.memory_index())
+        && i32::try_from(i.memory_displacement64() as i64).is_ok()
+}
+
+/// `mov gs:[disp], r` (store) or `mov r, gs:[disp]` (load), 64-bit.
+fn gs_mov(out: &mut Vec<u8>, r: Register, disp: u32, load: bool) {
+    let n = r.number() as u8;
+    out.extend_from_slice(&[0x65, 0x48 | (n >> 3) << 2, if load { 0x8B } else { 0x89 }]);
+    out.extend_from_slice(&[(n & 7) << 3 | 4, 0x25]);
+    out.extend_from_slice(&disp.to_le_bytes());
+}
+
+/// `op ..., fs:[b+i*s+d]` -> save rT in a TEB scratch slot; rT = guest FS base
+/// (TEB slot); rT += b (lea); `op ..., [rT+i*s+d]`; restore rT. No stack, no flags.
+pub fn expand_fs(i: &Instruction) -> Option<Vec<u8>> {
+    use Register::*;
+    let mut f = InstructionInfoFactory::new();
+    let used: Vec<Register> = f
+        .info(i)
+        .used_registers()
+        .iter()
+        .map(|u| u.register().full_register())
+        .collect();
+    let t = [
+        R11, R10, R9, R8, RCX, RDX, RSI, RDI, RBX, RBP, RAX, R12, R13, R14, R15,
+    ]
+    .into_iter()
+    .find(|r| !used.contains(r))?;
+    let mut out = Vec::new();
+    gs_mov(&mut out, t, cpu::scratch_slot_disp(), false);
+    gs_mov(&mut out, t, cpu::fs_slot_disp(), true);
+    let mut enc = Encoder::new(64);
+    if i.memory_base() != None {
+        let lea = Instruction::with2(
+            Code::Lea_r64_m,
+            t,
+            MemoryOperand::with_base_index(t, i.memory_base()),
+        )
+        .ok()?;
+        enc.encode(&lea, 0).ok()?;
+    }
+    let d = i.memory_displacement64() as i64;
+    // `mov al/ax/eax/rax, moffs` (and stores) cannot take a base register: use the
+    // ModRM form of the same move.
+    let moffs = match i.code() {
+        Code::Mov_AL_moffs8 => Some((Code::Mov_r8_rm8, true)),
+        Code::Mov_AX_moffs16 => Some((Code::Mov_r16_rm16, true)),
+        Code::Mov_EAX_moffs32 => Some((Code::Mov_r32_rm32, true)),
+        Code::Mov_RAX_moffs64 => Some((Code::Mov_r64_rm64, true)),
+        Code::Mov_moffs8_AL => Some((Code::Mov_rm8_r8, false)),
+        Code::Mov_moffs16_AX => Some((Code::Mov_rm16_r16, false)),
+        Code::Mov_moffs32_EAX => Some((Code::Mov_rm32_r32, false)),
+        Code::Mov_moffs64_RAX => Some((Code::Mov_rm64_r64, false)),
+        _ => Option::None,
+    };
+    let m = MemoryOperand::with_base_displ(t, d);
+    let op = match moffs {
+        Some((c, true)) => Instruction::with2(c, i.op0_register(), m).ok()?,
+        Some((c, false)) => Instruction::with2(c, m, i.op1_register()).ok()?,
+        Option::None => {
+            let mut op = *i;
+            op.set_segment_prefix(None);
+            op.set_memory_base(t);
+            // iced: displ size 8 = disp32 with 64-bit addressing (4 means addr32)
+            op.set_memory_displ_size(if d == 0 {
+                0
+            } else if i8::try_from(d).is_ok() {
+                1
+            } else {
+                8
+            });
+            op
+        }
+    };
+    enc.encode(&op, 0).ok()?;
+    out.extend(enc.take_buffer());
+    gs_mov(&mut out, t, cpu::scratch_slot_disp(), true);
+    Some(out)
+}
+
+/// Stub bytes for window [lo, hi], placed at `ip`: plain instructions are
+/// relocated, `syscall` becomes `mov rcx, ret; jmp entry`, fs: sites are expanded.
 pub fn build_stub(
     ins: &[Instruction],
     lo: usize,
-    idx: usize,
     hi: usize,
     ip: u64,
     entry: u64,
 ) -> Option<Vec<u8>> {
-    let mut out = encode(&ins[lo..idx], ip)?;
-    let cont = ip + out.len() as u64 + 10 + 14;
-    let ret = if hi == idx { ins[idx].next_ip() } else { cont };
-    out.extend_from_slice(&[0x48, 0xB9]); // mov rcx, imm64 (Linux: RCX = return RIP)
-    out.extend_from_slice(&ret.to_le_bytes());
-    jmp_abs(&mut out, entry);
-    if hi > idx {
-        out.extend(encode(&ins[idx + 1..=hi], cont)?);
+    let mut out = Vec::new();
+    let mut run = lo;
+    let mut ends_in_syscall = false;
+    for k in lo..=hi {
+        let sys = ins[k].code() == Code::Syscall;
+        if !sys && !is_fs_site(&ins[k]) {
+            continue;
+        }
+        out.extend(encode(&ins[run..k], ip + out.len() as u64)?);
+        run = k + 1;
+        if sys {
+            let cont = ip + out.len() as u64 + 10 + 14;
+            let ret = if k == hi { ins[k].next_ip() } else { cont };
+            out.extend_from_slice(&[0x48, 0xB9]); // mov rcx, imm64 (Linux: RCX = return RIP)
+            out.extend_from_slice(&ret.to_le_bytes());
+            jmp_abs(&mut out, entry);
+            ends_in_syscall = k == hi;
+        } else {
+            out.extend(expand_fs(&ins[k])?);
+        }
+    }
+    if !ends_in_syscall {
+        out.extend(encode(&ins[run..=hi], ip + out.len() as u64)?);
         jmp_abs(&mut out, ins[hi].next_ip());
     }
     (out.len() <= STUB_MAX).then_some(out)
@@ -121,7 +237,7 @@ pub fn rewrite_region_with(
     // SAFETY: caller guarantees [start, start+len) is mapped and readable.
     let code = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) };
     let mut st = RewriteStats::default();
-    if !code.windows(2).any(|w| w == [0x0F, 0x05]) {
+    if !code.windows(2).any(|w| w == [0x0F, 0x05]) && !code.contains(&0x64) {
         return Ok(st);
     }
     let ins: Vec<Instruction> = Decoder::with_ip(64, code, start, DecoderOptions::NONE)
@@ -142,12 +258,16 @@ pub fn rewrite_region_with(
     let sites: Vec<usize> = ins
         .iter()
         .enumerate()
-        .filter(|(_, i)| i.code() == Code::Syscall)
+        .filter(|(_, i)| i.code() == Code::Syscall || is_fs_site(i))
         .map(|(k, _)| k)
         .collect();
-    st.syscalls = sites.len();
+    st.syscalls = sites
+        .iter()
+        .filter(|&&k| ins[k].code() == Code::Syscall)
+        .count();
+    st.fs_sites = sites.len() - st.syscalls;
     if sites.is_empty() {
-        return Ok(st); // 0F 05 bytes only inside other instructions / data
+        return Ok(st); // 0F 05 / 64 bytes only inside other instructions / data
     }
     let entry = cpu::syscall_entry_stub();
     let stub_len = (sites.len() * STUB_MAX) as u64;
@@ -165,11 +285,20 @@ pub fn rewrite_region_with(
     let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut covered_until = 0u64; // windows must not overlap
     for &idx in &sites {
+        if ins[idx].ip() < covered_until {
+            // inside the previous window: its stub already handles this site
+            if ins[idx].code() == Code::Syscall {
+                st.jmp_patched += 1;
+            } else {
+                st.fs_patched += 1;
+            }
+            continue;
+        }
+        let is_sys = ins[idx].code() == Code::Syscall;
         let planned =
             plan_window(&ins, idx, &targets).filter(|&(lo, _)| ins[lo].ip() >= covered_until);
-        let stub = planned.and_then(|(lo, hi)| {
-            build_stub(&ins, lo, idx, hi, stub_ip, entry).map(|b| (lo, hi, b))
-        });
+        let stub = planned
+            .and_then(|(lo, hi)| build_stub(&ins, lo, hi, stub_ip, entry).map(|b| (lo, hi, b)));
         match stub {
             Some((lo, hi, bytes))
                 if (stub_ip as i64 - (ins[lo].ip() as i64 + 5)).unsigned_abs() < (1 << 31) =>
@@ -186,12 +315,17 @@ pub fn rewrite_region_with(
                 stub_ip += bytes.len().next_multiple_of(16) as u64;
                 patches.push((site, p));
                 covered_until = ins[hi].next_ip();
-                st.jmp_patched += 1;
+                if is_sys {
+                    st.jmp_patched += 1;
+                } else {
+                    st.fs_patched += 1;
+                }
             }
-            _ => {
+            _ if is_sys => {
                 ud2.push(ins[idx].ip());
                 st.ud2_patched += 1;
             }
+            _ => {} // fs: site left as is: the VEH repairs FS if it faults
         }
     }
     for (site, p) in patches {

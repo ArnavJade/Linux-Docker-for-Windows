@@ -78,7 +78,11 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
     Invoke-Expect 's3-busybox-timeout' '^rc=143$' { & $wl run alpine:3.20 sh -c 'timeout 1 sleep 5; echo rc=$?' }
     Invoke-Expect 's3-coreutils-timeout' '^rc=124$' { & $wl run debian:bookworm-slim bash -c 'timeout 0.3 sleep 3; echo rc=$?' }
+    # D32: a pending signal interrupts wait (trap handler runs while waiting).
+    Invoke-Expect 's3-trap-wait' '^got$' { & $wl run debian:bookworm-slim bash -c 'h() { echo got; kill $c; exit 0; }; sleep 30 & c=$!; trap h TERM; (sleep 0.3; kill -TERM $$) & wait $c; echo not-here' }
     Invoke-Step 'pull-python' { & $wl pull python:3.12-slim }
+    # D30: SIGALRM reaches a thread spinning in bytecode without syscalls.
+    Invoke-Expect 's3-alarm-spin' '^ok$' { & $wl run python:3.12-slim python3 -c 'import signal,os; signal.signal(14, lambda *a: print(chr(111)+chr(107), flush=True) or os._exit(0)); signal.alarm(1); sum(1 for _ in iter(int,1))' }
     Invoke-Expect 's3-python-mp-pool' '^\[1, 4, 9\]$' { & $wl run python:3.12-slim python3 -c 'import multiprocessing as m; print(m.Pool(2).map(abs,[-1,-4,-9]))' }
     Invoke-Expect 's3-mkdir-p-root' '^ok$' { & $wl run alpine:3.20 sh -c 'mkdir -p /proc /tmp/a/b && echo ok' }
     Invoke-Step 'pull-node' { & $wl pull node:22-alpine }

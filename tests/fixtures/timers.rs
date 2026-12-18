@@ -2,7 +2,9 @@
 // SIGEV_SIGNAL + si_value, timerfd (relative, interval, absolute, poll), signalfd
 // (blocked signal read via fd), CLOCK_MONOTONIC consistent across fork, and
 // cross-process kill(): handler with si_pid, default-fatal while blocked in read,
-// ESRCH for an unknown pid.
+// ESRCH for an unknown pid; async injection: tgkill to a thread spinning in pure
+// compute runs the handler on that thread, and a process-directed signal blocked by
+// main reaches a spinning thread; epoll EPOLLET edges on a pipe (Go's netpoller).
 // Prints "timers OK" and exits 0.
 // The u8 pointer types are ABI-identical to the c_void ones libc declares.
 #![allow(suspicious_runtime_symbol_definitions)]
@@ -61,13 +63,75 @@ unsafe extern "C" {
     fn pipe(fds: *mut [i32; 2]) -> i32;
     fn write(fd: i32, b: *const u8, n: usize) -> isize;
     fn _exit(c: i32) -> !;
+    fn syscall(nr: i64, ...) -> i64;
     fn __errno_location() -> *mut i32;
+    fn pipe2(fds: *mut [i32; 2], fl: i32) -> i32;
+    fn epoll_create1(fl: i32) -> i32;
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut EpEv) -> i32;
+    fn epoll_wait(ep: i32, ev: *mut EpEv, max: i32, ms: i32) -> i32;
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+struct EpEv {
+    events: u32,
+    data: u64,
+}
+
+/// Events from one non-blocking epoll_wait on `ep` (0 = nothing ready).
+fn ep_events(ep: i32) -> u32 {
+    let mut e = [EpEv::default(); 4];
+    // SAFETY: e has room for 4 records.
+    match unsafe { epoll_wait(ep, e.as_mut_ptr(), 4, 0) } {
+        0 => 0,
+        1 => e[0].events,
+        n => panic!("epoll_wait returned {n}"),
+    }
+}
+
+fn ep_watch(fd: i32, events: u32) -> i32 {
+    // SAFETY: plain syscalls on our own fds.
+    unsafe {
+        let ep = epoll_create1(0);
+        let mut ev = EpEv { events, data: fd as u64 };
+        assert_eq!(epoll_ctl(ep, 1, fd, &mut ev), 0);
+        ep
+    }
 }
 
 static ALRM: AtomicI32 = AtomicI32::new(0);
 static TVAL: AtomicU64 = AtomicU64::new(0);
 static TCODE: AtomicI32 = AtomicI32::new(0);
 static FROM: AtomicI32 = AtomicI32::new(0);
+static SPIN_TID: AtomicI32 = AtomicI32::new(0);
+static HANDLER_TID: AtomicI32 = AtomicI32::new(0);
+static STOP: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_stop(sig: i32) {
+    // SAFETY: gettid is async-signal-safe.
+    HANDLER_TID.store(unsafe { syscall(186) } as i32, SeqCst);
+    STOP.store(sig, SeqCst);
+}
+
+/// Spawns a thread that spins without syscalls until a handler sets STOP.
+fn spinner() -> std::thread::JoinHandle<u64> {
+    STOP.store(0, SeqCst);
+    SPIN_TID.store(0, SeqCst);
+    let h = std::thread::spawn(|| {
+        // SAFETY: gettid.
+        SPIN_TID.store(unsafe { syscall(186) } as i32, SeqCst);
+        let mut x = 0u64;
+        while STOP.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            x = x.wrapping_add(1);
+        }
+        x
+    });
+    while SPIN_TID.load(SeqCst) == 0 {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    h
+}
 
 extern "C" fn on_alrm(_: i32) {
     ALRM.fetch_add(1, SeqCst);
@@ -240,6 +304,52 @@ fn main() {
         assert_eq!(st & 0x7f, 15, "blocked child not killed by SIGTERM");
         assert_eq!(kill(0x7ff0_0000, 0), -1);
         assert_eq!(*__errno_location(), 3); // ESRCH
+
+        // 8. Async injection. A hang here is the failure mode: SIGALRM (default
+        // action) ends the process after 5 s instead of hanging the gate.
+        let dfl = SigAction { handler: 0, mask: [0; 16], flags: 0, restorer: 0 };
+        sigaction(14, &dfl, std::ptr::null_mut());
+        alarm(5);
+        handle(40, on_stop as extern "C" fn(i32) as usize, 0);
+        handle(41, on_stop as extern "C" fn(i32) as usize, 0);
+        let h = spinner();
+        let tid = SPIN_TID.load(SeqCst);
+        assert_eq!(syscall(234, getpid() as i64, tid as i64, 40i64), 0);
+        assert!(h.join().unwrap() > 0);
+        assert_eq!((STOP.load(SeqCst), HANDLER_TID.load(SeqCst)), (40, tid), "tgkill handler thread");
+        // Process-directed, blocked in main: only the spinning thread can take it.
+        let h = spinner();
+        let mut set = [0u64; 16];
+        set[0] = 1 << (41 - 1);
+        assert_eq!(sigprocmask(0, &set, std::ptr::null_mut()), 0);
+        assert_eq!(kill(getpid(), 41), 0);
+        assert!(h.join().unwrap() > 0);
+        assert_eq!((STOP.load(SeqCst), HANDLER_TID.load(SeqCst)), (41, SPIN_TID.load(SeqCst)));
+        assert_eq!(sigprocmask(1, &set, std::ptr::null_mut()), 0); // SIG_UNBLOCK
+        alarm(0);
+
+        // 9. EPOLLET (1<<31) on a non-blocking pipe: an edge fires once; it fires
+        // again only after new data following EAGAIN. Level interests repeat.
+        let mut fds = [0; 2];
+        assert_eq!(pipe2(&mut fds, 0o4000), 0); // O_NONBLOCK
+        let (r, w) = (fds[0], fds[1]);
+        let et = 1u32 << 31;
+        let ep_w = ep_watch(w, 4 | et);
+        assert_eq!(ep_events(ep_w), 4, "ET writable once");
+        assert_eq!(ep_events(ep_w), 0, "ET writable not repeated (Go netpoll spin)");
+        let ep_r = ep_watch(r, 1 | et);
+        let ep_lt = ep_watch(r, 1);
+        assert_eq!(ep_events(ep_r), 0);
+        assert_eq!(write(w, b"ab".as_ptr(), 2), 2);
+        assert_eq!(ep_events(ep_r), 1, "ET readable edge");
+        assert_eq!(ep_events(ep_r), 0, "ET edge not repeated");
+        assert_eq!((ep_events(ep_lt), ep_events(ep_lt)), (1, 1), "LT repeats");
+        let mut b = [0u8; 8];
+        assert_eq!(sys_read(r, b.as_mut_ptr(), 8), 2);
+        assert_eq!(sys_read(r, b.as_mut_ptr(), 8), -1); // EAGAIN re-arms the edge
+        assert_eq!(ep_events(ep_r), 0);
+        assert_eq!(write(w, b"c".as_ptr(), 1), 1);
+        assert_eq!(ep_events(ep_r), 1, "ET edge after EAGAIN + new data");
     }
     println!("timers OK");
 }

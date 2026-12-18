@@ -11,6 +11,8 @@ use redb::{
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use crate::gate::{Gate, GateGuard};
+
 pub const INODES: TableDefinition<u64, &[u8]> = TableDefinition::new("inodes");
 /// (parent ino, raw name bytes) -> child ino; WHITEOUT marks an overlay tombstone.
 pub const DIRENTS: TableDefinition<(u64, &[u8]), u64> = TableDefinition::new("dirents");
@@ -31,6 +33,8 @@ pub struct Layer {
     db: Db,
     /// Upper layers only: directory holding file bytes named by inode hex.
     pub upper_dir: Option<PathBuf>,
+    /// Writable layers: cross-process lock held around every transaction (F31).
+    gate: Option<Gate>,
 }
 
 impl Layer {
@@ -38,6 +42,7 @@ impl Layer {
         Ok(Layer {
             db: Db::Ro(ReadOnlyDatabase::open(path).map_err(dberr)?),
             upper_dir: None,
+            gate: None, // immutable: no writer to exclude
         })
     }
 
@@ -46,15 +51,26 @@ impl Layer {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
+        if !path.exists() {
+            drop(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?,
+            );
+        }
+        let gate = Gate::for_db(path)?; // canonical path: the file must exist
+        let held = gate.enter()?; // the open and the root-inode write run alone
         let mut b = Builder::new();
         b.set_concurrency_mode(ConcurrencyMode::MultiWriter);
         let db = b.create(path).map_err(dberr)?;
         if let Some(d) = &upper_dir {
             std::fs::create_dir_all(d)?;
         }
-        let l = Layer {
+        let mut l = Layer {
             db: Db::Rw(db),
             upper_dir,
+            gate: None,
         };
         l.write(|w| {
             if w.inode(ROOT_INO)?.is_none() {
@@ -62,7 +78,14 @@ impl Layer {
             }
             Ok(())
         })?;
+        drop(held);
+        l.gate = Some(gate);
         Ok(l)
+    }
+
+    /// Enters the gate (writable layers only); recursive for this thread.
+    fn gated(&self) -> io::Result<Option<GateGuard<'_>>> {
+        self.gate.as_ref().map(Gate::enter).transpose()
     }
 
     fn rtx(&self) -> io::Result<ReadTransaction> {
@@ -74,12 +97,14 @@ impl Layer {
     }
 
     pub fn inode(&self, ino: u64) -> io::Result<Option<Inode>> {
+        let _g = self.gated()?; // declared first: dropped after the transaction
         let t = self.rtx()?.open_table(INODES).map_err(dberr)?;
         let r = t.get(ino).map_err(dberr)?;
         Ok(r.and_then(|g| Inode::decode(g.value())))
     }
 
     pub fn lookup(&self, parent: u64, name: &[u8]) -> io::Result<Option<u64>> {
+        let _g = self.gated()?; // declared first: dropped after the transaction
         let t = self.rtx()?.open_table(DIRENTS).map_err(dberr)?;
         let r = t.get((parent, name)).map_err(dberr)?;
         Ok(r.map(|g| g.value()))
@@ -87,6 +112,7 @@ impl Layer {
 
     /// Entries of `parent` sorted by name (whiteouts included as WHITEOUT).
     pub fn list(&self, parent: u64) -> io::Result<Vec<(Vec<u8>, u64)>> {
+        let _g = self.gated()?; // declared first: dropped after the transaction
         let t = self.rtx()?.open_table(DIRENTS).map_err(dberr)?;
         let lo: (u64, &[u8]) = (parent, &[]);
         let hi: (u64, &[u8]) = (parent + 1, &[]);
@@ -102,6 +128,7 @@ impl Layer {
         let Db::Rw(db) = &self.db else {
             return Err(io::Error::from(io::ErrorKind::ReadOnlyFilesystem));
         };
+        let _g = self.gated()?;
         let tx = db.begin_write().map_err(dberr)?;
         let r = {
             let mut w = Writer {
@@ -154,6 +181,17 @@ impl Writer<'_> {
     pub fn remove_dirent(&mut self, parent: u64, name: &[u8]) -> io::Result<()> {
         self.dirents.remove((parent, name)).map_err(dberr)?;
         Ok(())
+    }
+    /// Entries of `parent` as seen by this transaction (see `Layer::list`).
+    pub fn list(&self, parent: u64) -> io::Result<Vec<(Vec<u8>, u64)>> {
+        let lo: (u64, &[u8]) = (parent, &[]);
+        let hi: (u64, &[u8]) = (parent + 1, &[]);
+        let mut out = Vec::new();
+        for e in self.dirents.range(lo..hi).map_err(dberr)? {
+            let (k, v) = e.map_err(dberr)?;
+            out.push((k.value().1.to_vec(), v.value()));
+        }
+        Ok(out)
     }
     pub fn has_children(&self, parent: u64) -> io::Result<bool> {
         let lo: (u64, &[u8]) = (parent, &[]);
