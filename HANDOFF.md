@@ -28,17 +28,26 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S0-02 OCI puller | DONE | `engine-vfs/src/registry.rs` (ureq, not oci-client: §4 D3) |
 | S0-03 blob store + layer redb | DONE | `store.rs`, `layer.rs`, `inode.rs` |
 | S0-04 overlay VFS + CLI | DONE (bind mounts pending) | `overlay.rs`; `winlinux pull/images/inspect-fs`. Host bind mounts (`-v`) moved to S1-04/S3 |
-| S1-01 memory + ELF loader | IN PROGRESS | |
-| S1-02 trampoline + VEH | TODO | |
-| S1-03 syscall rewriter | TODO | |
-| S1-04 boot syscalls + run | TODO | |
-| S2..S6 | TODO | see design doc §5 |
+| S1-01 memory + ELF loader | DONE (no vDSO, §4 D11) | `engine-cpu/src/{mem,elf}.rs` |
+| S1-02 trampoline + VEH | DONE | `engine-cpu/src/cpu.rs` (global_asm enter/exit, VEH) |
+| S1-03 syscall rewriter | DONE | `engine-cpu/src/rewrite.rs` |
+| S1-04 boot syscalls + run | DONE | `engine-syscalls` (~150 syscalls), `winlinux run [--strace]` |
+| S2-01 .. S6-03 | TODO | see `.harness/feature_list.json` + design doc §5. fork/clone = S2-02/S3-04 |
 
 Verified real-world results so far:
 - `winlinux pull alpine:3.20` (1 layer, 517 entries), `debian:bookworm-slim`
   (4226 entries, merged-/usr symlinks correct), `node:22-alpine` (4 layers,
   multi-layer merge OK) — all digests verified, `inspect-fs` output matches Linux.
 - 7 overlay tests + 2 registry/inode unit tests + 1 abi test pass.
+- **Stage 1 gate green** (`init.ps1 -Stage 1`, commit 9b96d9e): static musl fixtures
+  (PIE + ET_EXEC), Alpine busybox (dynamic ld-musl): `ls -la /`, `sh -c` with
+  redirects/arith/cd, cat, find, du, md5sum, date, uname, id, env,
+  `readlink /proc/self/exe`; Debian bookworm (glibc 2.36 dynamic): `ls -la`, bash
+  5.2 (loops, `[[ ]]`), perl, dpkg-query, sha256sum, stat, sort, grep, head, df,
+  touch, mkdir -p, whoami, hostname, nproc, `/proc/cpuinfo`, `/proc/self/fd`.
+- Not working yet (expected, later tickets): anything that forks (`sh -c 'a | b'`,
+  `cat` inside busybox sh: Alpine's busybox sh forks for applets), threads
+  (node, java, go runtime), sockets, signals delivered to handlers, pipes.
 
 ## 3. Environment & toolchain (READ — non-obvious)
 
@@ -103,6 +112,21 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
 * **D8** Upper-layer regular file size is read from the host file
   (`Overlay::size_of`), since writes go straight to `upper/<ino_hex>`.
 * **D9** Toolchain is windows-gnu, not msvc (§3).
+* **D10** `CpuBackend::on_exec_mapping` takes `&GuestMemory` and returns
+  `Result<(), String>` (the design doc's signature had neither).
+* **D11** No vDSO is mapped (no AT_SYSINFO_EHDR). musl and glibc fall back to
+  real syscalls for clock_gettime/gettimeofday/getcpu; fine for correctness,
+  slower for time-heavy workloads. Add a tiny vDSO image when perf matters.
+* **D12** `MAP_SHARED` file mappings are private copies (no write-back).
+  `shortcut:` comment in `sys.rs::mmap`.
+* **D13** Stage-1 stubs (replace in their tickets): signals are recorded but
+  never delivered (kill/tgkill to self with default action => exit 128+sig);
+  futex WAIT returns EAGAIN (single thread); poll/select report every fd ready;
+  pipe/socket/clone/fork/epoll => ENOSYS/EAFNOSUPPORT; F_SETLK always succeeds.
+* **D14** Each `winlinux run` creates container id = hex timestamp, and deletes
+  `containers/<id>` after exit unless `--keep` (docker `--rm` semantics).
+* **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
+  open() shares the fd's open file description (Linux reopens; fine for stdio).
 
 ## 5. Architecture as built (update as code lands)
 
@@ -123,8 +147,51 @@ crates/engine-vfs      store.rs    blobs/sha256/<xx>/<hex>, tmp staging, put_blo
                        registry.rs ImageRef parse, token auth, index->linux/amd64,
                                    digest-verified download, gzip/zstd sniffing
                        lib.rs      load_image, list_images, mount_container
-crates/cli-runner      winlinux.exe (clap): pull, images, inspect-fs; crash.rs
-                       prints fault rip as exe+offset
+crates/engine-cpu      mem.rs      GuestMemory: 1 TiB arena reserved at 0x1000_0000_0000 (OS-chosen
+                                   fallback) + per-64K reservations for fixed addresses outside it;
+                                   VMA BTreeMap at 4K granularity; map/unmap/protect/remap/brk;
+                                   PROT_NONE = reserved-but-uncommitted; map_near (±1 GiB, for stubs);
+                                   Drop releases every reservation. Guest addr == host addr.
+                       elf.rs      load_elf (goblin): ET_EXEC fixed, main PIE bottom-up, interpreter
+                                   top-down; collects STT_FUNC as branch targets, rewrites PF_X
+                                   segments while still RW; build_stack (argv/envp/auxv, AT_RANDOM,
+                                   AT_HWCAP, AT_BASE, 8 MiB stack + guard); brk_base_after
+                       cpu.rs      ThreadCtx (regs + 12 KiB XSAVE area). winlinux_enter_guest saves host
+                                   callee-saved GPRs/xmm6-15/MXCSR/FCW, xrstor guest state, wrfsbase,
+                                   popfq, jmp. Syscall stub -> `mov r11, gs:[0x1480+tls*8]` (ctx via
+                                   TlsSlots) -> winlinux_syscall_entry (save GPRs, rflags, xsave64,
+                                   stop=1, exit_to_host). VEH: (1) AV + guest instr uses FS + FS base
+                                   lost -> wrfsbase & retry (FS_REPAIRS counter); (2) ud2 at a
+                                   registered site -> emulate syscall entry; (3) else fault -> exit
+                                   with STOP_FAULT (code/addr/access/rip).
+                       rewrite.rs  linear-sweep iced decode of each exec region; per `syscall` site
+                                   plan a >=5-byte window of whole Next-flow instructions that are not
+                                   branch targets, relocate them into a stub (BlockEncoder),
+                                   `mov rcx, ret; jmp [entry]`; patch E9 + CC fill; else ud2 fallback.
+                                   Regions with 0F05 bytes but no syscall instr are skipped.
+                       backend.rs  CpuBackend trait (on_exec_mapping / on_code_invalidate /
+                                   run_thread -> Syscall{nr,args} | Fault{..}); NativeRewriterBackend
+crates/engine-syscalls lib.rs      Process {mem, cpu, vfs, fds, cwd, exe, cmdline, comm, umask, sig,
+                                   hostname, strace}; exec() (shebang up to 4 levels, PT_INTERP,
+                                   point-of-no-return teardown, CLOEXEC, handler reset); run() loop
+                                   (Flow::Ret/Exit/Exec; faults print VMA names, exit 139)
+                       guest.rs    the only unsafe guest-memory accessors: slice/slice_mut/read_val/
+                                   write_val/cstr/path/str_array, all VMA-checked (EFAULT)
+                       vfs.rs      Vfs = Overlay + virtual mounts /dev /proc /sys (mount hook of
+                                   Overlay::resolve); VNode {Dir, File, Symlink, Dev, FdLink};
+                                   OpenFile {kind: Host(file)|Empty|Dir(snapshot)|Mem|Dev|Stdio,
+                                   flags, pos}; FdTable; stat synthesis; statx
+                       sys.rs      dispatch(): ~150 syscalls (file I/O, *at family, stat/statx,
+                                   getdents64, mmap file-backed + rewrite, mprotect(+EXEC => rewrite),
+                                   brk, mremap, ioctl tty subset, fcntl, xattr from layer PAX
+                                   xattrs, rlimits, uname 6.6.0-winlinux, clocks, getrandom,
+                                   execve, exit_group...). Unknown => ENOSYS (logged with --strace or
+                                   env WINLINUX_WARN=1)
+crates/cli-runner      winlinux.exe (clap): pull, images, inspect-fs,
+                       run [--strace] [--host-elf F] [-e K=V] [-w DIR] [--keep] IMAGE [CMD..]
+                       (image Env/WorkingDir/Entrypoint/Cmd, PATH lookup like runc, HOSTNAME =
+                       container id, upper layer deleted after exit unless --keep);
+                       crash.rs prints fault rip as exe+offset
 vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 ```
 
@@ -147,6 +214,21 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   fault offset even without a debugger:
   `Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000} -MaxEvents 3`.
 
+* **F6** FS-repair path verified: in a 3e9-iteration fs:-relative loop the VEH
+  repaired FS 7 times (`FS_REPAIRS`); guest kept running correctly.
+* **F7** Alpine busybox's main text segment contains `0F 05` byte pairs but no
+  `syscall` instructions (all syscalls are in ld-musl). The rewriter used to
+  request a 0-byte stub area => EINVAL => exec failed with ENOEXEC. Fixed.
+* **F8** Alpine's busybox `sh` forks even for applets like `cat`/`rm` (no NOFORK
+  for them) — fork (S3-04) is needed for most shell scripts.
+* **F9** Debian glibc 2.36 runs without vDSO, with rseq/clone3 returning ENOSYS,
+  and with `set_robust_list` as a no-op.
+* **F10** PowerShell 5.1 + `$ErrorActionPreference='Stop'` turns any stderr line
+  of a native command (cargo's "Finished ...") into a terminating error;
+  `Invoke-Step` sets 'Continue' locally and judges by exit code.
+* **F11** Startup cost: busybox `ls` ≈ 0.1 s end to end, debian `ls` ≈ 0.2 s
+  (release build), dominated by redb layer opening + rewrite of libc.
+
 ## 7. Open issues / TODO list (not yet tickets)
 
 * Host bind mounts (`-v host:guest[:ro]`) not implemented yet (design S0-04
@@ -156,6 +238,15 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   is untested (needed in Stage 3 fork()).
 * Registry: no credential support, no retry/resume of downloads.
 * Upper inode mtime/size are not updated on write (size measured on disk).
+* Linear-sweep rewriting can mis-decode data embedded in text (rare with
+  gcc/clang output); a wrong patch would corrupt data. Mitigation idea: only
+  patch sites reachable from symbol starts (recursive descent) when symbols exist.
+* Overlay root inode mtime shows 1970 when the layer tar has no `./` entry.
+* `fstat` on `/proc/self/fd` listing misses the directory fd itself (cosmetic).
+* Mount points (/proc,/dev,/sys) only work if the image has those directories
+  (all tested images do); make `is_mount` match before lookup if one doesn't.
+* Stdin is read via Rust std (blocking); console raw mode / termios are faked
+  (TCSETS succeeds without effect) until ConPTY work (S3-03).
 
 ## 8. Session log (append-only)
 
@@ -165,6 +256,11 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Built engine-abi, engine-vfs, cli-runner (Stage 0). Hit and fixed the
   raw-dylib/llvm-dlltool crash (F4).
 * Pulled alpine:3.20, debian:bookworm-slim, node:22-alpine successfully.
+* Built engine-cpu (S1-01..03, commit e85f623): memory manager, ELF loader,
+  enter/exit trampoline, VEH (FS repair verified, F6), rewriter; 6 cpu tests.
+* Built engine-syscalls + `winlinux run` (S1-04, commit 9b96d9e). Fixed F7.
+  Added `tests/fixtures/sys_basic.rs` + `engine-syscalls/tests/run_fixtures.rs`.
+  `init.ps1 -Stage 1` => ALL GREEN with real alpine + debian images.
 
 ## 9. How to continue (instructions for the next agent)
 
@@ -177,3 +273,13 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 5. After finishing a ticket: run the gate, commit (`feat(S1-03): ...`), update
    §2, §4–§8 of this file and the ticket's `passes`/`verified_commit` in
    `.harness/feature_list.json`.
+6. Debugging a guest: `winlinux run --strace IMAGE CMD` prints every syscall;
+   `WINLINUX_WARN=1` lists unimplemented ones; guest faults print the VMA name
+   + offset of both the fault address and RIP (map the offset with
+   `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
+   `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
+7. Recommended next order: S3-04 fork/execve/wait4 (unblocks every shell
+   script; design: broker process + re-exec winlinux with a serialized
+   Process snapshot, or CreateProcess + copy VMAs), then S2-02 threads/futex
+   (node, java, go), S2-03 signals, S3-01 pipes/epoll, S3-02 sockets.
+   Add a fixture per feature in `tests/fixtures/` and extend `run_fixtures.rs`.

@@ -19,7 +19,7 @@
     "cargo test -p engine-abi"
    ],
    "passes": true,
-   "verified_commit": null
+   "verified_commit": "1f222c5"
   },
   {
    "id": "S0-02",
@@ -39,7 +39,7 @@
     "winlinux pull alpine:3.20"
    ],
    "passes": true,
-   "verified_commit": null
+   "verified_commit": "1f222c5"
   },
   {
    "id": "S0-03",
@@ -58,7 +58,7 @@
     "cargo test -p engine-vfs --test overlay_tests"
    ],
    "passes": true,
-   "verified_commit": null
+   "verified_commit": "1f222c5"
   },
   {
    "id": "S0-04",
@@ -79,7 +79,7 @@
     "winlinux inspect-fs alpine:3.20 /bin"
    ],
    "passes": true,
-   "verified_commit": null
+   "verified_commit": "1f222c5"
   },
   {
    "id": "S1-01",
@@ -95,10 +95,11 @@
     "see design doc \u00a75 Stage 1"
    ],
    "verify_commands": [
-    "cargo test -p engine-cpu"
+    "cargo test -p engine-cpu -p engine-syscalls",
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 1"
    ],
-   "passes": false,
-   "verified_commit": null
+   "passes": true,
+   "verified_commit": "9b96d9e"
   },
   {
    "id": "S1-02",
@@ -114,10 +115,11 @@
     "see design doc \u00a75 Stage 1"
    ],
    "verify_commands": [
-    "cargo test -p engine-cpu"
+    "cargo test -p engine-cpu -p engine-syscalls",
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 1"
    ],
-   "passes": false,
-   "verified_commit": null
+   "passes": true,
+   "verified_commit": "9b96d9e"
   },
   {
    "id": "S1-03",
@@ -133,10 +135,11 @@
     "see design doc \u00a75 Stage 1"
    ],
    "verify_commands": [
-    "cargo test -p engine-cpu --test rewriter_tests"
+    "cargo test -p engine-cpu -p engine-syscalls",
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 1"
    ],
-   "passes": false,
-   "verified_commit": null
+   "passes": true,
+   "verified_commit": "9b96d9e"
   },
   {
    "id": "S1-04",
@@ -153,10 +156,11 @@
     "see design doc \u00a75 Stage 1"
    ],
    "verify_commands": [
-    "scripts/init.ps1 -Stage 1"
+    "cargo test -p engine-cpu -p engine-syscalls",
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 1"
    ],
-   "passes": false,
-   "verified_commit": null
+   "passes": true,
+   "verified_commit": "9b96d9e"
   },
   {
    "id": "S2-01",
