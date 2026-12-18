@@ -21,6 +21,7 @@ if ($Setup) { Write-Host 'setup ok'; exit 0 }
 
 function Invoke-Step($name, [scriptblock]$cmd) {
   $log = ".harness/logs/$name.log"
+  $ErrorActionPreference = 'Continue' # PS 5.1 turns native stderr into errors; judge by exit code
   $sw = [Diagnostics.Stopwatch]::StartNew()
   & $cmd *> $log
   $code = $LASTEXITCODE
@@ -30,6 +31,15 @@ function Invoke-Step($name, [scriptblock]$cmd) {
     exit 1
   }
   Write-Host ("ok   {0} ({1:n1}s)" -f $name, $sw.Elapsed.TotalSeconds)
+}
+
+# Step whose log must also contain $pattern (regex) -- for real-image behaviour checks.
+function Invoke-Expect($name, $pattern, [scriptblock]$cmd) {
+  Invoke-Step $name $cmd
+  if (-not (Select-String -Path ".harness/logs/$name.log" -Pattern $pattern -Quiet)) {
+    Write-Host "FAIL $name -- output lacks /$pattern/ (see .harness/logs/$name.log)"
+    exit 1
+  }
 }
 
 Invoke-Step 'fmt' { cargo fmt --all --check }
@@ -47,9 +57,10 @@ if ($Stage -ge 0) {
     Invoke-Step 'inspect-fs-alpine' { & $wl inspect-fs alpine:3.20 /bin }
   }
   if ($Stage -ge 1) {
-    Invoke-Step 's1-busybox-ls' { & $wl run alpine:3.20 /bin/busybox ls -la / }
-    Invoke-Step 's1-sh-echo' { & $wl run alpine:3.20 /bin/sh -c 'echo hello > /tmp/a && cat /tmp/a && rm /tmp/a' }
-    Invoke-Step 's1-debian-ls' { & $wl run debian:bookworm-slim /bin/ls -la /usr/bin }
+    Invoke-Expect 's1-busybox-ls' ' bin$' { & $wl run alpine:3.20 /bin/busybox ls -la / }
+    Invoke-Expect 's1-sh-redirect' '^got-hello$' { & $wl run alpine:3.20 /bin/sh -c 'echo hello > /tmp/a; read x < /tmp/a; echo got-$x' }
+    Invoke-Expect 's1-debian-ls' ' bash$' { & $wl run debian:bookworm-slim /bin/ls -la /usr/bin }
+    Invoke-Expect 's1-debian-bash' '^42$' { & $wl run debian:bookworm-slim bash -c 'echo $((6*7))' }
   }
 }
 Write-Host 'ALL GREEN'

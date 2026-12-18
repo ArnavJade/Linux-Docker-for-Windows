@@ -146,6 +146,9 @@ pub fn rewrite_region_with(
         .map(|(k, _)| k)
         .collect();
     st.syscalls = sites.len();
+    if sites.is_empty() {
+        return Ok(st); // 0F 05 bytes only inside other instructions / data
+    }
     let entry = cpu::syscall_entry_stub();
     let stub_len = (sites.len() * STUB_MAX) as u64;
     let stub_base = mem

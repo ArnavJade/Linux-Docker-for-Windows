@@ -1,5 +1,6 @@
 mod crash;
 use clap::{Parser, Subcommand};
+use engine_syscalls::Process;
 use engine_vfs::overlay::{Resolved, split};
 use engine_vfs::{Store, load_image, mount_container};
 use std::process::ExitCode;
@@ -26,6 +27,27 @@ enum Cmd {
         #[arg(default_value = "/")]
         path: String,
     },
+    /// Run a command in a new container from IMAGE (like `docker run --rm`)
+    Run {
+        /// Trace syscalls to stderr
+        #[arg(long)]
+        strace: bool,
+        /// Copy a host Linux executable into the container root and run it
+        #[arg(long)]
+        host_elf: Option<std::path::PathBuf>,
+        /// Extra environment (KEY=VALUE)
+        #[arg(short, long = "env")]
+        env: Vec<String>,
+        /// Working directory inside the container
+        #[arg(short, long)]
+        workdir: Option<String>,
+        /// Keep the container's writable layer after exit
+        #[arg(long)]
+        keep: bool,
+        image: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
 }
 
 fn mode_str(mode: u32) -> String {
@@ -43,6 +65,102 @@ fn mode_str(mode: u32) -> String {
         s.push(if mode & (0o400 >> i) != 0 { c } else { '-' });
     }
     s
+}
+
+/// `docker run`: returns the container's exit status.
+fn run_container(
+    store: &Store,
+    image: &str,
+    mut cmd: Vec<String>,
+    env: Vec<String>,
+    workdir: Option<String>,
+    host_elf: Option<std::path::PathBuf>,
+    strace: bool,
+    keep: bool,
+) -> Result<i32, String> {
+    let rec = load_image(store, image).map_err(|e| e.to_string())?;
+    let cfg = &rec["config"]["config"];
+    let strs = |v: &serde_json::Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let id = format!(
+        "{:012x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            & 0xffff_ffff_ffff
+    );
+    let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
+    let p = Process::new(ov, &id, strace)?;
+    if let Some(h) = &host_elf {
+        let data = std::fs::read(h).map_err(|e| format!("{}: {e}", h.display()))?;
+        let name = h.file_name().unwrap().to_string_lossy().into_owned();
+        let node = p
+            .vfs
+            .create_file(&[], name.as_bytes(), 0o755)
+            .map_err(|e| format!("copy {name}: errno {e}"))?;
+        std::fs::write(p.vfs.ov.data_path(&node).unwrap(), data).map_err(|e| e.to_string())?;
+        if cmd.is_empty() {
+            cmd.push(format!("/{name}"));
+        }
+    }
+    if cmd.is_empty() {
+        cmd = [strs(&cfg["Entrypoint"]), strs(&cfg["Cmd"])].concat();
+    } else if host_elf.is_none() {
+        cmd = [strs(&cfg["Entrypoint"]), cmd].concat();
+    }
+    if cmd.is_empty() {
+        return Err("no command given and image has no Cmd/Entrypoint".into());
+    }
+    let mut envs = strs(&cfg["Env"]);
+    envs.push(format!("HOSTNAME={id}"));
+    if !envs.iter().any(|e| e.starts_with("HOME=")) {
+        envs.push("HOME=/root".into());
+    }
+    envs.extend(env);
+    let wd = workdir
+        .or_else(|| cfg["WorkingDir"].as_str().map(String::from))
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "/".into());
+    p.set_cwd(wd.as_bytes())
+        .map_err(|e| format!("workdir {wd}: errno {e}"))?;
+    // Like runc: a bare command name is looked up in the container's PATH.
+    let mut exe = cmd[0].clone();
+    if !exe.contains('/') {
+        let path = envs
+            .iter()
+            .rev()
+            .find_map(|e| e.strip_prefix("PATH="))
+            .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        exe = path
+            .split(':')
+            .map(|d| format!("{d}/{exe}"))
+            .find(|c| {
+                matches!(
+                    p.lookup(-100, c.as_bytes(), true),
+                    Ok(engine_syscalls::vfs::Target::Ov { node, .. }) if node.inode.is_reg()
+                )
+            })
+            .ok_or_else(|| format!("{exe}: executable file not found in $PATH"))?;
+    }
+    let argv = cmd.iter().map(|a| a.as_bytes().to_vec()).collect();
+    let envp = envs.iter().map(|e| e.as_bytes().to_vec()).collect();
+    let ctx = p
+        .exec(exe.as_bytes(), argv, envp)
+        .map_err(|e| format!("exec {exe}: errno {e}"))?;
+    let code = p.run(ctx);
+    drop(p);
+    if !keep {
+        let _ = std::fs::remove_dir_all(store.container_dir(&id));
+    }
+    Ok(code)
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -95,6 +213,20 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
             let _ = split; // re-exported helper kept for path tooling
+        }
+        Cmd::Run {
+            strace,
+            host_elf,
+            env,
+            workdir,
+            keep,
+            image,
+            cmd,
+        } => {
+            let code = run_container(&store, &image, cmd, env, workdir, host_elf, strace, keep)?;
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::process::exit(code);
         }
     }
     Ok(())

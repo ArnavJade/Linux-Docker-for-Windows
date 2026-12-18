@@ -1,0 +1,657 @@
+//! Container VFS seen by syscalls: overlay rootfs + virtual /dev, /proc, /sys,
+//! open file descriptions and the FD table.
+use engine_abi::errno::*;
+use engine_abi::flags::*;
+use engine_abi::{Stat, Statx, StatxTimestamp};
+use engine_vfs::inode::Inode;
+use engine_vfs::overlay::{Comps, Resolved, dtype};
+use engine_vfs::{Node, Overlay};
+use std::os::windows::fs::FileExt;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub type R<T> = Result<T, i32>;
+
+/// (name, inode, d_type) as getdents64 reports it.
+pub type DirEnt = (Vec<u8>, u64, u8);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dev {
+    Null,
+    Zero,
+    Full,
+    Random,
+    Tty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stdio {
+    In,
+    Out,
+    Err,
+}
+
+/// A virtual (synthesized) filesystem object.
+#[derive(Clone, Debug)]
+pub enum VNode {
+    Dir(Vec<(Vec<u8>, u8)>),
+    File(Vec<u8>),
+    Symlink(Vec<u8>),
+    Dev(Dev),
+    /// /proc/self/fd/N: reads as a symlink to `path`, opens as the fd's open file.
+    FdLink(i32, Vec<u8>),
+}
+
+pub enum FileKind {
+    /// Overlay regular file backed by a host file (blob read-only, or upper read-write).
+    Host {
+        file: std::fs::File,
+        node: Node,
+        comps: Comps,
+    },
+    /// Overlay regular file with no data (empty, read-only).
+    Empty {
+        node: Node,
+        comps: Comps,
+    },
+    /// Directory: overlay (comps) or virtual listing; entries snapshotted on first getdents.
+    Dir {
+        comps: Comps,
+        node: Option<Node>,
+        virt: Option<Vec<(Vec<u8>, u8)>>,
+        snap: Mutex<Option<Vec<DirEnt>>>,
+    },
+    /// Snapshot of a virtual file (/proc/...).
+    Mem {
+        data: Vec<u8>,
+        path: Vec<u8>,
+    },
+    Dev(Dev),
+    Stdio(Stdio),
+}
+
+pub struct OpenFile {
+    pub kind: FileKind,
+    /// O_ACCMODE | O_APPEND | O_NONBLOCK ...
+    pub flags: AtomicU32,
+    pub pos: Mutex<u64>,
+}
+
+impl OpenFile {
+    pub fn new(kind: FileKind, flags: u32) -> Arc<OpenFile> {
+        Arc::new(OpenFile {
+            kind,
+            flags: AtomicU32::new(flags),
+            pos: Mutex::new(0),
+        })
+    }
+    fn acc(&self) -> u32 {
+        self.flags.load(Ordering::Relaxed) & O_ACCMODE
+    }
+    pub fn readable(&self) -> bool {
+        self.acc() != O_WRONLY
+    }
+    pub fn writable(&self) -> bool {
+        self.acc() != O_RDONLY
+    }
+
+    /// Positional read (`off` = None uses and advances the file position).
+    pub fn read(&self, buf: &mut [u8], off: Option<u64>) -> R<usize> {
+        if !self.readable() {
+            return Err(EBADF);
+        }
+        let mut pos = self.pos.lock().unwrap();
+        let at = off.unwrap_or(*pos);
+        let n = match &self.kind {
+            FileKind::Host { file, .. } => file
+                .seek_read(buf, at)
+                .map_err(|e| engine_vfs::overlay::io_errno(&e))?,
+            FileKind::Empty { .. } => 0,
+            FileKind::Mem { data, .. } => {
+                let s = (at as usize).min(data.len());
+                let n = buf.len().min(data.len() - s);
+                buf[..n].copy_from_slice(&data[s..s + n]);
+                n
+            }
+            FileKind::Dev(Dev::Null) => 0,
+            FileKind::Dev(Dev::Zero | Dev::Full) => {
+                buf.fill(0);
+                buf.len()
+            }
+            FileKind::Dev(Dev::Random) => {
+                getrandom(buf);
+                buf.len()
+            }
+            FileKind::Stdio(_) | FileKind::Dev(Dev::Tty) => {
+                use std::io::Read;
+                std::io::stdin()
+                    .read(buf)
+                    .map_err(|e| engine_vfs::overlay::io_errno(&e))?
+            }
+            FileKind::Dir { .. } => return Err(EISDIR),
+        };
+        if off.is_none() {
+            *pos = at + n as u64;
+        }
+        Ok(n)
+    }
+
+    pub fn write(&self, buf: &[u8], off: Option<u64>) -> R<usize> {
+        if !self.writable() {
+            return Err(EBADF);
+        }
+        let mut pos = self.pos.lock().unwrap();
+        let n = match &self.kind {
+            FileKind::Host { file, .. } => {
+                let at = match off {
+                    Some(o) => o,
+                    None if self.flags.load(Ordering::Relaxed) & O_APPEND != 0 => {
+                        file.metadata().map(|m| m.len()).unwrap_or(0)
+                    }
+                    None => *pos,
+                };
+                let n = file
+                    .seek_write(buf, at)
+                    .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+                if off.is_none() {
+                    *pos = at + n as u64;
+                }
+                return Ok(n);
+            }
+            FileKind::Stdio(s) => {
+                use std::io::Write;
+                let r = match s {
+                    Stdio::Err => std::io::stderr()
+                        .write_all(buf)
+                        .and_then(|_| std::io::stderr().flush()),
+                    _ => std::io::stdout()
+                        .write_all(buf)
+                        .and_then(|_| std::io::stdout().flush()),
+                };
+                r.map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        EPIPE
+                    } else {
+                        EIO
+                    }
+                })?;
+                buf.len()
+            }
+            FileKind::Dev(Dev::Tty) => {
+                use std::io::Write;
+                std::io::stderr().write_all(buf).map_err(|_| EIO)?;
+                buf.len()
+            }
+            FileKind::Dev(Dev::Full) => return Err(ENOSPC),
+            FileKind::Dev(_) => buf.len(),
+            FileKind::Dir { .. } => return Err(EISDIR),
+            FileKind::Empty { .. } | FileKind::Mem { .. } => return Err(EBADF),
+        };
+        Ok(n)
+    }
+
+    pub fn size(&self) -> u64 {
+        match &self.kind {
+            FileKind::Host { file, .. } => file.metadata().map(|m| m.len()).unwrap_or(0),
+            FileKind::Mem { data, .. } => data.len() as u64,
+            _ => 0,
+        }
+    }
+
+    pub fn is_tty(&self) -> bool {
+        use std::io::IsTerminal;
+        match &self.kind {
+            FileKind::Stdio(Stdio::In) => std::io::stdin().is_terminal(),
+            FileKind::Stdio(Stdio::Out) => std::io::stdout().is_terminal(),
+            FileKind::Stdio(Stdio::Err) => std::io::stderr().is_terminal(),
+            FileKind::Dev(Dev::Tty) => true,
+            _ => false,
+        }
+    }
+}
+
+pub fn getrandom(buf: &mut [u8]) {
+    for chunk in buf.chunks_mut(1 << 20) {
+        // SAFETY: BCryptGenRandom writes exactly chunk.len() bytes.
+        unsafe {
+            windows_sys::Win32::Security::Cryptography::BCryptGenRandom(
+                std::ptr::null_mut(),
+                chunk.as_mut_ptr(),
+                chunk.len() as u32,
+                windows_sys::Win32::Security::Cryptography::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+    }
+}
+
+#[derive(Clone)]
+pub struct FdEntry {
+    pub file: Arc<OpenFile>,
+    pub cloexec: bool,
+}
+
+#[derive(Default)]
+pub struct FdTable {
+    pub fds: Vec<Option<FdEntry>>,
+}
+
+impl FdTable {
+    pub fn get(&self, fd: i32) -> R<Arc<OpenFile>> {
+        usize::try_from(fd)
+            .ok()
+            .and_then(|i| self.fds.get(i))
+            .and_then(|e| e.as_ref())
+            .map(|e| e.file.clone())
+            .ok_or(EBADF)
+    }
+    pub fn insert_from(&mut self, min: usize, e: FdEntry) -> R<i32> {
+        let i = (min..)
+            .find(|&i| self.fds.get(i).is_none_or(|e| e.is_none()))
+            .unwrap();
+        if i >= 1024 * 1024 {
+            return Err(EMFILE);
+        }
+        if self.fds.len() <= i {
+            self.fds.resize(i + 1, None);
+        }
+        self.fds[i] = Some(e);
+        Ok(i as i32)
+    }
+    pub fn insert(&mut self, file: Arc<OpenFile>, cloexec: bool) -> R<i32> {
+        self.insert_from(0, FdEntry { file, cloexec })
+    }
+    pub fn set(&mut self, fd: i32, e: FdEntry) {
+        let i = fd as usize;
+        if self.fds.len() <= i {
+            self.fds.resize(i + 1, None);
+        }
+        self.fds[i] = Some(e);
+    }
+    pub fn close(&mut self, fd: i32) -> R<()> {
+        let e = usize::try_from(fd)
+            .ok()
+            .and_then(|i| self.fds.get_mut(i))
+            .ok_or(EBADF)?;
+        e.take().map(|_| ()).ok_or(EBADF)
+    }
+}
+
+/// Result of resolving a guest path.
+pub enum Target {
+    Ov { comps: Comps, node: Node },
+    OvMissing { parent: Comps, name: Vec<u8> },
+    Virt { path: Vec<u8>, node: VNode },
+}
+
+pub struct ProcInfo {
+    pub exe: Vec<u8>,
+    pub cmdline: Vec<u8>,
+    pub fd_paths: Vec<(i32, Vec<u8>)>,
+    pub maps: String,
+    pub cwd: Vec<u8>,
+}
+
+pub struct Vfs {
+    pub ov: Overlay,
+}
+
+pub fn join(c: &[Vec<u8>]) -> Vec<u8> {
+    if c.is_empty() {
+        return b"/".to_vec();
+    }
+    let mut out = Vec::new();
+    for x in c {
+        out.push(b'/');
+        out.extend_from_slice(x);
+    }
+    out
+}
+
+const MOUNTS: [&[u8]; 3] = [b"dev", b"proc", b"sys"];
+
+impl Vfs {
+    fn is_mount(c: &[Vec<u8>]) -> bool {
+        c.len() == 1 && MOUNTS.contains(&c[0].as_slice())
+    }
+
+    /// Resolves `path` relative to canonical `base` (cwd or dirfd directory).
+    pub fn resolve(
+        &self,
+        base: &[Vec<u8>],
+        path: &[u8],
+        follow: bool,
+        pi: &dyn Fn() -> ProcInfo,
+    ) -> R<Target> {
+        let mut path = path.to_vec();
+        let mut base = base.to_vec();
+        for _ in 0..8 {
+            match self.ov.resolve(&base, &path, follow, &Self::is_mount)? {
+                Resolved::Found { comps, node } => return Ok(Target::Ov { comps, node }),
+                Resolved::Missing { parent, name, .. } => {
+                    return Ok(Target::OvMissing { parent, name });
+                }
+                Resolved::Mount { at, rest } => {
+                    let full: Vec<u8> = join(&[at.clone(), rest.clone()].concat());
+                    let node = virt_lookup(&at[0], &rest, &pi())?;
+                    match node {
+                        // Symlinks inside virtual mounts (/proc/self/exe, /dev/stdout) restart
+                        // resolution from the root when followed.
+                        VNode::Symlink(t) if follow => {
+                            path = t;
+                            base = Vec::new();
+                        }
+                        n => {
+                            return Ok(Target::Virt {
+                                path: full,
+                                node: n,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Err(ELOOP)
+    }
+
+    pub fn stat_node(&self, n: &Node) -> Stat {
+        let i = &n.inode;
+        let size = self.ov.size_of(n);
+        Stat {
+            st_dev: 0x2a,
+            st_ino: n.st_ino(),
+            st_nlink: i.nlink.max(1) as u64,
+            st_mode: i.mode,
+            st_uid: i.uid,
+            st_gid: i.gid,
+            st_rdev: i.rdev,
+            st_size: if i.is_dir() { 4096 } else { size as i64 },
+            st_blksize: 4096,
+            st_blocks: size.div_ceil(512) as i64,
+            st_atime: i.mtime,
+            st_atime_nsec: i.mtime_nsec as i64,
+            st_mtime: i.mtime,
+            st_mtime_nsec: i.mtime_nsec as i64,
+            st_ctime: i.mtime,
+            st_ctime_nsec: i.mtime_nsec as i64,
+            ..Default::default()
+        }
+    }
+
+    pub fn create_file(&self, parent: &[Vec<u8>], name: &[u8], mode: u32) -> R<Node> {
+        let now = now_secs();
+        self.ov.create(
+            parent,
+            name,
+            Inode {
+                mode: S_IFREG | (mode & 0o7777),
+                nlink: 1,
+                mtime: now,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Opens an overlay node as a file description.
+    pub fn open_node(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
+        let acc = flags & O_ACCMODE;
+        if node.inode.is_dir() {
+            if acc != O_RDONLY {
+                return Err(EISDIR);
+            }
+            return Ok(OpenFile::new(
+                FileKind::Dir {
+                    comps,
+                    node: Some(node),
+                    virt: None,
+                    snap: Mutex::new(None),
+                },
+                flags,
+            ));
+        }
+        if flags & O_DIRECTORY != 0 {
+            return Err(ENOTDIR);
+        }
+        if !node.inode.is_reg() {
+            return match node.inode.kind() {
+                S_IFCHR => Ok(OpenFile::new(FileKind::Dev(Dev::Null), flags)),
+                _ => Err(ENXIO),
+            };
+        }
+        let write = acc != O_RDONLY || flags & O_TRUNC != 0;
+        let node = if write && node.layer != 0 {
+            self.ov.copy_up(&comps)?
+        } else {
+            node
+        };
+        let Some(p) = self.ov.data_path(&node) else {
+            return Ok(OpenFile::new(FileKind::Empty { node, comps }, flags));
+        };
+        // std opens with FILE_SHARE_READ|WRITE|DELETE, so unlink-while-open works.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(write)
+            .open(&p)
+            .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+        if flags & O_TRUNC != 0 && acc != O_RDONLY {
+            file.set_len(0)
+                .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+        }
+        Ok(OpenFile::new(FileKind::Host { file, node, comps }, flags))
+    }
+
+    pub fn open_virt(&self, path: Vec<u8>, node: VNode, flags: u32) -> R<Arc<OpenFile>> {
+        Ok(match node {
+            VNode::Dir(list) => {
+                let comps = engine_vfs::overlay::split(&path).collect();
+                OpenFile::new(
+                    FileKind::Dir {
+                        comps,
+                        node: None,
+                        virt: Some(list),
+                        snap: Mutex::new(None),
+                    },
+                    flags,
+                )
+            }
+            VNode::File(data) => OpenFile::new(FileKind::Mem { data, path }, flags),
+            VNode::Dev(d) => OpenFile::new(FileKind::Dev(d), flags),
+            VNode::Symlink(_) | VNode::FdLink(..) => return Err(ELOOP),
+        })
+    }
+
+    /// Directory entries for getdents64 (".", ".." first).
+    pub fn dir_entries(&self, f: &OpenFile) -> R<Vec<DirEnt>> {
+        let FileKind::Dir {
+            node, virt, snap, ..
+        } = &f.kind
+        else {
+            return Err(ENOTDIR);
+        };
+        let mut s = snap.lock().unwrap();
+        if s.is_none() {
+            let mut v = vec![(b".".to_vec(), 1, 4u8), (b"..".to_vec(), 1, 4u8)];
+            if let Some(n) = node {
+                for (name, c) in self.ov.readdir(n)? {
+                    v.push((name, c.st_ino(), dtype(c.inode.mode)));
+                }
+            }
+            if let Some(list) = virt {
+                for (k, (name, t)) in list.iter().enumerate() {
+                    v.push((name.clone(), 0x1000 + k as u64, *t));
+                }
+            }
+            *s = Some(v);
+        }
+        Ok(s.clone().unwrap())
+    }
+}
+
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn virt_stat(path: &[u8], n: &VNode) -> Stat {
+    let (mode, size, rdev) = match n {
+        VNode::Dir(_) => (S_IFDIR | 0o555, 0, 0),
+        VNode::File(d) => (S_IFREG | 0o444, d.len() as i64, 0),
+        VNode::Symlink(t) | VNode::FdLink(_, t) => (S_IFLNK | 0o777, t.len() as i64, 0),
+        VNode::Dev(d) => {
+            let (maj, min) = match d {
+                Dev::Null => (1, 3),
+                Dev::Zero => (1, 5),
+                Dev::Full => (1, 7),
+                Dev::Random => (1, 9),
+                Dev::Tty => (5, 0),
+            };
+            (S_IFCHR | 0o666, 0, engine_vfs::layer::makedev(maj, min))
+        }
+    };
+    let ino = path.iter().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ *b as u64).wrapping_mul(0x100000001b3)
+    });
+    let t = now_secs();
+    Stat {
+        st_dev: 0x3,
+        st_ino: ino,
+        st_nlink: 1,
+        st_mode: mode,
+        st_rdev: rdev,
+        st_size: size,
+        st_blksize: 4096,
+        st_atime: t,
+        st_mtime: t,
+        st_ctime: t,
+        ..Default::default()
+    }
+}
+
+pub fn stat_to_statx(s: &Stat) -> Statx {
+    let ts = |sec: i64, nsec: i64| StatxTimestamp {
+        tv_sec: sec,
+        tv_nsec: nsec as u32,
+        __reserved: 0,
+    };
+    Statx {
+        stx_mask: engine_abi::STATX_BASIC_STATS,
+        stx_blksize: s.st_blksize as u32,
+        stx_nlink: s.st_nlink as u32,
+        stx_uid: s.st_uid,
+        stx_gid: s.st_gid,
+        stx_mode: s.st_mode as u16,
+        stx_ino: s.st_ino,
+        stx_size: s.st_size as u64,
+        stx_blocks: s.st_blocks as u64,
+        stx_atime: ts(s.st_atime, s.st_atime_nsec),
+        stx_btime: ts(s.st_mtime, s.st_mtime_nsec),
+        stx_ctime: ts(s.st_ctime, s.st_ctime_nsec),
+        stx_mtime: ts(s.st_mtime, s.st_mtime_nsec),
+        stx_rdev_major: ((s.st_rdev >> 8) & 0xfff) as u32,
+        stx_rdev_minor: ((s.st_rdev & 0xff) | ((s.st_rdev >> 12) & 0xfff00)) as u32,
+        stx_dev_major: 0,
+        stx_dev_minor: s.st_dev as u32,
+        ..Default::default()
+    }
+}
+
+fn dir(names: &[(&str, u8)]) -> VNode {
+    VNode::Dir(
+        names
+            .iter()
+            .map(|(n, t)| (n.as_bytes().to_vec(), *t))
+            .collect(),
+    )
+}
+
+/// /dev, /proc, /sys contents. `rest` is the path below the mount point.
+pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
+    let r: Vec<&[u8]> = rest.iter().map(|v| v.as_slice()).collect();
+    match mount {
+        b"dev" => Ok(match r.as_slice() {
+            [] => dir(&[
+                ("null", 2),
+                ("zero", 2),
+                ("full", 2),
+                ("random", 2),
+                ("urandom", 2),
+                ("tty", 2),
+                ("stdin", 10),
+                ("stdout", 10),
+                ("stderr", 10),
+                ("fd", 10),
+                ("shm", 4),
+                ("pts", 4),
+            ]),
+            [b"null"] => VNode::Dev(Dev::Null),
+            [b"zero"] => VNode::Dev(Dev::Zero),
+            [b"full"] => VNode::Dev(Dev::Full),
+            [b"random" | b"urandom"] => VNode::Dev(Dev::Random),
+            [b"tty" | b"console"] => VNode::Dev(Dev::Tty),
+            [b"stdin"] => VNode::Symlink(b"/proc/self/fd/0".to_vec()),
+            [b"stdout"] => VNode::Symlink(b"/proc/self/fd/1".to_vec()),
+            [b"stderr"] => VNode::Symlink(b"/proc/self/fd/2".to_vec()),
+            [b"fd"] => VNode::Symlink(b"/proc/self/fd".to_vec()),
+            [b"shm" | b"pts"] => VNode::Dir(Vec::new()),
+            _ => return Err(ENOENT),
+        }),
+        b"proc" => {
+            let r: Vec<&[u8]> = match r.as_slice() {
+                [b"self" | b"thread-self" | b"1", tail @ ..] => {
+                    [&[&b"self"[..]][..], tail].concat()
+                }
+                other => other.to_vec(),
+            };
+            Ok(match r.as_slice() {
+                [] => dir(&[("self", 10), ("1", 4), ("cpuinfo", 8), ("meminfo", 8), ("uptime", 8), ("stat", 8), ("version", 8), ("filesystems", 8), ("mounts", 10), ("sys", 4)]),
+                [b"self"] => dir(&[("exe", 10), ("cwd", 10), ("root", 10), ("fd", 4), ("cmdline", 8), ("maps", 8), ("stat", 8), ("status", 8), ("mounts", 8), ("mountinfo", 8), ("cgroup", 8), ("environ", 8)]),
+                [b"self", b"exe"] => VNode::Symlink(pi.exe.clone()),
+                [b"self", b"cwd"] => VNode::Symlink(pi.cwd.clone()),
+                [b"self", b"root"] => VNode::Symlink(b"/".to_vec()),
+                [b"self", b"cmdline"] => VNode::File(pi.cmdline.clone()),
+                [b"self", b"environ"] => VNode::File(Vec::new()),
+                [b"self", b"maps"] => VNode::File(pi.maps.clone().into_bytes()),
+                [b"self", b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
+                [b"self", b"stat"] => VNode::File(b"1 (init) R 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n".to_vec()),
+                [b"self", b"status"] => VNode::File(b"Name:\tinit\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n".to_vec()),
+                [b"self", b"mounts"] | [b"mounts"] => VNode::File(b"overlay / overlay rw 0 0\nproc /proc proc rw 0 0\ntmpfs /dev tmpfs rw 0 0\n".to_vec()),
+                [b"self", b"mountinfo"] => VNode::File(b"1 0 0:42 / / rw - overlay overlay rw\n2 1 0:3 / /proc rw - proc proc rw\n3 1 0:5 / /dev rw - tmpfs tmpfs rw\n".to_vec()),
+                [b"self", b"fd"] => VNode::Dir(pi.fd_paths.iter().map(|(fd, _)| (fd.to_string().into_bytes(), 10)).collect()),
+                [b"self", b"fd", n] => {
+                    let fd: i32 = std::str::from_utf8(n).ok().and_then(|s| s.parse().ok()).ok_or(ENOENT)?;
+                    VNode::FdLink(fd, pi.fd_paths.iter().find(|(f, _)| *f == fd).map(|(_, p)| p.clone()).ok_or(ENOENT)?)
+                }
+                [b"cpuinfo"] => VNode::File(cpuinfo()),
+                [b"meminfo"] => VNode::File(b"MemTotal:       16777216 kB\nMemFree:         8388608 kB\nMemAvailable:    8388608 kB\n".to_vec()),
+                [b"uptime"] => VNode::File(b"1000.00 1000.00\n".to_vec()),
+                [b"version"] => VNode::File(b"Linux version 6.6.0-winlinux (winlinux) #1 SMP\n".to_vec()),
+                [b"filesystems"] => VNode::File(b"nodev\tproc\nnodev\ttmpfs\n\toverlay\n".to_vec()),
+                [b"stat"] => VNode::File(b"cpu  0 0 0 0 0 0 0 0 0 0\nbtime 0\n".to_vec()),
+                [b"sys"] => VNode::Dir(Vec::new()),
+                _ => return Err(ENOENT),
+            })
+        }
+        _ => Ok(match r.as_slice() {
+            [] => dir(&[("fs", 4)]),
+            [b"fs"] => dir(&[("cgroup", 4)]),
+            [b"fs", b"cgroup"] => dir(&[("cpu.max", 8), ("memory.max", 8), ("pids.max", 8)]),
+            [b"fs", b"cgroup", b"cpu.max"] => VNode::File(b"max 100000\n".to_vec()),
+            [b"fs", b"cgroup", b"memory.max" | b"pids.max"] => VNode::File(b"max\n".to_vec()),
+            _ => return Err(ENOENT),
+        }),
+    }
+}
+
+fn cpuinfo() -> Vec<u8> {
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let mut s = String::new();
+    for i in 0..n {
+        s += &format!(
+            "processor\t: {i}\nvendor_id\t: GenuineIntel\nmodel name\t: winlinux virtual CPU\nflags\t\t: fpu sse sse2 ssse3 sse4_1 sse4_2 avx avx2 fsgsbase\n\n"
+        );
+    }
+    s.into_bytes()
+}

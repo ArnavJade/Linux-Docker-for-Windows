@@ -60,6 +60,16 @@ pub struct GuestMemory {
     inner: Mutex<Inner>,
 }
 
+impl Drop for GuestMemory {
+    fn drop(&mut self) {
+        let m = self.inner.get_mut().unwrap();
+        for &base in std::iter::once(&m.arena.0).chain(m.extra.keys()) {
+            // SAFETY: releasing reservations this GuestMemory made; no guest code runs any more.
+            unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+        }
+    }
+}
+
 impl Inner {
     /// Splits VMAs so that `lo` and `hi` are boundaries.
     fn carve(&mut self, lo: u64, hi: u64) {

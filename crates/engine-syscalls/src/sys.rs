@@ -1,0 +1,1365 @@
+//! Syscall dispatcher (x86-64 numbers). Stage-1 scope: what static/dynamic musl and
+//! glibc programs need to start, do file I/O and exit. fork/clone, pipes, sockets,
+//! epoll and signal delivery are later stages and return ENOSYS for now.
+use crate::guest::{self, cstr, path as gpath, read_val, slice, slice_mut, write, write_val};
+use crate::vfs::{
+    Dev, FdEntry, FileKind, OpenFile, Target, VNode, getrandom, join, stat_to_statx, virt_stat,
+};
+use crate::{Flow, Process, R};
+use engine_abi::errno::*;
+use engine_abi::flags::*;
+use engine_abi::*;
+use engine_cpu::ThreadCtx;
+use engine_cpu::mem::page_up;
+use engine_vfs::inode::{Data, Inode};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const UTIME_NOW: i64 = 0x3fff_ffff;
+const UTIME_OMIT: i64 = 0x3fff_fffe;
+
+pub fn dispatch(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> Flow {
+    let r = call(p, ctx, nr, a);
+    if p.strace {
+        let name = engine_abi::sysno::name(nr).unwrap_or("?");
+        let ret = match &r {
+            Ok(Flow::Ret(v)) => format!("{:#x}", v),
+            Ok(Flow::Exit(c)) => format!("exit {c}"),
+            Ok(Flow::Exec(_)) => "0 (exec)".into(),
+            Err(e) => format!("-{e} ({})", errno_name(*e)),
+        };
+        eprintln!(
+            "[strace] {name}({:#x}, {:#x}, {:#x}, {:#x}) = {ret}",
+            a[0], a[1], a[2], a[3]
+        );
+    }
+    match r {
+        Ok(f) => f,
+        Err(e) => Flow::Ret((-(e as i64)) as u64),
+    }
+}
+
+fn errno_name(e: i32) -> &'static str {
+    match e {
+        ENOENT => "ENOENT",
+        EBADF => "EBADF",
+        EFAULT => "EFAULT",
+        EINVAL => "EINVAL",
+        ENOSYS => "ENOSYS",
+        ENOTTY => "ENOTTY",
+        EACCES => "EACCES",
+        EEXIST => "EEXIST",
+        ENOTDIR => "ENOTDIR",
+        EISDIR => "EISDIR",
+        ENOMEM => "ENOMEM",
+        _ => "",
+    }
+}
+
+fn ok(v: impl TryInto<u64>) -> R<Flow> {
+    Ok(Flow::Ret(v.try_into().unwrap_or(0)))
+}
+
+fn now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+fn ts(d: Duration) -> Timespec {
+    Timespec {
+        tv_sec: d.as_secs() as i64,
+        tv_nsec: d.subsec_nanos() as i64,
+    }
+}
+
+fn read_ts(p: &Process, addr: u64) -> R<Duration> {
+    let t: Timespec = read_val(&p.mem, addr)?;
+    if t.tv_sec < 0 || !(0..1_000_000_000).contains(&t.tv_nsec) {
+        return Err(EINVAL);
+    }
+    Ok(Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
+}
+
+impl Process {
+    fn fd(&self, fd: u64) -> R<Arc<OpenFile>> {
+        self.fds.lock().unwrap().get(fd as i32)
+    }
+
+    fn path_arg(&self, addr: u64) -> R<Vec<u8>> {
+        gpath(&self.mem, addr)
+    }
+
+    fn fstat_file(&self, f: &OpenFile) -> Stat {
+        match &f.kind {
+            FileKind::Host { node, .. } | FileKind::Empty { node, .. } => {
+                let mut s = self.vfs.stat_node(node);
+                s.st_size = f.size() as i64;
+                s.st_blocks = (f.size() as i64 + 511) / 512;
+                s
+            }
+            FileKind::Dir { node: Some(n), .. } => self.vfs.stat_node(n),
+            FileKind::Dir { comps, .. } => virt_stat(&join(comps), &VNode::Dir(Vec::new())),
+            FileKind::Mem { data, path } => {
+                let mut s = virt_stat(path, &VNode::File(Vec::new()));
+                s.st_size = data.len() as i64;
+                s
+            }
+            FileKind::Dev(d) => virt_stat(&self.file_path(f), &VNode::Dev(*d)),
+            FileKind::Stdio(_) => {
+                let tty = f.is_tty();
+                let mut s = virt_stat(&self.file_path(f), &VNode::Dev(Dev::Tty));
+                if tty {
+                    s.st_mode = S_IFCHR | 0o620;
+                    s.st_rdev = engine_vfs::layer::makedev(136, 0);
+                } else {
+                    s.st_mode = S_IFIFO | 0o600;
+                    s.st_rdev = 0;
+                }
+                s
+            }
+        }
+    }
+
+    fn stat_target(&self, t: Target, follow: bool) -> R<Stat> {
+        match t {
+            Target::Ov { node, .. } => Ok(self.vfs.stat_node(&node)),
+            Target::OvMissing { .. } => Err(ENOENT),
+            Target::Virt {
+                node: VNode::FdLink(fd, _),
+                ..
+            } if follow => Ok(self.fstat_file(&*self.fd(fd as u64)?)),
+            Target::Virt { path, node } => Ok(virt_stat(&path, &node)),
+        }
+    }
+
+    /// stat for (dirfd, path, flags) with AT_EMPTY_PATH / AT_SYMLINK_NOFOLLOW.
+    fn stat_at(&self, dirfd: u64, pathp: u64, flags: u32) -> R<Stat> {
+        let path = if pathp == 0 {
+            Vec::new()
+        } else {
+            self.path_arg(pathp)?
+        };
+        if path.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(ENOENT);
+            }
+            if dirfd as i32 == AT_FDCWD {
+                return self.stat_target(self.lookup(AT_FDCWD, b".", true)?, true);
+            }
+            return Ok(self.fstat_file(&*self.fd(dirfd)?));
+        }
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        self.stat_target(self.lookup(dirfd as i32, &path, follow)?, follow)
+    }
+
+    /// Overlay path (comps) for an fd, for fchmod/fchown/futimens.
+    fn fd_comps(&self, fd: u64) -> R<Vec<Vec<u8>>> {
+        match &self.fd(fd)?.kind {
+            FileKind::Host { comps, .. }
+            | FileKind::Empty { comps, .. }
+            | FileKind::Dir {
+                comps,
+                node: Some(_),
+                ..
+            } => Ok(comps.clone()),
+            _ => Err(EPERM),
+        }
+    }
+
+    /// Overlay path for (dirfd, path) for metadata updates; virtual files refuse.
+    fn ov_comps(&self, dirfd: u64, pathp: u64, follow: bool, empty_ok: bool) -> R<Vec<Vec<u8>>> {
+        let path = if pathp == 0 {
+            Vec::new()
+        } else {
+            self.path_arg(pathp)?
+        };
+        if path.is_empty() && empty_ok {
+            return self.fd_comps(dirfd);
+        }
+        match self.lookup(dirfd as i32, &path, follow)? {
+            Target::Ov { comps, .. } => Ok(comps),
+            Target::OvMissing { .. } => Err(ENOENT),
+            Target::Virt { .. } => Err(EPERM),
+        }
+    }
+
+    /// (parent, name) of a path whose last component must be in the overlay.
+    fn parent_of(&self, dirfd: u64, pathp: u64) -> R<(Vec<Vec<u8>>, Vec<u8>, bool)> {
+        let path = self.path_arg(pathp)?;
+        match self.lookup(dirfd as i32, &path, false)? {
+            Target::Ov { mut comps, .. } => {
+                let name = comps.pop().ok_or(EBUSY)?;
+                Ok((comps, name, true))
+            }
+            Target::OvMissing { parent, name } => Ok((parent, name, false)),
+            Target::Virt { .. } => Err(EPERM),
+        }
+    }
+
+    fn openat(&self, dirfd: u64, pathp: u64, flags: u32, mode: u32) -> R<Flow> {
+        let path = self.path_arg(pathp)?;
+        if flags & O_TMPFILE == O_TMPFILE {
+            return Err(EOPNOTSUPP);
+        }
+        let creat = flags & O_CREAT != 0;
+        let excl = creat && flags & O_EXCL != 0;
+        let file = match self.lookup(dirfd as i32, &path, flags & O_NOFOLLOW == 0 && !excl)? {
+            Target::Ov { comps, node } => {
+                if excl {
+                    return Err(EEXIST);
+                }
+                if node.inode.is_symlink() {
+                    return Err(ELOOP);
+                }
+                self.vfs.open_node(comps, node, flags)?
+            }
+            Target::OvMissing { parent, name } => {
+                if !creat {
+                    return Err(ENOENT);
+                }
+                if path.ends_with(b"/") {
+                    return Err(EISDIR);
+                }
+                let m = mode & !self.umask.load(Ordering::Relaxed);
+                let node = self.vfs.create_file(&parent, &name, m)?;
+                let mut comps = parent;
+                comps.push(name);
+                self.vfs.open_node(comps, node, flags & !O_TRUNC)?
+            }
+            Target::Virt {
+                node: VNode::FdLink(fd, _),
+                ..
+            } => self.fd(fd as u64)?,
+            Target::Virt { path, node } => {
+                if excl {
+                    return Err(EEXIST);
+                }
+                if flags & O_DIRECTORY != 0 && !matches!(node, VNode::Dir(_)) {
+                    return Err(ENOTDIR);
+                }
+                self.vfs.open_virt(path, node, flags)?
+            }
+        };
+        ok(self
+            .fds
+            .lock()
+            .unwrap()
+            .insert(file, flags & O_CLOEXEC != 0)?)
+    }
+
+    fn getdents64(&self, fd: u64, buf: u64, count: u64) -> R<Flow> {
+        let f = self.fd(fd)?;
+        let ents = self.vfs.dir_entries(&f)?;
+        let out = slice_mut(&self.mem, buf, count as usize)?;
+        let mut pos = f.pos.lock().unwrap();
+        let mut w = 0usize;
+        while (*pos as usize) < ents.len() {
+            let (name, ino, t) = &ents[*pos as usize];
+            let reclen = (DIRENT64_NAME_OFFSET + name.len() + 1 + 7) & !7;
+            if w + reclen > out.len() {
+                if w == 0 {
+                    return Err(EINVAL);
+                }
+                break;
+            }
+            let e = &mut out[w..w + reclen];
+            e.fill(0);
+            e[0..8].copy_from_slice(&ino.to_le_bytes());
+            e[8..16].copy_from_slice(&(*pos as i64 + 1).to_le_bytes());
+            e[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            e[18] = *t;
+            e[DIRENT64_NAME_OFFSET..DIRENT64_NAME_OFFSET + name.len()].copy_from_slice(name);
+            w += reclen;
+            *pos += 1;
+        }
+        ok(w)
+    }
+
+    fn lseek(&self, fd: u64, off: i64, whence: u32) -> R<Flow> {
+        let f = self.fd(fd)?;
+        match &f.kind {
+            FileKind::Stdio(_) if !f.is_tty() => return Err(ESPIPE),
+            FileKind::Stdio(_) | FileKind::Dev(_) => return ok(0),
+            FileKind::Dir { snap, .. } => {
+                if whence != SEEK_SET || off < 0 {
+                    return Err(EINVAL);
+                }
+                if off == 0 {
+                    *snap.lock().unwrap() = None;
+                }
+                *f.pos.lock().unwrap() = off as u64;
+                return ok(off);
+            }
+            _ => {}
+        }
+        let mut pos = f.pos.lock().unwrap();
+        let size = f.size() as i64;
+        let new = match whence {
+            SEEK_SET => off,
+            SEEK_CUR => *pos as i64 + off,
+            SEEK_END => size + off,
+            3 if off < size => off,  // SEEK_DATA
+            4 if off < size => size, // SEEK_HOLE
+            3 | 4 => return Err(ENXIO),
+            _ => return Err(EINVAL),
+        };
+        if new < 0 {
+            return Err(EINVAL);
+        }
+        *pos = new as u64;
+        ok(new)
+    }
+
+    fn rw_vec(&self, fd: u64, iov: u64, cnt: u64, off: Option<u64>, is_write: bool) -> R<Flow> {
+        let f = self.fd(fd)?;
+        if cnt > 1024 {
+            return Err(EINVAL);
+        }
+        let mut total = 0u64;
+        for i in 0..cnt {
+            let v: Iovec = read_val(&self.mem, iov + i * 16)?;
+            if v.iov_len == 0 {
+                continue;
+            }
+            let at = off.map(|o| o + total);
+            let n = if is_write {
+                f.write(slice(&self.mem, v.iov_base, v.iov_len as usize)?, at)
+            } else {
+                f.read(slice_mut(&self.mem, v.iov_base, v.iov_len as usize)?, at)
+            };
+            let n = match n {
+                Ok(n) => n as u64,
+                Err(e) if total == 0 => return Err(e),
+                Err(_) => break,
+            };
+            total += n;
+            if n < v.iov_len {
+                break;
+            }
+        }
+        ok(total)
+    }
+
+    fn mmap(&self, a: [u64; 6]) -> R<Flow> {
+        let (addr, len, prot, flags, fd, off) =
+            (a[0], a[1], a[2] as u32, a[3] as u32, a[4] as i32, a[5]);
+        if len == 0 || off & 0xfff != 0 {
+            return Err(EINVAL);
+        }
+        let fixed = flags & MAP_FIXED != 0;
+        let noreplace = flags & MAP_FIXED_NOREPLACE != 0;
+        if flags & MAP_ANONYMOUS != 0 {
+            let name = if flags & MAP_STACK != 0 {
+                "[stack]"
+            } else {
+                ""
+            };
+            return ok(self.mem.map(addr, len, prot, fixed, noreplace, name)?);
+        }
+        let f = self.fd(fd as u64)?;
+        if !f.readable() {
+            return Err(EACCES);
+        }
+        if matches!(f.kind, FileKind::Dir { .. } | FileKind::Stdio(_)) {
+            return Err(ENODEV);
+        }
+        // shortcut: MAP_SHARED file mappings are private copies (no write-back, no
+        // coherence with write(2)); upgrade with section-backed views when a workload needs it.
+        let name = String::from_utf8_lossy(&self.file_path(&f)).into_owned();
+        let start = self
+            .mem
+            .map(addr, len, PROT_READ | PROT_WRITE, fixed, noreplace, &name)?;
+        let n = (len as usize).min(f.size().saturating_sub(off) as usize);
+        if n > 0 {
+            let buf = slice_mut(&self.mem, start, n)?;
+            let mut done = 0;
+            while done < n {
+                match f.read(&mut buf[done..], Some(off + done as u64))? {
+                    0 => break,
+                    k => done += k,
+                }
+            }
+        }
+        if prot & PROT_EXEC != 0 {
+            self.cpu
+                .on_exec_mapping(&self.mem, start, page_up(len))
+                .map_err(|e| {
+                    eprintln!("winlinux: rewrite of {name} failed: {e}");
+                    ENOMEM
+                })?;
+        }
+        if prot != PROT_READ | PROT_WRITE {
+            self.mem.protect(start, page_up(len), prot)?;
+        }
+        ok(start)
+    }
+
+    fn mprotect(&self, addr: u64, len: u64, prot: u32) -> R<Flow> {
+        if addr & 0xfff != 0 {
+            return Err(EINVAL);
+        }
+        let len = page_up(len);
+        if prot & PROT_EXEC != 0 && !self.mem.check(addr, len, PROT_EXEC) {
+            // Newly executable code (JIT, loader without PROT_EXEC at mmap time): rewrite it.
+            self.mem.protect(addr, len, PROT_READ | PROT_WRITE)?;
+            self.cpu
+                .on_exec_mapping(&self.mem, addr, len)
+                .map_err(|e| {
+                    eprintln!("winlinux: rewrite at {addr:#x} failed: {e}");
+                    ENOMEM
+                })?;
+        }
+        self.mem.protect(addr, len, prot)?;
+        ok(0)
+    }
+
+    fn ioctl(&self, fd: u64, req: u32, arg: u64) -> R<Flow> {
+        let f = self.fd(fd)?;
+        let tty = f.is_tty();
+        match req {
+            TCGETS if tty => {
+                let mut t = Termios {
+                    c_iflag: 0o400 | 0o2000,
+                    c_oflag: 0o1 | 0o4,
+                    c_cflag: 0o17 | 0o60 | 0o200,
+                    c_lflag: 0o1 | 0o2 | 0o10 | 0o20 | 0o40 | 0o1000 | 0o4000 | 0o100000,
+                    ..Default::default()
+                };
+                t.c_cc[..17].copy_from_slice(&[
+                    3, 28, 127, 21, 4, 0, 1, 0, 17, 19, 26, 0, 18, 15, 23, 22, 0,
+                ]);
+                write_val(&self.mem, arg, &t)?;
+                ok(0)
+            }
+            TCSETS | TCSETSW | TCSETSF if tty => ok(0),
+            TIOCGWINSZ if tty => {
+                let (rows, cols) = console_size();
+                write_val(
+                    &self.mem,
+                    arg,
+                    &Winsize {
+                        ws_row: rows,
+                        ws_col: cols,
+                        ..Default::default()
+                    },
+                )?;
+                ok(0)
+            }
+            TIOCSWINSZ if tty => ok(0),
+            TIOCGPGRP if tty => {
+                write_val(&self.mem, arg, &1i32)?;
+                ok(0)
+            }
+            TIOCSPGRP if tty => ok(0),
+            FIONREAD => {
+                let left = f.size().saturating_sub(*f.pos.lock().unwrap());
+                write_val(&self.mem, arg, &(left.min(i32::MAX as u64) as i32))?;
+                ok(0)
+            }
+            FIONBIO => {
+                let on: i32 = read_val(&self.mem, arg)?;
+                if on != 0 {
+                    f.flags.fetch_or(O_NONBLOCK, Ordering::Relaxed);
+                } else {
+                    f.flags.fetch_and(!O_NONBLOCK, Ordering::Relaxed);
+                }
+                ok(0)
+            }
+            FIOCLEX | 0x5450 => {
+                let mut t = self.fds.lock().unwrap();
+                if let Some(Some(e)) = t.fds.get_mut(fd as usize) {
+                    e.cloexec = req == FIOCLEX;
+                }
+                ok(0)
+            }
+            _ => Err(ENOTTY),
+        }
+    }
+
+    fn fcntl(&self, fd: u64, cmd: u32, arg: u64) -> R<Flow> {
+        let f = self.fd(fd)?;
+        let mut t = self.fds.lock().unwrap();
+        match cmd {
+            F_DUPFD | F_DUPFD_CLOEXEC => ok(t.insert_from(
+                arg as usize,
+                FdEntry {
+                    file: f,
+                    cloexec: cmd == F_DUPFD_CLOEXEC,
+                },
+            )?),
+            F_GETFD => ok(t.fds[fd as usize].as_ref().is_some_and(|e| e.cloexec) as u64),
+            F_SETFD => {
+                if let Some(e) = t.fds[fd as usize].as_mut() {
+                    e.cloexec = arg & FD_CLOEXEC as u64 != 0;
+                }
+                ok(0)
+            }
+            F_GETFL => ok(f.flags.load(Ordering::Relaxed) & !O_CLOEXEC),
+            F_SETFL => {
+                let keep = f.flags.load(Ordering::Relaxed) & !(O_APPEND | O_NONBLOCK);
+                f.flags.store(
+                    keep | (arg as u32 & (O_APPEND | O_NONBLOCK)),
+                    Ordering::Relaxed,
+                );
+                ok(0)
+            }
+            F_GETLK => {
+                // struct flock: l_type (i16) = F_UNLCK (2): no conflicting lock.
+                write_val(&self.mem, arg, &2i16)?;
+                ok(0)
+            }
+            F_SETLK | F_SETLKW => ok(0),
+            1031 | 1032 => ok(0), // F_SETPIPE_SZ / F_GETPIPE_SZ
+            _ => Err(EINVAL),
+        }
+    }
+
+    fn readlinkat(&self, dirfd: u64, pathp: u64, buf: u64, size: u64) -> R<Flow> {
+        let path = self.path_arg(pathp)?;
+        if size == 0 || size > i32::MAX as u64 {
+            return Err(EINVAL);
+        }
+        let t = match self.lookup(dirfd as i32, &path, false)? {
+            Target::Ov { node, .. } => self.vfs.ov.read_link(&node)?,
+            Target::OvMissing { .. } => return Err(ENOENT),
+            Target::Virt {
+                node: VNode::Symlink(t) | VNode::FdLink(_, t),
+                ..
+            } => t,
+            Target::Virt { .. } => return Err(EINVAL),
+        };
+        let n = t.len().min(size as usize);
+        write(&self.mem, buf, &t[..n])?;
+        ok(n)
+    }
+
+    fn set_times(&self, comps: &[Vec<u8>], times: u64) -> R<Flow> {
+        let n = now();
+        let mtime = if times == 0 {
+            Some((n.as_secs() as i64, n.subsec_nanos()))
+        } else {
+            let t: [Timespec; 2] = read_val(&self.mem, times)?;
+            match t[1].tv_nsec {
+                UTIME_OMIT => None,
+                UTIME_NOW => Some((n.as_secs() as i64, n.subsec_nanos())),
+                ns if (0..1_000_000_000).contains(&ns) => Some((t[1].tv_sec, ns as u32)),
+                _ => return Err(EINVAL),
+            }
+        };
+        if let Some((s, ns)) = mtime {
+            self.vfs
+                .ov
+                .set_meta(comps, |i| (i.mtime, i.mtime_nsec) = (s, ns))?;
+        }
+        ok(0)
+    }
+
+    fn exit_by_signal(&self, sig: u64) -> R<Flow> {
+        const IGNORED_BY_DEFAULT: [u64; 4] = [17, 23, 28, 18]; // SIGCHLD SIGURG SIGWINCH SIGCONT
+        let h = self
+            .sig
+            .lock()
+            .unwrap()
+            .actions
+            .get(sig as usize)
+            .map(|a| a.handler)
+            .ok_or(EINVAL)?;
+        if sig == 0 || h == 1 || (h == 0 && IGNORED_BY_DEFAULT.contains(&sig)) {
+            return ok(0);
+        }
+        // shortcut: no signal delivery yet (S3); a signal to self with a handler is dropped,
+        // a default-action signal terminates like the kernel would.
+        if h > 1 {
+            return ok(0);
+        }
+        Ok(Flow::Exit(128 + sig as i32))
+    }
+}
+
+fn console_size() -> (u16, u16) {
+    use windows_sys::Win32::System::Console::*;
+    let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: plain Win32 query into a local struct.
+    let okk = unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) };
+    if okk == 0 {
+        return (24, 80);
+    }
+    let w = &info.srWindow;
+    ((w.Bottom - w.Top + 1) as u16, (w.Right - w.Left + 1) as u16)
+}
+
+fn rlimit(res: u64) -> Rlimit {
+    const INF: u64 = u64::MAX;
+    let (cur, max) = match res {
+        3 => (8 << 20, INF),      // RLIMIT_STACK
+        7 => (1024, 1024 * 1024), // RLIMIT_NOFILE
+        4 => (0, INF),            // RLIMIT_CORE
+        6 | 8 => (INF, INF),      // NPROC / MEMLOCK
+        _ => (INF, INF),
+    };
+    Rlimit {
+        rlim_cur: cur,
+        rlim_max: max,
+    }
+}
+
+fn call(p: &Process, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    match nr {
+        0 => {
+            let f = p.fd(a[0])?;
+            ok(f.read(slice_mut(m, a[1], a[2].min(0x7fff_f000) as usize)?, None)?)
+        }
+        1 => {
+            let f = p.fd(a[0])?;
+            ok(f.write(slice(m, a[1], a[2].min(0x7fff_f000) as usize)?, None)?)
+        }
+        2 => p.openat(AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32),
+        3 => ok(p.fds.lock().unwrap().close(a[0] as i32).map(|_| 0)?),
+        4 | 6 => {
+            let s = p.stat_at(
+                AT_FDCWD as u64,
+                a[0],
+                if nr == 6 { AT_SYMLINK_NOFOLLOW } else { 0 },
+            )?;
+            write_val(m, a[1], &s)?;
+            ok(0)
+        }
+        5 => {
+            let s = p.fstat_file(&*p.fd(a[0])?);
+            write_val(m, a[1], &s)?;
+            ok(0)
+        }
+        7 | 271 => {
+            // poll / ppoll: every valid fd is reported ready (real readiness in S2).
+            let mut n = 0;
+            for i in 0..a[1].min(4096) {
+                let at = a[0] + i * 8;
+                let pfd: [i16; 4] = read_val(m, at)?;
+                let fd = (pfd[0] as u16 as u32 | (pfd[1] as u16 as u32) << 16) as i32;
+                let rev: i16 = if fd < 0 {
+                    0
+                } else if p.fd(fd as u64).is_err() {
+                    0x20
+                } else {
+                    pfd[2] & (0x1 | 0x4)
+                };
+                write_val(m, at + 6, &rev)?;
+                n += (rev != 0) as u64;
+            }
+            ok(n)
+        }
+        8 => p.lseek(a[0], a[1] as i64, a[2] as u32),
+        9 => p.mmap(a),
+        10 => p.mprotect(a[0], a[1], a[2] as u32),
+        11 => {
+            p.mem.unmap(a[0], a[1])?;
+            p.cpu.on_code_invalidate(a[0], a[1]);
+            ok(0)
+        }
+        12 => ok(p.mem.brk(a[0])),
+        13 => {
+            let sig = a[0] as usize;
+            if !(1..=64).contains(&sig) || (a[1] != 0 && (sig == 9 || sig == 19)) {
+                return Err(EINVAL);
+            }
+            let new = if a[1] != 0 {
+                Some(read_val::<KSigaction>(m, a[1])?)
+            } else {
+                None
+            };
+            let old = {
+                let mut s = p.sig.lock().unwrap();
+                let old = s.actions[sig];
+                if let Some(n) = new {
+                    s.actions[sig] = n;
+                }
+                old
+            };
+            if a[2] != 0 {
+                write_val(m, a[2], &old)?;
+            }
+            ok(0)
+        }
+        14 => {
+            let mut s = p.sig.lock().unwrap();
+            let old = s.mask;
+            if a[1] != 0 {
+                let set: u64 = read_val(m, a[1])?;
+                s.mask = match a[0] as u32 {
+                    SIG_BLOCK => old | set,
+                    SIG_UNBLOCK => old & !set,
+                    SIG_SETMASK => set,
+                    _ => return Err(EINVAL),
+                } & !(1 << 8 | 1 << 18); // SIGKILL, SIGSTOP unblockable
+            }
+            if a[2] != 0 {
+                write_val(m, a[2], &old)?;
+            }
+            ok(0)
+        }
+        16 => p.ioctl(a[0], a[1] as u32, a[2]),
+        17 => {
+            let f = p.fd(a[0])?;
+            ok(f.read(
+                slice_mut(m, a[1], a[2].min(0x7fff_f000) as usize)?,
+                Some(a[3]),
+            )?)
+        }
+        18 => {
+            let f = p.fd(a[0])?;
+            ok(f.write(slice(m, a[1], a[2].min(0x7fff_f000) as usize)?, Some(a[3]))?)
+        }
+        19 => p.rw_vec(a[0], a[1], a[2], None, false),
+        20 => p.rw_vec(a[0], a[1], a[2], None, true),
+        295 => p.rw_vec(a[0], a[1], a[2], Some(a[3]), false),
+        296 => p.rw_vec(a[0], a[1], a[2], Some(a[3]), true),
+        21 | 269 | 439 => {
+            let (dirfd, pathp, mode, flags) = if nr == 21 {
+                (AT_FDCWD as u64, a[0], a[1], 0)
+            } else {
+                (a[0], a[1], a[2], a[3] as u32)
+            };
+            let s = p.stat_at(dirfd, pathp, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))?;
+            if mode & 1 != 0 && s.st_mode & S_IFMT != S_IFDIR && s.st_mode & 0o111 == 0 {
+                return Err(EACCES);
+            }
+            ok(0)
+        }
+        23 | 270 => {
+            // select / pselect6: everything requested for read/write is ready; no exceptions.
+            let words = (a[0] as usize).div_ceil(64);
+            let mut n = 0;
+            for set in [a[1], a[2]] {
+                if set != 0 {
+                    for w in 0..words {
+                        n += read_val::<u64>(m, set + w as u64 * 8)?.count_ones() as u64;
+                    }
+                }
+            }
+            if a[3] != 0 {
+                for w in 0..words {
+                    write_val(m, a[3] + w as u64 * 8, &0u64)?;
+                }
+            }
+            ok(n)
+        }
+        24 => {
+            std::thread::yield_now();
+            ok(0)
+        }
+        25 => {
+            if a[3] & MREMAP_FIXED as u64 != 0 {
+                return Err(EINVAL);
+            }
+            ok(p.mem
+                .remap(a[0], a[1], a[2], a[3] & MREMAP_MAYMOVE as u64 != 0)?)
+        }
+        26 | 27 => ok(0), // msync, mincore-ish no-ops
+        28 => {
+            if a[0] & 0xfff != 0 {
+                return Err(EINVAL);
+            }
+            if matches!(a[2] as i32, MADV_DONTNEED) && p.mem.check(a[0], a[1], PROT_WRITE) {
+                slice_mut(m, a[0], a[1] as usize)?.fill(0);
+            }
+            ok(0)
+        }
+        32 => {
+            let f = p.fd(a[0])?;
+            ok(p.fds.lock().unwrap().insert(f, false)?)
+        }
+        33 | 292 => {
+            let f = p.fd(a[0])?;
+            if a[0] == a[1] {
+                return if nr == 292 { Err(EINVAL) } else { ok(a[1]) };
+            }
+            if a[1] as i32 >= 1024 * 1024 || (a[1] as i32) < 0 {
+                return Err(EBADF);
+            }
+            p.fds.lock().unwrap().set(
+                a[1] as i32,
+                FdEntry {
+                    file: f,
+                    cloexec: nr == 292 && a[2] as u32 & O_CLOEXEC != 0,
+                },
+            );
+            ok(a[1])
+        }
+        34 => {
+            std::thread::sleep(Duration::from_secs(u64::MAX >> 2));
+            Err(EINTR)
+        }
+        35 => {
+            std::thread::sleep(read_ts(p, a[0])?);
+            ok(0)
+        }
+        37 | 38 => ok(0), // alarm, setitimer: no timers yet
+        39 | 186 => ok(1),
+        40 => {
+            // sendfile(out, in, *off, count)
+            let (out, inp) = (p.fd(a[0])?, p.fd(a[1])?);
+            let mut buf = vec![0u8; a[3].min(1 << 20) as usize];
+            let off = if a[2] != 0 {
+                Some(read_val::<u64>(m, a[2])?)
+            } else {
+                None
+            };
+            let n = inp.read(&mut buf, off)?;
+            let w = out.write(&buf[..n], None)?;
+            if let Some(o) = off {
+                write_val(m, a[2], &(o + w as u64))?;
+            }
+            ok(w)
+        }
+        41 => Err(EAFNOSUPPORT),
+        56 | 57 | 58 | 435 => Err(ENOSYS), // clone/fork/vfork/clone3: S3
+        59 | 322 => {
+            let (dirfd, pathp, argv, envp) = if nr == 59 {
+                (AT_FDCWD as u64, a[0], a[1], a[2])
+            } else {
+                (a[0], a[1], a[2], a[3])
+            };
+            let mut path = p.path_arg(pathp)?;
+            if path.first() != Some(&b'/') && dirfd as i32 != AT_FDCWD {
+                let base = match &p.fd(dirfd)?.kind {
+                    FileKind::Dir { comps, .. } => join(comps),
+                    _ => return Err(ENOTDIR),
+                };
+                path = [base, b"/".to_vec(), path].concat();
+            }
+            let argv = guest::str_array(m, argv)?;
+            let envp = guest::str_array(m, envp)?;
+            Ok(Flow::Exec(p.exec(&path, argv, envp)?))
+        }
+        60 | 231 => Ok(Flow::Exit((a[0] & 0xff) as i32)),
+        61 | 247 => Err(ECHILD),
+        62 | 200 | 234 => {
+            let sig = if nr == 234 { a[2] } else { a[1] };
+            p.exit_by_signal(sig)
+        }
+        63 => {
+            let mut u = Utsname {
+                sysname: [0; 65],
+                nodename: [0; 65],
+                release: [0; 65],
+                version: [0; 65],
+                machine: [0; 65],
+                domainname: [0; 65],
+            };
+            for (dst, src) in [
+                (&mut u.sysname, &b"Linux"[..]),
+                (&mut u.nodename, &p.hostname[..p.hostname.len().min(64)]),
+                (&mut u.release, b"6.6.0-winlinux"),
+                (&mut u.version, b"#1 SMP PREEMPT_DYNAMIC winlinux"),
+                (&mut u.machine, b"x86_64"),
+                (&mut u.domainname, b"(none)"),
+            ] {
+                dst[..src.len()].copy_from_slice(src);
+            }
+            write_val(m, a[0], &u)?;
+            ok(0)
+        }
+        72 => p.fcntl(a[0], a[1] as u32, a[2]),
+        73 | 74 | 75 | 162 | 306 | 277 | 221 | 187 => ok(0), // flock fsync fdatasync sync syncfs sync_file_range fadvise readahead
+        76 => {
+            let comps = p.ov_comps(AT_FDCWD as u64, a[0], true, false)?;
+            let node = p.vfs.ov.walk(&comps)?;
+            let f = p.vfs.open_node(comps, node, O_WRONLY)?;
+            truncate(&f, a[1])
+        }
+        77 => truncate(&*p.fd(a[0])?, a[1]),
+        79 => {
+            let mut cwd = join(&p.cwd.lock().unwrap());
+            cwd.push(0);
+            if cwd.len() as u64 > a[1] {
+                return Err(ERANGE);
+            }
+            write(m, a[0], &cwd)?;
+            ok(cwd.len())
+        }
+        80 => {
+            let path = p.path_arg(a[0])?;
+            p.set_cwd(&path)?;
+            ok(0)
+        }
+        81 => {
+            let comps = match &p.fd(a[0])?.kind {
+                FileKind::Dir { comps, .. } => comps.clone(),
+                _ => return Err(ENOTDIR),
+            };
+            *p.cwd.lock().unwrap() = comps;
+            ok(0)
+        }
+        82 | 264 | 316 => {
+            let (od, op, nd, np, fl) = if nr == 82 {
+                (AT_FDCWD as u64, a[0], AT_FDCWD as u64, a[1], 0)
+            } else {
+                (a[0], a[1], a[2], a[3], if nr == 316 { a[4] } else { 0 })
+            };
+            if fl & !1 != 0 {
+                return Err(EINVAL); // only RENAME_NOREPLACE
+            }
+            let (sp, sn, sexists) = p.parent_of(od, op)?;
+            if !sexists {
+                return Err(ENOENT);
+            }
+            let (dp, dn, _) = p.parent_of(nd, np)?;
+            p.vfs.ov.rename(&sp, &sn, &dp, &dn, fl & 1 != 0)?;
+            ok(0)
+        }
+        83 | 258 => {
+            let (d, pp, mode) = if nr == 83 {
+                (AT_FDCWD as u64, a[0], a[1])
+            } else {
+                (a[0], a[1], a[2])
+            };
+            let (parent, name, exists) = p.parent_of(d, pp)?;
+            if exists {
+                return Err(EEXIST);
+            }
+            let mut i = Inode::dir(mode as u32 & !p.umask.load(Ordering::Relaxed));
+            i.mtime = crate::vfs::now_secs();
+            p.vfs.ov.create(&parent, &name, i)?;
+            ok(0)
+        }
+        84 | 87 | 263 => {
+            let (d, pp, dir) = match nr {
+                84 => (AT_FDCWD as u64, a[0], true),
+                87 => (AT_FDCWD as u64, a[0], false),
+                _ => (a[0], a[1], a[2] as u32 & AT_REMOVEDIR != 0),
+            };
+            let (parent, name, exists) = p.parent_of(d, pp)?;
+            if !exists {
+                return Err(ENOENT);
+            }
+            p.vfs.ov.remove(&parent, &name, dir)?;
+            ok(0)
+        }
+        86 | 265 => {
+            let (od, op, nd, np, fl) = if nr == 86 {
+                (AT_FDCWD as u64, a[0], AT_FDCWD as u64, a[1], 0)
+            } else {
+                (a[0], a[1], a[2], a[3], a[4] as u32)
+            };
+            let src = p.ov_comps(od, op, fl & AT_SYMLINK_FOLLOW != 0, fl & AT_EMPTY_PATH != 0)?;
+            let (dp, dn, exists) = p.parent_of(nd, np)?;
+            if exists {
+                return Err(EEXIST);
+            }
+            p.vfs.ov.link(&src, &dp, &dn)?;
+            ok(0)
+        }
+        88 | 266 => {
+            let (target, d, np) = if nr == 88 {
+                (a[0], AT_FDCWD as u64, a[1])
+            } else {
+                (a[0], a[1], a[2])
+            };
+            let target = p.path_arg(target)?;
+            let (parent, name, exists) = p.parent_of(d, np)?;
+            if exists {
+                return Err(EEXIST);
+            }
+            let i = Inode {
+                mode: S_IFLNK | 0o777,
+                nlink: 1,
+                size: target.len() as u64,
+                mtime: crate::vfs::now_secs(),
+                data: Data::Inline(target),
+                ..Default::default()
+            };
+            p.vfs.ov.create(&parent, &name, i)?;
+            ok(0)
+        }
+        89 => p.readlinkat(AT_FDCWD as u64, a[0], a[1], a[2]),
+        267 => p.readlinkat(a[0], a[1], a[2], a[3]),
+        90 | 91 | 268 => {
+            let (comps, mode) = match nr {
+                90 => (p.ov_comps(AT_FDCWD as u64, a[0], true, false)?, a[1]),
+                91 => (p.fd_comps(a[0])?, a[1]),
+                _ => (p.ov_comps(a[0], a[1], true, false)?, a[2]),
+            };
+            p.vfs.ov.set_meta(&comps, |i| {
+                i.mode = (i.mode & S_IFMT) | (mode as u32 & 0o7777)
+            })?;
+            ok(0)
+        }
+        92 | 93 | 94 | 260 => {
+            let (comps, uid, gid) = match nr {
+                92 | 94 => (
+                    p.ov_comps(AT_FDCWD as u64, a[0], nr == 92, false)?,
+                    a[1] as u32,
+                    a[2] as u32,
+                ),
+                93 => (p.fd_comps(a[0])?, a[1] as u32, a[2] as u32),
+                _ => {
+                    let fl = a[4] as u32;
+                    (
+                        p.ov_comps(
+                            a[0],
+                            a[1],
+                            fl & AT_SYMLINK_NOFOLLOW == 0,
+                            fl & AT_EMPTY_PATH != 0,
+                        )?,
+                        a[2] as u32,
+                        a[3] as u32,
+                    )
+                }
+            };
+            p.vfs.ov.set_meta(&comps, |i| {
+                if uid != u32::MAX {
+                    i.uid = uid;
+                }
+                if gid != u32::MAX {
+                    i.gid = gid;
+                }
+            })?;
+            ok(0)
+        }
+        95 => ok(p.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed)),
+        96 => {
+            if a[0] != 0 {
+                let n = now();
+                write_val(
+                    m,
+                    a[0],
+                    &Timeval {
+                        tv_sec: n.as_secs() as i64,
+                        tv_usec: n.subsec_micros() as i64,
+                    },
+                )?;
+            }
+            ok(0)
+        }
+        97 => {
+            write_val(m, a[1], &rlimit(a[0]))?;
+            ok(0)
+        }
+        98 => {
+            write(m, a[1], &[0u8; 144])?;
+            ok(0)
+        }
+        99 => {
+            let si = Sysinfo {
+                uptime: p.start.elapsed().as_secs() as i64 + 1000,
+                totalram: 16 << 30,
+                freeram: 8 << 30,
+                procs: 1,
+                mem_unit: 1,
+                ..Default::default()
+            };
+            write_val(m, a[0], &si)?;
+            ok(0)
+        }
+        100 => {
+            if a[0] != 0 {
+                write(m, a[0], &[0u8; 32])?;
+            }
+            ok(p.start.elapsed().as_millis() as u64 / 10)
+        }
+        102 | 104 | 107 | 108 | 110 => ok(0), // getuid getgid geteuid getegid getppid
+        105 | 106 | 113 | 114 | 117 | 119 | 116 => ok(0), // set*id, setgroups (root may)
+        109 | 160 | 141 | 203 | 324 => ok(0), // setpgid setrlimit setpriority sched_setaffinity membarrier
+        111 | 112 | 121 | 124 => ok(1),       // getpgrp setsid getpgid getsid
+        115 => ok(0),
+        118 | 120 => {
+            for &at in &a[..3] {
+                write_val(m, at, &0u32)?;
+            }
+            ok(0)
+        }
+        131 => {
+            if a[1] != 0 {
+                write(m, a[1], &[0u8; 24])?;
+                write_val(m, a[1] + 8, &2i32)?; // SS_DISABLE
+            }
+            ok(0)
+        }
+        135 => ok(0), // personality
+        137 | 138 => {
+            if nr == 137 {
+                p.stat_at(AT_FDCWD as u64, a[0], 0)?;
+            } else {
+                p.fd(a[0])?;
+            }
+            let mut s = [0i64; 15];
+            (s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[8], s[9]) = (
+                0x794c7630,
+                4096,
+                1 << 24,
+                1 << 23,
+                1 << 23,
+                1 << 20,
+                1 << 19,
+                255,
+                4096,
+            );
+            write_val(m, a[1], &s)?;
+            ok(0)
+        }
+        140 => ok(20),
+        143 | 145 | 146 | 147 => ok(0),
+        157 => match a[0] {
+            15 => {
+                let name = cstr(m, a[1], 16)?;
+                *p.comm.lock().unwrap() = name.into_iter().take(15).collect();
+                ok(0)
+            }
+            16 => {
+                let mut c = p.comm.lock().unwrap().clone();
+                c.resize(16, 0);
+                write(m, a[1], &c)?;
+                ok(0)
+            }
+            1 | 4 | 36 | 38 => ok(0), // PDEATHSIG, SET_DUMPABLE, CHILD_SUBREAPER, NO_NEW_PRIVS
+            3 => ok(1),               // GET_DUMPABLE
+            _ => Err(EINVAL),
+        },
+        158 => match a[0] {
+            ARCH_SET_FS => {
+                ctx.regs.fs_base = a[1];
+                ok(0)
+            }
+            ARCH_SET_GS => {
+                ctx.regs.gs_base = a[1];
+                ok(0)
+            }
+            ARCH_GET_FS => {
+                write_val(m, a[1], &ctx.regs.fs_base)?;
+                ok(0)
+            }
+            ARCH_GET_GS => {
+                write_val(m, a[1], &ctx.regs.gs_base)?;
+                ok(0)
+            }
+            _ => Err(EINVAL),
+        },
+        191..=193 => {
+            let name = cstr(m, a[1], 255)?;
+            let node = xattr_node(p, nr - 191, a[0])?;
+            let v = node
+                .inode
+                .xattrs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.clone())
+                .ok_or(ENODATA)?;
+            if a[3] != 0 {
+                if (v.len() as u64) > a[3] {
+                    return Err(ERANGE);
+                }
+                write(m, a[2], &v)?;
+            }
+            ok(v.len())
+        }
+        194..=196 => {
+            let node = xattr_node(p, nr - 194, a[0])?;
+            let list: Vec<u8> = node
+                .inode
+                .xattrs
+                .iter()
+                .flat_map(|(k, _)| k.iter().copied().chain([0]))
+                .collect();
+            if a[2] != 0 {
+                if (list.len() as u64) > a[2] {
+                    return Err(ERANGE);
+                }
+                write(m, a[1], &list)?;
+            }
+            ok(list.len())
+        }
+        188..=190 | 197..=199 => Err(EOPNOTSUPP),
+        201 => {
+            let t = now().as_secs();
+            if a[0] != 0 {
+                write_val(m, a[0], &t)?;
+            }
+            ok(t)
+        }
+        202 => match a[1] & 0x7f {
+            0 | 9 => {
+                let cur: u32 = read_val(m, a[0])?;
+                if cur != a[2] as u32 {
+                    return Err(EAGAIN);
+                }
+                // shortcut: single-threaded until S3, so nobody can wake us; report a
+                // spurious wakeup instead of hanging.
+                Err(EAGAIN)
+            }
+            1 | 10 => ok(0),
+            _ => Err(ENOSYS),
+        },
+        204 => {
+            let n = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(1024);
+            let size = n.div_ceil(64) * 8;
+            if (a[1] as usize) < size {
+                return Err(EINVAL);
+            }
+            let mut mask = vec![0u8; size];
+            for i in 0..n {
+                mask[i / 8] |= 1 << (i % 8);
+            }
+            write(m, a[2], &mask)?;
+            ok(size)
+        }
+        217 => p.getdents64(a[0], a[1], a[2]),
+        218 => ok(1),
+        228 => {
+            let d = match a[0] as u32 {
+                CLOCK_REALTIME | CLOCK_REALTIME_COARSE => now(),
+                CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
+                    p.start.elapsed() + Duration::from_secs(1000)
+                }
+                CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => p.start.elapsed(),
+                _ => return Err(EINVAL),
+            };
+            write_val(m, a[1], &ts(d))?;
+            ok(0)
+        }
+        229 => {
+            if a[1] != 0 {
+                write_val(
+                    m,
+                    a[1],
+                    &Timespec {
+                        tv_sec: 0,
+                        tv_nsec: 1,
+                    },
+                )?;
+            }
+            ok(0)
+        }
+        230 => {
+            let d = read_ts(p, a[2])?;
+            let d = if a[1] & 1 != 0 {
+                // TIMER_ABSTIME
+                let base = if a[0] as u32 == CLOCK_REALTIME {
+                    now()
+                } else {
+                    p.start.elapsed() + Duration::from_secs(1000)
+                };
+                d.saturating_sub(base)
+            } else {
+                d
+            };
+            std::thread::sleep(d);
+            ok(0)
+        }
+        257 => p.openat(a[0], a[1], a[2] as u32, a[3] as u32),
+        262 => {
+            let s = p.stat_at(a[0], a[1], a[3] as u32)?;
+            write_val(m, a[2], &s)?;
+            ok(0)
+        }
+        332 => {
+            let s = p.stat_at(a[0], a[1], a[2] as u32)?;
+            write_val(m, a[4], &stat_to_statx(&s))?;
+            ok(0)
+        }
+        235 | 261 | 280 => {
+            // utimes / futimesat (timeval) or utimensat (timespec)
+            if nr == 280 {
+                let comps = p.ov_comps(a[0], a[1], a[3] as u32 & AT_SYMLINK_NOFOLLOW == 0, true)?;
+                p.set_times(&comps, a[2])
+            } else {
+                let (d, pp, tv) = if nr == 235 {
+                    (AT_FDCWD as u64, a[0], a[1])
+                } else {
+                    (a[0], a[1], a[2])
+                };
+                let comps = p.ov_comps(d, pp, true, false)?;
+                if tv == 0 {
+                    return p.set_times(&comps, 0);
+                }
+                let t: [Timeval; 2] = read_val(m, tv)?;
+                p.vfs.ov.set_meta(&comps, |i| {
+                    (i.mtime, i.mtime_nsec) = (t[1].tv_sec, t[1].tv_usec as u32 * 1000)
+                })?;
+                ok(0)
+            }
+        }
+        273 => ok(0),
+        285 => Err(EOPNOTSUPP),
+        302 => {
+            if a[3] != 0 {
+                write_val(m, a[3], &rlimit(a[1]))?;
+            }
+            ok(0)
+        }
+        309 => {
+            for at in [a[0], a[1]] {
+                if at != 0 {
+                    write_val(m, at, &0u32)?;
+                }
+            }
+            ok(0)
+        }
+        318 => {
+            getrandom(slice_mut(m, a[0], a[1].min(1 << 25) as usize)?);
+            ok(a[1].min(1 << 25))
+        }
+        436 => {
+            let mut t = p.fds.lock().unwrap();
+            let hi = (a[1] as usize).min(t.fds.len().saturating_sub(1));
+            for fd in a[0] as usize..=hi {
+                if let Some(slot) = t.fds.get_mut(fd) {
+                    if a[2] & 4 != 0 {
+                        if let Some(e) = slot.as_mut() {
+                            e.cloexec = true;
+                        }
+                    } else {
+                        *slot = None;
+                    }
+                }
+            }
+            ok(0)
+        }
+        _ => {
+            if p.strace || std::env::var_os("WINLINUX_WARN").is_some() {
+                eprintln!(
+                    "winlinux: unimplemented syscall {} ({nr})",
+                    engine_abi::sysno::name(nr).unwrap_or("?")
+                );
+            }
+            Err(ENOSYS)
+        }
+    }
+}
+
+fn truncate(f: &OpenFile, len: u64) -> R<Flow> {
+    match &f.kind {
+        FileKind::Host { file, .. } if f.writable() => {
+            file.set_len(len)
+                .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+            ok(0)
+        }
+        FileKind::Dir { .. } => Err(EISDIR),
+        _ => Err(EINVAL),
+    }
+}
+
+/// Node for the xattr calls: variant 0 = path (follow), 1 = lpath, 2 = fd.
+fn xattr_node(p: &Process, variant: u64, arg: u64) -> R<engine_vfs::Node> {
+    if variant == 2 {
+        return match &p.fd(arg)?.kind {
+            FileKind::Host { node, .. }
+            | FileKind::Empty { node, .. }
+            | FileKind::Dir {
+                node: Some(node), ..
+            } => Ok(node.clone()),
+            _ => Err(ENODATA),
+        };
+    }
+    let path = p.path_arg(arg)?;
+    match p.lookup(AT_FDCWD, &path, variant == 0)? {
+        Target::Ov { node, .. } => Ok(node),
+        Target::OvMissing { .. } => Err(ENOENT),
+        Target::Virt { .. } => Err(ENODATA),
+    }
+}

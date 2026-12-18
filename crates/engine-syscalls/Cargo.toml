@@ -1,0 +1,16 @@
+[package]
+name = "engine-syscalls"
+description = "Linux syscall personality: process state, FD table, VFS router (/proc, /dev, /sys) and the syscall dispatcher."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-abi.workspace = true
+engine-vfs.workspace = true
+engine-cpu.workspace = true
+goblin = { version = "0.10", default-features = false, features = ["std", "elf64", "elf32", "endian_fd"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console"] }
+
+[lints]
+workspace = true
