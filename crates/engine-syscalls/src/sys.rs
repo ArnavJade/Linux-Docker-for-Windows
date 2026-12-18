@@ -56,6 +56,7 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
             Ok(Flow::Killed(s)) => format!("killed by signal {s}"),
             Ok(Flow::Exec(_)) => "0 (exec)".into(),
             Ok(Flow::Resume) => "(sigreturn)".into(),
+            Ok(Flow::Restart(n)) => format!("(sigreturn, restart syscall {n})"),
             Err(e) => format!("-{e} ({})", errno_name(*e)),
         };
         // One write per line: eprintln! issues several writes, which interleave across processes.
@@ -877,10 +878,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(0)
         }
-        15 => {
-            p.sigreturn(ctx)?;
-            Ok(Flow::Resume)
-        }
+        15 => Ok(match p.sigreturn(ctx)? {
+            Some(nr) => Flow::Restart(nr),
+            None => Flow::Resume,
+        }),
         127 => {
             write_val(m, a[0], &(p.pending_set() & crate::signal::mask()))?;
             ok(0)

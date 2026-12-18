@@ -131,6 +131,8 @@ pub enum Flow {
     Exec(Box<ThreadCtx>),
     /// rt_sigreturn: registers were restored wholesale; do not touch rax.
     Resume,
+    /// rt_sigreturn of an SA_RESTART frame: registers restored, now redo syscall N.
+    Restart(u64),
 }
 
 impl Process {
@@ -487,15 +489,30 @@ impl Process {
         let _reg = Unregister(self, tid);
         loop {
             match self.cpu.run_thread(&mut ctx) {
-                CpuStopReason::Syscall { nr, args } => {
-                    match sys::dispatch(self, &mut ctx, nr, args) {
+                CpuStopReason::Syscall { mut nr, mut args } => {
+                    let flow = loop {
+                        match sys::dispatch(self, &mut ctx, nr, args) {
+                            Flow::Restart(n) => {
+                                let r = &ctx.regs;
+                                (nr, args) = (n, [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9]);
+                            }
+                            f => break f,
+                        }
+                    };
+                    match flow {
                         Flow::Ret(v) => {
                             ctx.regs.rax = v;
                             ctx.regs.r11 = ctx.regs.rflags;
-                            if let Some(sig) = self.deliver_pending(&mut ctx) {
+                            if v == (-(engine_abi::errno::EINTR as i64)) as u64 {
+                                signal::set_restart(nr, &args);
+                            }
+                            let d = self.deliver_pending(&mut ctx);
+                            signal::set_restart(u64::MAX, &args); // clear
+                            if let Some(sig) = d {
                                 return ThreadEnd::Group(Exit::Signal(sig as i32));
                             }
                         }
+                        Flow::Restart(_) => unreachable!(),
                         Flow::Resume => {
                             if let Some(sig) = self.deliver_pending(&mut ctx) {
                                 return ThreadEnd::Group(Exit::Signal(sig as i32));

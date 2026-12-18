@@ -1,8 +1,8 @@
 //! Signal delivery (x86-64 rt_sigframe ABI). Signals are delivered when a guest
-//! thread returns from a syscall or faults; blocking waits (poll family, epoll,
-//! futex, nanosleep, pause) notice pending signals and return EINTR.
-//! shortcut: a thread spinning in pure guest code without syscalls is not
-//! interrupted (no SuspendThread-based injection yet; needed for Go preemption).
+//! thread returns from a syscall, faults, or is kicked out of guest code (D30);
+//! blocking waits (poll family, epoll, futex, nanosleep, pause, pipe reads) notice
+//! pending signals and return EINTR, which SA_RESTART handlers turn into a restart
+//! at rt_sigreturn (`set_restart`). Ignored signals are discarded when generated.
 use crate::guest::{read_val, write, write_val};
 use crate::{Process, R};
 use engine_abi::KSigaction;
@@ -16,6 +16,10 @@ pub const SIGKILL: u32 = 9;
 pub const SIGSTOP: u32 = 19;
 pub const SIGCHLD: u32 = 17;
 const SA_ONSTACK: u64 = 0x0800_0000;
+const SA_RESTART: u64 = 0x1000_0000;
+/// uc_flags bit marking a frame whose syscall restarts at rt_sigreturn (SA_RESTART);
+/// the syscall number sits in bits 32..48. Linux only uses the low bits.
+const UC_RESTART: u64 = 1 << 63;
 const SA_RESTORER: u64 = 0x0400_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
@@ -41,6 +45,8 @@ thread_local! {
     static ALTSTACK: Cell<(u64, u64, i32)> = const { Cell::new((0, 0, SS_DISABLE)) };
     /// rt_sigsuspend: the mask to restore after the handler (saved in the frame).
     static SUSPEND_RESTORE: Cell<Option<u64>> = const { Cell::new(None) };
+    /// The syscall that just returned EINTR and may restart (see `set_restart`).
+    static RESTART: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 thread_local! {
@@ -94,6 +100,26 @@ impl SigInfo {
         put(72, &self.addr.to_le_bytes());
         b
     }
+}
+
+/// The syscall `nr` (with `args`) returned EINTR: if the handler about to run has
+/// SA_RESTART and the call is one Linux restarts (ERESTARTSYS), rt_sigreturn redoes it.
+pub fn set_restart(nr: u64, args: &[u64; 6]) {
+    let restartable = match nr {
+        // read write ioctl pread pwrite readv writev sendfile accept sendto recvfrom
+        // sendmsg recvmsg wait4 fcntl(F_SETLKW) flock waitid accept4 preadv pwritev
+        0 | 1 | 16..=20 | 40 | 43..=47 | 61 | 73 | 247 | 288 | 295 | 296 => true,
+        72 => args[1] == 7 || args[1] == 38, // F_SETLKW, F_OFD_SETLKW
+        // futex WAIT / WAIT_BITSET without a timeout (with one: EINTR, like Linux)
+        202 => matches!(args[1] & 0x7f, 0 | 9) && args[3] == 0,
+        _ => false,
+    };
+    RESTART.set(restartable.then_some(nr));
+}
+
+/// rt_sigreturn: the syscall number to redo, if the frame asked for a restart.
+pub fn restart_of(uc_flags: u64) -> Option<u64> {
+    (uc_flags & UC_RESTART != 0).then_some((uc_flags >> 32) & 0xffff)
 }
 
 pub fn set_suspend_restore(m: Option<u64>) {
@@ -198,6 +224,9 @@ impl Process {
     /// thread that does not block it notice even if it spins in guest code.
     pub fn raise(&self, info: SigInfo) {
         let sig = info.signo as u32;
+        if self.discards(sig, None) {
+            return;
+        }
         self.sig_info.lock().unwrap()[sig as usize] = Some(info);
         self.sig_pending.fetch_or(bit(sig), Ordering::SeqCst);
         self.kick(sig, None);
@@ -205,6 +234,15 @@ impl Process {
 
     /// tgkill/tkill to thread `tid` of this process.
     pub fn raise_tid(&self, tid: u32, sig: u32) -> R<()> {
+        if self.discards(sig, Some(tid)) {
+            return if tid == crate::current_tid()
+                || self.gthreads.lock().unwrap().contains_key(&tid)
+            {
+                Ok(())
+            } else {
+                Err(engine_abi::errno::ESRCH)
+            };
+        }
         if tid == crate::current_tid() {
             raise_thread(sig);
             return Ok(());
@@ -215,6 +253,30 @@ impl Process {
         drop(g);
         self.kick(sig, Some(tid));
         Ok(())
+    }
+
+    /// Linux discards an ignored signal when it is generated (so it never interrupts
+    /// a blocking call), unless the target blocks it (sigwait/signalfd may want it).
+    fn discards(&self, sig: u32, tid: Option<u32>) -> bool {
+        let h = self.sig.lock().unwrap().actions[sig as usize].handler;
+        let ignored = h == 1 || (h == 0 && matches!(sig, 17 | 18 | 23 | 28));
+        if !ignored {
+            return false;
+        }
+        let me = crate::current_tid();
+        let g = self.gthreads.lock().unwrap();
+        let blocks = |t: u32| {
+            if t == me {
+                mask() & bit(sig) != 0
+            } else {
+                g.get(&t)
+                    .is_some_and(|e| e.sig.mask.load(Ordering::SeqCst) & bit(sig) != 0)
+            }
+        };
+        match tid {
+            Some(t) => !blocks(t),
+            None => !g.keys().any(|&t| blocks(t)) && !(g.is_empty() && mask() & bit(sig) != 0),
+        }
     }
 
     /// Every live thread blocks `sig` (then a process-directed one waits).
@@ -377,6 +439,9 @@ impl Process {
         let si = uc + UC_SIZE;
         write_val(m, frame, &act.restorer)?;
         let mut u = [0u64; (UC_SIZE / 8) as usize];
+        if let Some(nr) = RESTART.take().filter(|_| act.flags & SA_RESTART != 0) {
+            u[0] = UC_RESTART | nr << 32;
+        }
         u[2] = ass;
         u[3] = (if on_alt { SS_ONSTACK } else { aflags }) as u32 as u64;
         u[4] = asz;
@@ -430,7 +495,8 @@ impl Process {
     }
 
     /// rt_sigreturn: restore the context saved by `build_frame` (ucontext at rsp).
-    pub fn sigreturn(&self, ctx: &mut ThreadCtx) -> R<()> {
+    /// Returns the syscall to restart (SA_RESTART frame), if any.
+    pub fn sigreturn(&self, ctx: &mut ThreadCtx) -> R<Option<u64>> {
         let uc = ctx.regs.rsp;
         let u: [u64; (UC_SIZE / 8) as usize] = read_val(&self.mem, uc)?;
         let mc = &u[(UC_MCONTEXT / 8) as usize..];
@@ -449,7 +515,7 @@ impl Process {
             ctx.xsave[..xs].copy_from_slice(b);
         }
         set_mask(u[(UC_SIGMASK / 8) as usize]);
-        Ok(())
+        Ok(restart_of(u[0]))
     }
 }
 

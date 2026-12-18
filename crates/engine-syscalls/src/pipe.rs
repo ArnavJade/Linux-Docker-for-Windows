@@ -124,7 +124,20 @@ pub(crate) fn io(
     ov: bool,
     op: impl FnOnce(*mut u32, *mut OVERLAPPED) -> i32,
 ) -> Result<u32, u32> {
-    use windows_sys::Win32::System::IO::GetOverlappedResult;
+    io_intr(h, ov, false, op)
+}
+
+/// `io`, and with `intr` a pending signal cancels a blocked overlapped operation
+/// (ERROR_OPERATION_ABORTED unless it completed first). Only for reads: a cancelled
+/// write's partial count is not reliable on named pipes.
+pub(crate) fn io_intr(
+    h: HANDLE,
+    ov: bool,
+    intr: bool,
+    op: impl FnOnce(*mut u32, *mut OVERLAPPED) -> i32,
+) -> Result<u32, u32> {
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
     let mut n = 0u32;
     if !ov {
         // SAFETY: trivially safe error query after the call.
@@ -141,6 +154,13 @@ pub(crate) fn io(
     unsafe {
         if op(&mut n, &mut o) == 0 && GetLastError() != ERROR_IO_PENDING {
             return Err(GetLastError());
+        }
+        // 20 ms slices like the futex wait; WAIT_OBJECT_0 = 0 = completed.
+        while intr && WaitForSingleObject(o.hEvent, 20) != 0 {
+            if crate::signal::interrupted() {
+                CancelIoEx(h, &o);
+                break;
+            }
         }
         if GetOverlappedResult(h, &o, &mut n, 1) == 0 {
             return Err(GetLastError());
@@ -169,12 +189,12 @@ fn read_any(h: HANDLE, buf: &mut [u8], nonblock: bool, ov: bool) -> Result<usize
     }
     let len = buf.len().min(u32::MAX as usize) as u32;
     // SAFETY: buf is valid for len bytes until `io` returns.
-    match io(h, ov, |n, o| unsafe {
+    match io_intr(h, ov, true, |n, o| unsafe {
         ReadFile(h, buf.as_mut_ptr(), len, n, o)
     }) {
         Ok(n) => Ok(n as usize),
         Err(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_HANDLE_EOF) => Ok(0),
-        Err(ERROR_OPERATION_ABORTED) => Err(EINTR), // console read cut by Ctrl-C
+        Err(ERROR_OPERATION_ABORTED) => Err(EINTR), // signal (above) or console Ctrl-C
         Err(_) => Err(EIO),
     }
 }
