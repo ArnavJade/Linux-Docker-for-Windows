@@ -79,6 +79,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-restart-fixture' '^restart OK$' { & $wl run --host-elf target/fixtures/restart alpine:3.20 }
     # mkfifo: reader-first, writer-first (blocks until a reader), O_RDWR open
     Invoke-Expect 's3-fifo' '^got-line-ok$' { & $wl run alpine:3.20 sh -c 'mkfifo /tmp/f && test -p /tmp/f && echo hello > /tmp/f & sleep 0.2; read y < /tmp/f; echo line > /tmp/f & read x < /tmp/f; exec 3<>/tmp/f; echo got-$x-ok' }
+    # proctab: pgrep sees the child, kill 0 reaches the group, init ignores its own SIGTERM
+    Invoke-Expect 's3-pgroup-kill0' '^alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 30 & pgrep sleep >/dev/null && kill 0; wait $!; echo alive-$?' }
     Invoke-Expect 's3-busybox-timeout' '^rc=143$' { & $wl run alpine:3.20 sh -c 'timeout 1 sleep 5; echo rc=$?' }
     Invoke-Expect 's3-coreutils-timeout' '^rc=124$' { & $wl run debian:bookworm-slim bash -c 'timeout 0.3 sleep 3; echo rc=$?' }
     # D32: a pending signal interrupts wait (trap handler runs while waiting).

@@ -81,8 +81,9 @@ pub fn listen(p: &Arc<Process>) {
 
 fn receive(p: &Arc<Process>, sig: u32, from: u32) {
     let dfl = p.sig.lock().unwrap().actions[sig as usize].handler == 0;
-    // The container's init ignores signals it has no handler for (Linux pid-ns rule).
-    if dfl && p.pid == 1 {
+    // The container's init ignores signals it has no handler for (Linux pid-ns rule)
+    // unless it blocks them (sigwait/signalfd).
+    if dfl && p.pid == 1 && !p.blocked_everywhere(sig) {
         return;
     }
     p.raise(SigInfo::user(sig, from));

@@ -383,6 +383,9 @@ pub struct ProcInfo {
     pub fd_paths: Vec<(i32, Vec<u8>)>,
     pub maps: String,
     pub cwd: Vec<u8>,
+    /// This process's /proc/<pid>/stat|status row and its mapped size.
+    pub me: crate::proctab::Info,
+    pub vsize: u64,
 }
 
 pub struct Vfs {
@@ -710,15 +713,78 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             _ => return Err(ENOENT),
         }),
         b"proc" => {
+            let pid_of = |n: &[u8]| {
+                std::str::from_utf8(n)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+            };
             let r: Vec<&[u8]> = match r.as_slice() {
-                [b"self" | b"thread-self" | b"1", tail @ ..] => {
+                [b"self" | b"thread-self", tail @ ..] => [&[&b"self"[..]][..], tail].concat(),
+                [n, tail @ ..] if pid_of(n) == Some(pi.me.pid) => {
                     [&[&b"self"[..]][..], tail].concat()
+                }
+                [n, tail @ ..] if pid_of(n).is_some() => {
+                    // another process of the container (proctab.rs)
+                    let i = crate::proctab::get(pid_of(n).unwrap()).ok_or(ENOENT)?;
+                    return Ok(match tail {
+                        [] => dir(&[
+                            ("stat", 8),
+                            ("status", 8),
+                            ("cmdline", 8),
+                            ("comm", 8),
+                            ("cgroup", 8),
+                        ]),
+                        [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
+                        [b"status"] => VNode::File(crate::proctab::status(&i).into_bytes()),
+                        [b"cmdline"] => VNode::File(i.cmdline),
+                        [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
+                        [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
+                        _ => return Err(ENOENT),
+                    });
                 }
                 other => other.to_vec(),
             };
             Ok(match r.as_slice() {
-                [] => dir(&[("self", 10), ("1", 4), ("cpuinfo", 8), ("meminfo", 8), ("uptime", 8), ("stat", 8), ("version", 8), ("filesystems", 8), ("mounts", 10), ("sys", 4)]),
-                [b"self"] => dir(&[("exe", 10), ("cwd", 10), ("root", 10), ("fd", 4), ("cmdline", 8), ("maps", 8), ("stat", 8), ("status", 8), ("mounts", 8), ("mountinfo", 8), ("cgroup", 8), ("environ", 8)]),
+                [] => {
+                    let mut d = dir(&[
+                        ("self", 10),
+                        ("thread-self", 10),
+                        ("cpuinfo", 8),
+                        ("meminfo", 8),
+                        ("uptime", 8),
+                        ("stat", 8),
+                        ("version", 8),
+                        ("filesystems", 8),
+                        ("mounts", 10),
+                        ("sys", 4),
+                        ("loadavg", 8),
+                    ]);
+                    if let VNode::Dir(v) = &mut d {
+                        let mut pids: Vec<u32> =
+                            crate::proctab::list().iter().map(|i| i.pid).collect();
+                        if !pids.contains(&pi.me.pid) {
+                            pids.push(pi.me.pid);
+                        }
+                        v.extend(pids.iter().map(|p| (p.to_string().into_bytes(), 4)));
+                    }
+                    d
+                }
+                [b"self"] => dir(&[
+                    ("exe", 10),
+                    ("cwd", 10),
+                    ("root", 10),
+                    ("fd", 4),
+                    ("cmdline", 8),
+                    ("comm", 8),
+                    ("maps", 8),
+                    ("stat", 8),
+                    ("status", 8),
+                    ("mounts", 8),
+                    ("mountinfo", 8),
+                    ("cgroup", 8),
+                    ("environ", 8),
+                ]),
+                [b"self", b"comm"] => VNode::File([&pi.me.comm[..], b"\n"].concat()),
                 [b"self", b"exe"] => VNode::Symlink(pi.exe.clone()),
                 [b"self", b"cwd"] => VNode::Symlink(pi.cwd.clone()),
                 [b"self", b"root"] => VNode::Symlink(b"/".to_vec()),
@@ -726,22 +792,48 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"environ"] => VNode::File(Vec::new()),
                 [b"self", b"maps"] => VNode::File(pi.maps.clone().into_bytes()),
                 [b"self", b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
-                [b"self", b"stat"] => VNode::File(b"1 (init) R 0 1 1 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 0 0 0 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n".to_vec()),
-                [b"self", b"status"] => VNode::File(b"Name:\tinit\nState:\tR (running)\nTgid:\t1\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\n".to_vec()),
-                [b"self", b"mounts"] | [b"mounts"] => VNode::File(b"overlay / overlay rw 0 0\nproc /proc proc rw 0 0\ntmpfs /dev tmpfs rw 0 0\n".to_vec()),
-                [b"self", b"mountinfo"] => VNode::File(b"1 0 0:42 / / rw - overlay overlay rw\n2 1 0:3 / /proc rw - proc proc rw\n3 1 0:5 / /dev rw - tmpfs tmpfs rw\n".to_vec()),
-                [b"self", b"fd"] => VNode::Dir(pi.fd_paths.iter().map(|(fd, _)| (fd.to_string().into_bytes(), 10)).collect()),
+                [b"self", b"stat"] => {
+                    VNode::File(crate::proctab::stat_line(&pi.me, pi.vsize).into_bytes())
+                }
+                [b"self", b"status"] => {
+                    let vm = format!("VmSize:\t{} kB\n", pi.vsize / 1024);
+                    VNode::File((crate::proctab::status(&pi.me) + &vm).into_bytes())
+                }
+                [b"self", b"mounts"] | [b"mounts"] => VNode::File(PROC_MOUNTS.as_bytes().to_vec()),
+                [b"self", b"mountinfo"] => VNode::File(MOUNTINFO.as_bytes().to_vec()),
+                [b"loadavg"] => {
+                    let n = crate::proctab::list().len().max(1);
+                    VNode::File(format!("0.00 0.00 0.00 1/{n} {}\n", pi.me.pid).into_bytes())
+                }
+                [b"self", b"fd"] => VNode::Dir(
+                    pi.fd_paths
+                        .iter()
+                        .map(|(fd, _)| (fd.to_string().into_bytes(), 10))
+                        .collect(),
+                ),
                 [b"self", b"fd", n] => {
-                    let fd: i32 = std::str::from_utf8(n).ok().and_then(|s| s.parse().ok()).ok_or(ENOENT)?;
-                    VNode::FdLink(fd, pi.fd_paths.iter().find(|(f, _)| *f == fd).map(|(_, p)| p.clone()).ok_or(ENOENT)?)
+                    let fd: i32 = std::str::from_utf8(n)
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or(ENOENT)?;
+                    VNode::FdLink(
+                        fd,
+                        pi.fd_paths
+                            .iter()
+                            .find(|(f, _)| *f == fd)
+                            .map(|(_, p)| p.clone())
+                            .ok_or(ENOENT)?,
+                    )
                 }
                 [b"cpuinfo"] => VNode::File(cpuinfo()),
-                [b"meminfo"] => VNode::File(b"MemTotal:       16777216 kB\nMemFree:         8388608 kB\nMemAvailable:    8388608 kB\n".to_vec()),
+                [b"meminfo"] => VNode::File(meminfo()),
                 [b"uptime"] => {
                     let t = crate::timer::mono().as_secs_f64();
                     VNode::File(format!("{t:.2} {t:.2}\n").into_bytes())
                 }
-                [b"version"] => VNode::File(b"Linux version 6.6.0-winlinux (winlinux) #1 SMP\n".to_vec()),
+                [b"version"] => {
+                    VNode::File(b"Linux version 6.6.0-winlinux (winlinux) #1 SMP\n".to_vec())
+                }
                 [b"filesystems"] => VNode::File(b"nodev\tproc\nnodev\ttmpfs\n\toverlay\n".to_vec()),
                 [b"stat"] => VNode::File(proc_stat()),
                 [b"sys"] => VNode::Dir(Vec::new()),
@@ -751,12 +843,89 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
         _ => Ok(match r.as_slice() {
             [] => dir(&[("fs", 4)]),
             [b"fs"] => dir(&[("cgroup", 4)]),
-            [b"fs", b"cgroup"] => dir(&[("cpu.max", 8), ("memory.max", 8), ("pids.max", 8)]),
+            // cgroup v2 root of the container. shortcut: no limits until Stage 4 job objects.
+            [b"fs", b"cgroup"] => dir(&[
+                ("cgroup.controllers", 8),
+                ("cgroup.procs", 8),
+                ("cpu.max", 8),
+                ("cpu.weight", 8),
+                ("memory.max", 8),
+                ("memory.high", 8),
+                ("memory.current", 8),
+                ("memory.swap.max", 8),
+                ("pids.max", 8),
+                ("pids.current", 8),
+            ]),
+            [b"fs", b"cgroup", b"cgroup.controllers"] => VNode::File(b"cpu memory pids\n".to_vec()),
+            [b"fs", b"cgroup", b"cgroup.procs"] => VNode::File(
+                crate::proctab::list()
+                    .iter()
+                    .map(|i| format!("{}\n", i.pid))
+                    .collect::<String>()
+                    .into_bytes(),
+            ),
             [b"fs", b"cgroup", b"cpu.max"] => VNode::File(b"max 100000\n".to_vec()),
-            [b"fs", b"cgroup", b"memory.max" | b"pids.max"] => VNode::File(b"max\n".to_vec()),
+            [b"fs", b"cgroup", b"cpu.weight"] => VNode::File(b"100\n".to_vec()),
+            [
+                b"fs",
+                b"cgroup",
+                b"memory.max" | b"memory.high" | b"memory.swap.max" | b"pids.max",
+            ] => VNode::File(b"max\n".to_vec()),
+            [b"fs", b"cgroup", b"memory.current"] => {
+                VNode::File(format!("{}\n", host_mem().1 - host_mem().2).into_bytes())
+            }
+            [b"fs", b"cgroup", b"pids.current"] => {
+                VNode::File(format!("{}\n", crate::proctab::list().len().max(1)).into_bytes())
+            }
             _ => return Err(ENOENT),
         }),
     }
+}
+
+const PROC_MOUNTS: &str = "overlay / overlay rw,relatime 0 0\nproc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n\
+tmpfs /dev tmpfs rw,nosuid,size=65536k,mode=755 0 0\ndevpts /dev/pts devpts rw,nosuid,noexec,gid=5,mode=620,ptmxmode=666 0 0\n\
+sysfs /sys sysfs ro,nosuid,nodev,noexec,relatime 0 0\ncgroup /sys/fs/cgroup cgroup2 ro,nosuid,nodev,noexec,relatime 0 0\n\
+shm /dev/shm tmpfs rw,nosuid,nodev,noexec,relatime,size=65536k 0 0\n";
+
+const MOUNTINFO: &str = "1 0 0:42 / / rw,relatime - overlay overlay rw\n2 1 0:3 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n\
+3 1 0:5 / /dev rw,nosuid - tmpfs tmpfs rw,size=65536k,mode=755\n4 3 0:6 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw,gid=5,mode=620,ptmxmode=666\n\
+5 1 0:7 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro\n6 5 0:8 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n\
+7 3 0:9 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k\n";
+
+/// (total, avail phys, free phys, total pagefile, avail pagefile) in bytes.
+fn host_mem() -> (u64, u64, u64, u64, u64) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: MEMORYSTATUSEX is plain data with dwLength set as the API requires.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: valid out-pointer.
+    unsafe { GlobalMemoryStatusEx(&mut m) };
+    let swap = m.ullTotalPageFile.saturating_sub(m.ullTotalPhys);
+    let swap_free = m.ullAvailPageFile.saturating_sub(m.ullAvailPhys).min(swap);
+    (
+        m.ullTotalPhys,
+        m.ullAvailPhys,
+        m.ullAvailPhys,
+        swap,
+        swap_free,
+    )
+}
+
+/// /proc/meminfo from the host (the container has no memory limit yet).
+fn meminfo() -> Vec<u8> {
+    let (total, avail, free, swap, swap_free) = host_mem();
+    let k = |b: u64| b / 1024;
+    format!(
+        "MemTotal:       {:>8} kB\nMemFree:        {:>8} kB\nMemAvailable:   {:>8} kB\nBuffers:               0 kB\n\
+         Cached:                0 kB\nSwapCached:            0 kB\nSwapTotal:      {:>8} kB\nSwapFree:       {:>8} kB\n\
+         Shmem:                 0 kB\n",
+        k(total),
+        k(free),
+        k(avail),
+        k(swap),
+        k(swap_free)
+    )
+    .into_bytes()
 }
 
 fn proc_stat() -> Vec<u8> {

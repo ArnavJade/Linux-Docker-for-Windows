@@ -1,0 +1,330 @@
+//! Container-wide process table: a named pagefile section
+//! `Local\winlinux-procs-<container id>` of fixed slots, one per live winlinux
+//! process. It backs /proc/<pid> (ps, pgrep, pidof), process groups and sessions
+//! (setpgid/setsid/getpgid/getsid, kill(-pgid), kill(0), kill(-1)) and the
+//! console's foreground process group. Each process writes only its own slot
+//! (setpgid also writes a child's pgid); readers check liveness through the
+//! Windows process, so a slot of a killed process is reclaimed lazily.
+//! shortcut: exited-but-unreaped children vanish at once (no zombie 'Z' rows).
+use crate::Process;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Threading::*;
+
+const SLOTS: usize = 1024;
+const CMDLINE: usize = 432;
+
+#[repr(C)]
+struct Slot {
+    /// Linux pid; 0 = free.
+    pid: AtomicU32,
+    winpid: AtomicU32,
+    ppid: AtomicU32,
+    pgid: AtomicU32,
+    sid: AtomicU32,
+    uid: AtomicU32,
+    gid: AtomicU32,
+    threads: AtomicU32,
+    /// timer::mono() at start, in ns.
+    start_ns: AtomicU64,
+    comm: [AtomicU8; 16],
+    cmdline_len: AtomicU32,
+    cmdline: [AtomicU8; CMDLINE],
+    _pad: [u8; 20],
+}
+const _: () = assert!(size_of::<Slot>() == 512);
+
+/// A snapshot of one process's row.
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub pid: u32,
+    pub winpid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub threads: u32,
+    pub start_ns: u64,
+    pub comm: Vec<u8>,
+    pub cmdline: Vec<u8>,
+}
+
+struct Table {
+    slots: &'static [Slot],
+    /// This process's slot.
+    mine: AtomicU32,
+}
+
+static TABLE: OnceLock<Option<Table>> = OnceLock::new();
+
+fn table() -> Option<&'static Table> {
+    TABLE.get()?.as_ref()
+}
+
+fn put_bytes(dst: &[AtomicU8], src: &[u8]) -> usize {
+    let n = src.len().min(dst.len());
+    for (d, s) in dst.iter().zip(&src[..n]) {
+        d.store(*s, SeqCst);
+    }
+    n
+}
+
+fn alive(winpid: u32) -> bool {
+    // SAFETY: query-only handle, closed before return.
+    unsafe {
+        let h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            winpid,
+        );
+        if h.is_null() {
+            return false;
+        }
+        let live = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        CloseHandle(h);
+        live
+    }
+}
+
+impl Slot {
+    fn info(&self) -> Info {
+        let get = |a: &[AtomicU8], n: usize| a[..n].iter().map(|b| b.load(SeqCst)).collect();
+        let comm: Vec<u8> = get(&self.comm, 16);
+        let clen = (self.cmdline_len.load(SeqCst) as usize).min(CMDLINE);
+        Info {
+            pid: self.pid.load(SeqCst),
+            winpid: self.winpid.load(SeqCst),
+            ppid: self.ppid.load(SeqCst),
+            pgid: self.pgid.load(SeqCst),
+            sid: self.sid.load(SeqCst),
+            uid: self.uid.load(SeqCst),
+            gid: self.gid.load(SeqCst),
+            threads: self.threads.load(SeqCst),
+            start_ns: self.start_ns.load(SeqCst),
+            comm: comm.split(|&b| b == 0).next().unwrap_or(&[]).to_vec(),
+            cmdline: get(&self.cmdline, clen),
+        }
+    }
+
+    /// The row, if its process still runs (else the slot is freed).
+    fn live(&self) -> Option<Info> {
+        let pid = self.pid.load(SeqCst);
+        if pid == 0 {
+            return None;
+        }
+        let i = self.info();
+        if alive(i.winpid) {
+            return Some(i);
+        }
+        let _ = self.pid.compare_exchange(pid, 0, SeqCst, SeqCst);
+        None
+    }
+}
+
+/// Opens (or creates) the table and claims this process's slot. Once per OS process.
+pub fn register(p: &Process) {
+    let t = TABLE.get_or_init(|| {
+        let name: Vec<u16> = format!(
+            "Local\\winlinux-procs-{}",
+            String::from_utf8_lossy(&p.hostname)
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        let size = SLOTS * size_of::<Slot>();
+        // SAFETY: pagefile-backed named section, mapped for the life of the process;
+        // all fields are atomics, so concurrent access from other processes is fine.
+        unsafe {
+            let h = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                size as u32,
+                name.as_ptr(),
+            );
+            if h.is_null() {
+                return None;
+            }
+            let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
+            if v.Value.is_null() {
+                return None;
+            }
+            let slots = std::slice::from_raw_parts(v.Value as *const Slot, SLOTS);
+            Some(Table {
+                slots,
+                mine: AtomicU32::new(u32::MAX),
+            })
+        }
+    });
+    let Some(t) = t else { return };
+    // Inherit the parent's group and session (fork); init leads both.
+    let (pgid, sid) = if p.pid == 1 {
+        (1, 1)
+    } else {
+        get(p.ppid).map_or((p.pid, p.pid), |i| (i.pgid, i.sid))
+    };
+    let me = std::process::id();
+    for (i, s) in t.slots.iter().enumerate() {
+        let cur = s.pid.load(SeqCst);
+        let free = cur == 0
+            || (cur != u32::MAX && s.winpid.load(SeqCst) != me && !alive(s.winpid.load(SeqCst)));
+        if free
+            && s.pid
+                .compare_exchange(cur, u32::MAX, SeqCst, SeqCst)
+                .is_ok()
+        {
+            s.winpid.store(me, SeqCst);
+            s.ppid.store(p.ppid, SeqCst);
+            s.pgid.store(pgid, SeqCst);
+            s.sid.store(sid, SeqCst);
+            s.start_ns
+                .store(crate::timer::mono().as_nanos() as u64, SeqCst);
+            t.mine.store(i as u32, SeqCst);
+            update(p);
+            s.pid.store(p.pid, SeqCst); // published last
+            return;
+        }
+    }
+}
+
+fn my_slot() -> Option<&'static Slot> {
+    let t = table()?;
+    t.slots.get(t.mine.load(SeqCst) as usize)
+}
+
+/// Refreshes comm/cmdline/ids/threads of this process's row (exec, prctl, setuid).
+pub fn update(p: &Process) {
+    let Some(s) = my_slot() else { return };
+    let c = p.cred.lock().unwrap();
+    s.uid.store(c.uid[1], SeqCst);
+    s.gid.store(c.gid[1], SeqCst);
+    drop(c);
+    s.threads
+        .store(p.threads.load(SeqCst).max(1) as u32, SeqCst);
+    let comm = p.comm.lock().unwrap().clone();
+    let mut c16 = [0u8; 16];
+    c16[..comm.len().min(15)].copy_from_slice(&comm[..comm.len().min(15)]);
+    put_bytes(&s.comm, &c16);
+    let n = put_bytes(&s.cmdline, &p.cmdline.lock().unwrap());
+    s.cmdline_len.store(n as u32, SeqCst);
+}
+
+/// Live rows, ordered by pid.
+pub fn list() -> Vec<Info> {
+    let Some(t) = table() else { return Vec::new() };
+    let mut v: Vec<Info> = t.slots.iter().filter_map(Slot::live).collect();
+    v.sort_by_key(|i| i.pid);
+    v
+}
+
+/// The row of `pid`, if it runs.
+pub fn get(pid: u32) -> Option<Info> {
+    table()?
+        .slots
+        .iter()
+        .find(|s| s.pid.load(SeqCst) == pid)
+        .and_then(Slot::live)
+}
+
+/// (pgid, sid) of this process.
+pub fn my_ids(p: &Process) -> (u32, u32) {
+    my_slot().map_or((p.pid, p.pid), |s| {
+        (s.pgid.load(SeqCst), s.sid.load(SeqCst))
+    })
+}
+
+/// setpgid(pid, pgid) after the caller checked permissions.
+pub fn set_pgid(pid: u32, pgid: u32) -> bool {
+    let Some(t) = table() else { return false };
+    match t.slots.iter().find(|s| s.pid.load(SeqCst) == pid) {
+        Some(s) => {
+            s.pgid.store(pgid, SeqCst);
+            true
+        }
+        None => false,
+    }
+}
+
+/// setsid(): this process leads a new session and group.
+pub fn set_sid(p: &Process) {
+    if let Some(s) = my_slot() {
+        s.pgid.store(p.pid, SeqCst);
+        s.sid.store(p.pid, SeqCst);
+    }
+}
+
+/// /proc/<pid>/stat for a row (fields as Linux 6.x; times in 100 Hz ticks).
+pub fn stat_line(i: &Info, vsize: u64) -> String {
+    let (ut, st) = cpu_ticks(i.winpid);
+    let start = i.start_ns / 10_000_000;
+    format!(
+        "{} ({}) R {} {} {} 34816 {} 4194560 0 0 0 0 {ut} {st} 0 0 20 0 {} 0 {start} {vsize} 0 \
+         18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+        i.pid,
+        String::from_utf8_lossy(&i.comm),
+        i.ppid,
+        i.pgid,
+        i.sid,
+        i.pgid,
+        i.threads.max(1),
+    )
+}
+
+/// /proc/<pid>/status for a row.
+pub fn status(i: &Info) -> String {
+    format!(
+        "Name:\t{}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
+         TracerPid:\t0\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{g}\t{g}\t{g}\t{g}\nFDSize:\t64\n\
+         Threads:\t{}\nSigQ:\t0/63438\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n\
+         CapEff:\t00000000a80425fb\nCpus_allowed_list:\t0-{}\n",
+        String::from_utf8_lossy(&i.comm),
+        i.ppid,
+        i.threads.max(1),
+        std::thread::available_parallelism().map_or(0, |n| n.get() - 1),
+        pid = i.pid,
+        u = i.uid,
+        g = i.gid,
+    )
+}
+
+/// (user, system) CPU time of a Windows process in 100 Hz ticks.
+fn cpu_ticks(winpid: u32) -> (u64, u64) {
+    let z = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+    // SAFETY: query-only handle closed before return; out-pointers are locals.
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, winpid);
+        if h.is_null() {
+            return (0, 0);
+        }
+        GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        CloseHandle(h);
+    }
+    let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 100_000;
+    (t(u), t(k))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stat_line_has_52_fields() {
+        let i = super::Info {
+            pid: 7,
+            ppid: 1,
+            pgid: 7,
+            sid: 1,
+            comm: b"sh".to_vec(),
+            ..Default::default()
+        };
+        let s = super::stat_line(&i, 4096);
+        assert!(s.starts_with("7 (sh) R 1 7 1 "));
+        assert_eq!(s.split_whitespace().count(), 52);
+    }
+}

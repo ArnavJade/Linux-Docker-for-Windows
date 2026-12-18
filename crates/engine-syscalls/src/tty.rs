@@ -109,21 +109,49 @@ pub fn attach(p: &std::sync::Arc<Process>) {
 }
 
 /// Raises `sig` in the attached process; false if there is none any more.
-fn raise(sig: u32) -> bool {
+/// `fg_only`: only if it is in the tty's foreground process group (Ctrl-C).
+fn raise_if(sig: u32, fg_only: bool) -> bool {
     match PROC.lock().unwrap().as_ref().and_then(|w| w.upgrade()) {
         Some(p) => {
-            p.raise(SigInfo::user(sig, 0));
+            let fg = fg_pgrp();
+            if !fg_only || fg == 0 || crate::proctab::my_ids(&p).0 == fg {
+                p.raise(SigInfo::user(sig, 0));
+            }
             true
         }
         None => false,
     }
 }
 
+fn raise(sig: u32) -> bool {
+    raise_if(sig, false)
+}
+
 unsafe extern "system" fn on_ctrl(ty: u32) -> i32 {
     match ty {
-        CTRL_C_EVENT => raise(2) as i32,
-        CTRL_BREAK_EVENT => raise(3) as i32,
+        CTRL_C_EVENT => raise_if(2, true) as i32,
+        CTRL_BREAK_EVENT => raise_if(3, true) as i32,
         _ => 0,
+    }
+}
+
+/// The tty's foreground process group (TIOCGPGRP); lives in the shared tty page
+/// after the termios. 0 = never set (every process on the console is foreground).
+fn fg_cell() -> Option<&'static std::sync::atomic::AtomicU32> {
+    // SAFETY: the page stays mapped for the process lifetime; offset 2048 is past
+    // the termios and 4-byte aligned.
+    TERM.get()
+        .map(|&t| unsafe { &*((t + 2048) as *const std::sync::atomic::AtomicU32) })
+}
+
+pub fn fg_pgrp() -> u32 {
+    fg_cell().map_or(0, |c| c.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// TIOCSPGRP
+pub fn set_fg_pgrp(pgrp: u32) {
+    if let Some(c) = fg_cell() {
+        c.store(pgrp, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

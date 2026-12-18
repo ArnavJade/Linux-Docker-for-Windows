@@ -563,10 +563,21 @@ impl Process {
             }
             TIOCSWINSZ if tty => ok(0),
             TIOCGPGRP if tty => {
-                write_val(&self.mem, arg, &1i32)?;
+                let fg = match crate::tty::fg_pgrp() {
+                    0 => crate::proctab::my_ids(self).0,
+                    g => g,
+                };
+                write_val(&self.mem, arg, &(fg as i32))?;
                 ok(0)
             }
-            TIOCSPGRP if tty => ok(0),
+            TIOCSPGRP if tty => {
+                let g: i32 = read_val(&self.mem, arg)?;
+                if g <= 0 {
+                    return Err(EINVAL);
+                }
+                crate::tty::set_fg_pgrp(g as u32);
+                ok(0)
+            }
             FIONREAD => {
                 let left = match f.kind {
                     FileKind::Pipe(_) | FileKind::Socket(_) | FileKind::Unix(_) => f.size(),
@@ -1311,10 +1322,17 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let own_thread = nr != 62 && p.gthreads.lock().unwrap().contains_key(&(pid as u32));
             let to_self = own_thread
                 || pid == p.pid as i32
-                || pid == 0
                 || (nr != 62 && (pid as u32 == crate::current_tid() || pid == 1 && p.pid == 1));
+            // Linux pid-namespace rule: init only gets kill()s it has a handler for
+            // (or blocks: sigwait/signalfd).
+            let init_ignores = |s: u64| {
+                p.pid == 1
+                    && s != 0
+                    && crate::signal::mask() & crate::signal::bit(s as u32) == 0
+                    && p.sig.lock().unwrap().actions[s as usize].handler == 0
+            };
             if to_self || (nr == 234 && a[0] as u32 == p.pid) {
-                if sig != 0 {
+                if sig != 0 && !(nr == 62 && init_ignores(sig)) {
                     if nr == 62 {
                         p.raise(crate::signal::SigInfo::user(sig as u32, p.pid));
                     } else {
@@ -1335,11 +1353,30 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     }
                 })
             };
-            if pid < 0 {
-                // shortcut: no process groups; -1 and -pgid reach our children only.
-                let kids: Vec<u32> = p.children.lock().unwrap().keys().copied().collect();
-                for k in kids {
-                    let _ = send(k);
+            if pid <= 0 {
+                // 0 = own group, -1 = every process but init and self, -N = group N.
+                let my_pgid = crate::proctab::my_ids(p).0;
+                let want = |i: &crate::proctab::Info| match pid {
+                    0 => i.pgid == my_pgid,
+                    -1 => i.pid != 1 && i.pid != p.pid,
+                    _ => i.pgid == pid.unsigned_abs(),
+                };
+                let targets: Vec<u32> = crate::proctab::list()
+                    .iter()
+                    .filter(|i| want(i))
+                    .map(|i| i.pid)
+                    .collect();
+                if targets.is_empty() && pid != -1 {
+                    return Err(ESRCH);
+                }
+                for t in targets {
+                    if t == p.pid {
+                        if sig != 0 && !init_ignores(sig) {
+                            p.raise(crate::signal::SigInfo::user(sig as u32, p.pid));
+                        }
+                    } else {
+                        let _ = send(t);
+                    }
                 }
                 return ok(0);
             }
@@ -1636,6 +1673,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 [u32::MAX, v, u32::MAX]
             };
             c.set(nr == 106, new)?;
+            drop(c);
+            crate::proctab::update(p);
             ok(0)
         }
         113 | 114 => {
@@ -1648,11 +1687,14 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 u32::MAX
             };
             c.set(nr == 114, [r, e, s])?;
+            drop(c);
+            crate::proctab::update(p);
             ok(0)
         }
         117 | 119 => {
             let new = [a[0] as u32, a[1] as u32, a[2] as u32];
             p.cred.lock().unwrap().set(nr == 119, new)?;
+            crate::proctab::update(p);
             ok(0)
         }
         116 => {
@@ -1683,8 +1725,52 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         122 => ok(p.cred.lock().unwrap().uid[1]), // setfsuid: returns old fsuid (= euid)
         123 => ok(p.cred.lock().unwrap().gid[1]),
-        109 | 160 | 141 | 203 | 324 => ok(0), // setpgid setrlimit setpriority sched_setaffinity membarrier
-        111 | 112 | 121 | 124 => ok(1),       // getpgrp setsid getpgid getsid
+        160 | 141 | 203 | 324 => ok(0), // setrlimit setpriority sched_setaffinity membarrier
+        109 => {
+            // setpgid(pid, pgid): self or a child, not a session leader.
+            let pid = if a[0] == 0 { p.pid } else { a[0] as u32 };
+            let pgid = if a[1] == 0 { pid } else { a[1] as u32 };
+            if (a[1] as i32) < 0 {
+                return Err(EINVAL);
+            }
+            let t = crate::proctab::get(pid).ok_or(ESRCH)?;
+            let (_, my_sid) = crate::proctab::my_ids(p);
+            if pid != p.pid && t.ppid != p.pid {
+                return Err(ESRCH);
+            }
+            if t.sid == pid || t.sid != my_sid {
+                return Err(EPERM);
+            }
+            if pgid != pid
+                && !crate::proctab::list()
+                    .iter()
+                    .any(|i| i.pgid == pgid && i.sid == my_sid)
+            {
+                return Err(EPERM);
+            }
+            crate::proctab::set_pgid(pid, pgid);
+            ok(0)
+        }
+        111 => ok(crate::proctab::my_ids(p).0), // getpgrp
+        112 => {
+            // setsid: EPERM for a group leader
+            if crate::proctab::my_ids(p).0 == p.pid {
+                return Err(EPERM);
+            }
+            crate::proctab::set_sid(p);
+            ok(p.pid)
+        }
+        121 | 124 => {
+            // getpgid / getsid
+            let i = if a[0] == 0 || a[0] as u32 == p.pid {
+                crate::proctab::my_ids(p)
+            } else {
+                crate::proctab::get(a[0] as u32)
+                    .map(|i| (i.pgid, i.sid))
+                    .ok_or(ESRCH)?
+            };
+            ok(if nr == 121 { i.0 } else { i.1 })
+        }
         118 | 120 => {
             let c = p.cred.lock().unwrap();
             let ids = if nr == 118 { c.uid } else { c.gid };
@@ -1725,6 +1811,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             15 => {
                 let name = cstr(m, a[1], 16)?;
                 *p.comm.lock().unwrap() = name.into_iter().take(15).collect();
+                crate::proctab::update(p);
                 ok(0)
             }
             16 => {

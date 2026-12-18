@@ -6,6 +6,7 @@ pub mod futex;
 pub mod guest;
 pub mod net;
 pub mod pipe;
+pub mod proctab;
 pub mod shm;
 pub mod sigbox;
 pub mod signal;
@@ -247,7 +248,26 @@ impl Process {
                 v.name
             );
         }
+        let vsize = self.mem.vmas().iter().map(|(s, v)| v.end - s).sum();
+        let (pgid, sid) = crate::proctab::my_ids(self);
+        let c = self.cred.lock().unwrap();
+        let me = crate::proctab::Info {
+            pid: self.pid,
+            winpid: std::process::id(),
+            ppid: self.ppid,
+            pgid,
+            sid,
+            uid: c.uid[1],
+            gid: c.gid[1],
+            threads: self.threads.load(Ordering::SeqCst) as u32,
+            start_ns: crate::proctab::get(self.pid).map_or(0, |i| i.start_ns),
+            comm: self.comm.lock().unwrap().clone(),
+            cmdline: Vec::new(),
+        };
+        drop(c);
         ProcInfo {
+            me,
+            vsize,
             exe: self.exe.lock().unwrap().clone(),
             cmdline: self.cmdline.lock().unwrap().clone(),
             fd_paths,
@@ -408,6 +428,7 @@ impl Process {
             .take(15)
             .copied()
             .collect();
+        crate::proctab::update(self);
         let mut ctx = ThreadCtx::new();
         ctx.regs.rsp = rsp;
         ctx.regs.rip = interp.as_ref().unwrap_or(&main).entry;
@@ -421,6 +442,7 @@ impl Process {
         self.threads.fetch_add(1, Ordering::SeqCst);
         crate::tty::attach(self);
         crate::sigbox::listen(self);
+        crate::proctab::register(self);
         match self.thread_loop(ctx) {
             ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => e,
             ThreadEnd::Group(e) => (self.hard_exit)(e),
