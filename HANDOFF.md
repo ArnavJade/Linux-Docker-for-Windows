@@ -37,9 +37,9 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S2-03 signals | DONE (gaps in §7) | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; cross-process kill() (`sigbox.rs`, D28); async injection into threads spinning in guest code + thread-directed tgkill (D30); fs: rewrite (D31); interruptible wait (D32); interruptible pipe reads + SA_RESTART + ignored-signal discard (D35) |
 | S2-04 clocks/timers | DONE (limits pending S4) | `timer.rs` (D29): alarm/setitimer/getitimer, timer_create/settime/gettime/getoverrun/delete, clock_nanosleep, system-wide CLOCK_MONOTONIC; mountinfo (cgroup2, devpts, sysfs, shm), cgroup v2 files, real /proc/meminfo (D37). cgroup limits read `max` until Stage 4 job objects |
 | S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd, timerfd, signalfd (polling readiness), mkfifo FIFOs (D36); inotify TODO |
-| S3-02 sockets | DONE (no netlink) | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22) |
+| S3-02 sockets | DONE | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22); synthesized NETLINK_ROUTE + SIOCGIF* (`netlink.rs`, D38); cross-process accept lock (D39) |
 | S3-03 AF_UNIX + PTY | PARTIAL: AF_UNIX DONE (081d62c), console tty DONE (see log); /dev/ptmx TODO | `unix.rs` (D26), `tty.rs` (D27); ptmx plan in §7 |
-| S2-01 full VMA + shared memory | DONE (d7afde4, 757a962) | MAP_SHARED via section views (anon, files, /dev/shm), fork-shared; memfd_create; /proc/self/maps; gaps in §4 D24 |
+| S2-01 full VMA + shared memory | DONE (d7afde4, 757a962) | MAP_SHARED via section views (anon, files, /dev/shm), fork-shared; memfd_create; /proc/self/maps; SysV shm (`sysvshm.rs`, D40); gaps in §4 D24 |
 | S2-01 .. S6-03 (rest) | TODO | see `.harness/feature_list.json` + design doc §5 |
 
 Verified real-world results so far:
@@ -99,12 +99,20 @@ Verified real-world results so far:
   loop with no syscalls; tgkill to a spinning thread runs the handler on that
   thread (fixture `timers.rs` §8); bash `trap h TERM; wait $child` runs the
   handler at once; Go toolchain no longer corrupts goroutine stacks (F27).
+- **Stage 3 server images work** (session 4): `nginx:alpine` master + 2/8
+  workers serving, `nginx -s reload`/`quit` (D39); `redis:7-alpine` BGSAVE of
+  200k keys during writes, reload = all keys; **postgres:16-alpine**: initdb
+  (100 conns / 128MB shared_buffers), postmaster, SQL over TCP and
+  `/var/run/postgresql/.s.PGSQL.N`, smart shutdown on SIGTERM with every
+  process gone (D40, D41) — this is the design doc's Stage 3 exit gate (gate
+  step `s3-postgres`). Also `ip addr/route/link`, `ifconfig`, node
+  `os.networkInterfaces()`, python `if_nameindex` (D38).
 - Not working yet: see the §7 "Known gaps that WILL bite" list (/dev/ptmx,
-  mkfifo, netlink, pipe-read EINTR, SA_RESTART, ...).
+  inotify, bind mounts, shared file offsets across fork, ...).
 
 ## 2a. Work in progress
 
-None. Everything is committed (session 3 ends at 3ef75f4). (Session 1 left S2-01 uncommitted; session 2
+None. Everything is committed (session 4 ends with the D40/D41 commit). (Session 1 left S2-01 uncommitted; session 2
 finished, verified and committed it. Its design is now in §4 D24 and §5.)
 
 ## 3. Environment & toolchain (READ — non-obvious)
@@ -479,6 +487,40 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   GetProcessTimes, starttime, vsize); /proc/meminfo = GlobalMemoryStatusEx;
   /proc/loadavg; mountinfo/mounts list /, /proc, /dev, /dev/pts, /sys,
   /sys/fs/cgroup (cgroup2), /dev/shm.
+* **D38** Netlink (`netlink.rs`). AF_NETLINK/NETLINK_ROUTE sockets are a
+  `FileKind::Netlink` message queue answered in-process: RTM_GETLINK/GETADDR/
+  GETROUTE dumps synthesized from GetAdaptersAddresses (lo = index 1, then each
+  up non-loopback adapter as eth0.., index 2..; first IPv4 gateway = default
+  route), packed into <=3800-byte datagrams ending in NLMSG_DONE; other requests
+  get NLMSG_ERROR (EPERM for changes). Same data backs SIOCGIF* ioctls on any
+  socket and /proc/net/{dev,route,if_inet6}. Shortcuts: no multicast/change
+  notifications, no RTM_NEW*/DEL*, counters are 0, netlink fds are not
+  inherited across fork.
+* **D39** Cross-process accept lock (F: nginx stuck worker). Several processes
+  sharing one nonblocking listening socket all wake from epoll; Winsock
+  `accept()` on the losers BLOCKS despite FIONBIO (found with
+  `scripts/stackscan.ps1`: worker inside ws2_32 accept). Fix: each Sock lazily
+  opens a named mutex `Local\winlinux-acc-<fnv64(getsockname bytes)>`; accept
+  takes it, does a zero-timeout poll and returns EAGAIN if nothing is pending,
+  else accepts. 15/15 nginx quit runs OK, 100/100 concurrent requests. Also:
+  FIOASYNC accepted (no SIGIO delivery), F_SETOWN/F_GETOWN no-ops.
+* **D40** SysV shm (`sysvshm.rs`) for postgres: segment table in
+  `Local\winlinux-sysvshm-<cid>` (128 slots, slot 0 = id generation), pages in
+  `Local\winlinux-sysv-<cid>-<id>` sections; shmat maps via
+  `GuestMemory::map_shared` (fork-shared like D24); IPC_STAT/SET/RMID/INFO,
+  SHM_INFO/STAT/LOCK/UNLOCK. Shortcuts: a segment lives while any process holds
+  a handle (creator until exit, every attach), nattch counts shmat/shmdt only,
+  shmat ignores the requested address. fallocate(mode 0) extends the file,
+  KEEP_SIZE is a no-op, punch/zero-range EOPNOTSUPP (postgres posix DSM needs
+  it). Files a process creates are owned by its euid/egid (`Process::create`);
+  before, everything was root-owned and postgres refused its data dir.
+* **D41** epoll/eventfd/signalfd/timerfd are now inherited across fork as
+  copies (epoll interest list re-resolved by fd number in the child's table;
+  eventfd count and signalfd mask copied; timerfd arrives disarmed). Needed
+  because the fd numbers must stay taken: postgres' child created its own
+  epoll on the free fd 8 and then ClosePostmasterPorts closed "the postmaster's"
+  fd 8, giving `epoll_wait() failed: Bad file descriptor` once a second.
+  Shortcut: copies, not shared objects.
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -729,7 +771,6 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
      program must be hosted; Linux guests already speak VT. The design doc's
      ConPTY bridge reduces to step 1 for the local console, and to step 2's
      line discipline for the S5 Docker API `-t` streams.
-* No netlink (AF_NETLINK -> EAFNOSUPPORT): `ip addr`, getifaddrs fail.
 * (done, D36) mkfifo. (done, D37) process groups/sessions.
 * **Known gaps that WILL bite (session 3 list — check here first when a real
   program misbehaves):**
@@ -748,7 +789,15 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
     for the next syscall return.
   - ITIMER_VIRTUAL/PROF count wall time, not CPU time; SIGEV_THREAD_ID is
     delivered process-wide (D29).
-  - epoll/eventfd/timerfd/signalfd fds are not inherited across fork.
+  - epoll/eventfd/timerfd/signalfd are inherited as copies, not shared (D41).
+  - **File offsets are not shared across fork** for regular files: the child
+    reopens by path with its own position. `daemon > log 2>&1` with several
+    writer processes overwrites itself (postgres with `>` loses lines; `>>`
+    is fine). Fix idea: keep the offset of a forked description in a small
+    named section shared by the processes, or pass the Windows handle and use
+    FILE_APPEND/handle position.
+  - fcntl/flock advisory locks are no-ops (sqlite/postgres multi-process safety).
+  - SIGIO/F_SETOWN are not delivered (FIOASYNC accepted silently).
   - fs: stub overhead ~2.8x on fs:-heavy loops (D31).
   - F31 root cause (redb MultiWriter commit hang across processes) is not
     isolated; D33 serializes all upper-layer transactions as a defence. If a
@@ -759,8 +808,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
     other threads that mutate memory copies a torn view (POSIX only promises
     the forking thread's state, so this is legal but can surprise).
   - epoll readiness is still polled (1–10 ms backoff), not event-driven.
-  - no /dev/ptmx, no netlink, no inotify (items below). mkfifo and process
-    groups: done in session 4 (D36, D37).
+  - no /dev/ptmx, no inotify, no host bind mounts (`-v`). mkfifo, process
+    groups and netlink: done in session 4 (D36, D37, D38).
   - Cosmetic: extra blank line after ^C at an interactive prompt (§2).
 * Stdin is read via Rust std (blocking); console raw mode / termios are faked
   (TCSETS succeeds without effect) until ConPTY work (S3-03).
@@ -844,9 +893,15 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   `s3-pgroup-kill0`. Verified with python `start_new_session` + `os.killpg`,
   `setpgid`, `setsid` EPERM for a leader, busybox `ps`/`pgrep`.
 
+* Netlink, SIOCGIF*, /proc/net (c2adfaf, D38), gates `s3-ip-addr`,
+  `s3-node-ifaces`. nginx prefork + accept lock (8381aec, D39), gate `s3-nginx`.
+* File ownership by euid, SysV shm, fallocate, epoll/eventfd/signalfd/timerfd
+  inherited across fork (D40, D41): postgres:16-alpine passes the Stage 3 exit
+  gate (`s3-postgres`); redis BGSAVE gate `s3-redis-bgsave`.
+
 ## 9. How to continue (instructions for the next agent)
 
-0. Check §2a for uncommitted work in progress (none at the end of session 3).
+0. Check §2a for uncommitted work in progress (none at the end of session 4).
 1. `git log --oneline -n 10`, read §2 status + §7 open issues + latest §8 entry.
 2. Run `powershell -NoProfile -File scripts/init.ps1` (fmt, clippy, fixtures,
    unit tests). It must print `ALL GREEN`. Fix regressions first.
@@ -861,9 +916,11 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: pipe-read EINTR + SA_RESTART (§7 gaps; shells
-   and Go rely on them), mkfifo, rest of S3-03 = software /dev/ptmx (plan in
-   §7, step 2), the extra blank line after ^C (§2), then S5 Docker API.
+7. Recommended next order: shared file offsets across fork (§7 gaps, cheap
+   and visible in every `daemon > log` case), fcntl/flock advisory locks
+   (sqlite/postgres), rest of S3-03 = software /dev/ptmx (plan in §7, step 2),
+   inotify (S3-01), host bind mounts `-v` (S0-04), then Stage 4 (job-object
+   limits) and S5 Docker API.
    Debugging a hang: `scripts/stackscan.ps1 -ProcessId <pid>` (F34) on each
    winlinux.exe of the container, plus `--strace` entry lines (F21).
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.

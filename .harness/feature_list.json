@@ -181,8 +181,8 @@
     "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
    ],
    "passes": true,
-   "verified_commit": "757a962",
-   "notes": "MAP_SHARED via section views (anon/file//dev/shm), fork-shared; memfd_create; gaps: MAP_SHARED|MAP_FIXED, shrinking a mapped file (HANDOFF D24)"
+   "verified_commit": "540277f",
+   "notes": "MAP_SHARED via section views (anon/file//dev/shm), fork-shared; memfd_create; SysV shm (D40); gaps: MAP_SHARED|MAP_FIXED, shrinking a mapped file (HANDOFF D24)"
   },
   {
    "id": "S2-02",
@@ -222,8 +222,8 @@
     "cargo test -p engine-cpu --test cpu_tests"
    ],
    "passes": true,
-   "verified_commit": "3ef75f4",
-   "notes": "async injection by RIP redirect (D30), thread-directed tgkill, fs: rewrite (D31), interruptible wait (D32); Go build + SIGURG preemption verified. Gaps in HANDOFF \u00a77: pipe-read EINTR, SA_RESTART, guest faults still dispatched on the guest stack (F27)"
+   "verified_commit": "945d852",
+   "notes": "async injection (D30), tgkill, fs: rewrite (D31), interruptible wait (D32), interruptible pipe reads + SA_RESTART + ignored-signal discard (D35). Gaps: pipe writes / AF_UNIX reads not interruptible, guest faults on guest stack (F27)"
   },
   {
    "id": "S2-04",
@@ -243,7 +243,7 @@
    ],
    "passes": false,
    "verified_commit": null,
-   "notes": "timers done (alarm/setitimer/getitimer, timer_*, clock_nanosleep, system-wide CLOCK_MONOTONIC; D29); mountinfo/cgroup files are static"
+   "notes": "timers done (D29); real /proc/meminfo, mountinfo, cgroup v2 files (D37); cgroup limits read max until Stage 4 job objects -> passes stays false"
   },
   {
    "id": "S3-01",
@@ -263,7 +263,7 @@
    ],
    "passes": false,
    "verified_commit": null,
-   "notes": "timerfd + signalfd done (D29); EPOLLET emulated (D34); remaining: inotify, event-driven epoll"
+   "notes": "pipes, poll/select, epoll (EPOLLET D34), eventfd, timerfd, signalfd, FIFOs (D36), fd inheritance across fork (D41); remaining: inotify, event-driven epoll"
   },
   {
    "id": "S3-02",
@@ -282,8 +282,8 @@
     "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
    ],
    "passes": true,
-   "verified_commit": "1b58e0a",
-   "notes": "TCP/UDP/IPv6 on Winsock, host network (like --network host); NETLINK_ROUTE not done (EAFNOSUPPORT; glibc falls back); unknown sockopts ignored"
+   "verified_commit": "8381aec",
+   "notes": "Winsock TCP/UDP/IPv6 host network; NETLINK_ROUTE + SIOCGIF* + /proc/net synthesized (D38); cross-process accept lock for prefork servers (D39); nginx gate"
   },
   {
    "id": "S3-03",
@@ -322,8 +322,8 @@
     "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
    ],
    "passes": true,
-   "verified_commit": "ac9a99c",
-   "notes": "fork = new winlinux.exe process restored from a streamed snapshot (no broker yet); fd handles DuplicateHandle'd into the child (F30); process groups/sessions and advisory locks still stubs"
+   "verified_commit": "540277f",
+   "notes": "fork via snapshot; process table/groups/sessions/real /proc (D37); postgres:16-alpine Stage 3 exit gate green (s3-postgres). Gaps: file offsets not shared across fork, advisory locks are no-ops"
   },
   {
    "id": "S4-01",
