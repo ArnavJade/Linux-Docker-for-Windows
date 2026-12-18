@@ -407,6 +407,17 @@ impl GuestMemory {
             .collect()
     }
 
+    /// (brk base, current break) for fork snapshots.
+    pub fn brk_state(&self) -> (u64, u64) {
+        let m = self.inner.lock().unwrap();
+        (m.brk_base, m.brk_cur)
+    }
+
+    pub fn set_brk_state(&self, base: u64, cur: u64) {
+        let mut m = self.inner.lock().unwrap();
+        (m.brk_base, m.brk_cur) = (base, cur);
+    }
+
     pub fn set_brk_base(&self, base: u64) {
         let mut m = self.inner.lock().unwrap();
         (m.brk_base, m.brk_cur) = (base, base);

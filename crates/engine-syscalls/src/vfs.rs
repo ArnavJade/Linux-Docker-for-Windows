@@ -67,7 +67,22 @@ pub enum FileKind {
         path: Vec<u8>,
     },
     Dev(Dev),
+    /// The winlinux process's own std handle (inherited by forked children).
     Stdio(Stdio),
+    /// One end of an inheritable anonymous pipe.
+    Pipe(crate::pipe::Handle),
+}
+
+/// Win32 std handle for a Stdio stream.
+pub fn std_handle(s: Stdio) -> windows_sys::Win32::Foundation::HANDLE {
+    use windows_sys::Win32::System::Console::*;
+    let id = match s {
+        Stdio::In => STD_INPUT_HANDLE,
+        Stdio::Out => STD_OUTPUT_HANDLE,
+        Stdio::Err => STD_ERROR_HANDLE,
+    };
+    // SAFETY: trivially safe query.
+    unsafe { GetStdHandle(id) }
 }
 
 pub struct OpenFile {
@@ -93,6 +108,9 @@ impl OpenFile {
     }
     pub fn writable(&self) -> bool {
         self.acc() != O_RDONLY
+    }
+    pub fn nonblock(&self) -> bool {
+        self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0
     }
 
     /// Positional read (`off` = None uses and advances the file position).
@@ -122,12 +140,12 @@ impl OpenFile {
                 getrandom(buf);
                 buf.len()
             }
+            // Raw ReadFile, never Rust's buffered stdin: bytes buffered here would be
+            // lost to forked children sharing the same stdin.
             FileKind::Stdio(_) | FileKind::Dev(Dev::Tty) => {
-                use std::io::Read;
-                std::io::stdin()
-                    .read(buf)
-                    .map_err(|e| engine_vfs::overlay::io_errno(&e))?
+                crate::pipe::read(std_handle(Stdio::In), buf, self.nonblock())?
             }
+            FileKind::Pipe(h) => crate::pipe::read(h.0, buf, self.nonblock())?,
             FileKind::Dir { .. } => return Err(EISDIR),
         };
         if off.is_none() {
@@ -158,30 +176,9 @@ impl OpenFile {
                 }
                 return Ok(n);
             }
-            FileKind::Stdio(s) => {
-                use std::io::Write;
-                let r = match s {
-                    Stdio::Err => std::io::stderr()
-                        .write_all(buf)
-                        .and_then(|_| std::io::stderr().flush()),
-                    _ => std::io::stdout()
-                        .write_all(buf)
-                        .and_then(|_| std::io::stdout().flush()),
-                };
-                r.map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::BrokenPipe {
-                        EPIPE
-                    } else {
-                        EIO
-                    }
-                })?;
-                buf.len()
-            }
-            FileKind::Dev(Dev::Tty) => {
-                use std::io::Write;
-                std::io::stderr().write_all(buf).map_err(|_| EIO)?;
-                buf.len()
-            }
+            FileKind::Stdio(s) => crate::pipe::write(std_handle(*s), buf)?,
+            FileKind::Dev(Dev::Tty) => crate::pipe::write(std_handle(Stdio::Err), buf)?,
+            FileKind::Pipe(h) => crate::pipe::write(h.0, buf)?,
             FileKind::Dev(Dev::Full) => return Err(ENOSPC),
             FileKind::Dev(_) => buf.len(),
             FileKind::Dir { .. } => return Err(EISDIR),
@@ -194,6 +191,7 @@ impl OpenFile {
         match &self.kind {
             FileKind::Host { file, .. } => file.metadata().map(|m| m.len()).unwrap_or(0),
             FileKind::Mem { data, .. } => data.len() as u64,
+            FileKind::Pipe(h) => crate::pipe::available(h.0).unwrap_or(0) as u64,
             _ => 0,
         }
     }

@@ -1,0 +1,553 @@
+//! fork/vfork/clone (without CLONE_THREAD) as a new Windows process.
+//!
+//! The parent spawns `winlinux.exe __fork <handle>` and streams a snapshot over an
+//! inherited anonymous pipe: mount spec, process state, FD table (pipes travel as
+//! inherited handle values), CPU state, rewriter state, and every VMA with its
+//! non-zero pages. The child maps everything at the same addresses (patched code
+//! and stubs included, so no re-rewriting) and resumes with rax = 0.
+use crate::pipe::{self, Handle};
+use crate::vfs::{Dev, FdEntry, FileKind, OpenFile, Stdio, Target, join};
+use crate::{Exit, Process, R};
+use engine_abi::KSigaction;
+use engine_abi::errno::*;
+use engine_abi::flags::*;
+use engine_cpu::ThreadCtx;
+use engine_cpu::cpu::XSAVE_SIZE;
+use engine_cpu::mem::PAGE;
+use engine_vfs::Overlay;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+const MAGIC: &[u8; 8] = b"WLFORK01";
+pub const CLONE_VM: u64 = 0x100;
+pub const CLONE_THREAD: u64 = 0x10000;
+pub const CLONE_SETTLS: u64 = 0x80000;
+pub const CLONE_PARENT_SETTID: u64 = 0x100000;
+pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
+
+/// Windows exit code of a child process killed by Linux signal `sig`.
+pub const SIGNALED: u32 = 0x4000_0000;
+
+struct W<T: Write>(T);
+impl<T: Write> W<T> {
+    fn u64(&mut self, v: u64) -> std::io::Result<()> {
+        self.0.write_all(&v.to_le_bytes())
+    }
+    fn bytes(&mut self, b: &[u8]) -> std::io::Result<()> {
+        self.u64(b.len() as u64)?;
+        self.0.write_all(b)
+    }
+}
+
+struct Rd<T: Read>(T);
+impl<T: Read> Rd<T> {
+    fn u64(&mut self) -> std::io::Result<u64> {
+        let mut b = [0; 8];
+        self.0.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn bytes(&mut self) -> std::io::Result<Vec<u8>> {
+        let n = self.u64()? as usize;
+        if n > 1 << 34 {
+            return Err(std::io::Error::other("corrupt fork snapshot"));
+        }
+        let mut v = vec![0; n];
+        self.0.read_exact(&mut v)?;
+        Ok(v)
+    }
+}
+
+/// io::Write over a raw pipe handle.
+struct PipeW(Handle);
+impl Write for PipeW {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        pipe::write(self.0.0, b).map_err(|e| std::io::Error::other(format!("errno {e}")))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+struct PipeR(Handle);
+impl Read for PipeR {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        pipe::read(self.0.0, b, false).map_err(|e| std::io::Error::other(format!("errno {e}")))
+    }
+}
+
+/// Parent side of fork: returns the child's pid.
+pub fn fork(
+    p: &Process,
+    ctx: &ThreadCtx,
+    flags: u64,
+    newsp: u64,
+    ptid: u64,
+    ctid: u64,
+    tls: u64,
+) -> R<u32> {
+    let (r, w) = pipe::pipe()?;
+    // SAFETY: w is our own handle; the child must only inherit the read end.
+    unsafe {
+        windows_sys::Win32::Foundation::SetHandleInformation(
+            w.0,
+            windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
+            0,
+        )
+    };
+    let exe = std::env::current_exe().map_err(|_| ENOENT)?;
+    let child = std::process::Command::new(exe)
+        .arg("__fork")
+        .arg(r.raw().to_string())
+        .spawn()
+        .map_err(|e| {
+            eprintln!("winlinux: fork: spawn failed: {e}");
+            EAGAIN
+        })?;
+    drop(r);
+    let pid = child.id();
+    let mut out = W(BufWriter::with_capacity(1 << 20, PipeW(w)));
+    if let Err(e) = write_snapshot(p, ctx, &mut out, flags, newsp, ctid, tls) {
+        eprintln!("winlinux: fork: snapshot failed: {e}");
+        return Err(EAGAIN);
+    }
+    drop(out);
+    if flags & CLONE_PARENT_SETTID != 0 {
+        crate::guest::write_val(&p.mem, ptid, &pid)?;
+    }
+    p.children.lock().unwrap().insert(pid, child);
+    Ok(pid)
+}
+
+fn write_snapshot<T: Write>(
+    p: &Process,
+    ctx: &ThreadCtx,
+    o: &mut W<T>,
+    flags: u64,
+    newsp: u64,
+    ctid: u64,
+    tls: u64,
+) -> std::io::Result<()> {
+    o.0.write_all(MAGIC)?;
+    o.u64(engine_cpu::cpu::syscall_entry_stub())?;
+    o.u64(p.mount_args.len() as u64)?;
+    for a in &p.mount_args {
+        o.bytes(a.as_bytes())?;
+    }
+    // process
+    o.u64(p.strace as u64)?;
+    o.bytes(&p.hostname)?;
+    o.u64(p.pid as u64)?;
+    let cwd = p.cwd.lock().unwrap().clone();
+    o.u64(cwd.len() as u64)?;
+    for c in &cwd {
+        o.bytes(c)?;
+    }
+    o.bytes(&p.exe.lock().unwrap())?;
+    o.bytes(&p.cmdline.lock().unwrap())?;
+    o.bytes(&p.comm.lock().unwrap())?;
+    o.u64(p.umask.load(Ordering::Relaxed) as u64)?;
+    {
+        let s = p.sig.lock().unwrap();
+        for a in &s.actions {
+            for v in [a.handler, a.flags, a.restorer, a.mask] {
+                o.u64(v)?;
+            }
+        }
+        o.u64(s.mask)?;
+    }
+    // files (shared open file descriptions are sent once)
+    let fds: Vec<(i32, FdEntry)> = {
+        let t = p.fds.lock().unwrap();
+        t.fds
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.clone().map(|e| (i as i32, e)))
+            .collect()
+    };
+    let mut files: Vec<Arc<OpenFile>> = Vec::new();
+    let mut idx = Vec::new();
+    for (_, e) in &fds {
+        let i = files
+            .iter()
+            .position(|f| Arc::ptr_eq(f, &e.file))
+            .unwrap_or_else(|| {
+                files.push(e.file.clone());
+                files.len() - 1
+            });
+        idx.push(i);
+    }
+    o.u64(files.len() as u64)?;
+    for f in &files {
+        o.u64(f.flags.load(Ordering::Relaxed) as u64)?;
+        o.u64(*f.pos.lock().unwrap())?;
+        match &f.kind {
+            FileKind::Host { comps, .. } | FileKind::Empty { comps, .. } => {
+                o.u64(0)?;
+                o.bytes(&join(comps))?;
+            }
+            FileKind::Dir { comps, .. } => {
+                o.u64(1)?;
+                o.bytes(&join(comps))?;
+            }
+            FileKind::Mem { data, path } => {
+                o.u64(2)?;
+                o.bytes(data)?;
+                o.bytes(path)?;
+            }
+            FileKind::Dev(d) => {
+                o.u64(3)?;
+                o.u64(*d as u64)?;
+            }
+            FileKind::Stdio(s) => {
+                o.u64(4)?;
+                o.u64(*s as u64)?;
+            }
+            FileKind::Pipe(h) => {
+                o.u64(5)?;
+                o.u64(h.raw())?;
+            }
+        }
+    }
+    o.u64(fds.len() as u64)?;
+    for ((fd, e), i) in fds.iter().zip(idx) {
+        o.u64(*fd as u64)?;
+        o.u64(i as u64)?;
+        o.u64(e.cloexec as u64)?;
+    }
+    // cpu
+    let sites = engine_cpu::cpu::ud2_sites();
+    o.u64(sites.len() as u64)?;
+    for s in sites {
+        o.u64(s)?;
+    }
+    let mut regs = ctx.regs.clone();
+    regs.rax = 0;
+    if newsp != 0 {
+        regs.rsp = newsp;
+    }
+    if flags & CLONE_SETTLS != 0 {
+        regs.fs_base = tls;
+    }
+    for v in regs_to_array(&regs) {
+        o.u64(v)?;
+    }
+    o.0.write_all(&ctx.xsave)?;
+    o.u64(if flags & CLONE_CHILD_SETTID != 0 {
+        ctid
+    } else {
+        0
+    })?;
+    // memory
+    let (bb, bc) = p.mem.brk_state();
+    o.u64(bb)?;
+    o.u64(bc)?;
+    o.u64(p.mem.arena().0)?;
+    let vmas = p.mem.vmas();
+    o.u64(vmas.len() as u64)?;
+    for (start, v) in vmas {
+        o.u64(start)?;
+        o.u64(v.end)?;
+        o.u64(v.prot as u64)?;
+        o.bytes(v.name.as_bytes())?;
+        if v.prot == PROT_NONE {
+            o.u64(0)?;
+            continue;
+        }
+        // SAFETY: a non-PROT_NONE VMA is committed and host-readable (win_prot never
+        // produces write-only or execute-only pages); the guest is stopped.
+        let mem =
+            unsafe { std::slice::from_raw_parts(start as *const u8, (v.end - start) as usize) };
+        let runs = nonzero_runs(mem);
+        o.u64(runs.len() as u64)?;
+        for (a, b) in runs {
+            o.u64(a as u64)?;
+            o.bytes(&mem[a..b])?;
+        }
+    }
+    o.0.flush()
+}
+
+/// Page-granular [start, end) runs of pages that are not all zero.
+fn nonzero_runs(mem: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, pg) in mem.chunks(PAGE as usize).enumerate() {
+        if pg.iter().all(|&b| b == 0) {
+            continue;
+        }
+        let (a, b) = (i * PAGE as usize, i * PAGE as usize + pg.len());
+        match runs.last_mut() {
+            Some(r) if r.1 == a => r.1 = b,
+            _ => runs.push((a, b)),
+        }
+    }
+    runs
+}
+
+fn regs_to_array(r: &engine_cpu::GuestRegs) -> [u64; 20] {
+    [
+        r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp, r.r8, r.r9, r.r10, r.r11, r.r12,
+        r.r13, r.r14, r.r15, r.rip, r.rflags, r.fs_base, r.gs_base,
+    ]
+}
+
+/// Child side: reads the snapshot from inherited pipe `handle`, mounts the rootfs via
+/// `mount(mount_args)`, rebuilds the process and runs it to completion.
+pub fn child_main(
+    handle: u64,
+    mount: impl FnOnce(&[String]) -> Result<Overlay, String>,
+) -> Result<Exit, String> {
+    let e = |e: std::io::Error| format!("fork snapshot: {e}");
+    let mut i = Rd(BufReader::with_capacity(
+        1 << 20,
+        PipeR(Handle(handle as _)),
+    ));
+    let mut magic = [0; 8];
+    i.0.read_exact(&mut magic).map_err(e)?;
+    if &magic != MAGIC {
+        return Err("bad fork snapshot".into());
+    }
+    engine_cpu::cpu::set_entry_stub_address(i.u64().map_err(e)?);
+    let n = i.u64().map_err(e)?;
+    let mut args = Vec::new();
+    for _ in 0..n {
+        args.push(String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned());
+    }
+    let ov = mount(&args)?;
+    let strace = i.u64().map_err(e)? != 0;
+    let hostname = String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned();
+    let mut p = Process::new(ov, &hostname, strace)?;
+    p.mount_args = args;
+    p.ppid = i.u64().map_err(e)? as u32;
+    p.pid = std::process::id();
+    let n = i.u64().map_err(e)?;
+    let mut cwd = Vec::new();
+    for _ in 0..n {
+        cwd.push(i.bytes().map_err(e)?);
+    }
+    *p.cwd.lock().unwrap() = cwd;
+    *p.exe.lock().unwrap() = i.bytes().map_err(e)?;
+    *p.cmdline.lock().unwrap() = i.bytes().map_err(e)?;
+    *p.comm.lock().unwrap() = i.bytes().map_err(e)?;
+    p.umask.store(i.u64().map_err(e)? as u32, Ordering::Relaxed);
+    {
+        let mut s = p.sig.lock().unwrap();
+        for a in s.actions.iter_mut() {
+            *a = KSigaction {
+                handler: i.u64().map_err(e)?,
+                flags: i.u64().map_err(e)?,
+                restorer: i.u64().map_err(e)?,
+                mask: i.u64().map_err(e)?,
+            };
+        }
+        s.mask = i.u64().map_err(e)?;
+    }
+    // files
+    let n = i.u64().map_err(e)?;
+    let mut files: Vec<Option<Arc<OpenFile>>> = Vec::new();
+    for _ in 0..n {
+        let flags = i.u64().map_err(e)? as u32;
+        let pos = i.u64().map_err(e)?;
+        let kind = i.u64().map_err(e)?;
+        let reopen = |path: &[u8]| -> Option<Arc<OpenFile>> {
+            let fl = flags & !(O_CREAT | O_EXCL | O_TRUNC);
+            match p.vfs.resolve(&[], path, true, &|| p.proc_info()).ok()? {
+                Target::Ov { comps, node } => p.vfs.open_node(comps, node, fl).ok(),
+                Target::Virt { path, node } => p.vfs.open_virt(path, node, fl).ok(),
+                Target::OvMissing { .. } => None,
+            }
+        };
+        let f = match kind {
+            0 | 1 => reopen(&i.bytes().map_err(e)?),
+            2 => {
+                let data = i.bytes().map_err(e)?;
+                let path = i.bytes().map_err(e)?;
+                Some(OpenFile::new(FileKind::Mem { data, path }, flags))
+            }
+            3 => {
+                let d = [Dev::Null, Dev::Zero, Dev::Full, Dev::Random, Dev::Tty]
+                    [i.u64().map_err(e)? as usize % 5];
+                Some(OpenFile::new(FileKind::Dev(d), flags))
+            }
+            4 => {
+                let s = [Stdio::In, Stdio::Out, Stdio::Err][i.u64().map_err(e)? as usize % 3];
+                Some(OpenFile::new(FileKind::Stdio(s), flags))
+            }
+            5 => Some(OpenFile::new(
+                FileKind::Pipe(Handle(i.u64().map_err(e)? as _)),
+                flags,
+            )),
+            _ => return Err("bad file kind in fork snapshot".into()),
+        };
+        if let Some(f) = &f {
+            *f.pos.lock().unwrap() = pos;
+        }
+        files.push(f);
+    }
+    {
+        let mut t = p.fds.lock().unwrap();
+        t.fds.clear();
+        let n = i.u64().map_err(e)?;
+        for _ in 0..n {
+            let fd = i.u64().map_err(e)? as i32;
+            let k = i.u64().map_err(e)? as usize;
+            let cloexec = i.u64().map_err(e)? != 0;
+            if let Some(Some(f)) = files.get(k) {
+                t.set(
+                    fd,
+                    FdEntry {
+                        file: f.clone(),
+                        cloexec,
+                    },
+                );
+            }
+        }
+    }
+    drop(files);
+    // cpu
+    let n = i.u64().map_err(e)?;
+    for _ in 0..n {
+        engine_cpu::cpu::register_ud2_site(i.u64().map_err(e)?);
+    }
+    let mut ctx = ThreadCtx::new();
+    let mut r = [0u64; 20];
+    for v in r.iter_mut() {
+        *v = i.u64().map_err(e)?;
+    }
+    let g = &mut ctx.regs;
+    [
+        g.rax, g.rbx, g.rcx, g.rdx, g.rsi, g.rdi, g.rbp, g.rsp, g.r8, g.r9, g.r10, g.r11, g.r12,
+        g.r13, g.r14, g.r15, g.rip, g.rflags, g.fs_base, g.gs_base,
+    ] = r;
+    let mut xs = vec![0u8; XSAVE_SIZE];
+    i.0.read_exact(&mut xs).map_err(e)?;
+    ctx.xsave.copy_from_slice(&xs);
+    let ctid = i.u64().map_err(e)?;
+    // memory
+    let (bb, bc) = (i.u64().map_err(e)?, i.u64().map_err(e)?);
+    let arena = i.u64().map_err(e)?;
+    if arena != p.mem.arena().0 {
+        return Err(format!(
+            "fork: child arena at {:#x}, parent at {arena:#x}",
+            p.mem.arena().0
+        ));
+    }
+    p.mem.set_brk_state(bb, bc);
+    let n = i.u64().map_err(e)?;
+    for _ in 0..n {
+        let (start, end, prot) = (
+            i.u64().map_err(e)?,
+            i.u64().map_err(e)?,
+            i.u64().map_err(e)? as u32,
+        );
+        let name = String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned();
+        let len = end - start;
+        let initial = if prot == PROT_NONE {
+            PROT_NONE
+        } else {
+            PROT_READ | PROT_WRITE
+        };
+        p.mem
+            .map(start, len, initial, true, false, &name)
+            .map_err(|en| format!("fork: map {start:#x}+{len:#x}: errno {en}"))?;
+        let runs = i.u64().map_err(e)?;
+        for _ in 0..runs {
+            let off = i.u64().map_err(e)?;
+            let data = i.bytes().map_err(e)?;
+            if off + data.len() as u64 > len {
+                return Err("fork: run outside VMA".into());
+            }
+            crate::guest::write(&p.mem, start + off, &data)
+                .map_err(|en| format!("fork: write: errno {en}"))?;
+        }
+        if prot != initial {
+            p.mem
+                .protect(start, len, prot)
+                .map_err(|en| format!("fork: protect: errno {en}"))?;
+        }
+        if prot & PROT_EXEC != 0 {
+            // SAFETY: flushing our own freshly written code range.
+            unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    start as _,
+                    len as usize,
+                )
+            };
+        }
+    }
+    if ctid != 0 {
+        let _ = crate::guest::write_val(&p.mem, ctid, &p.pid);
+    }
+    Ok(p.run(ctx))
+}
+
+/// wait4(pid, ...): returns (pid, Linux wait status), or (0, 0) for WNOHANG with
+/// nothing ready.
+pub fn wait(p: &Process, pid: i32, nohang: bool) -> R<(u32, i32)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+    let (pids, handles): (Vec<u32>, Vec<_>) = {
+        let c = p.children.lock().unwrap();
+        c.iter()
+            .filter(|(k, _)| pid <= 0 || **k == pid as u32)
+            .map(|(k, ch)| (*k, ch.as_raw_handle()))
+            .unzip()
+    };
+    if pids.is_empty() {
+        return Err(ECHILD);
+    }
+    // shortcut: at most 64 children waited on at once (WaitForMultipleObjects limit).
+    let n = pids.len().min(64);
+    // SAFETY: handles are live child process handles owned by `p.children`.
+    let r = unsafe {
+        WaitForMultipleObjects(
+            n as u32,
+            handles.as_ptr() as _,
+            0,
+            if nohang { 0 } else { u32::MAX },
+        )
+    };
+    if r as usize >= n {
+        return if nohang && r == 0x102 {
+            Ok((0, 0))
+        } else {
+            Err(EINTR)
+        };
+    }
+    let cpid = pids[r as usize];
+    let mut child = p.children.lock().unwrap().remove(&cpid).unwrap();
+    let code = child
+        .wait()
+        .map(|s| s.code().unwrap_or(0) as u32)
+        .unwrap_or(0);
+    Ok((cpid, wait_status(code)))
+}
+
+/// Windows exit code of a winlinux child -> Linux wait(2) status.
+pub fn wait_status(code: u32) -> i32 {
+    if code & 0xffff_ff00 == SIGNALED {
+        (code & 0x7f) as i32
+    } else if code >= 0xC000_0000 {
+        11 // host crash: report SIGSEGV
+    } else {
+        ((code & 0xff) << 8) as i32
+    }
+}
+
+/// kill(2) for a child pid; ESRCH for unknown pids (we never touch foreign processes).
+pub fn kill_child(p: &Process, pid: u32, sig: u64) -> R<()> {
+    use std::os::windows::io::AsRawHandle;
+    let c = p.children.lock().unwrap();
+    let ch = c.get(&pid).ok_or(ESRCH)?;
+    if sig != 0 {
+        // shortcut: no signal delivery across processes yet (S2-03); every signal kills.
+        // SAFETY: live child process handle.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(
+                ch.as_raw_handle() as _,
+                SIGNALED | sig as u32,
+            )
+        };
+    }
+    Ok(())
+}

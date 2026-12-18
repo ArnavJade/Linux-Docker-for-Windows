@@ -47,7 +47,7 @@ fn run(fix: &str, args: &[&str], env: &[&str]) -> i32 {
     argv.extend(args.iter().map(|a| a.as_bytes().to_vec()));
     let envp = env.iter().map(|e| e.as_bytes().to_vec()).collect();
     let ctx = p.exec(format!("/{fix}").as_bytes(), argv, envp).unwrap();
-    let code = p.run(ctx);
+    let code = p.run(ctx).docker_code();
     drop(p);
     let _ = std::fs::remove_dir_all(dir);
     code

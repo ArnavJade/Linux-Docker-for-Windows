@@ -1,6 +1,8 @@
 //! Linux syscall personality on top of engine-cpu (execution) and engine-vfs (rootfs).
 //! One `Process` = one container init process (fork/threads arrive in S3).
+pub mod fork;
 pub mod guest;
+pub mod pipe;
 pub mod sys;
 pub mod vfs;
 
@@ -35,12 +37,43 @@ pub struct Process {
     pub hostname: Vec<u8>,
     pub strace: bool,
     pub start: std::time::Instant,
+    /// Linux pid: 1 for the container's init, else the Windows pid of this process.
+    pub pid: u32,
+    pub ppid: u32,
+    pub children: Mutex<std::collections::BTreeMap<u32, std::process::Child>>,
+    /// Opaque strings a forked child needs to re-mount the same rootfs (set by the CLI).
+    pub mount_args: Vec<String>,
+}
+
+/// How the guest process ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    Code(i32),
+    Signal(i32),
+}
+
+impl Exit {
+    /// `docker run` convention: 128 + signal.
+    pub fn docker_code(self) -> i32 {
+        match self {
+            Exit::Code(c) => c & 0xff,
+            Exit::Signal(s) => 128 + s,
+        }
+    }
+    /// Exit code of a forked winlinux child process (decoded by fork::wait_status).
+    pub fn win_code(self) -> u32 {
+        match self {
+            Exit::Code(c) => (c & 0xff) as u32,
+            Exit::Signal(s) => fork::SIGNALED | s as u32,
+        }
+    }
 }
 
 /// What the run loop does after a syscall.
 pub enum Flow {
     Ret(u64),
     Exit(i32),
+    Killed(i32),
     Exec(Box<ThreadCtx>),
 }
 
@@ -76,6 +109,10 @@ impl Process {
             hostname: hostname.as_bytes().to_vec(),
             strace,
             start: std::time::Instant::now(),
+            pid: 1,
+            ppid: 0,
+            children: Mutex::new(Default::default()),
+            mount_args: Vec::new(),
         })
     }
 
@@ -132,6 +169,7 @@ impl Process {
             FileKind::Dev(d) => format!("/dev/{}", format!("{d:?}").to_lowercase()).into_bytes(),
             FileKind::Stdio(_) if f.is_tty() => b"/dev/pts/0".to_vec(),
             FileKind::Stdio(s) => format!("pipe:[{}]", *s as u32 + 1).into_bytes(),
+            FileKind::Pipe(h) => format!("pipe:[{}]", h.raw()).into_bytes(),
         }
     }
 
@@ -273,7 +311,7 @@ impl Process {
     }
 
     /// Runs the guest until it exits; returns the container exit status.
-    pub fn run(&self, mut ctx: Box<ThreadCtx>) -> i32 {
+    pub fn run(&self, mut ctx: Box<ThreadCtx>) -> Exit {
         loop {
             match self.cpu.run_thread(&mut ctx) {
                 CpuStopReason::Syscall { nr, args } => {
@@ -282,7 +320,8 @@ impl Process {
                             ctx.regs.rax = v;
                             ctx.regs.r11 = ctx.regs.rflags;
                         }
-                        Flow::Exit(code) => return code,
+                        Flow::Exit(code) => return Exit::Code(code),
+                        Flow::Killed(sig) => return Exit::Signal(sig),
                         Flow::Exec(new) => ctx = new,
                     }
                 }
@@ -306,7 +345,7 @@ impl Process {
                         vma(addr),
                         vma(rip)
                     );
-                    return 128 + 11;
+                    return Exit::Signal(11);
                 }
             }
         }

@@ -48,6 +48,45 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
     },
+    /// Internal: continue a forked guest process from the snapshot on inherited HANDLE
+    #[command(name = "__fork", hide = true)]
+    Fork { handle: u64 },
+}
+
+/// Mount spec a forked child needs: [store root, image, container id].
+fn mount_from_args(a: &[String]) -> Result<engine_vfs::Overlay, String> {
+    let [root, image, id] = a else {
+        return Err("bad mount args".into());
+    };
+    let store = Store::new(root).map_err(|e| e.to_string())?;
+    let rec = load_image(&store, image).map_err(|e| e.to_string())?;
+    mount_container(&store, &rec, id).map_err(|e| e.to_string())
+}
+
+/// Puts this process (and so every forked child) in a kill-on-close job: when the
+/// container's init exits, the rest of the container dies with it (docker semantics).
+fn contain_children() {
+    use windows_sys::Win32::System::JobObjects::*;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain Win32 calls on a job we create; the handle is deliberately leaked
+    // so the job lives exactly as long as this process.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+            eprintln!("winlinux: warning: cannot create container job; children may outlive init");
+        }
+    }
 }
 
 fn mode_str(mode: u32) -> String {
@@ -98,7 +137,13 @@ fn run_container(
             & 0xffff_ffff_ffff
     );
     let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
-    let p = Process::new(ov, &id, strace)?;
+    contain_children();
+    let mut p = Process::new(ov, &id, strace)?;
+    p.mount_args = vec![
+        store.root.to_string_lossy().into_owned(),
+        image.to_string(),
+        id.clone(),
+    ];
     if let Some(h) = &host_elf {
         let data = std::fs::read(h).map_err(|e| format!("{}: {e}", h.display()))?;
         let name = h.file_name().unwrap().to_string_lossy().into_owned();
@@ -155,7 +200,7 @@ fn run_container(
     let ctx = p
         .exec(exe.as_bytes(), argv, envp)
         .map_err(|e| format!("exec {exe}: errno {e}"))?;
-    let code = p.run(ctx);
+    let code = p.run(ctx).docker_code();
     drop(p);
     if !keep {
         let _ = std::fs::remove_dir_all(store.container_dir(&id));
@@ -213,6 +258,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
             let _ = split; // re-exported helper kept for path tooling
+        }
+        Cmd::Fork { handle } => {
+            let exit = engine_syscalls::fork::child_main(handle, mount_from_args)?;
+            std::process::exit(exit.win_code() as i32);
         }
         Cmd::Run {
             strace,

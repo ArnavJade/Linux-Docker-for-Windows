@@ -62,5 +62,11 @@ if ($Stage -ge 0) {
     Invoke-Expect 's1-debian-ls' ' bash$' { & $wl run debian:bookworm-slim /bin/ls -la /usr/bin }
     Invoke-Expect 's1-debian-bash' '^42$' { & $wl run debian:bookworm-slim bash -c 'echo $((6*7))' }
   }
+  if ($Stage -ge 3) {
+    Invoke-Expect 's3-fork-fixture' '^fork_pipe OK$' { & $wl run --host-elf target/fixtures/fork_pipe alpine:3.20 }
+    Invoke-Expect 's3-alpine-pipeline' '^alpine-release$' { & $wl run alpine:3.20 sh -c 'ls /etc | head -1' }
+    Invoke-Expect 's3-debian-pipeline' '^there$' { & $wl run debian:bookworm-slim bash -c 'echo hello-world | sed s/world/there/ | cut -d- -f2 | cat' }
+    Invoke-Expect 's3-sigpipe' '^y$' { & $wl run alpine:3.20 sh -c 'yes | head -1' }
+  }
 }
 Write-Host 'ALL GREEN'

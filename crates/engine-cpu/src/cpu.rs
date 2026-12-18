@@ -158,6 +158,20 @@ struct Globals {
 
 static G: OnceLock<Globals> = OnceLock::new();
 
+/// Address the entry stub page must live at (a forked child inherits the parent's
+/// patched code, which jumps to the parent's stub address). 0 = anywhere.
+static ENTRY_STUB_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Must be called before any other engine-cpu use in a forked child.
+pub fn set_entry_stub_address(addr: u64) {
+    ENTRY_STUB_AT.store(addr, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Registered ud2 syscall sites (for fork snapshots).
+pub fn ud2_sites() -> Vec<u64> {
+    g().ud2_sites.read().unwrap().iter().copied().collect()
+}
+
 /// Number of FS_BASE repairs done by the VEH (diagnostics).
 pub static FS_REPAIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -169,15 +183,14 @@ fn g() -> &'static Globals {
             idx < 64,
             "TLS index {idx} >= 64 needs TlsExpansionSlots (not supported)"
         );
-        let page = unsafe {
-            VirtualAlloc(
-                std::ptr::null(),
-                4096,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            )
-        } as *mut u8;
-        assert!(!page.is_null());
+        let want = ENTRY_STUB_AT.load(std::sync::atomic::Ordering::Relaxed);
+        let page =
+            unsafe { VirtualAlloc(want as _, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }
+                as *mut u8;
+        assert!(
+            !page.is_null(),
+            "cannot allocate the syscall entry page at {want:#x}"
+        );
         let disp = 0x1480u32 + idx * 8; // TEB.TlsSlots on x64
         let mut code = vec![0x65, 0x4C, 0x8B, 0x1C, 0x25];
         code.extend_from_slice(&disp.to_le_bytes());
