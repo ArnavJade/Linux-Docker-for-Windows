@@ -2,6 +2,7 @@
 //! One `Process` = one container init process (fork/threads arrive in S3).
 pub mod events;
 pub mod fork;
+pub mod fpos;
 pub mod futex;
 pub mod guest;
 pub mod net;

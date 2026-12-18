@@ -78,6 +78,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
     Invoke-Expect 's3-restart-fixture' '^restart OK$' { & $wl run --host-elf target/fixtures/restart alpine:3.20 }
     # mkfifo: reader-first, writer-first (blocks until a reader), O_RDWR open
+    # fork children share the parent's file offset (fpos.rs)
+    Invoke-Expect 's3-shared-offset' '^abcd$' { & $wl run alpine:3.20 sh -c 'exec 4>/tmp/f; echo a >&4; sh -c ''echo b >&4''; (echo c >&4); echo d >&4; tr -d ''\n'' </tmp/f; echo' }
     Invoke-Expect 's3-fifo' '^got-line-ok$' { & $wl run alpine:3.20 sh -c 'mkfifo /tmp/f && test -p /tmp/f && echo hello > /tmp/f & sleep 0.2; read y < /tmp/f; echo line > /tmp/f & read x < /tmp/f; exec 3<>/tmp/f; echo got-$x-ok' }
     # proctab: pgrep sees the child, kill 0 reaches the group, init ignores its own SIGTERM
     Invoke-Expect 's3-pgroup-kill0' '^alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 30 & pgrep sleep >/dev/null && kill 0; wait $!; echo alive-$?' }

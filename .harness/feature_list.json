@@ -323,7 +323,7 @@
    ],
    "passes": true,
    "verified_commit": "540277f",
-   "notes": "fork via snapshot; process table/groups/sessions/real /proc (D37); postgres:16-alpine Stage 3 exit gate green (s3-postgres). Gaps: file offsets not shared across fork, advisory locks are no-ops"
+   "notes": "fork via snapshot; process table/groups/sessions/real /proc (D37); postgres:16-alpine Stage 3 exit gate green (s3-postgres). file offsets shared across fork (D42). Gap: advisory locks are no-ops"
   },
   {
    "id": "S4-01",

@@ -100,7 +100,7 @@ pub struct OpenFile {
     pub kind: FileKind,
     /// O_ACCMODE | O_APPEND | O_NONBLOCK ...
     pub flags: AtomicU32,
-    pub pos: Mutex<u64>,
+    pub pos: crate::fpos::Pos,
     /// Bumped whenever an I/O call on this file returns EAGAIN: re-arms EPOLLET
     /// interests (an edge-triggered user only waits after draining to EAGAIN).
     pub eagain: AtomicU32,
@@ -111,7 +111,7 @@ impl OpenFile {
         Arc::new(OpenFile {
             kind,
             flags: AtomicU32::new(flags),
-            pos: Mutex::new(0),
+            pos: crate::fpos::Pos::new(0),
             eagain: AtomicU32::new(0),
         })
     }

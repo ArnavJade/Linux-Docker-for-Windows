@@ -521,6 +521,14 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   epoll on the free fd 8 and then ClosePostmasterPorts closed "the postmaster's"
   fd 8, giving `epoll_wait() failed: Bad file descriptor` once a second.
   Shortcut: copies, not shared objects.
+* **D42** Shared file offsets (`fpos.rs`). `OpenFile::pos` is a `Pos`: a local
+  value until the description is first sent to another process (fork or
+  SCM_RIGHTS) for a regular host file; `share()` then moves it into an 8-byte
+  unnamed pagefile section guarded by an unnamed kernel mutex (abandoned-safe),
+  and both handles travel with the description (fork.rs kind 0 carries them).
+  `pos.lock()` keeps the `Mutex` call shape; the guard loads the shared value
+  under the mutex and stores it back on drop, so reads/writes/lseek of all
+  processes serialize like Linux's f_pos_lock. Gate `s3-shared-offset`.
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -790,12 +798,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   - ITIMER_VIRTUAL/PROF count wall time, not CPU time; SIGEV_THREAD_ID is
     delivered process-wide (D29).
   - epoll/eventfd/timerfd/signalfd are inherited as copies, not shared (D41).
-  - **File offsets are not shared across fork** for regular files: the child
-    reopens by path with its own position. `daemon > log 2>&1` with several
-    writer processes overwrites itself (postgres with `>` loses lines; `>>`
-    is fine). Fix idea: keep the offset of a forked description in a small
-    named section shared by the processes, or pass the Windows handle and use
-    FILE_APPEND/handle position.
+  - (fixed, D42) file offsets shared across fork. Dir (getdents) positions
+    are still per process.
   - fcntl/flock advisory locks are no-ops (sqlite/postgres multi-process safety).
   - SIGIO/F_SETOWN are not delivered (FIOASYNC accepted silently).
   - fs: stub overhead ~2.8x on fs:-heavy loops (D31).
@@ -898,6 +902,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * File ownership by euid, SysV shm, fallocate, epoll/eventfd/signalfd/timerfd
   inherited across fork (D40, D41): postgres:16-alpine passes the Stage 3 exit
   gate (`s3-postgres`); redis BGSAVE gate `s3-redis-bgsave`.
+* D42 shared file offsets across fork/SCM_RIGHTS, gate `s3-shared-offset`;
+  postgres now logs cleanly with a plain `>` redirect.
 
 ## 9. How to continue (instructions for the next agent)
 
@@ -916,8 +922,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: shared file offsets across fork (§7 gaps, cheap
-   and visible in every `daemon > log` case), fcntl/flock advisory locks
+7. Recommended next order: fcntl/flock advisory locks
    (sqlite/postgres), rest of S3-03 = software /dev/ptmx (plan in §7, step 2),
    inotify (S3-01), host bind mounts `-v` (S0-04), then Stage 4 (job-object
    limits) and S5 Docker API.

@@ -91,6 +91,13 @@ fn encode_file<T: Write>(
         FileKind::Host { comps, .. } | FileKind::Empty { comps, .. } => {
             o.u64(0)?;
             o.bytes(&join(comps))?;
+            // the offset is shared with the receiver, as on Linux
+            let sh = matches!(f.kind, FileKind::Host { .. })
+                .then(|| f.pos.share())
+                .flatten();
+            let (sec, mtx) = sh.map_or((0, 0), |(s, m)| (put_h(s as u64), put_h(m as u64)));
+            o.u64(sec)?;
+            o.u64(mtx)?;
         }
         FileKind::Dir { comps, .. } => {
             o.u64(1)?;
@@ -195,7 +202,18 @@ fn decode_file<T: Read>(
         }
     };
     let f = match kind {
-        0 | 1 => reopen(&i.bytes().map_err(e)?),
+        0 => {
+            let f = reopen(&i.bytes().map_err(e)?);
+            let (sec, mtx) = (get_h(i.u64().map_err(e)?), get_h(i.u64().map_err(e)?));
+            if sec != 0 && mtx != 0 {
+                match &f {
+                    Some(f) => f.pos.adopt(sec as usize, mtx as usize),
+                    None => crate::fpos::Pos::new(0).adopt(sec as usize, mtx as usize),
+                }
+            }
+            f
+        }
+        1 => reopen(&i.bytes().map_err(e)?),
         2 => {
             let data = i.bytes().map_err(e)?;
             let path = i.bytes().map_err(e)?;
