@@ -247,7 +247,8 @@
    ],
    "verify_commands": [],
    "passes": false,
-   "verified_commit": null
+   "verified_commit": null,
+   "notes": "pipes + polling poll/select done in ac9a99c; epoll/eventfd/timerfd/signalfd/inotify TODO"
   },
   {
    "id": "S3-02",
@@ -296,9 +297,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 3"
    ],
-   "verify_commands": [],
-   "passes": false,
-   "verified_commit": null
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
+   ],
+   "passes": true,
+   "verified_commit": "ac9a99c",
+   "notes": "fork = new winlinux.exe process restored from a streamed snapshot (no broker yet); process groups/sessions and advisory locks still stubs"
   },
   {
    "id": "S4-01",

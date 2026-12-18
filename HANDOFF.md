@@ -32,7 +32,9 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S1-02 trampoline + VEH | DONE | `engine-cpu/src/cpu.rs` (global_asm enter/exit, VEH) |
 | S1-03 syscall rewriter | DONE | `engine-cpu/src/rewrite.rs` |
 | S1-04 boot syscalls + run | DONE | `engine-syscalls` (~150 syscalls), `winlinux run [--strace]` |
-| S2-01 .. S6-03 | TODO | see `.harness/feature_list.json` + design doc §5. fork/clone = S2-02/S3-04 |
+| S3-04 fork/execve/wait4 | DONE (no broker; §4 D16) | `engine-syscalls/src/fork.rs`, `pipe.rs`; `init.ps1 -Stage 3` |
+| S3-01 pipes/poll | PARTIAL | pipes + poll/select readiness (polling); epoll/eventfd/timerfd TODO |
+| S2-01 .. S6-03 (rest) | TODO | see `.harness/feature_list.json` + design doc §5 |
 
 Verified real-world results so far:
 - `winlinux pull alpine:3.20` (1 layer, 517 entries), `debian:bookworm-slim`
@@ -45,9 +47,14 @@ Verified real-world results so far:
   `readlink /proc/self/exe`; Debian bookworm (glibc 2.36 dynamic): `ls -la`, bash
   5.2 (loops, `[[ ]]`), perl, dpkg-query, sha256sum, stat, sort, grep, head, df,
   touch, mkdir -p, whoami, hostname, nproc, `/proc/cpuinfo`, `/proc/self/fd`.
-- Not working yet (expected, later tickets): anything that forks (`sh -c 'a | b'`,
-  `cat` inside busybox sh: Alpine's busybox sh forks for applets), threads
-  (node, java, go runtime), sockets, signals delivered to handlers, pipes.
+- **Stage 3 fork gate green** (commit ac9a99c): shell pipelines on Alpine and
+  Debian (`ls | head`, `cat | grep | cut`, `seq | xargs`, `$(...)`, `&`+`wait`,
+  `kill -9 $$` => 137, `exec`, `yes | head` => SIGPIPE), `fork_pipe` fixture
+  (raw fork+pipe+waitpid, copy-not-share memory, Rust `Command` via musl
+  posix_spawn/CLONE_VM|CLONE_VFORK, stdin piping, exec failure, kill => signal 9).
+  Cost ≈ 90 ms per fork+exec (new winlinux.exe + redb opens + memory copy).
+- Not working yet (expected, later tickets): threads (node, java, go runtime,
+  python threads), sockets, signals delivered to handlers, epoll, ttys/ConPTY.
 
 ## 3. Environment & toolchain (READ — non-obvious)
 
@@ -125,6 +132,21 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   pipe/socket/clone/fork/epoll => ENOSYS/EAFNOSUPPORT; F_SETLK always succeeds.
 * **D14** Each `winlinux run` creates container id = hex timestamp, and deletes
   `containers/<id>` after exit unless `--keep` (docker `--rm` semantics).
+* **D16** fork without a broker: the parent spawns `winlinux.exe __fork <h>`
+  (current_exe) and streams a snapshot over an inherited anonymous pipe:
+  mount args (store root, image, container id), process state, FD table
+  (shared open files sent once; overlay files re-opened by path, pipes passed
+  as inherited handle values, file offsets are copied not shared), ud2 sites,
+  entry-stub page address (child allocates its stub page at the same address via
+  `cpu::set_entry_stub_address`), regs (rax=0, newsp/SETTLS/CHILD_SETTID
+  applied), XSAVE bytes, brk state, every VMA + its non-zero pages. Patched code
+  is copied, never re-rewritten. Linux pid = Windows pid (init = 1).
+  Exit status crosses the process boundary as the Windows exit code
+  (`0x4000_0000|sig` = killed by signal; >= 0xC0000000 => SIGSEGV).
+  CLONE_VM without CLONE_THREAD is treated as fork (vfork/posix_spawn work
+  because the child only execs/exits). kill() only reaches our own children
+  (never foreign Windows processes); every non-zero signal terminates them.
+  The container init puts itself in a KILL_ON_JOB_CLOSE job object.
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -226,6 +248,15 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F10** PowerShell 5.1 + `$ErrorActionPreference='Stop'` turns any stderr line
   of a native command (cargo's "Finished ...") into a terminating error;
   `Invoke-Step` sets 'Continue' locally and judges by exit code.
+* **F12** Rust's buffered `std::io::stdin()` would over-read input that a
+  forked child is meant to see (shell `read` loops). Guest stdio now uses raw
+  ReadFile/WriteFile on the std handles (also avoids Rust's UTF-8 check on
+  console writes).
+* **F13** PowerShell 5.1 strips/mangles embedded `"` in arguments to native
+  exes (`awk "{print \$2}"` arrives broken). Keep gate commands quote-free.
+* **F14** Windows `std::process::Command` spawns with bInheritHandles=TRUE, so
+  every inheritable handle (our pipe ends) reaches the child at the same value —
+  the basis of pipe inheritance across fork.
 * **F11** Startup cost: busybox `ls` ≈ 0.1 s end to end, debian `ls` ≈ 0.2 s
   (release build), dominated by redb layer opening + rewrite of libc.
 
@@ -261,6 +292,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Built engine-syscalls + `winlinux run` (S1-04, commit 9b96d9e). Fixed F7.
   Added `tests/fixtures/sys_basic.rs` + `engine-syscalls/tests/run_fixtures.rs`.
   `init.ps1 -Stage 1` => ALL GREEN with real alpine + debian images.
+* S3-04 fork/pipes/wait (commit ac9a99c), fixture `fork_pipe.rs`,
+  `init.ps1 -Stage 3` => ALL GREEN.
 
 ## 9. How to continue (instructions for the next agent)
 
@@ -278,8 +311,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: S3-04 fork/execve/wait4 (unblocks every shell
-   script; design: broker process + re-exec winlinux with a serialized
-   Process snapshot, or CreateProcess + copy VMAs), then S2-02 threads/futex
-   (node, java, go), S2-03 signals, S3-01 pipes/epoll, S3-02 sockets.
+7. Recommended next order: S2-02 threads/futex (node, java, go, python),
+   S2-03 signals (handlers, sigreturn, fault->SIGSEGV), S3-01 epoll/eventfd,
+   S3-02 sockets (Winsock bridge), S3-03 AF_UNIX/ConPTY, then S5 Docker API.
+   Fork perf idea: keep a pre-spawned idle `__fork` child warm.
    Add a fixture per feature in `tests/fixtures/` and extend `run_fixtures.rs`.
