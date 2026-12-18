@@ -36,7 +36,9 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S2-02 threads + futex | DONE | `lib.rs` spawn_thread/thread_loop, `futex.rs`; fixture `threads.rs` |
 | S2-03 signals | PARTIAL | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; no async injection yet |
 | S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd (polling readiness); timerfd/signalfd/inotify TODO |
+| S3-02 sockets | DONE (no netlink) | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22) |
 | S3-03 AF_UNIX | STUB | only `socketpair` as two pipes (§4 D19) |
+| S2-01 shared memory | TODO (next) | MAP_SHARED is a private copy; no /dev/shm — breaks python multiprocessing, postgres, nginx shm zones (§7) |
 | S2-01 .. S6-03 (rest) | TODO | see `.harness/feature_list.json` + design doc §5 |
 
 Verified real-world results so far:
@@ -59,9 +61,16 @@ Verified real-world results so far:
 - **node:22-alpine works** (commit a875e58): `node -e`, timers, promises,
   crypto, fs, worker_threads, `child_process.spawn/execSync` (SIGCHLD to libuv),
   `process.on('SIGUSR1')`. Gate `init.ps1 -Stage 3` covers it.
-- Not working yet (expected, later tickets): sockets/networking (S3-02 — so no
-  `apk add`, `apt-get`, HTTP servers), AF_UNIX sockets, ttys/ConPTY, Go programs
-  that need async preemption signals, timers (alarm/setitimer/timerfd).
+- **Networking works** (commit 1b58e0a): Alpine `nslookup`, `wget`,
+  `apk update` / `apk add curl` + `curl https://...` (5–9 s); Debian
+  `apt-get update` (11 s) + `apt-get install curl` (22 s for 28 pkgs, fork-bound),
+  `getent`, `su nobody`; node `http` server reachable from Windows
+  (`curl http://127.0.0.1:PORT` ≈ 3–4 ms/request); busybox `nc -lk -e` forking
+  server (~85 ms/connection); python:3.12-alpine and python:3.12-slim: threads,
+  subprocess, sqlite3, `urllib` HTTPS.
+- Not working yet (expected, later tickets): MAP_SHARED / /dev/shm (python
+  multiprocessing fails in sem_open), AF_UNIX sockets, ttys/ConPTY, Go programs
+  that need async preemption signals, timers (alarm/setitimer/timerfd), netlink.
 
 ## 3. Environment & toolchain (READ — non-obvious)
 
@@ -175,6 +184,26 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   supported; readiness is computed by polling (1→10 ms backoff). Interest
   entries hold Weak<OpenFile> so closing the last fd drops them.
   epoll/eventfd fds are not inherited across fork (child sees them closed).
+* **D21** Networking = host network stack (like `docker run --network host`):
+  a guest bind/listen uses the host's ports directly; no network namespace, no
+  NAT, no `-p` mapping yet (S5-03). Each Linux AF_INET/AF_INET6 socket is one
+  Winsock socket kept permanently non-blocking; Linux blocking calls loop on
+  WSAPoll (50 ms slices, checks pending signals -> EINTR, honours
+  SO_RCVTIMEO/SO_SNDTIMEO). AF_INET6 sockets get IPV6_V6ONLY=0 (Linux default;
+  Windows defaults to 1). sockaddr layout is identical except AF_INET6 = 10 vs
+  23. Unknown socket options are accepted and ignored (`shortcut:` in net.rs).
+  Loopback TCP connects disable SYN retransmission (SIO_TCP_INITIAL_RTO) so a
+  closed port fails at once (Windows otherwise retries ~2 s).
+  Sockets are inherited across fork with WSADuplicateSocketW(child pid)
+  (snapshot tag 7). SIGPIPE is raised for send* without MSG_NOSIGNAL.
+* **D22** Like Docker, the CLI writes `/etc/resolv.conf` (host DNS servers from
+  GetNetworkParams; fallback 8.8.8.8/8.8.4.4), `/etc/hosts` (localhost +
+  `127.0.1.1 <container id>`) and `/etc/hostname` into the container's upper
+  layer at start (`Process::put_file`).
+* **D23** Credentials (real/effective/saved uid+gid, groups) are tracked per
+  process and inherited by fork, so privilege drops (apt's `_apt`, `su`) see
+  the ids they set. Permission checks are NOT enforced on the overlay
+  (`shortcut:` on Process::cred).
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -293,6 +322,16 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F16** libuv (node) needs: epoll, eventfd, socketpair(AF_UNIX) for child
   stdio, SIGCHLD delivery for child exit, capget, /proc/stat per-CPU lines (for
   `os.cpus()`); io_uring_setup returning ENOSYS is fine.
+* **F17** WSAPoll is the only cheap way to wait on many Winsock sockets
+  without IOCP; poll/select/epoll checks record not-ready sockets in a
+  thread-local wait set and `wait_set_poll` WSAPolls them instead of sleeping,
+  so socket readiness wakes a waiter at once (pipes still use 1→10 ms backoff).
+  Before this, apt downloads ran at ~480 kB/s; after, ~1 MB/s+ (network-bound).
+* **F18** Windows fails `connect()` to a closed loopback port only after ~2 s
+  (SYN retries after RST); Linux fails at once. Fixed for loopback (D21).
+* **F19** `timeout N winlinux.exe ...` from Git Bash does not always kill the
+  native process tree (a node server stayed alive and locked winlinux.exe for
+  the next `cargo build`). Kill leftovers with `taskkill //PID <pid> //F`.
 * **F11** Startup cost: busybox `ls` ≈ 0.1 s end to end, debian `ls` ≈ 0.2 s
   (release build), dominated by redb layer opening + rewrite of libc.
 
@@ -312,6 +351,16 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * `fstat` on `/proc/self/fd` listing misses the directory fd itself (cosmetic).
 * Mount points (/proc,/dev,/sys) only work if the image has those directories
   (all tested images do); make `is_mount` match before lookup if one doesn't.
+* **Shared memory (next ticket)**: MAP_SHARED mappings are private copies and
+  /dev is read-only virtual (no /dev/shm, `mkdir /dev/x` = ENOENT). Needed by
+  python multiprocessing (sem_open -> /dev/shm/sem.*), postgres, nginx.
+  Plan: /dev/shm as a tmpfs-like dir backed by host files in the container dir;
+  MAP_SHARED of files/shm/anon via Windows section objects mapped into the
+  arena with placeholders (VirtualAlloc2 MEM_RESERVE_PLACEHOLDER +
+  MapViewOfFile3 MEM_REPLACE_PLACEHOLDER), and the section handle passed to
+  fork children so both processes map the same pages.
+* No netlink (AF_NETLINK -> EAFNOSUPPORT): `ip addr`, getifaddrs fail.
+* Blocking pipe reads are not interrupted by signals (sockets are).
 * Stdin is read via Rust std (blocking); console raw mode / termios are faked
   (TCSETS succeeds without effect) until ConPTY work (S3-03).
 
@@ -332,6 +381,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   `init.ps1 -Stage 3` => ALL GREEN.
 * S2-02 threads/futex, S2-03 signal delivery, S3-01 epoll/eventfd, socketpair
   (commit a875e58). Fixtures `threads.rs`, `signals.rs`. node:22-alpine runs.
+* S3-02 Winsock sockets, DNS files, credentials, mkdir EEXIST (commit
+  1b58e0a). Fixture `net.rs`. apk/apt/curl/wget/node http/python verified.
 
 ## 9. How to continue (instructions for the next agent)
 
@@ -349,8 +400,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: S3-02 sockets (Winsock bridge: TCP/UDP, DNS via
-   /etc/resolv.conf -> host resolver; unlocks apk/apt/pip/npm and servers),
+7. Recommended next order: shared memory (MAP_SHARED + /dev/shm, see §7),
    S3-03 AF_UNIX + ConPTY, S2-03 remainder (async signal injection via
    SuspendThread/SetThreadContext for Go; itimers/alarm), then S5 Docker API.
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.

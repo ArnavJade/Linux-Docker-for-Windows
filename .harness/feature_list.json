@@ -266,9 +266,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 3"
    ],
-   "verify_commands": [],
-   "passes": false,
-   "verified_commit": null
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
+   ],
+   "passes": true,
+   "verified_commit": "1b58e0a",
+   "notes": "TCP/UDP/IPv6 on Winsock, host network (like --network host); NETLINK_ROUTE not done (EAFNOSUPPORT; glibc falls back); unknown sockopts ignored"
   },
   {
    "id": "S3-03",
