@@ -3,7 +3,7 @@
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_abi::{Stat, Statx, StatxTimestamp};
-use engine_vfs::inode::Inode;
+use engine_vfs::inode::{Data, Inode};
 use engine_vfs::overlay::{Comps, Resolved, dtype};
 use engine_vfs::{Node, Overlay};
 use std::os::windows::fs::FileExt;
@@ -517,8 +517,14 @@ impl Vfs {
             return Err(ENOTDIR);
         }
         if !node.inode.is_reg() {
-            return match node.inode.kind() {
-                S_IFCHR => Ok(OpenFile::new(FileKind::Dev(Dev::Null), flags)),
+            return match (node.inode.kind(), &node.inode.data) {
+                (S_IFCHR, _) => Ok(OpenFile::new(FileKind::Dev(Dev::Null), flags)),
+                (S_IFIFO, Data::Inline(name)) => {
+                    let name = String::from_utf8_lossy(name);
+                    let nb = flags & O_NONBLOCK != 0;
+                    let h = crate::pipe::open_fifo(&name, acc == O_WRONLY, acc == O_RDWR, nb)?;
+                    Ok(OpenFile::new(FileKind::Pipe(h), flags))
+                }
                 _ => Err(ENXIO),
             };
         }

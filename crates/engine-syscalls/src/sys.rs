@@ -1434,6 +1434,41 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             p.vfs.ov.create(&parent, &name, i)?;
             ok(0)
         }
+        133 | 259 => {
+            // mknod / mknodat: FIFOs (named pipe, pipe::open_fifo), regular files, sockets.
+            let (d, pp, mode) = if nr == 133 {
+                (AT_FDCWD as u64, a[0], a[1] as u32)
+            } else {
+                (a[0], a[1], a[2] as u32)
+            };
+            let (parent, name, exists) = p.parent_of(d, pp)?;
+            if exists {
+                return Err(EEXIST);
+            }
+            let kind = match mode & S_IFMT {
+                0 => S_IFREG,
+                k @ (S_IFREG | S_IFIFO | S_IFSOCK) => k,
+                S_IFCHR | S_IFBLK => return Err(EPERM), // shortcut: no device nodes
+                _ => return Err(EINVAL),
+            };
+            let data = if kind == S_IFIFO {
+                engine_vfs::inode::Data::Inline(crate::pipe::fifo_name().into_bytes())
+            } else {
+                Default::default()
+            };
+            p.vfs.ov.create(
+                &parent,
+                &name,
+                Inode {
+                    mode: kind | (mode & 0o7777 & !p.umask.load(Ordering::Relaxed)),
+                    nlink: 1,
+                    mtime: crate::vfs::now_secs(),
+                    data,
+                    ..Default::default()
+                },
+            )?;
+            ok(0)
+        }
         319 => {
             // memfd_create: an unlinked file in /dev/shm (MFD_CLOEXEC = 1).
             static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
