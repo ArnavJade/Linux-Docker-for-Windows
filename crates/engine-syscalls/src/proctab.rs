@@ -218,16 +218,40 @@ pub fn list() -> Vec<Info> {
     let Some(t) = table() else { return Vec::new() };
     let mut v: Vec<Info> = t.slots.iter().filter_map(Slot::live).collect();
     v.sort_by_key(|i| i.pid);
+    // orphans are reparented to init, as on Linux
+    let live: std::collections::BTreeSet<u32> = v.iter().map(|i| i.pid).collect();
+    for i in &mut v {
+        if i.ppid > 1 && !live.contains(&i.ppid) {
+            i.ppid = 1;
+        }
+    }
     v
 }
 
 /// The row of `pid`, if it runs.
 pub fn get(pid: u32) -> Option<Info> {
+    let mut i = raw_get(pid)?;
+    if i.ppid > 1 && raw_get(i.ppid).is_none() {
+        i.ppid = 1; // orphan: reparented to init
+    }
+    Some(i)
+}
+
+fn raw_get(pid: u32) -> Option<Info> {
     table()?
         .slots
         .iter()
         .find(|s| s.pid.load(SeqCst) == pid)
         .and_then(Slot::live)
+}
+
+/// getppid(): the parent, or init once the parent is gone.
+pub fn ppid(p: &Process) -> u32 {
+    if p.ppid > 1 && table().is_some() && raw_get(p.ppid).is_none() {
+        1
+    } else {
+        p.ppid
+    }
 }
 
 /// (pgid, sid) of this process.

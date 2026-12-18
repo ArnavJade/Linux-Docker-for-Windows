@@ -255,7 +255,7 @@ impl Process {
         let me = crate::proctab::Info {
             pid: self.pid,
             winpid: std::process::id(),
-            ppid: self.ppid,
+            ppid: crate::proctab::ppid(self),
             pgid,
             sid,
             uid: c.uid[1],

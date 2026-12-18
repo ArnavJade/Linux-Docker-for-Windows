@@ -24,7 +24,7 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
     if p.strace
         && matches!(
             nr,
-            0 | 7 | 23 | 35 | 43 | 45 | 61 | 202 | 230 | 232 | 270 | 271 | 281
+            0 | 7 | 23 | 35 | 43 | 45 | 46 | 47 | 61 | 202 | 230 | 232 | 270 | 271 | 281 | 288
         )
     {
         let line = format!(
@@ -603,6 +603,9 @@ impl Process {
                 }
                 ok(0)
             }
+            // FIOASYNC (O_ASYNC). shortcut: accepted, but no SIGIO is ever sent; nginx
+            // sets it on its master/worker channel and only uses it as a wakeup hint.
+            0x5452 => ok(0),
             FIOCLEX | 0x5450 => {
                 let mut t = self.fds.lock().unwrap();
                 if let Some(Some(e)) = t.fds.get_mut(fd as usize) {
@@ -649,6 +652,14 @@ impl Process {
             F_SETLK | F_SETLKW => ok(0),
             1031 | 1032 => ok(0), // F_SETPIPE_SZ / F_GETPIPE_SZ
             1033 | 1034 => ok(0), // F_ADD_SEALS / F_GET_SEALS: shortcut: seals are not enforced
+            // F_SETOWN/F_GETOWN/F_SETSIG/F_GETSIG/F_SETOWN_EX/F_GETOWN_EX. shortcut: no
+            // SIGIO/SIGURG delivery for O_ASYNC, so the owner is not recorded.
+            8 | 10 | 15 => ok(0),
+            9 | 11 => ok(0),
+            16 => {
+                write_val(&self.mem, arg, &[0u32; 2])?;
+                ok(0)
+            }
             _ => Err(EINVAL),
         }
     }
@@ -1666,7 +1677,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(p.start.elapsed().as_millis() as u64 / 10)
         }
-        110 => ok(p.ppid),
+        110 => ok(crate::proctab::ppid(p)),
         102 => ok(p.cred.lock().unwrap().uid[0]),
         107 => ok(p.cred.lock().unwrap().uid[1]),
         104 => ok(p.cred.lock().unwrap().gid[0]),

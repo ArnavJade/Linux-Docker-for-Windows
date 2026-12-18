@@ -91,6 +91,9 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-alarm-spin' '^ok$' { & $wl run python:3.12-slim python3 -c 'import signal,os; signal.signal(14, lambda *a: print(chr(111)+chr(107), flush=True) or os._exit(0)); signal.alarm(1); sum(1 for _ in iter(int,1))' }
     Invoke-Expect 's3-python-mp-pool' '^\[1, 4, 9\]$' { & $wl run python:3.12-slim python3 -c 'import multiprocessing as m; print(m.Pool(2).map(abs,[-1,-4,-9]))' }
     Invoke-Expect 's3-mkdir-p-root' '^ok$' { & $wl run alpine:3.20 sh -c 'mkdir -p /proc /tmp/a/b && echo ok' }
+    Invoke-Step 'pull-nginx' { & $wl pull nginx:alpine }
+    # prefork server: master + 2 workers over EPOLLET, HTTP 200, graceful quit (SIGQUIT via channel)
+    Invoke-Expect 's3-nginx' '^served-2-quit-ok$' { & $wl run nginx:alpine sh -c 'sed -i s/80/18080/ /etc/nginx/conf.d/default.conf; sed -i s/auto/2/ /etc/nginx/nginx.conf; nginx 2>/dev/null; sleep 1; r=$(wget -qO- http://127.0.0.1:18080/ | grep -c Welcome); nginx -s quit 2>/dev/null; sleep 2; pgrep nginx || echo served-$r-quit-ok' }
     Invoke-Step 'pull-node' { & $wl pull node:22-alpine }
     Invoke-Expect 's3-node-hello' '^42 v22' { & $wl run node:22-alpine node -e 'console.log(6*7, process.version)' }
     Invoke-Expect 's3-node-http-loopback' '^got hi$' { & $wl run node:22-alpine node -e 'const h=require(`http`);const s=h.createServer((q,r)=>r.end(`hi`)).listen(0,()=>h.get(`http://127.0.0.1:`+s.address().port,r=>{r.on(`data`,d=>{console.log(`got `+d);s.close()})}))' }

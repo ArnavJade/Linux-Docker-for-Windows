@@ -55,10 +55,19 @@ pub struct Sock {
     pub family: u16,
     rcvtimeo_ms: AtomicU64,
     sndtimeo_ms: AtomicU64,
+    /// Named mutex serializing accept() on this listening address across the
+    /// container's processes (created on first accept), see `accept_lock`.
+    acc: std::sync::OnceLock<usize>,
 }
 
 impl Drop for Sock {
     fn drop(&mut self) {
+        if let Some(&m) = self.acc.get()
+            && m != 0
+        {
+            // SAFETY: mutex handle owned by this socket.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(m as _) };
+        }
         // SAFETY: we own the socket.
         unsafe { ws::closesocket(self.s) };
     }
@@ -211,6 +220,7 @@ impl Sock {
             ty,
             family,
             rcvtimeo_ms: AtomicU64::new(0),
+            acc: std::sync::OnceLock::new(),
             sndtimeo_ms: AtomicU64::new(0),
         }
     }
@@ -362,6 +372,28 @@ impl Sock {
             return Err(map_err(last()));
         }
         Ok(from_win(a[..l as usize].to_vec()))
+    }
+
+    /// A listening socket shared by several processes (prefork servers: nginx,
+    /// gunicorn) must not have two of them in Winsock's accept() for one pending
+    /// connection: the loser can stay blocked inside a *non-blocking* accept
+    /// (seen with nginx workers after a thundering-herd wakeup). Accepts on the
+    /// same local address take this named mutex and only call accept() when a
+    /// zero-timeout poll says a connection is pending. 0 = no lock (name failed).
+    fn accept_lock(&self) -> usize {
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        *self.acc.get_or_init(|| {
+            let Ok(a) = self.name(false) else { return 0 };
+            let h = a.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+                (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+            });
+            let name: Vec<u16> = format!(r"Local\winlinux-acc-{h:016x}")
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            // SAFETY: NUL-terminated name, default security; kept for the socket's life.
+            unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) as usize }
+        })
     }
 
     /// Serialized WSAPROTOCOL_INFOW for `pid` (fork inheritance).
@@ -748,11 +780,27 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let flags = if nr == 288 { a[3] as u32 } else { 0 };
             let mut addr = [0u8; 128];
             let mut alen = 128i32;
+            let lock = s.accept_lock();
             let ns = s.block(f.nonblock(), POLLRD, 0, || {
-                // SAFETY: valid socket and buffer.
-                match unsafe { ws::accept(s.s, addr.as_mut_ptr() as _, &mut alen) } {
-                    ws::INVALID_SOCKET => Err(last()),
-                    n => Ok(n),
+                use windows_sys::Win32::System::Threading::{ReleaseMutex, WaitForSingleObject};
+                // SAFETY: lock is a mutex handle owned by `s` (or 0 = none); the
+                // socket and buffer are valid; the mutex is released before return.
+                unsafe {
+                    if lock != 0 {
+                        WaitForSingleObject(lock as _, u32::MAX); // abandoned = holder died: fine
+                        if s.poll_now(1) == 0 {
+                            ReleaseMutex(lock as _);
+                            return Err(WSAEWOULDBLOCK);
+                        }
+                    }
+                    let r = match ws::accept(s.s, addr.as_mut_ptr() as _, &mut alen) {
+                        ws::INVALID_SOCKET => Err(last()),
+                        n => Ok(n),
+                    };
+                    if lock != 0 {
+                        ReleaseMutex(lock as _);
+                    }
+                    r
                 }
             })?;
             let ns = Sock::wrap(ns, s.ty, s.family);
