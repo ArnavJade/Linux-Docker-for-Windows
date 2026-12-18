@@ -32,11 +32,11 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S1-02 trampoline + VEH | DONE | `engine-cpu/src/cpu.rs` (global_asm enter/exit, VEH) |
 | S1-03 syscall rewriter | DONE | `engine-cpu/src/rewrite.rs` |
 | S1-04 boot syscalls + run | DONE | `engine-syscalls` (~150 syscalls), `winlinux run [--strace]` |
-| S3-04 fork/execve/wait4 | DONE (no broker; §4 D16) | `engine-syscalls/src/fork.rs`, `pipe.rs`; `init.ps1 -Stage 3` |
+| S3-04 fork/execve/wait4 | DONE (no broker; §4 D16) | `engine-syscalls/src/fork.rs`, `pipe.rs`; process table + groups/sessions + /proc/<pid> (`proctab.rs`, D37); `init.ps1 -Stage 3` |
 | S2-02 threads + futex | DONE | `lib.rs` spawn_thread/thread_loop, `futex.rs`; fixture `threads.rs` |
-| S2-03 signals | DONE (gaps in §7) | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; cross-process kill() (`sigbox.rs`, D28); async injection into threads spinning in guest code + thread-directed tgkill (D30); fs: rewrite (D31); interruptible wait (D32) |
-| S2-04 clocks/timers | PARTIAL | `timer.rs` (D29): alarm/setitimer/getitimer, timer_create/settime/gettime/getoverrun/delete, clock_nanosleep, system-wide CLOCK_MONOTONIC; mountinfo/cgroup files are static stubs |
-| S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd, timerfd, signalfd (polling readiness); inotify TODO |
+| S2-03 signals | DONE (gaps in §7) | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; cross-process kill() (`sigbox.rs`, D28); async injection into threads spinning in guest code + thread-directed tgkill (D30); fs: rewrite (D31); interruptible wait (D32); interruptible pipe reads + SA_RESTART + ignored-signal discard (D35) |
+| S2-04 clocks/timers | DONE (limits pending S4) | `timer.rs` (D29): alarm/setitimer/getitimer, timer_create/settime/gettime/getoverrun/delete, clock_nanosleep, system-wide CLOCK_MONOTONIC; mountinfo (cgroup2, devpts, sysfs, shm), cgroup v2 files, real /proc/meminfo (D37). cgroup limits read `max` until Stage 4 job objects |
+| S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd, timerfd, signalfd (polling readiness), mkfifo FIFOs (D36); inotify TODO |
 | S3-02 sockets | DONE (no netlink) | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22) |
 | S3-03 AF_UNIX + PTY | PARTIAL: AF_UNIX DONE (081d62c), console tty DONE (see log); /dev/ptmx TODO | `unix.rs` (D26), `tty.rs` (D27); ptmx plan in §7 |
 | S2-01 full VMA + shared memory | DONE (d7afde4, 757a962) | MAP_SHARED via section views (anon, files, /dev/shm), fork-shared; memfd_create; /proc/self/maps; gaps in §4 D24 |
@@ -436,6 +436,49 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   connect on that file returned EAGAIN/EINPROGRESS (`OpenFile::eagain`, bumped
   in `sys::dispatch`): ET users only wait after draining to EAGAIN, so no
   wakeup is lost. Fixture `timers.rs` §9.
+* **D35** Interruptible pipe reads + SA_RESTART (session 4). `pipe::io_intr`:
+  an overlapped read waits in 20 ms slices; when `signal::interrupted()` it
+  `CancelIoEx`es the read (completed-anyway data is still returned), mapped to
+  EINTR. Writes are NOT interruptible (a cancelled named-pipe write's partial
+  count is unreliable). SA_RESTART: when a syscall returns -EINTR the run loop
+  calls `signal::set_restart(nr, args)`; if the handler being delivered has
+  SA_RESTART and nr is one Linux restarts (read/write/ioctl/pread/pwrite/readv/
+  writev/sendfile/accept/sendto/recvfrom/sendmsg/recvmsg/wait4/waitid/flock/
+  fcntl F_SETLKW/accept4/preadv/pwritev, futex WAIT/WAIT_BITSET without a
+  timeout), the frame's `uc_flags` gets bit 63 + nr<<32. rt_sigreturn of such a
+  frame returns `Flow::Restart(nr)` and the run loop re-dispatches the syscall
+  with the restored registers (no asm, no rip rewind). Ignored signals (SIG_IGN,
+  or SIG_DFL of SIGCHLD/SIGCONT/SIGURG/SIGWINCH) are discarded at generation
+  unless the target blocks them (`Process::discards`), so they never cause EINTR
+  (before: any SIGCHLD interrupted blocking calls). Fixture `restart.rs`.
+* **D36** FIFOs (mkfifo/mknod). mknod(at) creates S_IFIFO inodes whose
+  `Data::Inline` is a pipe name `\\.\pipe\winlinux-f-<pid>-<n>`. Open O_RDONLY =
+  CreateNamedPipe (unlimited instances, inbound, overlapped) + ConnectNamedPipe
+  waited interruptibly (blocks until a writer, like Linux). O_WRONLY = CreateFile
+  client in a 5 ms retry loop until a reader exists (O_NONBLOCK => ENXIO, signal
+  => EINTR). O_RDWR = reader without waiting. The opened fd is a normal
+  `FileKind::Pipe`. Shortcuts: one writer per reader open at a time (Linux merges
+  concurrent writers), O_RDWR cannot write, FIFOs that come from image layers
+  (no inline name) => ENXIO. mknod S_IFREG/S_IFSOCK create inodes; S_IFCHR/BLK
+  => EPERM.
+* **D37** Process table (`proctab.rs`). Named section
+  `Local\winlinux-procs-<container id>`, 1024 slots x 512 B, all-atomic fields
+  {pid (0 free), winpid, ppid, pgid, sid, euid, egid, threads, start_ns, comm[16],
+  cmdline[432]}. `register` in `Process::run` (once per OS process: claims a free
+  or dead slot by CAS, inherits pgid/sid from the parent's row; init = 1/1),
+  `update` on exec/prctl(PR_SET_NAME)/setuid. Liveness = OpenProcess(winpid) +
+  WaitForSingleObject(0); dead rows are freed lazily by readers (no zombies).
+  Backs: /proc listing of pids, /proc/<pid>/{stat,status,cmdline,comm,cgroup}
+  for other processes (self keeps the full set), `ps`/`pgrep`; setpgid (self or
+  child, same session, not a session leader), getpgrp/getpgid/setsid/getsid;
+  kill(0)=own group, kill(-1)=all but init and self, kill(-N)=group N (each via
+  sigbox); TIOCSPGRP/TIOCGPGRP store the foreground group in the tty page
+  (offset 2048) and Ctrl-C/Ctrl-Break only signal that group (0 = unset = all).
+  kill() to self from init is dropped unless handled or blocked (pid-ns rule).
+  /proc/self/stat|status now real (pid, ppid, pgid, sid, threads, utime/stime via
+  GetProcessTimes, starttime, vsize); /proc/meminfo = GlobalMemoryStatusEx;
+  /proc/loadavg; mountinfo/mounts list /, /proc, /dev, /dev/pts, /sys,
+  /sys/fs/cgroup (cgroup2), /dev/shm.
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
@@ -687,10 +730,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
      ConPTY bridge reduces to step 1 for the local console, and to step 2's
      line discipline for the S5 Docker API `-t` streams.
 * No netlink (AF_NETLINK -> EAFNOSUPPORT): `ip addr`, getifaddrs fail.
-* mkfifo/mknod S_IFIFO => ENOSYS (named FIFOs not implemented; could map to a
-  named pipe pair like D25 with the pipe name in the inode's Data::Inline).
-* No process groups/sessions: setpgid/getpgrp are fake, kill(-pgid) reaches
-  only the caller's direct children, Ctrl-C goes to every console process.
+* (done, D36) mkfifo. (done, D37) process groups/sessions.
 * **Known gaps that WILL bite (session 3 list — check here first when a real
   program misbehaves):**
   - Exceptions still dispatched on the guest stack (F27): ud2 syscall
@@ -701,13 +741,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
     a per-thread host stack before calling anything big (the exception record
     itself is already written by then, so this needs Windows' behaviour
     measured first), or make the ud2 fallback rarer (bigger stub windows).
-  - Blocking pipe reads are not interrupted by signals (no EINTR, no
-    SA_RESTART); console reads only partly. Pipes are overlapped (D25), so:
-    wait on the event in slices, CancelIoEx on a pending signal (`pipe::io`).
-    Symptom: `trap` handler runs late in a shell blocked on `read` from a pipe.
-  - SA_RESTART is not honoured anywhere: interrupted syscalls return EINTR
-    even when the handler was installed with SA_RESTART (glibc/Go retry
-    most, but not all callers do).
+  - (fixed in session 4, D35) pipe-read EINTR and SA_RESTART. Still open:
+    blocking pipe *writes* (pipe full) and AF_UNIX reads are not interrupted.
   - `pidfd_open`/`pidfd_send_signal` are ENOSYS (Go and systemd fall back).
   - kick gives up after 50 x 1 ms Retry passes (D30); the signal then waits
     for the next syscall return.
@@ -724,8 +759,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
     other threads that mutate memory copies a torn view (POSIX only promises
     the forking thread's state, so this is legal but can surprise).
   - epoll readiness is still polled (1–10 ms backoff), not event-driven.
-  - mkfifo ENOSYS, no process groups, no /dev/ptmx, no netlink, no inotify
-    (items below).
+  - no /dev/ptmx, no netlink, no inotify (items below). mkfifo and process
+    groups: done in session 4 (D36, D37).
   - Cosmetic: extra blank line after ^C at an interactive prompt (§2).
 * Stdin is read via Rust std (blocking); console raw mode / termios are faked
   (TCSETS succeeds without effect) until ConPTY work (S3-03).
@@ -799,6 +834,15 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Gate steps `s3-trap-wait`, `s3-alarm-spin`; fixtures `timers.rs` §8–9,
   `fork_pipe.rs` fork-during-blocked-read; engine-vfs test
   `upper_layer_gate_two_handles_many_threads`.
+
+### Session 4 (2026-12-18)
+* Baseline `init.ps1 -Stage 3` ALL GREEN at 3f5e904.
+* D35 interruptible pipe reads + SA_RESTART + ignored-signal discard (945d852),
+  fixture `restart.rs`, gate `s3-restart-fixture`. Go build smoke still OK (29 s).
+* D36 mkfifo (4166ffc), gate `s3-fifo`.
+* D37 process table / groups / sessions / real /proc (f273e83), gate
+  `s3-pgroup-kill0`. Verified with python `start_new_session` + `os.killpg`,
+  `setpgid`, `setsid` EPERM for a leader, busybox `ps`/`pgrep`.
 
 ## 9. How to continue (instructions for the next agent)
 
