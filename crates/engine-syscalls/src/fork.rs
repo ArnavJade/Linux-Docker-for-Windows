@@ -134,17 +134,45 @@ fn encode_file<T: Write>(
                 o.u64(put_h(sk.s as u64))?;
             }
         },
-        // shortcut: epoll/eventfd/timerfd/signalfd instances are not inherited
-        // across fork (the child sees the fd closed); fine for fork+exec, wrong
-        // for prefork servers.
-        FileKind::Epoll(_)
-        | FileKind::EventFd(_)
-        | FileKind::TimerFd(_)
-        | FileKind::SignalFd(_)
-        | FileKind::Netlink(_) => o.u64(99)?,
+        // shortcut: epoll/eventfd/timerfd/signalfd are copied, not shared, with the
+        // child (later changes on one side are invisible to the other) and timerfds
+        // arrive disarmed; share via a section if a workload needs it. Copying keeps
+        // the fd numbers taken, which postgres relies on (ClosePostmasterPorts).
+        FileKind::Epoll(ep) => {
+            o.u64(9)?;
+            let m = ep.interest.lock().unwrap();
+            let live: Vec<_> = m
+                .iter()
+                .filter(|(_, i)| i.file.strong_count() > 0)
+                .collect();
+            o.u64(live.len() as u64)?;
+            for (fd, i) in live {
+                o.u64(*fd as u64)?;
+                o.u64(i.events as u64)?;
+                o.u64(i.data)?;
+            }
+        }
+        FileKind::EventFd(e) => {
+            o.u64(10)?;
+            o.u64(*e.count.lock().unwrap())?;
+            o.u64(e.semaphore as u64)?;
+        }
+        FileKind::SignalFd(m) => {
+            o.u64(11)?;
+            o.u64(m.load(Ordering::Relaxed))?;
+        }
+        FileKind::TimerFd(t) => {
+            o.u64(12)?;
+            o.u64(t.clock as u64)?;
+        }
+        FileKind::Netlink(_) => o.u64(99)?,
     }
     Ok(())
 }
+
+/// An inherited epoll and its interest list as (fd, events, data), resolved
+/// against the child's fd table once that is built.
+type EpollPend = Vec<(Arc<OpenFile>, Vec<(i32, u32, u64)>)>;
 
 /// Inverse of `encode_file`; None = the file could not be recreated (the fd is
 /// dropped). `get_h` returns 0 for a handle that could not be obtained.
@@ -152,6 +180,7 @@ fn decode_file<T: Read>(
     i: &mut Rd<T>,
     p: &Process,
     get_h: &dyn Fn(u64) -> u64,
+    pend: &mut EpollPend,
 ) -> Result<Option<Arc<OpenFile>>, String> {
     let e = |e: std::io::Error| format!("file snapshot: {e}");
     let flags = i.u64().map_err(e)? as u32;
@@ -205,6 +234,36 @@ fn decode_file<T: Read>(
                 )),
             }
         }
+        9 => {
+            let n = i.u64().map_err(e)?;
+            let mut list = Vec::new();
+            for _ in 0..n {
+                let fd = i.u64().map_err(e)? as i32;
+                let ev = i.u64().map_err(e)? as u32;
+                list.push((fd, ev, i.u64().map_err(e)?));
+            }
+            let f = OpenFile::new(FileKind::Epoll(Default::default()), flags);
+            pend.push((f.clone(), list));
+            Some(f)
+        }
+        10 => {
+            let count = i.u64().map_err(e)?;
+            let semaphore = i.u64().map_err(e)? != 0;
+            let ev = crate::events::EventFd {
+                count: std::sync::Mutex::new(count),
+                cv: Default::default(),
+                semaphore,
+            };
+            Some(OpenFile::new(FileKind::EventFd(ev), flags))
+        }
+        11 => Some(OpenFile::new(
+            FileKind::SignalFd(i.u64().map_err(e)?.into()),
+            flags,
+        )),
+        12 => Some(OpenFile::new(
+            FileKind::TimerFd(crate::timer::TimerFd::new(i.u64().map_err(e)? as u32)),
+            flags,
+        )),
         99 => None,
         _ => return Err("bad file kind in snapshot".into()),
     };
@@ -231,8 +290,10 @@ pub(crate) fn files_from_bytes(
 ) -> Vec<Option<Arc<OpenFile>>> {
     let mut i = Rd(b);
     let mut out = Vec::new();
+    // shortcut: an epoll passed over SCM_RIGHTS arrives with an empty interest list
+    let mut pend = Vec::new();
     while !i.0.is_empty() {
-        match decode_file(&mut i, p, get_h) {
+        match decode_file(&mut i, p, get_h, &mut pend) {
             Ok(f) => out.push(f),
             Err(_) => break,
         }
@@ -547,8 +608,9 @@ pub fn child_main(
     // files
     let n = i.u64().map_err(e)?;
     let mut files: Vec<Option<Arc<OpenFile>>> = Vec::new();
+    let mut pend = Vec::new();
     for _ in 0..n {
-        files.push(decode_file(&mut i, &p, &|h| h)?);
+        files.push(decode_file(&mut i, &p, &|h| h, &mut pend)?);
     }
     {
         let mut t = p.fds.lock().unwrap();
@@ -566,6 +628,25 @@ pub fn child_main(
                         cloexec,
                     },
                 );
+            }
+        }
+        for (ep, list) in pend {
+            let FileKind::Epoll(e) = &ep.kind else {
+                continue;
+            };
+            let mut m = e.interest.lock().unwrap();
+            for (fd, events, data) in list {
+                let Some(Some(t)) = t.fds.get(fd as usize) else {
+                    continue;
+                };
+                let interest = crate::events::Interest {
+                    file: Arc::downgrade(&t.file),
+                    events,
+                    data,
+                    last: 0,
+                    seen: t.file.eagain.load(Ordering::Relaxed),
+                };
+                m.insert(fd, interest);
             }
         }
     }

@@ -12,6 +12,7 @@ pub mod shm;
 pub mod sigbox;
 pub mod signal;
 pub mod sys;
+pub mod sysvshm;
 pub mod timer;
 pub mod tty;
 pub mod unix;
@@ -192,10 +193,28 @@ impl Process {
             if self.vfs.ov.lookup(&dir, comps[i])?.is_none() {
                 let mut ino = engine_vfs::inode::Inode::dir(mode);
                 ino.mtime = vfs::now_secs();
-                self.vfs.ov.create(&parent, comps[i], ino)?;
+                self.create(&parent, comps[i], ino)?;
             }
         }
         Ok(())
+    }
+
+    /// (euid, egid): the owner of files this process creates.
+    /// shortcut: a setgid parent directory's group is not inherited.
+    pub fn owner(&self) -> (u32, u32) {
+        let c = self.cred.lock().unwrap();
+        (c.uid[1], c.gid[1])
+    }
+
+    /// Creates an overlay node owned by this process's euid/egid.
+    pub fn create(
+        &self,
+        parent: &[Vec<u8>],
+        name: &[u8],
+        mut i: engine_vfs::inode::Inode,
+    ) -> R<engine_vfs::Node> {
+        (i.uid, i.gid) = self.owner();
+        self.vfs.ov.create(parent, name, i)
     }
 
     /// Creates or truncates a container file and writes `data` (resolv.conf etc.).
@@ -204,7 +223,7 @@ impl Process {
         let f = match self.vfs.resolve(&[], path, true, &|| self.proc_info())? {
             Target::Ov { comps, node } => self.vfs.open_node(comps, node, O_WRONLY | O_TRUNC)?,
             Target::OvMissing { parent, name } => {
-                let node = self.vfs.create_file(&parent, &name, 0o644)?;
+                let node = self.vfs.create_file(&parent, &name, 0o644, self.owner())?;
                 let mut comps = parent;
                 comps.push(name);
                 self.vfs.open_node(comps, node, O_WRONLY)?

@@ -488,7 +488,7 @@ impl Unix {
                 data: Data::Inline(name.clone().into_bytes()),
                 ..Default::default()
             };
-            p.vfs.ov.create(&parent, &file, inode)?;
+            p.create(&parent, &file, inode)?;
             name
         };
         st.local = addr.to_vec();

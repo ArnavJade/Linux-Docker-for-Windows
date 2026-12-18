@@ -292,7 +292,7 @@ impl Process {
                     return Err(EISDIR);
                 }
                 let m = mode & !self.umask.load(Ordering::Relaxed);
-                let node = self.vfs.create_file(&parent, &name, m)?;
+                let node = self.vfs.create_file(&parent, &name, m, self.owner())?;
                 let mut comps = parent;
                 comps.push(name);
                 self.vfs.open_node(comps, node, flags & !O_TRUNC)?
@@ -863,6 +863,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         8 => p.lseek(a[0], a[1] as i64, a[2] as u32),
         9 => p.mmap(a),
         10 => p.mprotect(a[0], a[1], a[2] as u32),
+        29 => ok(crate::sysvshm::shmget(p, a[0] as i32, a[1], a[2])?),
+        30 => ok(crate::sysvshm::shmat(p, a[0] as i32, a[1], a[2])?),
+        31 => ok(crate::sysvshm::shmctl(p, a[0] as i32, a[1], a[2])?),
+        67 => ok(crate::sysvshm::shmdt(p, a[0])?),
         11 => {
             p.mem.unmap(a[0], a[1])?;
             p.cpu.on_code_invalidate(a[0], a[1]);
@@ -1487,7 +1491,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             let mut i = Inode::dir(mode as u32 & !p.umask.load(Ordering::Relaxed));
             i.mtime = crate::vfs::now_secs();
-            p.vfs.ov.create(&parent, &name, i)?;
+            p.create(&parent, &name, i)?;
             ok(0)
         }
         133 | 259 => {
@@ -1512,7 +1516,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             } else {
                 Default::default()
             };
-            p.vfs.ov.create(
+            p.create(
                 &parent,
                 &name,
                 Inode {
@@ -1535,7 +1539,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 N.fetch_add(1, Ordering::Relaxed)
             )
             .into_bytes();
-            let node = p.vfs.create_file(&dir, &name, 0o600)?;
+            let node = p.vfs.create_file(&dir, &name, 0o600, p.owner())?;
             let mut comps = dir.clone();
             comps.push(name.clone());
             let f = p.vfs.open_node(comps, node, O_RDWR)?;
@@ -1588,7 +1592,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 data: Data::Inline(target),
                 ..Default::default()
             };
-            p.vfs.ov.create(&parent, &name, i)?;
+            p.create(&parent, &name, i)?;
             ok(0)
         }
         89 => p.readlinkat(AT_FDCWD as u64, a[0], a[1], a[2]),
@@ -2097,7 +2101,29 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         126 => ok(0),
-        285 => Err(EOPNOTSUPP),
+        285 => {
+            // fallocate: mode 0 extends (sparse), KEEP_SIZE is a no-op; holes/zero-range unsupported.
+            let f = p.fd(a[0])?;
+            match a[1] {
+                0 => match &f.kind {
+                    FileKind::Host { file, .. } if f.writable() => {
+                        let end = a[2].checked_add(a[3]).ok_or(EFBIG)?;
+                        let cur = file
+                            .metadata()
+                            .map_err(|e| engine_vfs::overlay::io_errno(&e))?
+                            .len();
+                        if end > cur {
+                            return truncate(&f, end);
+                        }
+                        ok(0)
+                    }
+                    FileKind::Host { .. } => Err(EBADF),
+                    _ => Err(ENODEV),
+                },
+                1 => ok(0),
+                _ => Err(EOPNOTSUPP),
+            }
+        }
         302 => {
             if a[3] != 0 {
                 write_val(m, a[3], &rlimit(a[1]))?;

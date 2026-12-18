@@ -149,7 +149,7 @@ fn run_container(
         let name = h.file_name().unwrap().to_string_lossy().into_owned();
         let node = p
             .vfs
-            .create_file(&[], name.as_bytes(), 0o755)
+            .create_file(&[], name.as_bytes(), 0o755, (0, 0))
             .map_err(|e| format!("copy {name}: errno {e}"))?;
         std::fs::write(p.vfs.ov.data_path(&node).unwrap(), data).map_err(|e| e.to_string())?;
         if cmd.is_empty() {

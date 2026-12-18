@@ -94,6 +94,12 @@ if ($Stage -ge 0) {
     Invoke-Step 'pull-nginx' { & $wl pull nginx:alpine }
     # prefork server: master + 2 workers over EPOLLET, HTTP 200, graceful quit (SIGQUIT via channel)
     Invoke-Expect 's3-nginx' '^served-2-quit-ok$' { & $wl run nginx:alpine sh -c 'sed -i s/80/18080/ /etc/nginx/conf.d/default.conf; sed -i s/auto/2/ /etc/nginx/nginx.conf; nginx 2>/dev/null; sleep 1; r=$(wget -qO- http://127.0.0.1:18080/ | grep -c Welcome); nginx -s quit 2>/dev/null; sleep 2; pgrep nginx || echo served-$r-quit-ok' }
+    Invoke-Step 'pull-redis' { & $wl pull redis:7-alpine }
+    # fork snapshot (BGSAVE) of a 20k-key dataset, then reload it in a new server
+    Invoke-Expect 's3-redis-bgsave' '^20000$' { & $wl run redis:7-alpine sh -c 'cd /data; redis-server --port 16379 --daemonize yes --enable-debug-command yes >/dev/null; sleep 0.5; redis-cli -p 16379 DEBUG POPULATE 20000 >/dev/null; redis-cli -p 16379 BGSAVE >/dev/null; sleep 1.5; redis-cli -p 16379 SHUTDOWN NOSAVE; sleep 0.5; redis-server --port 16379 --daemonize yes >/dev/null; sleep 1; redis-cli -p 16379 DBSIZE; redis-cli -p 16379 SHUTDOWN NOSAVE' }
+    Invoke-Step 'pull-postgres' { & $wl pull postgres:16-alpine }
+    # Stage 3 exit gate: initdb, postmaster, SQL over TCP + AF_UNIX, clean SIGTERM shutdown.
+    Invoke-Expect 's3-postgres' '^42-500500-down$' { & $wl run postgres:16-alpine sh -c 'su postgres -c ''initdb -D /tmp/pg'' >/dev/null 2>&1; su postgres -c ''postgres -D /tmp/pg -c listen_addresses=127.0.0.1 -p 15432'' >>/tmp/pg.log 2>&1 & sleep 6; a=$(psql -U postgres -h 127.0.0.1 -p 15432 -tAc ''select 40+2''); b=$(psql -U postgres -h /var/run/postgresql -p 15432 -tAc ''create table t(a int); insert into t select generate_series(1,1000); select sum(a) from t'' | tail -1); kill -TERM $(head -1 /tmp/pg/postmaster.pid); sleep 4; grep -q ''system is shut down'' /tmp/pg.log && ! pgrep postgres >/dev/null && echo $a-$b-down' }
     Invoke-Step 'pull-node' { & $wl pull node:22-alpine }
     Invoke-Expect 's3-node-hello' '^42 v22' { & $wl run node:22-alpine node -e 'console.log(6*7, process.version)' }
     Invoke-Expect 's3-node-http-loopback' '^got hi$' { & $wl run node:22-alpine node -e 'const h=require(`http`);const s=h.createServer((q,r)=>r.end(`hi`)).listen(0,()=>h.get(`http://127.0.0.1:`+s.address().port,r=>{r.on(`data`,d=>{console.log(`got `+d);s.close()})}))' }

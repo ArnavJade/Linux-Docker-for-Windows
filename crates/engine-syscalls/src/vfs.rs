@@ -489,13 +489,22 @@ impl Vfs {
         }
     }
 
-    pub fn create_file(&self, parent: &[Vec<u8>], name: &[u8], mode: u32) -> R<Node> {
+    /// A new regular file owned by `owner` (the creator's euid, egid).
+    pub fn create_file(
+        &self,
+        parent: &[Vec<u8>],
+        name: &[u8],
+        mode: u32,
+        owner: (u32, u32),
+    ) -> R<Node> {
         let now = now_secs();
         self.ov.create(
             parent,
             name,
             Inode {
                 mode: S_IFREG | (mode & 0o7777),
+                uid: owner.0,
+                gid: owner.1,
                 nlink: 1,
                 mtime: now,
                 ..Default::default()
