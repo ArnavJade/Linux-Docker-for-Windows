@@ -1,5 +1,6 @@
 //! Overlay VFS over [upper, layer_N, ..., layer_0] redb layers.
 //! Errors are Linux errno values (positive i32).
+use crate::hostfs::{self, HOST, HostMount};
 use crate::inode::{Data, Inode};
 use crate::layer::{Layer, ROOT_INO, WHITEOUT};
 use crate::store::Store;
@@ -91,6 +92,8 @@ pub struct Overlay {
     pub store: Store,
     /// layers[0] is the writable upper layer.
     layers: Vec<Layer>,
+    /// Host bind mounts (hostfs.rs).
+    mounts: Vec<HostMount>,
 }
 
 pub const MAX_SYMLINK_HOPS: u32 = 40;
@@ -100,7 +103,11 @@ impl Overlay {
     pub fn new(store: Store, upper: Layer, lower: Vec<Layer>) -> Overlay {
         let mut layers = vec![upper];
         layers.extend(lower);
-        Overlay { store, layers }
+        Overlay {
+            store,
+            layers,
+            mounts: Vec::new(),
+        }
     }
 
     pub fn root(&self) -> Res<Node> {
@@ -119,11 +126,56 @@ impl Overlay {
         })
     }
 
+    pub fn add_mount(&mut self, m: HostMount) {
+        self.mounts.push(m);
+    }
+
+    /// The mount containing `comps` (at or below its mount point) and the rest below it.
+    fn mount_of<'a>(&self, comps: &'a [Vec<u8>]) -> Option<(&HostMount, &'a [Vec<u8>])> {
+        let m = self
+            .mounts
+            .iter()
+            .filter(|m| comps.starts_with(&m.at))
+            .max_by_key(|m| m.at.len())?;
+        Some((m, &comps[m.at.len()..]))
+    }
+
+    fn is_mount_point(&self, parent: &[Vec<u8>], name: &[u8]) -> bool {
+        let full = [parent, &[name.to_vec()]].concat();
+        self.mounts.iter().any(|m| m.at == full)
+    }
+
+    /// Host mount root node if `comps` is a mount point.
+    fn mount_root(&self, comps: &[Vec<u8>]) -> Option<Res<Node>> {
+        self.mounts.iter().find(|m| m.at == comps).map(hostfs::root)
+    }
+
+    /// Host path for a mutation of `parent`/`name`; EROFS on read-only mounts and
+    /// EBUSY for mount points (None = not under a host mount).
+    fn host_target(&self, parent: &[Vec<u8>], name: &[u8]) -> Res<Option<(PathBuf, Comps)>> {
+        let Some((m, rest)) = self.mount_of(parent) else {
+            return if self.is_mount_point(parent, name) {
+                Err(EBUSY)
+            } else {
+                Ok(None)
+            };
+        };
+        if m.ro {
+            return Err(EROFS);
+        }
+        let mut full = rest.to_vec();
+        full.push(name.to_vec());
+        Ok(Some((hostfs::path(m, &full)?, m.at.clone())))
+    }
+
     fn inode_of(&self, l: usize, ino: u64) -> Res<Inode> {
         self.layers[l].inode(ino).map_err(ioe)?.ok_or(EIO)
     }
 
     pub fn lookup(&self, dir: &Node, name: &[u8]) -> Res<Option<Node>> {
+        if dir.layer == HOST {
+            return hostfs::lookup(dir, name);
+        }
         for (k, &(l, ino)) in dir.dirs.iter().enumerate() {
             let (child, inode) = match self.layers[l].lookup_inode(ino, name).map_err(ioe)? {
                 None => continue,
@@ -167,6 +219,9 @@ impl Overlay {
         if !dir.inode.is_dir() {
             return Err(ENOTDIR);
         }
+        if dir.layer == HOST {
+            return hostfs::readdir(dir);
+        }
         let mut seen: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
         for &(l, ino) in &dir.dirs {
             for (name, child) in self.layers[l].list(ino).map_err(ioe)? {
@@ -184,8 +239,11 @@ impl Overlay {
 
     pub fn walk(&self, comps: &[Vec<u8>]) -> Res<Node> {
         let mut cur = self.root()?;
-        for c in comps {
-            cur = self.lookup(&cur, c)?.ok_or(ENOENT)?;
+        for (i, c) in comps.iter().enumerate() {
+            cur = match self.mount_root(&comps[..=i]) {
+                Some(r) => r?,
+                None => self.lookup(&cur, c)?.ok_or(ENOENT)?,
+            };
         }
         Ok(cur)
     }
@@ -238,7 +296,12 @@ impl Overlay {
                 });
             }
             comps.pop();
-            let Some(n) = self.lookup(dir, &c)? else {
+            let found =
+                match self.mount_root(&[comps.as_slice(), std::slice::from_ref(&c)].concat()) {
+                    Some(r) => Some(r?),
+                    None => self.lookup(dir, &c)?,
+                };
+            let Some(n) = found else {
                 if last {
                     return Ok(Resolved::Missing {
                         parent: comps,
@@ -285,6 +348,9 @@ impl Overlay {
         match &n.inode.data {
             Data::Blob(h) => Some(self.store.blob_path(h)),
             Data::Upper => Some(self.upper_file(n.ino)),
+            Data::Inline(p) if n.layer == HOST => {
+                Some(String::from_utf8_lossy(p).into_owned().into())
+            }
             _ => None,
         }
     }
@@ -305,6 +371,9 @@ impl Overlay {
     /// is the later of that and the record's; atime never precedes mtime (noatime-like:
     /// only utimensat stores an atime).
     pub fn size_times(&self, n: &Node) -> (u64, [(i64, u32); 3]) {
+        if n.layer == HOST {
+            return hostfs::size_times(n);
+        }
         let i = &n.inode;
         let (mut size, mut m, mut c) = (i.size, (i.mtime, i.mtime_nsec), (i.ctime, i.ctime_nsec));
         if i.data == Data::Upper {
@@ -324,6 +393,9 @@ impl Overlay {
     /// copy-up publishes; the loser discards its copy and uses the winner's.
     pub fn copy_up(&self, comps: &[Vec<u8>]) -> Res<Node> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
+        if let Some((m, _)) = self.mount_of(comps) {
+            return if m.ro { Err(EROFS) } else { self.walk(comps) }; // host files are written in place
+        }
         let n = self.copy_up_meta(comps)?;
         if !n.inode.is_reg() || n.inode.data == Data::Upper {
             return Ok(n);
@@ -467,6 +539,9 @@ impl Overlay {
     /// data file. The existence check and the insert are one transaction, so exactly one
     /// of racing O_EXCL / mkdir callers wins.
     pub fn create(&self, parent: &[Vec<u8>], name: &[u8], mut inode: Inode) -> Res<Node> {
+        if let Some((p, _)) = self.host_target(parent, name)? {
+            return hostfs::create(&p, &inode);
+        }
         let t = now();
         (inode.mtime, inode.mtime_nsec) = t;
         (inode.atime, inode.atime_nsec) = t;
@@ -514,6 +589,9 @@ impl Overlay {
 
     /// Removes `name` from `parent` (unlink / rmdir semantics checked by `dir`).
     pub fn remove(&self, parent: &[Vec<u8>], name: &[u8], dir: bool) -> Res<()> {
+        if let Some((p, _)) = self.host_target(parent, name)? {
+            return hostfs::remove(&p, dir);
+        }
         self.optimistic(|| {
             let pnode = self.walk(parent)?;
             let n = self.lookup(&pnode, name)?.ok_or(ENOENT)?;
@@ -597,6 +675,12 @@ impl Overlay {
         dn: &[u8],
         noreplace: bool,
     ) -> Res<()> {
+        let (s, d) = (self.host_target(sp, sn)?, self.host_target(dp, dn)?);
+        match (s, d) {
+            (Some((s, ms)), Some((d, md))) if ms == md => return hostfs::rename(&s, &d, noreplace),
+            (None, None) => {}
+            _ => return Err(EXDEV), // across the mount boundary
+        }
         self.optimistic(|| {
             let spn = self.walk(sp)?;
             let src = self.lookup(&spn, sn)?.ok_or(ENOENT)?;
@@ -662,6 +746,19 @@ impl Overlay {
 
     /// Hard link: `target` (non-dir) gets a new name `dn` in `dp`.
     pub fn link(&self, target: &[Vec<u8>], dp: &[Vec<u8>], dn: &[u8]) -> Res<()> {
+        let (tp, tn) = target.split_at(target.len().saturating_sub(1));
+        let (s, d) = (
+            self.mount_of(target).map(|m| m.0.at.clone()),
+            self.host_target(dp, dn)?,
+        );
+        match (s, d) {
+            (Some(ms), Some((d, md))) if ms == md => {
+                let src = self.host_target(tp, &tn.concat())?.ok_or(EPERM)?.0;
+                return hostfs::link(&src, &d);
+            }
+            (None, None) => {}
+            _ => return Err(EXDEV),
+        }
         self.optimistic(|| {
             let t = self.walk(target)?;
             if t.inode.is_dir() {
@@ -697,6 +794,13 @@ impl Overlay {
     /// chmod/chown/utimens: metadata-only copy-up, then a read-modify-write of the
     /// record inside one transaction (concurrent chmod + chown both land).
     pub fn set_meta(&self, comps: &[Vec<u8>], f: impl FnOnce(&mut Inode)) -> Res<Node> {
+        if let Some((m, rest)) = self.mount_of(comps) {
+            return if m.ro {
+                Err(EROFS)
+            } else {
+                hostfs::set_meta(&hostfs::path(m, rest)?, f)
+            };
+        }
         let n = self.copy_up_meta(comps)?;
         let i = self.layers[0]
             .write(|w| {
@@ -759,7 +863,7 @@ pub fn unix_time(t: SystemTime) -> (i64, u32) {
     }
 }
 
-fn sys_time(s: i64, ns: u32) -> SystemTime {
+pub(crate) fn sys_time(s: i64, ns: u32) -> SystemTime {
     let ns = Duration::from_nanos(ns.min(999_999_999) as u64);
     match u64::try_from(s) {
         Ok(s) => UNIX_EPOCH + Duration::from_secs(s) + ns,

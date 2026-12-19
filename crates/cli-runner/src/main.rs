@@ -58,6 +58,9 @@ enum Cmd {
         /// Keep the container's writable layer after exit
         #[arg(long)]
         keep: bool,
+        /// Bind mount a host directory or file: HOSTPATH:CONTAINERPATH[:ro]
+        #[arg(short = 'v', long = "volume")]
+        volume: Vec<String>,
         image: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
@@ -67,14 +70,64 @@ enum Cmd {
     Fork { handle: u64 },
 }
 
-/// Mount spec a forked child needs: [store root, image, container id].
+/// Mount spec a forked child needs: [store root, image, container id, -v specs...].
 fn mount_from_args(a: &[String]) -> Result<engine_vfs::Overlay, String> {
-    let [root, image, id] = a else {
+    let [root, image, id, vols @ ..] = a else {
         return Err("bad mount args".into());
     };
     let store = Store::new(root).map_err(|e| e.to_string())?;
     let rec = load_image(&store, image).map_err(|e| e.to_string())?;
-    mount_container(&store, &rec, id).map_err(|e| e.to_string())
+    let mut ov = mount_container(&store, &rec, id).map_err(|e| e.to_string())?;
+    for v in vols {
+        ov.add_mount(open_volume(v)?.0);
+    }
+    Ok(ov)
+}
+
+/// Parses a `-v` spec; a missing host directory is created (like `docker -v`).
+/// Returns the mount and whether it binds a single file.
+fn open_volume(spec: &str) -> Result<(engine_vfs::hostfs::HostMount, bool), String> {
+    let v = engine_vfs::hostfs::parse_volume(spec)?;
+    if !v.host.exists() {
+        std::fs::create_dir_all(&v.host).map_err(|e| format!("{spec}: {e}"))?;
+    }
+    let host = std::fs::canonicalize(&v.host).map_err(|e| format!("{spec}: {e}"))?;
+    let file = host.is_file();
+    let m = engine_vfs::hostfs::HostMount {
+        at: v.guest,
+        host,
+        ro: v.ro,
+    };
+    Ok((m, file))
+}
+
+/// Creates each mount point in the overlay (like Docker) and activates the mounts.
+fn add_volumes(p: &mut Process, vols: &[String]) -> Result<(), String> {
+    for v in vols {
+        let (m, file) = open_volume(v)?;
+        let comps: Vec<&[u8]> = m.at.iter().map(|c| c.as_slice()).collect();
+        let (name, parent) = comps.split_last().unwrap();
+        p.ensure_dir(parent, 0o755)
+            .map_err(|e| format!("{v}: mkdir: errno {e}"))?;
+        if file {
+            let parent: Vec<Vec<u8>> = parent.iter().map(|c| c.to_vec()).collect();
+            let dir = p
+                .vfs
+                .ov
+                .walk(&parent)
+                .map_err(|e| format!("{v}: errno {e}"))?;
+            if matches!(p.vfs.ov.lookup(&dir, name), Ok(None)) {
+                p.vfs
+                    .create_file(&parent, name, 0o644, (0, 0))
+                    .map_err(|e| format!("{v}: errno {e}"))?;
+            }
+        } else {
+            p.ensure_dir(&comps, 0o755)
+                .map_err(|e| format!("{v}: mkdir: errno {e}"))?;
+        }
+        p.vfs.ov.add_mount(m);
+    }
+    Ok(())
 }
 
 /// Puts this process (and so every forked child) in a kill-on-close job: when the
@@ -133,6 +186,7 @@ fn run_container(
     host_elf: Option<std::path::PathBuf>,
     strace: bool,
     keep: bool,
+    volumes: Vec<String>,
 ) -> Result<i32, String> {
     let rec = load_image(store, image).map_err(|e| e.to_string())?;
     let cfg = &rec["config"]["config"];
@@ -169,6 +223,8 @@ fn run_container(
         image.to_string(),
         id.clone(),
     ];
+    p.mount_args.extend(volumes.iter().cloned());
+    add_volumes(&mut p, &volumes)?;
     if let Some(h) = &host_elf {
         let data = std::fs::read(h).map_err(|e| format!("{}: {e}", h.display()))?;
         let name = h.file_name().unwrap().to_string_lossy().into_owned();
@@ -362,11 +418,13 @@ fn run(cli: Cli) -> Result<(), String> {
             tty,
             interactive: _,
             keep,
+            volume,
             image,
             cmd,
         } => {
             let code = run_container(
                 &store, &image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
+                volume,
             )
             .unwrap_or_else(|e| {
                 eprintln!("winlinux: {e}");
