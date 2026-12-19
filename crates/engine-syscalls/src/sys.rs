@@ -2040,14 +2040,28 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         // default profile answers EPERM (callers such as unshare(1) expect that).
         155 | 165 | 166 | 272 | 308 => Err(EPERM),
         157 => match a[0] {
+            // PR_SET_NAME names the calling thread; the process comm (ps, pidof,
+            // /proc/<pid>/comm) is the main thread's (B-G18).
+            // shortcut: no /proc/<pid>/task/<tid>/comm, and a new thread starts with the
+            // process comm rather than its creator's name.
             15 => {
-                let name = cstr(m, a[1], 16)?;
-                *p.comm.lock().unwrap() = name.into_iter().take(15).collect();
-                crate::proctab::update(p);
+                let name: Vec<u8> = cstr(m, a[1], 16)?.into_iter().take(15).collect();
+                if crate::current_tid() == p.pid {
+                    *p.comm.lock().unwrap() = name;
+                    crate::proctab::update(p);
+                } else {
+                    THREAD_COMM.set(Some((p.epoch.load(Ordering::SeqCst), name)));
+                }
                 ok(0)
             }
             16 => {
-                let mut c = p.comm.lock().unwrap().clone();
+                let mut c = match THREAD_COMM.take() {
+                    Some((ep, n)) if ep == p.epoch.load(Ordering::SeqCst) => {
+                        THREAD_COMM.set(Some((ep, n.clone())));
+                        n
+                    }
+                    _ => p.comm.lock().unwrap().clone(),
+                };
                 c.resize(16, 0);
                 write(m, a[1], &c)?;
                 ok(0)
@@ -2524,6 +2538,11 @@ fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
     };
     p.spawn_thread(c, tid, clear)?;
     Ok(tid)
+}
+
+thread_local! {
+    /// prctl(PR_SET_NAME) of a non-main thread, tagged with the exec epoch.
+    static THREAD_COMM: std::cell::Cell<Option<(u32, Vec<u8>)>> = const { std::cell::Cell::new(None) };
 }
 
 fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {

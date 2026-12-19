@@ -2,7 +2,8 @@
 // two threads at once, SIGCHLD=SIG_IGN auto-reap, wait4 pgrp selectors and option
 // validation, a signal sent right after fork is handled (not fatal), kill(1, SIGKILL)
 // from a child does not kill init, exit_group with a live thread closes sockets
-// gracefully (peer reads all data, then EOF; B-G10). Prints "children OK".
+// gracefully (peer reads all data, then EOF; B-G10), PR_SET_NAME is per thread
+// (B-G18). Prints "children OK".
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ unsafe extern "C" {
     fn usleep(us: u32) -> i32;
     fn _exit(c: i32) -> !;
     fn __errno_location() -> *mut i32;
+    fn prctl(op: i32, ...) -> i32;
 }
 
 const ECHILD: i32 = 10;
@@ -185,6 +187,26 @@ fn fin_after_threaded_exit() {
     assert_eq!(wait(c, 0), (c, 0));
 }
 
+fn thread_names() {
+    let get = || {
+        let mut b = [0u8; 16];
+        // SAFETY: PR_GET_NAME writes 16 bytes.
+        assert_eq!(unsafe { prctl(16, b.as_mut_ptr()) }, 0);
+        String::from_utf8_lossy(&b).trim_end_matches('\0').to_string()
+    };
+    // SAFETY: PR_SET_NAME reads a NUL-terminated string.
+    unsafe { prctl(15, c"mainname".as_ptr()) };
+    let t = std::thread::spawn(move || {
+        // SAFETY: as above.
+        unsafe { prctl(15, c"worker".as_ptr()) };
+        get()
+    });
+    assert_eq!(t.join().unwrap(), "worker");
+    assert_eq!(get(), "mainname");
+    let comm = std::fs::read_to_string("/proc/self/comm").unwrap();
+    assert_eq!(comm.trim(), "mainname", "a thread's name must not rename the process");
+}
+
 fn main() {
     many_two_threads();
     sig_ign_autoreap();
@@ -192,5 +214,6 @@ fn main() {
     signal_right_after_fork();
     init_survives_sigkill();
     fin_after_threaded_exit();
+    thread_names();
     println!("children OK");
 }
