@@ -112,7 +112,24 @@ Verified real-world results so far:
 
 ## 2a. Work in progress
 
-None. Everything is committed (session 4 ends with the D40/D41 commit). (Session 1 left S2-01 uncommitted; session 2
+Session 5: all code up to 363a995 is committed; see the §8 entry.
+**Session 6 (in progress): four parallel fix streams**, each a subagent in its own
+git worktree/branch, merged into main by the coordinating session after review +
+`init.ps1 -Stage 3`. If this note is still here, check `git branch -a` /
+`git worktree list` for unmerged `worktree-*` branches before redoing work:
+  1. VFS: C-G1/2/3 atomic overlay mutations + metadata-only copy-up, C-G6/7
+     stable st_ino + real timestamps (engine-vfs, vfs.rs stat).
+  2. Memory/CPU: B-G4/D-G24 kick inside fs: stub, D-G3 madvise, D-G4/5/9
+     mprotect, D4/D5 mincore/mlock/msync (engine-cpu, sys.rs memory arms).
+  3. Process: B-G8/9 futex requeue + WAKE_OP, B-G10 hard_exit closes fds,
+     B-G11 parent-created mailbox, B-G7 wait race (futex.rs, fork.rs, sigbox.rs).
+  4. Containment: runcfg (image User/--user/--entrypoint/env/PATH/TERM/HOME/
+     workdir), rlimits, sysinfo, getrusage/times, /proc quick wins, /dev/tty
+     ENXIO (cli-runner, sys.rs rlimit arms, vfs.rs /proc, proctab.rs). The full issue inventory is `ISSUES.md` (local,
+gitignored) and the per-area research with designs and ordered fix lists is
+`docs/research/{A-io-ipc,B-process-signals,C-filesystem,D-memory-cpu,
+E-F-tty-containment}.md` (finding ids A-G*, B-G*, C-G*, D-G*, EF-G*).
+Earlier sessions: everything is committed (session 4 ends with the D40/D41 commit). (Session 1 left S2-01 uncommitted; session 2
 finished, verified and committed it. Its design is now in §4 D24 and §5.)
 
 ## 3. Environment & toolchain (READ — non-obvious)
@@ -532,6 +549,77 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
 * **D15** /proc/self/fd/N is a special `FdLink` node: readlink gives the path,
   open() shares the fd's open file description (Linux reopens; fine for stdio).
 
+* **D43** Advisory locks (`locks.rs`, 0c936f5): POSIX (F_SETLK/W, F_GETLK),
+  OFD (F_OFD_*) and flock in one cross-process table in
+  `Local\winlinux-locks-<cid>` guarded by `Local\winlinux-locks-m-<cid>`
+  (1024 locks, 2048 holders, 256 waiters). Owner rules as Linux: POSIX = per
+  process (released when ANY fd of the file closes, and at exit = liveness of
+  the owner winpid), OFD/flock = per open description (`OpenFile.lock: Desc`;
+  released when the last holder of the description closes; fork and
+  SCM_RIGHTS register the receiver as a holder). EDEADLK detection for POSIX
+  (depth 16). Waiters sleep on a per-thread named event, 50 ms cap, EINTR on
+  signals. F_GETLK reports the Linux pid (init = 1). Key = `st_ino`, which
+  changes at copy-up (C-G7): a lock taken before a file's first write and one
+  after do not see each other; fix with the stable inode id. Fixture
+  `locks.rs`, gate `s3-locks-fixture`. fsync/fdatasync = FlushFileBuffers on
+  writable host files (O_RDONLY fds are skipped: postgres fsyncs those; C-G14).
+* **D44** Small Linux-compatible answers (session 5): sched_* (policy 0/3/5
+  only, FIFO/RR = EPERM like an unprivileged container, priority max 99);
+  mount/umount2/pivot_root/unshare/setns = EPERM (Docker's seccomp answer, not
+  ENOSYS); F_SETPIPE_SZ/F_GETPIPE_SZ (rounded to a power of two, 1 MiB cap,
+  the real buffer stays 64 KiB); PR_SET/GET_PDEATHSIG (a watcher thread waits
+  on the parent's process handle and signals us, not inherited by fork).
+* **D45** I/O "wave 0" from `docs/research/A-io-ipc.md`: select/pselect6
+  clear every set when n > 0; pselect6/ppoll/epoll_pwait/epoll_pwait2 apply
+  the sigmask for the call (restored via set_suspend_restore on EINTR so the
+  handler runs with the old mask); poll nfds limit 1<<20; epoll_ctl ADD of a
+  regular file/dir = EPERM; epoll ONESHOT disarms after firing, ready list
+  rotates (no starvation); eventfd blocking read is EINTR-able; sendfile
+  advances the input only by what was written (nonblocking sockets);
+  readv/writev do one gathered syscall (one UDP datagram per sendmsg); UDP
+  sockets disable SIO_UDP_CONNRESET; recv after SHUT_RD = 0; MSG_WAITALL
+  loops; AF_UNIX recv is interruptible; empty STREAM send sends nothing.
+* **D46** Nonblocking and interruptible pipe writes (`pipe.rs` write_quota /
+  write_nonblock, A-G3/A4/A5/A-G4). `NtQueryInformationFile(
+  FilePipeLocalInformation)` on the write end gives `WriteQuotaAvailable`
+  (free bytes; NamedPipeState 4 = reader gone). Pitfall F35: a pending read
+  lowers the quota by its size, so pipe reads are capped at 32 KiB per call.
+  O_NONBLOCK: write what fits (<= 4096 bytes: all or nothing), else EAGAIN;
+  the write itself is "WriteFile, CancelIoEx if it pends" (a pending write is
+  cancelled with 0 bytes copied, F35), so stale quota never blocks. Blocking
+  writes first fill the free part, then wait cancellably: a signal returns the
+  partial count or EINTR. AF_UNIX nonblocking send uses the same path with
+  whole frames. poll POLLOUT on a pipe write end = quota >= 4096, POLLERR
+  when the reader is gone. Shortcut: two readers blocked at once can make an
+  empty pipe look full to poll (no POLLOUT) until A1 wait objects.
+* **D47** O_APPEND (C-G4): host-file appends use `seek_write(buf, u64::MAX)`
+  = NtWriteFile ByteOffset -1 = FILE_WRITE_TO_END_OF_FILE, atomic across
+  processes; pwrite on an O_APPEND fd appends too (Linux behaviour).
+* **D48** Capabilities model (`Cred.caps: Caps`, EF-G13/G14): eff/perm/inh,
+  bounding set, keepcaps, no_new_privs; root starts with Docker's default set
+  (0xa80425fb), carried across fork. setuid rules of capabilities(7) (leaving
+  uid 0 clears perm unless keepcaps; euid 0->n clears eff, n->0 restores it);
+  execve: root gets inh|bnd, others nothing (no file caps yet). capget honours
+  the header version (v1 = 12 bytes; was a 12-byte guest overflow), unknown
+  version writes 0x20080522 back + EINVAL (0 with data == NULL, libcap's
+  probe); capset enforces the subset rules. prctl CAPBSET_READ/DROP, KEEPCAPS,
+  NO_NEW_PRIVS get/set, GET_SECCOMP 0, TIMERSLACK, CAP_AMBIENT (empty).
+  Nothing enforces caps yet (C1).
+* **D49** execve kills the other threads first (B-G2, Linux de_thread):
+  `Process.epoch` is bumped; threads of an older epoch see `signal_pending()`
+  (blocking syscalls return EINTR), are kicked out of guest code with
+  `cpu::interrupt`, and end at the top of the run loop without running guest
+  code or writing clear_child_tid. exec waits up to 2 s for `threads == 1`
+  before unmapping. The exec'ing thread becomes the leader (tid = pid). A
+  zapped main thread parks in `run()` like after SYS_exit.
+* **D50** Signal details: thread-directed signals (tgkill/tkill/raise) carry
+  SI_TKILL (-6) + si_pid = tgid (glibc pthread_cancel and SIGSETXID check
+  this; multi-threaded glibc setuid() now completes), SIGPIPE stays SI_USER;
+  SIGCHLD is always generated (blocked SIGCHLD reaches sigtimedwait/signalfd:
+  tini reaps at once). fork snapshots memory under the GuestMemory lock
+  (`mem.frozen`, B-G3) so another thread's munmap/mprotect cannot fault the
+  copy; threads still running guest code can tear it (D8).
+
 ## 5. Architecture as built (update as code lands)
 
 ```
@@ -748,6 +836,17 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F11** Startup cost: busybox `ls` ≈ 0.1 s end to end, debian `ls` ≈ 0.2 s
   (release build), dominated by redb layer opening + rewrite of libc.
 
+* **F35** Named-pipe quota (measured, session 5): from the write end,
+  `WriteQuotaAvailable` = 65536 for an empty 64 KiB pipe, **0 while a reader
+  has a 64 KiB ReadFile pending** (32768 with a 32 KiB read pending), 536 with
+  65000 bytes buffered. A WriteFile larger than the free space pends WHOLE
+  (nothing copied); CancelIoEx then completes it with 0 bytes and the buffer
+  is unchanged. After the reader closes, the quota still reads 65536 but
+  NamedPipeState = 4 (closing). Unit test `pipe::tests`.
+* **F36** Rust `FileExt::seek_write(buf, u64::MAX)` reaches NtWriteFile with
+  ByteOffset = -1 (FILE_WRITE_TO_END_OF_FILE): atomic append on a normal
+  synchronous handle; 2 processes x 200 lines -> 400 intact lines.
+
 ## 7. Open issues / TODO list (not yet tickets)
 
 * Host bind mounts (`-v host:guest[:ro]`) not implemented yet (design S0-04
@@ -905,6 +1004,22 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * D42 shared file offsets across fork/SCM_RIGHTS, gate `s3-shared-offset`;
   postgres now logs cleanly with a plain `>` redirect.
 
+### Session 5 (2026-12-19)
+* Audit: `ISSUES.md` inventory (shortcuts, Linux mismatches, bugs) and five
+  research reports in `docs/research/` (subagents; read-only, untested claims
+  marked [verify]/[spike]).
+* D43 advisory locks + fsync (0c936f5), gate `s3-locks-fixture`; sqlite with 3
+  forked writers x 150 transactions = 450 rows, integrity ok.
+* Commit 363a995 (Stage 3 gate ALL GREEN, 46 steps): D44 sched/EPERM/pipe-size/PDEATHSIG, D45 I/O wave 0, D46 nonblocking pipe
+  writes, D47 atomic O_APPEND, D48 capabilities, D49 exec de_thread, D50
+  SI_TKILL/SIGCHLD/fork freeze. Checks (python scripts in `.harness/logs/`:
+  w0.py, pipefull.py, execthr.py, sigs.py, forkrace.py): select/UDP iovec/
+  MSG_WAITALL/SHUT_RD/sendfile EAGAIN/unix empty send; pipe fills to 65536 then
+  EAGAIN, POLLOUT false when full, SIGALRM -> partial 8192; capget v1/v3/bad;
+  exec from a thread with 2 spinning threads -> pid 1, Threads 1; glibc
+  setuid with 3 threads in 0.02 s; tini-style sigtimedwait(SIGCHLD) < 1 s;
+  150 forks during an mmap/munmap loop -> 0 failures.
+
 ## 9. How to continue (instructions for the next agent)
 
 0. Check §2a for uncommitted work in progress (none at the end of session 4).
@@ -922,8 +1037,17 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order: fcntl/flock advisory locks
-   (sqlite/postgres), rest of S3-03 = software /dev/ptmx (plan in §7, step 2),
+7. Recommended next order (session 5 audit, P0/P1 first): C-G1/2/3 atomic
+   overlay mutations + metadata-only copy-up; C-G6/7 stable st_ino (also the
+   locks.rs key) + real timestamps; C-G5 fork/SCM_RIGHTS dup the host handle
+   instead of reopening by path (memfd, unlinked files); B-G4/D-G24 signal
+   kick inside an fs: stub (Retry); B-G8/9 futex requeue timeout + WAKE_OP;
+   B-G10 close fds before hard_exit; B-G11 parent-created mailbox; D-G3
+   madvise DONTNEED = decommit; D-G4/5 mprotect(PROT_EXEC) sweep policy;
+   EF runcfg (image User/--user, --entrypoint, env dedup, PATH/TERM/HOME);
+   real rlimits/sysinfo/getrusage; then the larger designs (A1 event-driven
+   readiness, B2 ChildTable, D-G1/2 placeholder views, E1/E2 ldisc + ptmx).
+   Older list: rest of S3-03 = software /dev/ptmx (plan in §7, step 2),
    inotify (S3-01), host bind mounts `-v` (S0-04), then Stage 4 (job-object
    limits) and S5 Docker API.
    Debugging a hang: `scripts/stackscan.ps1 -ProcessId <pid>` (F34) on each
