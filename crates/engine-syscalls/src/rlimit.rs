@@ -93,9 +93,12 @@ pub fn save() -> Vec<u8> {
 
 pub fn load(b: &[u8]) {
     let mut t = LIMITS.lock().unwrap();
-    for (r, c) in t.iter_mut().zip(b.chunks_exact(16)) {
-        let v = |o: usize| u64::from_le_bytes(c[o..o + 8].try_into().unwrap());
-        *r = l(v(0), v(8));
+    for (r, c) in t.iter_mut().zip(b.as_chunks::<16>().0) {
+        let (lo, hi) = c.split_at(8);
+        *r = l(
+            u64::from_le_bytes(lo.try_into().unwrap()),
+            u64::from_le_bytes(hi.try_into().unwrap()),
+        );
     }
 }
 
