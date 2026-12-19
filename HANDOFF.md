@@ -1088,6 +1088,14 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   ptys could back it), image Size 0, no `filters=`, logs replay whole file,
   pipe has the default ACL. Tests: `cargo test -p docker-api -- --ignored`
   (gate stage 5). NOT verified against a real `docker.exe` (none installed).
+* **D97** SCM_RIGHTS-received handles are duplicated NON-inheritable
+  (`unix.rs take_fds`). They were inheritable, so any CreateProcess while the
+  fd was open (the D91 warm spare, spawned right after every fork) inherited
+  it and held it for the spare's whole life: Erlang ports (`System.cmd`,
+  `open_port(..., [exit_status])`) never saw EOF on the child's stdout pipe,
+  which erl_child_setup received by SCM_RIGHTS, and hung. Rule (F30): no guest
+  handle may ever be inheritable; only the fork pipe's read end is, briefly.
+  Fixture: unix (closes a received pipe write end after a fork; expects EOF).
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with

@@ -191,6 +191,30 @@ fn main() {
         assert_eq!(st, 0);
         drop(std::fs::File::from_raw_fd(fd));
     }
+    // A received fd must not leak into processes spawned meanwhile (the warm fork
+    // spare): once we close the pipe's write end, the reader sees EOF (Erlang ports).
+    // SAFETY: plain libc on our own fds; the child only _exit()s.
+    unsafe {
+        let (mut sp, mut p) = ([0i32; 2], [0i32; 2]);
+        assert_eq!(socketpair(1, 1, 0, sp.as_mut_ptr()), 0);
+        assert_eq!(pipe(p.as_mut_ptr()), 0);
+        send_fd(sp[1], b"W", p[1]);
+        drop(std::fs::File::from_raw_fd(p[1]));
+        let mut b1 = [0u8; 1];
+        let (_, w) = recv_fd(sp[0], &mut b1);
+        assert!(w >= 0);
+        let pid = fork();
+        if pid == 0 {
+            _exit(0);
+        }
+        let mut st = 0;
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        std::thread::sleep(std::time::Duration::from_millis(500)); // the spare spawns now
+        drop(std::fs::File::from_raw_fd(w));
+        let mut pf = [p[0], 1];
+        assert_eq!(poll(&mut pf, 1, 3000), 1, "EOF after the last writer closed");
+        assert_eq!(read(p[0], b1.as_mut_ptr().cast(), 1), 0);
+    }
     std::fs::remove_file("/tmp/a.sock").unwrap();
     assert_eq!(UnixStream::connect("/tmp/a.sock").unwrap_err().kind(), ErrorKind::NotFound);
     println!("unix OK");

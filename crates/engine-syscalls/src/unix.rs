@@ -1026,7 +1026,7 @@ fn take_fds(p: &Process, win_pid: u32, blob: &[u8]) -> Vec<Arc<OpenFile>> {
                 GetCurrentProcess(),
                 &mut out,
                 0,
-                1,
+                0, // never inheritable: a concurrent fork spawn (D91 spare) would keep it open
                 DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
             )
         };
