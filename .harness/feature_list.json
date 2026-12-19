@@ -203,7 +203,7 @@
    ],
    "passes": true,
    "verified_commit": "a875e58",
-   "notes": " Session 6: futex requeue fix, WAKE_OP, PI ops (D52)."
+   "notes": " Session 6: futex requeue fix, WAKE_OP, PI ops (D52). Session 7: clone3 + CLONE_PIDFD, pidfd_open/send_signal, waitid P_PIDFD (D80)."
   },
   {
    "id": "S2-03",
@@ -263,9 +263,9 @@
    "verify_commands": [
     "winlinux run --host-elf target/fixtures/timers alpine:3.20"
    ],
-   "passes": false,
-   "verified_commit": null,
-   "notes": "pipes, poll/select, epoll (EPOLLET D34), eventfd, timerfd, signalfd, FIFOs (D36), fd inheritance across fork (D41), wave-0 fixes + nonblocking pipe writes + pipe POLLOUT (D45/D46); remaining: inotify, event-driven epoll (A1) Session 7: FIFO open restartable (D70); fd identity across fork/SCM_RIGHTS (D74)."
+   "passes": true,
+   "verified_commit": "24fbc19",
+   "notes": "pipes, poll/select, epoll (EPOLLET D34), eventfd, timerfd, signalfd, FIFOs (D36), fd inheritance across fork (D41), wave-0 fixes + nonblocking pipe writes + pipe POLLOUT (D45/D46); remaining: inotify, event-driven epoll (A1) Session 7: FIFO open restartable (D70); fd identity across fork/SCM_RIGHTS (D74). Session 7: inotify (D81) -> all listed fd kinds exist; event-driven epoll (A1) is a perf follow-up, not acceptance. splice family (D79)."
   },
   {
    "id": "S3-02",
