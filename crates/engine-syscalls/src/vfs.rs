@@ -1025,7 +1025,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
         _ => Ok(match r.as_slice() {
             [] => dir(&[("fs", 4)]),
             [b"fs"] => dir(&[("cgroup", 4)]),
-            // cgroup v2 root of the container. shortcut: no limits until Stage 4 job objects.
+            // cgroup v2 root of the container. limits come from the job object (cgroup.rs).
             [b"fs", b"cgroup"] => dir(&[
                 ("cgroup.controllers", 8),
                 ("cgroup.procs", 8),
@@ -1034,6 +1034,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 ("memory.max", 8),
                 ("memory.high", 8),
                 ("memory.current", 8),
+                ("memory.peak", 8),
                 ("memory.swap.max", 8),
                 ("pids.max", 8),
                 ("pids.current", 8),
@@ -1046,19 +1047,34 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     .collect::<String>()
                     .into_bytes(),
             ),
-            [b"fs", b"cgroup", b"cpu.max"] => VNode::File(b"max 100000\n".to_vec()),
+            [b"fs", b"cgroup", b"cpu.max"] => {
+                VNode::File(format!("{}\n", crate::cgroup::cpu_max()).into_bytes())
+            }
             [b"fs", b"cgroup", b"cpu.weight"] => VNode::File(b"100\n".to_vec()),
-            [
-                b"fs",
-                b"cgroup",
-                b"memory.max" | b"memory.high" | b"memory.swap.max" | b"pids.max",
-            ] => VNode::File(b"max\n".to_vec()),
-            [b"fs", b"cgroup", b"memory.current"] => {
-                VNode::File(format!("{}\n", host_mem().1 - host_mem().2).into_bytes())
+            [b"fs", b"cgroup", b"memory.high" | b"memory.swap.max"] => {
+                VNode::File(b"max\n".to_vec())
             }
-            [b"fs", b"cgroup", b"pids.current"] => {
-                VNode::File(format!("{}\n", crate::proctab::list().len().max(1)).into_bytes())
+            [b"fs", b"cgroup", b"memory.max"] => {
+                VNode::File(format!("{}\n", crate::cgroup::memory_max()).into_bytes())
             }
+            [b"fs", b"cgroup", b"pids.max"] => {
+                VNode::File(format!("{}\n", crate::cgroup::pids_max()).into_bytes())
+            }
+            [b"fs", b"cgroup", f @ (b"memory.current" | b"memory.peak")] => {
+                // shortcut: host-wide guess when the process is in no job (--host-elf tests only).
+                let (cur, peak) = crate::cgroup::memory_usage()
+                    .unwrap_or((host_mem().1 - host_mem().2, host_mem().1 - host_mem().2));
+                let v = if *f == b"memory.peak" { peak } else { cur };
+                VNode::File(format!("{v}\n").into_bytes())
+            }
+            [b"fs", b"cgroup", b"pids.current"] => VNode::File(
+                format!(
+                    "{}\n",
+                    crate::cgroup::pids_current()
+                        .map_or_else(|| crate::proctab::list().len().max(1), |n| n as usize)
+                )
+                .into_bytes(),
+            ),
             _ => return Err(ENOENT),
         }),
     }

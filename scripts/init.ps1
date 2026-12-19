@@ -173,5 +173,32 @@ if ($Stage -ge 0) {
     # a --user container writes its volume (bind mounts report 0777 like Docker Desktop; C1 checks)
     Invoke-Expect 's3-bind-user' '^1000-hi-ok$' { & $wl run --user 1000 -v ('{0}:/data' -f $bm) alpine:3.20 sh -c 'echo hi > /data/uf && printf %s- $(id -u) $(cat /data/uf) && unlink /data/uf && echo ok' }
   }
+  if ($Stage -ge 4) {
+    # S4-01: resource limits via the container job object (--memory/--cpus/--pids-limit)
+    Invoke-Expect 's4-cgroup-limits' '^134217728 5 50000 100000$' { & $wl run --memory=128m --pids-limit 5 --cpus 0.5 alpine:3.20 sh -c 'cd /sys/fs/cgroup; echo $(cat memory.max) $(cat pids.max) $(cat cpu.max)' }
+    Invoke-Expect 's4-cgroup-unlimited' '^max max max 100000$' { & $wl run alpine:3.20 sh -c 'cd /sys/fs/cgroup; echo $(cat memory.max) $(cat pids.max) $(cat cpu.max)' }
+    Invoke-Expect 's4-mem-limit' '^50ok MemoryError$' { & $wl run --memory=128m python:3.12-alpine python3 -c 'b=bytearray(50*2**20); print(''50ok'',end='' ''); exec(''try:\n bytearray(300*2**20); print(\''touched\'')\nexcept MemoryError: print(\''MemoryError\'')'')' }
+    Invoke-Expect 's4-pids-limit' "can't fork|Resource temporarily unavailable" { & $wl run --pids-limit 5 alpine:3.20 sh -c 'sh -c \"for i in 1 2 3 4 5 6 7 8; do sleep 2 & done; wait\"; true' }
+    # cpu cap: informational only (timing-sensitive), never fails the gate
+    Invoke-Step 's4-cpu-cap-info' { $t = Measure-Command { & $wl run --cpus 0.5 alpine:3.20 sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done' }; $t2 = Measure-Command { & $wl run alpine:3.20 sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done' }; "cpus=0.5: {0:n1}s unlimited: {1:n1}s" -f $t.TotalSeconds, $t2.TotalSeconds }
+    # orphan-free kill: killing the top-level winlinux.exe takes the whole container with it
+    Invoke-Expect 's4-orphan-kill' '^orphans-0 ' {
+      $p = Start-Process -FilePath $wl -ArgumentList @('run', 'alpine:3.20', 'sh', '-c', '"for i in $(seq 10); do sleep 100 & done; sleep 100"') -PassThru -WindowStyle Hidden
+      $kids = @()
+      for ($i = 0; $i -lt 100 -and $kids.Count -lt 10; $i++) {
+        Start-Sleep -Milliseconds 200
+        $all = Get-CimInstance Win32_Process -Filter "Name='winlinux.exe'"
+        $kids = @(); $q = @($p.Id)
+        while ($q.Count) { $n = @($all | Where-Object { $q -contains $_.ParentProcessId -and $_.ProcessId -ne $p.Id }); $q = @($n | ForEach-Object { $_.ProcessId }); $kids += $q }
+      }
+      if ($kids.Count -lt 10) { "FAIL only $($kids.Count) descendants"; return }
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      Stop-Process -Id $p.Id -Force
+      while ($sw.ElapsedMilliseconds -lt 5000 -and @(Get-Process -Id $kids -ErrorAction SilentlyContinue).Count) { Start-Sleep -Milliseconds 10 }
+      $left = @(Get-Process -Id $kids -ErrorAction SilentlyContinue).Count
+      "orphans-$left after $($sw.ElapsedMilliseconds)ms of $($kids.Count) descendants"
+      if ($left -gt 0) { Get-Process -Id $kids -ErrorAction SilentlyContinue | Stop-Process -Force }
+    }
+  }
 }
 Write-Host 'ALL GREEN'
