@@ -1075,6 +1075,19 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   recorded, and every later fork failed rebuilding it ("fork: shared vma
   0x300000000000: errno 13", sweep F3: elixir, rabbitmq). BEAM falls back to a
   single RWX map, which works. Test: `mem_tests::refused_shared_prot_leaves_no_vma`.
+* **D96** S5-01 merged: `winlinux-dockerd.exe` (crate `docker-api`), Docker
+  Engine API v1.45 over TCP (`--host tcp://127.0.0.1:2375`) and a named pipe
+  (`--pipe NAME` -> `\\.\pipe\NAME`; docker CLI: `-H npipe:////./pipe/NAME`).
+  Each container = one `winlinux run --cid <id>` child (hidden flag: forces the
+  container id/hostname, so named objects and `sigbox::post(cid, 0, 1, sig, 0)`
+  reach its init). Done: ping/version/info/events, images list/inspect/pull,
+  containers create/start/wait/list/inspect/logs/attach/kill/stop/restart/
+  delete/prune/resize. 501: image delete, exec (the running container's
+  `upper.redb` is locked by its own process). Shortcuts (see
+  `.harness/notes/S5-docker-api.md`): `-t` streams raw bytes (no pty yet; D90
+  ptys could back it), image Size 0, no `filters=`, logs replay whole file,
+  pipe has the default ACL. Tests: `cargo test -p docker-api -- --ignored`
+  (gate stage 5). NOT verified against a real `docker.exe` (none installed).
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with

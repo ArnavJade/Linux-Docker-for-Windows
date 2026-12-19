@@ -71,6 +71,9 @@ enum Cmd {
         /// Max number of processes (<= 0 = unlimited)
         #[arg(long, allow_negative_numbers = true)]
         pids_limit: Option<i64>,
+        /// Internal (winlinux-dockerd): force the container id / hostname
+        #[arg(long, hide = true)]
+        cid: Option<String>,
         image: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
@@ -252,6 +255,7 @@ fn run_container(
     keep: bool,
     volumes: Vec<String>,
     limits: Limits,
+    cid: Option<String>,
 ) -> Result<i32, String> {
     let rec = load_image(store, image).map_err(|e| e.to_string())?;
     let cfg = &rec["config"]["config"];
@@ -264,14 +268,16 @@ fn run_container(
             })
             .unwrap_or_default()
     };
-    let id = format!(
-        "{:012x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            & 0xffff_ffff_ffff
-    );
+    let id = cid.unwrap_or_else(|| {
+        format!(
+            "{:012x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                & 0xffff_ffff_ffff
+        )
+    });
     let owner = store
         .claim_container(&id, keep)
         .map_err(|e| e.to_string())?;
@@ -487,6 +493,7 @@ fn run(cli: Cli) -> Result<(), String> {
             memory,
             cpus,
             pids_limit,
+            cid,
             image,
             cmd,
         } => {
@@ -499,7 +506,7 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             let code = run_container(
                 &store, &image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
-                volume, limits,
+                volume, limits, cid,
             )
             .unwrap_or_else(|e| {
                 eprintln!("winlinux: {e}");

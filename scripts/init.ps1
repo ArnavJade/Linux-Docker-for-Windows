@@ -48,7 +48,7 @@ Invoke-Step 'build-fixtures' { powershell -NoProfile -File scripts/build-fixture
 Invoke-Step 'unit-tests' { cargo test --workspace }
 
 if ($Stage -ge 0) {
-  Invoke-Step 'build-release' { cargo build --release -p cli-runner }
+  Invoke-Step 'build-release' { cargo build --release -p cli-runner -p docker-api }
   $wl = Join-Path $root 'target/release/winlinux.exe'
   if ($Stage -ge 0) {
     foreach ($img in 'alpine:3.20', 'debian:bookworm-slim') {
@@ -216,6 +216,22 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       "orphans-$left after $($sw.ElapsedMilliseconds)ms of $($kids.Count) descendants"
       if ($left -gt 0) { Get-Process -Id $kids -ErrorAction SilentlyContinue | Stop-Process -Force }
     }
+  }
+  if ($Stage -ge 5) {
+    # S5-01: Docker Engine API daemon. Integration tests (ephemeral port, own state dir) + curl on a real port.
+    Invoke-Step 's5-dockerd-tests' { cargo test -p docker-api -- --ignored --test-threads=2 }
+    $dd = Join-Path $root 'target/release/winlinux-dockerd.exe'
+    $dp = Start-Process -FilePath $dd -ArgumentList '--host', 'tcp://127.0.0.1:23750', '--pipe', 'wl_gate', '--state-dir', (Join-Path $root '.harness/tmp/dockerd-gate') -PassThru -WindowStyle Hidden
+    try {
+      Start-Sleep -Seconds 2
+      Invoke-Expect 's5-curl-version' '"ApiVersion":"1.45"' { curl.exe -s http://127.0.0.1:23750/v1.45/version }
+      # PS 5.1 strips embedded double quotes from native args: send the JSON from a file
+      $body = Join-Path $root '.harness/tmp/s5-create.json'
+      Set-Content -Path $body -Encoding ascii -Value '{"Image":"alpine:3.20","Cmd":["echo","curl-hi"]}'
+      $cid = (curl.exe -s -X POST -H 'Content-Type: application/json' --data-binary "@$body" http://127.0.0.1:23750/containers/create | ConvertFrom-Json).Id
+      Invoke-Expect 's5-curl-run' 'curl-hi' { curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/start"; curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/wait"; curl.exe -s "http://127.0.0.1:23750/containers/$cid/logs?stdout=1" | Out-String }
+      curl.exe -s -X DELETE "http://127.0.0.1:23750/containers/$cid?force=1" | Out-Null
+    } finally { Stop-Process -Id $dp.Id -Force -ErrorAction SilentlyContinue }
   }
 }
 Write-Host 'ALL GREEN'
