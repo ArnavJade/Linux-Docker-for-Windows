@@ -977,7 +977,6 @@ fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
                 if reap {
                     m.remove(&ch.pid);
                 }
-                p.children.cv.notify_all();
             }
             let st = wait_status(code);
             let (si_code, status) = if st & 0x7f == 0 {
@@ -985,6 +984,8 @@ fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
             } else {
                 (2, st & 0x7f)
             };
+            // Linux order (F44): SIGCHLD is pending before a waiter can reap the child,
+            // else it lands late and interrupts the parent's next blocking call.
             // Always generated: `raise` drops it when ignored and unblocked, but a blocked
             // SIGCHLD must reach sigtimedwait/signalfd (tini, s6).
             p.raise(crate::signal::SigInfo {
@@ -995,6 +996,8 @@ fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
                 addr: 0,
                 value: 0,
             });
+            let _g = p.children.m.lock().unwrap();
+            p.children.cv.notify_all();
         });
 }
 

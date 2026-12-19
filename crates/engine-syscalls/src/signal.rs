@@ -107,8 +107,9 @@ impl SigInfo {
 pub fn set_restart(nr: u64, args: &[u64; 6]) {
     let restartable = match nr {
         // read write ioctl pread pwrite readv writev sendfile accept sendto recvfrom
-        // sendmsg recvmsg wait4 fcntl(F_SETLKW) flock waitid accept4 preadv pwritev
-        0 | 1 | 16..=20 | 40 | 43..=47 | 61 | 73 | 247 | 288 | 295 | 296 => true,
+        // sendmsg recvmsg wait4 fcntl(F_SETLKW) flock waitid accept4 preadv pwritev;
+        // open openat openat2 (FIFO opens wait for a partner: ERESTARTSYS)
+        0 | 1 | 2 | 16..=20 | 40 | 43..=47 | 61 | 73 | 247 | 257 | 288 | 295 | 296 | 437 => true,
         72 => args[1] == 7 || args[1] == 38, // F_SETLKW, F_OFD_SETLKW
         // futex WAIT / WAIT_BITSET without a timeout (with one: EINTR, like Linux)
         202 => matches!(args[1] & 0x7f, 0 | 9) && args[3] == 0,
@@ -480,6 +481,7 @@ impl Process {
             mask(),
             info.addr, // cr2
             fpstate,
+            engine_cpu::cpu::scratch_get(), // __reserved1[0]: fs: stub scratch slot (D56)
         ];
         u[(UC_MCONTEXT / 8) as usize..(UC_MCONTEXT / 8) as usize + mc.len()].copy_from_slice(&mc);
         u[(UC_SIGMASK / 8) as usize] = SUSPEND_RESTORE.take().unwrap_or(mask());
@@ -518,6 +520,7 @@ impl Process {
         // user-changeable flags only (CF PF AF ZF SF TF DF OF AC)
         const USER: u64 = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x400 | 0x800 | 0x40000;
         r.rflags = (r.rflags & !USER) | (mc[17] & USER);
+        engine_cpu::cpu::scratch_set(mc[24]);
         let fpstate = mc[23];
         if fpstate != 0 {
             let xs = engine_cpu::cpu::xsave_size().min(ctx.xsave.len());

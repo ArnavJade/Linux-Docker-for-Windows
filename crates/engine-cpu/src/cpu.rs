@@ -328,6 +328,19 @@ pub fn scratch_slot_disp() -> u32 {
     0x1480 + g().scratch_index * 8
 }
 
+/// The calling thread's `fs:` stub scratch slot. A signal frame saves it so a handler
+/// interrupting a stub (synchronous fault on its memory operand) cannot clobber the
+/// guest register parked there (D56).
+pub fn scratch_get() -> u64 {
+    // SAFETY: reads this thread's reserved TLS slot.
+    unsafe { TlsGetValue(g().scratch_index) as u64 }
+}
+
+pub fn scratch_set(v: u64) {
+    // SAFETY: writes this thread's reserved TLS slot.
+    unsafe { TlsSetValue(g().scratch_index, v as _) };
+}
+
 /// A real handle to the calling thread (for `interrupt` from another thread).
 pub fn current_thread_handle() -> HANDLE {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};

@@ -3,7 +3,7 @@
 // validation, a signal sent right after fork is handled (not fatal), kill(1, SIGKILL)
 // from a child does not kill init, exit_group with a live thread closes sockets
 // gracefully (peer reads all data, then EOF; B-G10), PR_SET_NAME is per thread
-// (B-G18). Prints "children OK".
+// (B-G18), SIGCHLD is delivered before waitpid returns (F44). Prints "children OK".
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,37 @@ fn many_two_threads() {
     }
     assert_eq!(reaped.load(SeqCst), N);
     eprintln!("100 children reaped by 2 threads in {:?}", t0.elapsed());
+}
+
+static CHLD: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn on_chld(_: i32) {
+    CHLD.fetch_add(1, SeqCst);
+}
+
+/// F44: Linux queues SIGCHLD before the zombie is waitable, so the handler has run by
+/// the time waitpid returns; a late SIGCHLD would interrupt the next blocking call.
+fn sigchld_before_reap() {
+    set_handler(SIGCHLD, on_chld as *const () as usize);
+    // Spinners preempt the host reaper thread, which opened the race under load.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spin: Vec<_> = (0..8)
+        .map(|_| {
+            let s = stop.clone();
+            std::thread::spawn(move || while !s.load(SeqCst) {})
+        })
+        .collect();
+    let mut late = 0;
+    for i in 1..=15 {
+        let pid = spawn(|| 0);
+        assert_eq!(wait(pid, 0).0, pid);
+        late += (CHLD.load(SeqCst) != i) as u32;
+        while CHLD.load(SeqCst) < i {} // a late one still arrives; resync
+    }
+    stop.store(true, SeqCst);
+    spin.into_iter().for_each(|t| t.join().unwrap());
+    assert_eq!(late, 0, "SIGCHLD not delivered before waitpid returned");
+    set_handler(SIGCHLD, 0);
 }
 
 fn sig_ign_autoreap() {
@@ -210,6 +241,7 @@ fn thread_names() {
 fn main() {
     many_two_threads();
     sig_ign_autoreap();
+    sigchld_before_reap();
     selectors();
     signal_right_after_fork();
     init_survives_sigkill();
