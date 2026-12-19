@@ -106,6 +106,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 'ef-rusage' '^True True True$' { & $wl run python:3.12-slim python3 -c 'import resource as r,os; u=r.getrusage(r.RUSAGE_SELF); print(u.ru_maxrss>1000, os.times().elapsed>0, os.sysconf(''SC_PHYS_PAGES'')*os.sysconf(''SC_PAGE_SIZE'')>1<<28)' }
     # EF-G15/G16/G32-36: /proc/sys table, cpuinfo from CPUID, /proc/cgroups, statm with real rss
     Invoke-Expect 'ef-procfs' '^4096-(\d+)-\1-#sub-[1-9]\d*$' { & $wl run alpine:3.20 sh -c 'echo $(cat /proc/sys/net/core/somaxconn)-$(grep -c ^processor /proc/cpuinfo)-$(nproc)-$(head -c4 /proc/cgroups)-$(cut -d\  -f2 /proc/self/statm)' }
+    # EF-G4: no console => no controlling tty: /dev/tty ENXIO, no /dev/console (stdin piped so it holds in a terminal too)
+    Invoke-Expect 'ef-dev-tty' '^enxio-nocons$' { '' | & $wl run alpine:3.20 sh -c 'true 2>/dev/null >/dev/tty && echo tty || echo -n enxio-; ls /dev/console 2>/dev/null || echo nocons' }
     Invoke-Step 'pull-nginx' { & $wl pull nginx:alpine }
     # prefork server: master + 2 workers over EPOLLET, HTTP 200, graceful quit (SIGQUIT via channel)
     Invoke-Expect 's3-nginx' '^served-2-quit-ok$' { & $wl run nginx:alpine sh -c 'sed -i s/80/18080/ /etc/nginx/conf.d/default.conf; sed -i s/auto/2/ /etc/nginx/nginx.conf; nginx 2>/dev/null; sleep 1; r=$(wget -qO- http://127.0.0.1:18080/ | grep -c Welcome); nginx -s quit 2>/dev/null; sleep 2; pgrep nginx || echo served-$r-quit-ok' }

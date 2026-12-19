@@ -599,6 +599,8 @@ impl Vfs {
                 )
             }
             VNode::File(data) => OpenFile::new(FileKind::Mem { data, path }, flags),
+            // no controlling terminal (no console): Linux open("/dev/tty") = ENXIO
+            VNode::Dev(Dev::Tty) if !crate::procfs::has_console() => return Err(ENXIO),
             VNode::Dev(d) => OpenFile::new(FileKind::Dev(d), flags),
             VNode::Symlink(_) | VNode::FdLink(..) => return Err(ELOOP),
         })
@@ -715,6 +717,9 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
     let r: Vec<&[u8]> = rest.iter().map(|v| v.as_slice()).collect();
     match mount {
         b"dev" => Ok(match r.as_slice() {
+            // /dev/console and /dev/pts/0 exist only with a terminal, like docker run -t
+            [b"console"] | [b"pts", b"0"] if !crate::procfs::has_console() => return Err(ENOENT),
+            [b"pts"] if !crate::procfs::has_console() => dir(&[]),
             [] => dir(&[
                 ("null", 2),
                 ("zero", 2),
