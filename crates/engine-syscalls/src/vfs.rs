@@ -260,6 +260,20 @@ impl OpenFile {
                 } else {
                     off.unwrap_or(*pos)
                 };
+                let mut buf = buf;
+                if crate::rlimit::fsize() != u64::MAX {
+                    // regular files only: write what fits, EFBIG + SIGXFSZ when nothing does
+                    let end = if at == u64::MAX {
+                        file.metadata().map(|m| m.len()).unwrap_or(0)
+                    } else {
+                        at
+                    };
+                    let room = crate::rlimit::fsize().saturating_sub(end);
+                    if room == 0 && !buf.is_empty() {
+                        crate::rlimit::check_fsize(u64::MAX)?;
+                    }
+                    buf = &buf[..buf.len().min(room as usize)];
+                }
                 let n = file
                     .seek_write(buf, at)
                     .map_err(|e| engine_vfs::overlay::io_errno(&e))?;

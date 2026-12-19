@@ -375,6 +375,7 @@ pub fn fork(
     ctid: u64,
     tls: u64,
 ) -> R<u32> {
+    crate::rlimit::check_nproc(p)?;
     let (r, w) = pipe::pipe()?;
     // SAFETY: r is our own handle. It is the only guest-side handle the child
     // inherits; every fd handle is duplicated into it explicitly (F30).
@@ -856,7 +857,9 @@ pub fn child_main(
         let _ = crate::guest::write_val(&p.mem, ctid, &p.pid);
     }
     p.hard_exit = exit_win;
-    Ok(Arc::new(p).run(ctx))
+    let p = Arc::new(p);
+    crate::rlimit::start(&p);
+    Ok(p.run(ctx))
 }
 
 /// Duplicates our handle `h` into process `target`; 0 on failure (the child then

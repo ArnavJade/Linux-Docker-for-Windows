@@ -14,10 +14,16 @@ use engine_abi::errno::*;
 use engine_abi::flags::*;
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::System::Memory::*;
 
 pub const PAGE: u64 = 0x1000;
+/// RLIMIT_AS / RLIMIT_DATA soft limits (rlimit.rs keeps them current; one guest process
+/// per OS process). shortcut: totals are summed over the VMA map, only while a limit
+/// is finite; upgrade to a running counter if limited processes get many VMAs.
+pub static AS_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+pub static DATA_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 const GRAN: u64 = 0x10000;
 const ARENA_BASE: u64 = 0x1000_0000_0000;
 const ARENA_SIZE: u64 = 0x100_0000_0000; // 1 TiB of address space, reserved only
@@ -122,6 +128,27 @@ impl Drop for GuestMemory {
 }
 
 impl Inner {
+    /// Would adding `len` bytes (`data`: private writable) cross RLIMIT_AS / RLIMIT_DATA?
+    fn over_limit(&self, len: u64, data: bool) -> bool {
+        let (a, d) = (
+            AS_LIMIT.load(Ordering::Relaxed),
+            DATA_LIMIT.load(Ordering::Relaxed),
+        );
+        let sum = |f: &dyn Fn(&Vma) -> bool| {
+            self.vmas
+                .iter()
+                .filter(|(_, v)| f(v))
+                .map(|(&s, v)| v.end - s)
+                .sum::<u64>()
+        };
+        (a != u64::MAX && sum(&|_| true).saturating_add(len) > a)
+            || (data
+                && d != u64::MAX
+                && sum(&|v| !v.shared && v.prot & PROT_WRITE != 0 && v.name != "[stack]")
+                    .saturating_add(len)
+                    > d)
+    }
+
     /// Splits VMAs so that `lo` and `hi` are boundaries.
     fn carve(&mut self, lo: u64, hi: u64) {
         for at in [lo, hi] {
@@ -348,6 +375,10 @@ impl GuestMemory {
         // exact bytes: a file section may end mid-page, and a view may not exceed it
         let size = delta + len;
         let mut m = self.inner.lock().unwrap();
+        if m.over_limit(page_up(len), false) {
+            close();
+            return Err(ENOMEM);
+        }
         let Some(base) = m.find_free_shared((size + GRAN - 1) & !(GRAN - 1)) else {
             close();
             return Err(ENOMEM);
@@ -455,6 +486,12 @@ impl GuestMemory {
             return Err(if len == 0 { EINVAL } else { ENOMEM });
         }
         let mut m = self.inner.lock().unwrap();
+        // shortcut: a MAP_FIXED replace is not counted (it only shrinks or keeps the total).
+        if !(fixed && m.overlaps(addr, addr.saturating_add(len)))
+            && m.over_limit(len, prot & PROT_WRITE != 0)
+        {
+            return Err(ENOMEM);
+        }
         let start = if fixed || noreplace {
             if addr & (PAGE - 1) != 0 || addr.checked_add(len).is_none_or(|e| e > (1 << 47)) {
                 return Err(EINVAL);

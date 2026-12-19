@@ -87,6 +87,7 @@ if ($Stage -ge 0) {
     # job control: SIGSTOP/SIGCONT, wait4 WUNTRACED/WCONTINUED, SIGTERM held while stopped
     Invoke-Expect 's3-jobctl-fixture' '^jobctl OK$' { & $wl run --host-elf target/fixtures/jobctl alpine:3.20 }
     Invoke-Expect 's3-stop-term-cont' '^T-alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 5 & p=$!; sleep 0.3; kill -STOP $p; sleep 0.3; read x y s z < /proc/$p/stat; kill -TERM $p; sleep 0.3; kill -0 $p && a=alive; kill -CONT $p; wait $p; echo $s-$a-$?' }
+    Invoke-Expect 's3-rlimits-fixture' '^rlimits OK$' { & $wl run --host-elf target/fixtures/rlimits alpine:3.20 }
     Invoke-Expect 's3-futex-ops-fixture' '^futex_ops OK$' { & $wl run --host-elf target/fixtures/futex_ops alpine:3.20 }
     Invoke-Expect 's3-fdident-fixture' '^fdident OK$' { & $wl run --host-elf target/fixtures/fdident alpine:3.20 }
     Invoke-Expect 's3-python-memfd-fork' '^mfd-c-t-c$' { & $wl run python:3.12-slim python3 -c 'import os,tempfile,sys; fd=os.memfd_create(chr(109)); os.write(fd,bytes([109,102,100,45])); t=tempfile.TemporaryFile(); p=os.fork(); (sys.stdout.write(os.pread(fd,4,0).decode()+chr(99)+chr(45)), sys.stdout.flush(), t.write(bytes([116,45,99])), t.flush(), os._exit(0)) if p==0 else None; os.waitpid(p,0); t.seek(0); print(t.read().decode())' }
@@ -115,6 +116,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 'ef-runcfg-env' '^2-1-/x/y$' { & $wl run -e A=1 -e A=2 -w /x/y alpine:3.20 sh -c 'echo $A-$(env | grep -c ^A=)-$(pwd)' }
     # EF-G23 rlimits: soft/hard store, no CAP_SYS_RESOURCE, /proc/self/limits
     Invoke-Expect 'ef-rlimit' '^eperm-Max open files +4096 +4096 +files' { & $wl run alpine:3.20 sh -c 'ulimit -n 4096; ulimit -Hn 9999 2>/dev/null || echo -n eperm-; grep open.files /proc/self/limits' }
+    # RLIMIT_FSIZE: dd past the limit dies of SIGXFSZ (shell reports 153), like Linux
+    Invoke-Expect 'ef-rlimit-fsize' '^153$' { & $wl run alpine:3.20 sh -c '(ulimit -f 1; dd if=/dev/zero of=/tmp/x bs=1k count=10 2>/dev/null); echo $?' }
     # EF-G12/G24: getrusage (GetProcessTimes/maxrss), times(), sysinfo (same source as /proc/meminfo)
     Invoke-Expect 'ef-rusage' '^True True True$' { & $wl run python:3.12-slim python3 -c 'import resource as r,os; u=r.getrusage(r.RUSAGE_SELF); print(u.ru_maxrss>1000, os.times().elapsed>0, os.sysconf(''SC_PHYS_PAGES'')*os.sysconf(''SC_PAGE_SIZE'')>1<<28)' }
     # EF-G15/G16/G32-36: /proc/sys table, cpuinfo from CPUID, /proc/cgroups, statm with real rss
