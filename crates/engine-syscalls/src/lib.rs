@@ -8,6 +8,7 @@ pub mod guest;
 pub mod locks;
 pub mod net;
 pub mod netlink;
+pub mod pidfd;
 pub mod pipe;
 pub mod procfs;
 pub mod proctab;
@@ -407,6 +408,7 @@ impl Process {
             FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
             FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
             FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
+            FileKind::PidFd(_) => b"anon_inode:[pidfd]".to_vec(),
         }
     }
 

@@ -161,6 +161,13 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
                 0
             }
         }
+        FileKind::PidFd(pf) => {
+            if pf.exited() {
+                events & EPOLLIN
+            } else {
+                0
+            }
+        }
         FileKind::SignalFd(m) => {
             if crate::signal::pending_in(m.load(std::sync::atomic::Ordering::Relaxed)) {
                 events & EPOLLIN
