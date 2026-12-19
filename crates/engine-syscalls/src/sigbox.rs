@@ -138,8 +138,8 @@ pub fn send(p: &Process, pid: u32, sig: u32) -> R<()> {
         if h.is_null() {
             return Err(ESRCH);
         }
-        let r = if sig == 0 {
-            Ok(())
+        let r = if sig == 0 || pid == 1 && (sig == signal::SIGKILL || sig == signal::SIGSTOP) {
+            Ok(()) // Linux: init ignores SIGKILL/SIGSTOP from inside its pid namespace
         } else if sig == signal::SIGKILL {
             let ph = OpenProcess(PROCESS_TERMINATE, 0, pid);
             let ok = !ph.is_null() && TerminateProcess(ph, crate::fork::SIGNALED | sig) != 0;
