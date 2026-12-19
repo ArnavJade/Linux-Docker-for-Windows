@@ -17,6 +17,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once at startup
 enum Cmd {
     /// Pull an image (linux/amd64) from a registry
     Pull { image: String },
@@ -61,6 +62,15 @@ enum Cmd {
         /// Bind mount a host directory or file: HOSTPATH:CONTAINERPATH[:ro]
         #[arg(short = 'v', long = "volume")]
         volume: Vec<String>,
+        /// Memory limit, e.g. 128m, 1g (bytes with optional b/k/m/g suffix)
+        #[arg(short = 'm', long, value_parser = parse_memory)]
+        memory: Option<u64>,
+        /// CPU limit as a number of CPUs, e.g. 0.5 or 1.5
+        #[arg(long, value_parser = parse_cpus)]
+        cpus: Option<f64>,
+        /// Max number of processes (<= 0 = unlimited)
+        #[arg(long, allow_negative_numbers = true)]
+        pids_limit: Option<i64>,
         image: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
@@ -130,9 +140,42 @@ fn add_volumes(p: &mut Process, vols: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Default)]
+struct Limits {
+    memory: Option<u64>,
+    cpus: Option<f64>,
+    pids: Option<u32>,
+}
+
+/// docker-style byte count: a number with an optional b/k/m/g suffix (case-insensitive).
+fn parse_memory(s: &str) -> Result<u64, String> {
+    let l = s.to_ascii_lowercase();
+    let (num, mul) = match l.chars().last() {
+        Some('b') => (&l[..l.len() - 1], 1u64),
+        Some('k') => (&l[..l.len() - 1], 1 << 10),
+        Some('m') => (&l[..l.len() - 1], 1 << 20),
+        Some('g') => (&l[..l.len() - 1], 1 << 30),
+        _ => (l.as_str(), 1),
+    };
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("invalid memory size: {s}"))?;
+    n.checked_mul(mul)
+        .filter(|&b| b > 0)
+        .ok_or_else(|| format!("invalid memory size: {s}"))
+}
+
+fn parse_cpus(s: &str) -> Result<f64, String> {
+    s.parse::<f64>()
+        .ok()
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .ok_or_else(|| format!("invalid --cpus: {s}"))
+}
+
 /// Puts this process (and so every forked child) in a kill-on-close job: when the
 /// container's init exits, the rest of the container dies with it (docker semantics).
-fn contain_children() {
+/// The job also carries the `--memory/--cpus/--pids-limit` limits.
+fn contain_children(lim: Limits) {
     use windows_sys::Win32::System::JobObjects::*;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: plain Win32 calls on a job we create; the handle is deliberately leaked
@@ -144,12 +187,33 @@ fn contain_children() {
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(m) = lim.memory {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            info.JobMemoryLimit = m as usize;
+        }
+        if let Some(p) = lim.pids {
+            info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            info.BasicLimitInformation.ActiveProcessLimit = p;
+        }
         SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,
             &info as *const _ as _,
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
+        if let Some(c) = lim.cpus {
+            let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+            let mut r: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = std::mem::zeroed();
+            r.ControlFlags =
+                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+            r.Anonymous.CpuRate = ((c / ncpu * 10000.0).round() as u32).clamp(1, 10000);
+            SetInformationJobObject(
+                job,
+                JobObjectCpuRateControlInformation,
+                &r as *const _ as _,
+                size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            );
+        }
         if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
             eprintln!("winlinux: warning: cannot create container job; children may outlive init");
         }
@@ -187,6 +251,7 @@ fn run_container(
     strace: bool,
     keep: bool,
     volumes: Vec<String>,
+    limits: Limits,
 ) -> Result<i32, String> {
     let rec = load_image(store, image).map_err(|e| e.to_string())?;
     let cfg = &rec["config"]["config"];
@@ -216,7 +281,7 @@ fn run_container(
         std::thread::spawn(move || s.sweep_containers(std::time::Duration::from_secs(60)));
     }
     let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
-    contain_children();
+    contain_children(limits);
     let mut p = Process::new(ov, &id, strace)?;
     p.mount_args = vec![
         store.root.to_string_lossy().into_owned(),
@@ -419,12 +484,22 @@ fn run(cli: Cli) -> Result<(), String> {
             interactive: _,
             keep,
             volume,
+            memory,
+            cpus,
+            pids_limit,
             image,
             cmd,
         } => {
+            let limits = Limits {
+                memory,
+                cpus,
+                pids: pids_limit
+                    .filter(|&p| p > 0)
+                    .map(|p| p.min(u32::MAX as i64) as u32),
+            };
             let code = run_container(
                 &store, &image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
-                volume,
+                volume, limits,
             )
             .unwrap_or_else(|e| {
                 eprintln!("winlinux: {e}");
@@ -454,5 +529,30 @@ fn main() -> ExitCode {
             eprintln!("winlinux: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+
+    #[test]
+    fn memory_suffixes() {
+        assert_eq!(parse_memory("128m"), Ok(128 << 20));
+        assert_eq!(parse_memory("1G"), Ok(1 << 30));
+        assert_eq!(parse_memory("512k"), Ok(512 << 10));
+        assert_eq!(parse_memory("4096"), Ok(4096));
+        assert_eq!(parse_memory("10b"), Ok(10));
+        assert!(
+            parse_memory("0").is_err() && parse_memory("m").is_err() && parse_memory("1x").is_err()
+        );
+    }
+
+    #[test]
+    fn cpus() {
+        assert_eq!(parse_cpus("1.5"), Ok(1.5));
+        assert!(
+            parse_cpus("0").is_err() && parse_cpus("-1").is_err() && parse_cpus("abc").is_err()
+        );
     }
 }
