@@ -8,12 +8,17 @@ use engine_abi::flags::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, i32>;
 pub type Comps = Vec<Vec<u8>>;
 
 pub fn io_errno(e: &io::Error) -> i32 {
     use io::ErrorKind as K;
+    if let Some(Errno(n)) = e.get_ref().and_then(|x| x.downcast_ref::<Errno>()) {
+        return *n;
+    }
     match e.kind() {
         K::NotFound => ENOENT,
         K::PermissionDenied => EACCES,
@@ -54,9 +59,12 @@ pub struct Node {
 }
 
 impl Node {
-    /// Stable st_ino across the overlay.
+    /// st_ino, stable across copy-up: a copied-up inode reports its lower origin.
     pub fn st_ino(&self) -> u64 {
-        ((self.layer as u64) << 48) ^ self.ino
+        match self.inode.origin {
+            0 => ((self.layer as u64) << 48) ^ self.ino,
+            o => o,
+        }
     }
 }
 
@@ -117,22 +125,21 @@ impl Overlay {
 
     pub fn lookup(&self, dir: &Node, name: &[u8]) -> Res<Option<Node>> {
         for (k, &(l, ino)) in dir.dirs.iter().enumerate() {
-            let child = match self.layers[l].lookup(ino, name).map_err(ioe)? {
+            let (child, inode) = match self.layers[l].lookup_inode(ino, name).map_err(ioe)? {
                 None => continue,
-                Some(WHITEOUT) => return Ok(None),
-                Some(c) => c,
+                Some((WHITEOUT, _)) => return Ok(None),
+                Some((c, i)) => (c, i.ok_or(EIO)?),
             };
-            let inode = self.inode_of(l, child)?;
             let mut dirs = Vec::new();
             if inode.is_dir() {
                 dirs.push((l, child));
                 if !inode.opaque {
                     for &(l2, ino2) in &dir.dirs[k + 1..] {
-                        match self.layers[l2].lookup(ino2, name).map_err(ioe)? {
+                        match self.layers[l2].lookup_inode(ino2, name).map_err(ioe)? {
                             None => continue,
-                            Some(WHITEOUT) => break,
-                            Some(c2) => {
-                                let n2 = self.inode_of(l2, c2)?;
+                            Some((WHITEOUT, _)) => break,
+                            Some((c2, n2)) => {
+                                let n2 = n2.ok_or(EIO)?;
                                 if !n2.is_dir() {
                                     break;
                                 }
@@ -289,55 +296,137 @@ impl Overlay {
 
     /// Current size (upper files are measured on disk since writes bypass the DB).
     pub fn size_of(&self, n: &Node) -> u64 {
-        match n.inode.data {
-            Data::Upper => std::fs::metadata(self.upper_file(n.ino))
-                .map(|m| m.len())
-                .unwrap_or(0),
-            _ => n.inode.size,
-        }
+        self.size_times(n).0
     }
 
-    /// Ensures the object at `comps` lives in the upper layer; returns its upper node.
+    /// Size and [atime, mtime, ctime] for stat. Upper data files take size and mtime
+    /// from the host file (NTFS updates them on every write, from any process); ctime
+    /// is the later of that and the record's; atime never precedes mtime (noatime-like:
+    /// only utimensat stores an atime).
+    pub fn size_times(&self, n: &Node) -> (u64, [(i64, u32); 3]) {
+        let i = &n.inode;
+        let (mut size, mut m, mut c) = (i.size, (i.mtime, i.mtime_nsec), (i.ctime, i.ctime_nsec));
+        if i.data == Data::Upper {
+            let md = std::fs::metadata(self.upper_file(n.ino));
+            size = md.as_ref().map_or(0, |m| m.len());
+            if let Some(t) = md.ok().and_then(|m| m.modified().ok()) {
+                m = unix_time(t);
+                c = c.max(m);
+            }
+        }
+        (size, [(i.atime, i.atime_nsec).max(m), m, c])
+    }
+
+    /// Ensures the object at `comps` lives in the upper layer with its own data file
+    /// (for writing); returns its upper node. The data is copied outside the database
+    /// transaction (no gate held), into a temp file that the winner of a racing
+    /// copy-up publishes; the loser discards its copy and uses the winner's.
     pub fn copy_up(&self, comps: &[Vec<u8>]) -> Res<Node> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let n = self.copy_up_meta(comps)?;
+        if !n.inode.is_reg() || n.inode.data == Data::Upper {
+            return Ok(n);
+        }
+        let dst = self.upper_file(n.ino);
+        let tmp = dst.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let src = self.data_path(&n);
+        let copied = match &src {
+            Some(s) => std::fs::copy(s, &tmp).map(drop),
+            None => std::fs::File::create(&tmp).map(drop),
+        };
+        // the host file's LastWriteTime is the mtime from now on: keep the lower one
+        let mtime = sys_time(n.inode.mtime, n.inode.mtime_nsec);
+        let copied = copied.and_then(|()| {
+            std::fs::File::options()
+                .write(true)
+                .open(&tmp)?
+                .set_modified(mtime)
+        });
+        let r = copied.and_then(|()| {
+            self.layers[0].write(|w| {
+                let Some(mut i) = w.inode(n.ino)? else {
+                    return fail(ENOENT); // unlinked meanwhile
+                };
+                if i.data != Data::Upper {
+                    std::fs::rename(&tmp, &dst)?;
+                    i.data = Data::Upper;
+                    w.put_inode(n.ino, &i)?;
+                }
+                Ok(i)
+            })
+        });
+        let _ = std::fs::remove_file(&tmp); // the loser's (or a failed) copy
+        Ok(Node {
+            inode: r.map_err(ioe)?,
+            ..n
+        })
+    }
+
+    /// Ensures every component of `comps` exists in the upper layer, metadata only:
+    /// a copied-up regular file keeps referencing its lower blob (blobs are immutable
+    /// and content-addressed) until `copy_up` gives it a data file.
+    fn copy_up_meta(&self, comps: &[Vec<u8>]) -> Res<Node> {
         let mut cur = self.root()?;
         for c in comps {
-            let n = self.lookup(&cur, c)?.ok_or(ENOENT)?;
-            if n.layer != 0 {
-                let mut inode = n.inode.clone();
-                let src = self.data_path(&n);
-                let upper_parent = cur.ino;
-                self.layers[0]
-                    .write(|w| {
-                        let ino = w.alloc_ino()?;
-                        if inode.is_reg() {
-                            let dst = self.upper_file(ino);
-                            match &src {
-                                Some(s) => {
-                                    std::fs::copy(s, &dst)?;
-                                }
-                                None => {
-                                    std::fs::File::create(&dst)?;
-                                }
-                            }
-                            inode.data = Data::Upper;
-                            inode.nlink = 1;
-                        }
-                        if inode.is_dir() {
-                            inode.opaque = false;
-                        }
-                        w.put_inode(ino, &inode)?;
-                        w.set_dirent(upper_parent, c, ino)
-                    })
-                    .map_err(ioe)?;
-            }
-            cur = self.lookup(&cur, c)?.ok_or(EIO)?;
-            debug_assert_eq!(cur.layer, 0);
+            cur = self.up_child(&cur, c)?;
         }
         Ok(cur)
     }
 
-    fn lower_has(&self, parent: &Node, name: &[u8]) -> Res<bool> {
-        let lower = Node {
+    /// `copy_up_meta` for an already-resolved node at `comps`.
+    fn ensure_upper(&self, comps: &[Vec<u8>], n: Node) -> Res<Node> {
+        if n.layer == 0 {
+            return Ok(n); // an upper object implies upper ancestors
+        }
+        self.copy_up_meta(comps)
+    }
+
+    /// Copies child `name` of upper directory `dir` up (metadata only) if it is lower.
+    fn up_child(&self, dir: &Node, name: &[u8]) -> Res<Node> {
+        let n = self.lookup(dir, name)?.ok_or(ENOENT)?;
+        if n.layer == 0 {
+            return Ok(n);
+        }
+        let mut inode = n.inode.clone();
+        inode.origin = n.st_ino();
+        if inode.is_reg() {
+            // shortcut: the other lower names of a hard-linked file keep the same st_ino
+            // while this one diverges; give lower hard links an index when an image needs it.
+            inode.nlink = 1; // lower hard links split at copy-up (overlayfs without index)
+        }
+        if inode.is_dir() {
+            inode.opaque = false;
+        }
+        self.layers[0]
+            .write(|w| {
+                if w.inode(dir.ino)?.is_none() {
+                    return fail(ENOENT);
+                }
+                match w.lookup(dir.ino, name)? {
+                    // Still the lower object (lower layers are immutable): copy it up.
+                    None => {
+                        let ino = w.alloc_ino()?;
+                        w.put_inode(ino, &inode)?;
+                        w.set_dirent(dir.ino, name, ino)
+                    }
+                    Some(WHITEOUT) => fail(ENOENT), // removed meanwhile
+                    Some(_) => Ok(()),              // another process copied it up first
+                }
+            })
+            .map_err(ioe)?;
+        match self.lookup(dir, name)? {
+            Some(n) if n.layer == 0 => Ok(n),
+            _ => Err(ENOENT),
+        }
+    }
+
+    /// `parent` restricted to its lower-layer parts.
+    fn lower_view(parent: &Node) -> Node {
+        Node {
             dirs: parent
                 .dirs
                 .iter()
@@ -345,58 +434,131 @@ impl Overlay {
                 .filter(|&(l, _)| l != 0)
                 .collect(),
             ..parent.clone()
-        };
-        Ok(self.lookup(&lower, name)?.is_some())
+        }
     }
 
-    /// Creates a new object `name` in directory `parent`. Regular files get an empty upper data file.
+    fn lower_has(&self, parent: &Node, name: &[u8]) -> Res<bool> {
+        Ok(self.lookup(&Self::lower_view(parent), name)?.is_some())
+    }
+
+    /// Names a directory gets from its lower parts (for emptiness checks in a write).
+    fn lower_children(&self, n: &Node) -> Res<Vec<Vec<u8>>> {
+        if !n.inode.is_dir() {
+            return Ok(Vec::new());
+        }
+        let v = self.readdir(&Self::lower_view(n))?;
+        Ok(v.into_iter().map(|(name, _)| name).collect())
+    }
+
+    /// Runs `f` again while it reports that the state seen before its write
+    /// transaction changed (another process won a race).
+    fn optimistic<T>(&self, mut f: impl FnMut() -> Res<T>) -> Res<T> {
+        for _ in 0..1000 {
+            match f() {
+                Err(RETRY) => std::thread::yield_now(),
+                r => return r,
+            }
+        }
+        Err(EIO)
+    }
+
+    /// Creates a new object `name` in directory `parent`. Regular files get an empty upper
+    /// data file. The existence check and the insert are one transaction, so exactly one
+    /// of racing O_EXCL / mkdir callers wins.
     pub fn create(&self, parent: &[Vec<u8>], name: &[u8], mut inode: Inode) -> Res<Node> {
-        let pnode = self.walk(parent)?;
-        if self.lookup(&pnode, name)?.is_some() {
-            return Err(EEXIST);
-        }
-        if inode.is_dir() && self.lower_has(&pnode, name)? {
-            inode.opaque = true; // re-creating over a whiteout: hide the lower dir's contents
-        }
-        let up = self.copy_up(parent)?;
-        self.layers[0]
-            .write(|w| {
-                let ino = w.alloc_ino()?;
-                if inode.is_reg() {
-                    std::fs::File::create(self.upper_file(ino))?;
-                    inode.data = Data::Upper;
-                }
-                w.put_inode(ino, &inode)?;
-                w.set_dirent(up.ino, name, ino)
-            })
-            .map_err(ioe)?;
-        self.lookup(&self.walk(parent)?, name)?.ok_or(EIO)
+        let t = now();
+        (inode.mtime, inode.mtime_nsec) = t;
+        (inode.atime, inode.atime_nsec) = t;
+        (inode.ctime, inode.ctime_nsec) = t;
+        self.optimistic(|| {
+            let pnode = self.walk(parent)?;
+            if self.lookup(&pnode, name)?.is_some() {
+                return Err(EEXIST); // also spares `mkdir -p` a copy-up of existing dirs
+            }
+            let up = self.ensure_upper(parent, pnode)?;
+            let in_lower = self.lower_has(&up, name)?;
+            let mut inode = inode.clone();
+            self.layers[0]
+                .write(|w| {
+                    touch(w, up.ino, true)?; // RETRY if the parent was removed meanwhile
+                    match w.lookup(up.ino, name)? {
+                        // re-creating over a whiteout: hide the lower dir's contents
+                        Some(WHITEOUT) => inode.opaque = inode.is_dir() && in_lower,
+                        Some(_) => return fail(EEXIST),
+                        None if in_lower => return fail(EEXIST),
+                        None => {}
+                    }
+                    let ino = w.alloc_ino()?;
+                    if inode.is_reg() {
+                        std::fs::File::create(self.upper_file(ino))?;
+                        inode.data = Data::Upper;
+                    }
+                    w.put_inode(ino, &inode)?;
+                    w.set_dirent(up.ino, name, ino)?;
+                    let dirs = if inode.is_dir() {
+                        vec![(0, ino)]
+                    } else {
+                        vec![]
+                    };
+                    Ok(Node {
+                        layer: 0,
+                        ino,
+                        inode,
+                        dirs,
+                    })
+                })
+                .map_err(ioe)
+        })
     }
 
     /// Removes `name` from `parent` (unlink / rmdir semantics checked by `dir`).
     pub fn remove(&self, parent: &[Vec<u8>], name: &[u8], dir: bool) -> Res<()> {
-        let pnode = self.walk(parent)?;
-        let n = self.lookup(&pnode, name)?.ok_or(ENOENT)?;
-        match (dir, n.inode.is_dir()) {
-            (true, false) => return Err(ENOTDIR),
-            (false, true) => return Err(EISDIR),
-            (true, true) if !self.readdir(&n)?.is_empty() => return Err(ENOTEMPTY),
-            _ => {}
+        self.optimistic(|| {
+            let pnode = self.walk(parent)?;
+            let n = self.lookup(&pnode, name)?.ok_or(ENOENT)?;
+            match (dir, n.inode.is_dir()) {
+                (true, false) => return Err(ENOTDIR),
+                (false, true) => return Err(EISDIR),
+                _ => {}
+            }
+            let kids = self.lower_children(&n)?;
+            let up = self.ensure_upper(parent, pnode)?;
+            let whiteout = self.lower_has(&up, name)?;
+            self.layers[0]
+                .write(|w| {
+                    unchanged(w, up.ino, name, Some(&n))?;
+                    self.drop_entry(w, up.ino, name, &n, &kids)?;
+                    if whiteout {
+                        w.set_dirent(up.ino, name, WHITEOUT)?;
+                    }
+                    touch(w, up.ino, true)
+                })
+                .map_err(ioe)
+        })
+    }
+
+    /// Inside a write: unlinks object `n` (already validated by `unchanged`) from upper
+    /// directory `dir`; a directory must be empty, counting `lower_kids` not whited out.
+    fn drop_entry(
+        &self,
+        w: &mut crate::layer::Writer,
+        dir: u64,
+        name: &[u8],
+        n: &Node,
+        lower_kids: &[Vec<u8>],
+    ) -> io::Result<()> {
+        if n.inode.is_dir() {
+            let upper = if n.layer == 0 { w.list(n.ino)? } else { vec![] };
+            let hidden = |k: &Vec<u8>| upper.iter().any(|(m, i)| m == k && *i == WHITEOUT);
+            if upper.iter().any(|&(_, i)| i != WHITEOUT) || !lower_kids.iter().all(hidden) {
+                return fail(ENOTEMPTY);
+            }
         }
-        let whiteout = self.lower_has(&pnode, name)?;
-        let up = self.copy_up(parent)?;
-        self.layers[0]
-            .write(|w| {
-                if n.layer == 0 {
-                    w.remove_dirent(up.ino, name)?;
-                    self.drop_link(w, n.ino)?;
-                }
-                if whiteout {
-                    w.set_dirent(up.ino, name, WHITEOUT)?;
-                }
-                Ok(())
-            })
-            .map_err(ioe)
+        if n.layer == 0 {
+            w.remove_dirent(dir, name)?;
+            self.drop_link(w, n.ino)?;
+        }
+        Ok(())
     }
 
     /// Decrements nlink of an upper inode, deleting it (and its data/children) at zero.
@@ -406,6 +568,7 @@ impl Overlay {
         };
         if !n.is_dir() && n.nlink > 1 {
             n.nlink -= 1;
+            (n.ctime, n.ctime_nsec) = now();
             return w.put_inode(ino, &n);
         }
         if n.is_dir() {
@@ -422,8 +585,10 @@ impl Overlay {
         Ok(())
     }
 
-    /// rename(2). Directories that have lower-layer parts return EXDEV (like overlayfs
-    /// without redirect_dir); callers such as `mv` fall back to copy+delete.
+    /// rename(2), atomic: copy-ups first (metadata only, idempotent), then one
+    /// transaction re-validates both names, replaces the destination and moves the entry.
+    /// Directories that have lower-layer parts return EXDEV (like overlayfs without
+    /// redirect_dir); callers such as `mv` fall back to copy+delete.
     pub fn rename(
         &self,
         sp: &[Vec<u8>],
@@ -432,86 +597,207 @@ impl Overlay {
         dn: &[u8],
         noreplace: bool,
     ) -> Res<()> {
-        let spn = self.walk(sp)?;
-        let src = self.lookup(&spn, sn)?.ok_or(ENOENT)?;
-        if src.inode.is_dir() && src.dirs.iter().any(|&(l, _)| l != 0) {
-            return Err(EXDEV);
-        }
-        if sp == dp && sn == dn {
-            return Ok(());
-        }
-        let mut dst_path = dp.to_vec();
-        dst_path.push(dn.to_vec());
-        if src.inode.is_dir() && dst_path.starts_with(&[sp, &[sn.to_vec()]].concat()) {
-            return Err(EINVAL); // moving a dir into itself
-        }
-        let dpn = self.walk(dp)?;
-        if let Some(d) = self.lookup(&dpn, dn)? {
-            if noreplace {
-                return Err(EEXIST);
+        self.optimistic(|| {
+            let spn = self.walk(sp)?;
+            let src = self.lookup(&spn, sn)?.ok_or(ENOENT)?;
+            if src.inode.is_dir() && src.dirs.iter().any(|&(l, _)| l != 0) {
+                return Err(EXDEV);
             }
-            match (src.inode.is_dir(), d.inode.is_dir()) {
-                (true, false) => return Err(ENOTDIR),
-                (false, true) => return Err(EISDIR),
-                _ => {}
+            if sp == dp && sn == dn {
+                return Ok(());
             }
-            self.remove(dp, dn, d.inode.is_dir())?;
-        }
-        let mut src_path = sp.to_vec();
-        src_path.push(sn.to_vec());
-        let s = self.copy_up(&src_path)?;
-        let sup = self.copy_up(sp)?;
-        let dup = self.copy_up(dp)?;
-        let src_whiteout = self.lower_has(&self.walk(sp)?, sn)?;
-        let dst_opaque = s.inode.is_dir() && self.lower_has(&self.walk(dp)?, dn)?;
-        self.layers[0]
-            .write(|w| {
-                w.remove_dirent(sup.ino, sn)?;
-                if src_whiteout {
-                    w.set_dirent(sup.ino, sn, WHITEOUT)?;
+            let mut dst_path = dp.to_vec();
+            dst_path.push(dn.to_vec());
+            if src.inode.is_dir() && dst_path.starts_with(&[sp, &[sn.to_vec()]].concat()) {
+                return Err(EINVAL); // moving a dir into itself
+            }
+            let dpn = self.walk(dp)?;
+            let dst = self.lookup(&dpn, dn)?;
+            if let Some(d) = &dst {
+                if noreplace {
+                    return Err(EEXIST);
                 }
-                if dst_opaque && let Some(mut i) = w.inode(s.ino)? {
-                    i.opaque = true;
-                    w.put_inode(s.ino, &i)?;
+                match (src.inode.is_dir(), d.inode.is_dir()) {
+                    (true, false) => return Err(ENOTDIR),
+                    (false, true) => return Err(EISDIR),
+                    _ => {}
                 }
-                w.set_dirent(dup.ino, dn, s.ino)
-            })
-            .map_err(ioe)
+                if (d.layer, d.ino) == (src.layer, src.ino) {
+                    return Ok(()); // two hard links to one inode: a no-op
+                }
+            }
+            let kids = dst
+                .as_ref()
+                .map_or(Ok(vec![]), |d| self.lower_children(d))?;
+            let sup = self.ensure_upper(sp, spn)?;
+            let s = self.up_child(&sup, sn)?;
+            let dup = self.ensure_upper(dp, dpn)?;
+            let src_whiteout = self.lower_has(&sup, sn)?;
+            let dst_opaque = s.inode.is_dir() && self.lower_has(&dup, dn)?;
+            self.layers[0]
+                .write(|w| {
+                    unchanged(w, sup.ino, sn, Some(&s))?;
+                    unchanged(w, dup.ino, dn, dst.as_ref())?;
+                    if let Some(d) = &dst {
+                        self.drop_entry(w, dup.ino, dn, d, &kids)?;
+                    }
+                    w.remove_dirent(sup.ino, sn)?;
+                    if src_whiteout {
+                        w.set_dirent(sup.ino, sn, WHITEOUT)?;
+                    }
+                    if dst_opaque && let Some(mut i) = w.inode(s.ino)? {
+                        i.opaque = true;
+                        w.put_inode(s.ino, &i)?;
+                    }
+                    w.set_dirent(dup.ino, dn, s.ino)?;
+                    touch(w, sup.ino, true)?;
+                    if dup.ino != sup.ino {
+                        touch(w, dup.ino, true)?;
+                    }
+                    touch(w, s.ino, false)
+                })
+                .map_err(ioe)
+        })
     }
 
     /// Hard link: `target` (non-dir) gets a new name `dn` in `dp`.
     pub fn link(&self, target: &[Vec<u8>], dp: &[Vec<u8>], dn: &[u8]) -> Res<()> {
-        let t = self.walk(target)?;
-        if t.inode.is_dir() {
-            return Err(EPERM);
-        }
-        if self.lookup(&self.walk(dp)?, dn)?.is_some() {
-            return Err(EEXIST);
-        }
-        let t = self.copy_up(target)?;
-        let dup = self.copy_up(dp)?;
-        self.layers[0]
-            .write(|w| {
-                let mut i = w
-                    .inode(t.ino)?
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-                i.nlink += 1;
-                w.put_inode(t.ino, &i)?;
-                w.set_dirent(dup.ino, dn, t.ino)
-            })
-            .map_err(ioe)
+        self.optimistic(|| {
+            let t = self.walk(target)?;
+            if t.inode.is_dir() {
+                return Err(EPERM);
+            }
+            if self.lookup(&self.walk(dp)?, dn)?.is_some() {
+                return Err(EEXIST);
+            }
+            let t = self.copy_up_meta(target)?;
+            let dup = self.copy_up_meta(dp)?;
+            let in_lower = self.lower_has(&dup, dn)?;
+            self.layers[0]
+                .write(|w| {
+                    match w.lookup(dup.ino, dn)? {
+                        Some(WHITEOUT) => {}
+                        Some(_) => return fail(EEXIST),
+                        None if in_lower => return fail(EEXIST),
+                        None => {}
+                    }
+                    let Some(mut i) = w.inode(t.ino)? else {
+                        return fail(RETRY); // target unlinked meanwhile
+                    };
+                    touch(w, dup.ino, true)?;
+                    i.nlink += 1;
+                    (i.ctime, i.ctime_nsec) = now();
+                    w.put_inode(t.ino, &i)?;
+                    w.set_dirent(dup.ino, dn, t.ino)
+                })
+                .map_err(ioe)
+        })
     }
 
-    /// chmod/chown/utimens: copy-up then edit metadata.
+    /// chmod/chown/utimens: metadata-only copy-up, then a read-modify-write of the
+    /// record inside one transaction (concurrent chmod + chown both land).
     pub fn set_meta(&self, comps: &[Vec<u8>], f: impl FnOnce(&mut Inode)) -> Res<Node> {
-        let n = self.copy_up(comps)?;
-        let mut i = n.inode.clone();
-        f(&mut i);
-        self.layers[0]
-            .write(|w| w.put_inode(n.ino, &i))
+        let n = self.copy_up_meta(comps)?;
+        let i = self.layers[0]
+            .write(|w| {
+                let Some(mut i) = w.inode(n.ino)? else {
+                    return fail(ENOENT);
+                };
+                // An upper data file's mtime lives on the host file (see `size_times`).
+                let host = (i.data == Data::Upper).then(|| self.upper_file(n.ino));
+                if let Some(p) = &host
+                    && let Ok(t) = std::fs::metadata(p).and_then(|m| m.modified())
+                {
+                    (i.mtime, i.mtime_nsec) = unix_time(t);
+                }
+                let before = (i.mtime, i.mtime_nsec);
+                f(&mut i);
+                (i.ctime, i.ctime_nsec) = now();
+                if let Some(p) = &host
+                    && before != (i.mtime, i.mtime_nsec)
+                {
+                    let f = std::fs::File::options().write(true).open(p)?;
+                    f.set_modified(sys_time(i.mtime, i.mtime_nsec))?;
+                }
+                w.put_inode(n.ino, &i)?;
+                Ok(i)
+            })
             .map_err(ioe)?;
-        self.walk(comps)
+        Ok(Node { inode: i, ..n })
     }
+}
+
+/// Inside a write: sets the ctime of upper inode `ino` (and its mtime too when
+/// `entries`: a directory whose entries changed) to now; RETRY if it is gone.
+fn touch(w: &mut crate::layer::Writer, ino: u64, entries: bool) -> io::Result<()> {
+    let Some(mut i) = w.inode(ino)? else {
+        return fail(RETRY);
+    };
+    let t = now();
+    (i.ctime, i.ctime_nsec) = t;
+    if entries {
+        (i.mtime, i.mtime_nsec) = t;
+    }
+    w.put_inode(ino, &i)
+}
+
+fn now() -> (i64, u32) {
+    unix_time(SystemTime::now())
+}
+
+/// SystemTime -> (seconds, nanoseconds) since the Unix epoch, nsec always positive.
+pub fn unix_time(t: SystemTime) -> (i64, u32) {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            match d.subsec_nanos() {
+                0 => (-(d.as_secs() as i64), 0),
+                ns => (-(d.as_secs() as i64) - 1, 1_000_000_000 - ns),
+            }
+        }
+    }
+}
+
+fn sys_time(s: i64, ns: u32) -> SystemTime {
+    let ns = Duration::from_nanos(ns.min(999_999_999) as u64);
+    match u64::try_from(s) {
+        Ok(s) => UNIX_EPOCH + Duration::from_secs(s) + ns,
+        Err(_) => UNIX_EPOCH - Duration::from_secs(s.unsigned_abs()) + ns,
+    }
+}
+
+/// Carries an errno out of a `Layer::write` closure (aborting the transaction).
+#[derive(Debug)]
+struct Errno(i32);
+
+impl std::fmt::Display for Errno {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "errno {}", self.0)
+    }
+}
+
+impl std::error::Error for Errno {}
+
+fn fail<T>(e: i32) -> io::Result<T> {
+    Err(io::Error::other(Errno(e)))
+}
+
+/// Internal errno: the state a mutation was planned on changed; `optimistic` re-runs it.
+const RETRY: i32 = -1;
+
+/// Inside a write: fails with RETRY unless upper entry `dir/name` still matches the
+/// pre-flight lookup `n` (lower layers are immutable, so this re-validates the name)
+/// and directory `dir` still exists.
+fn unchanged(w: &crate::layer::Writer, dir: u64, name: &[u8], n: Option<&Node>) -> io::Result<()> {
+    let same = w.inode(dir)?.is_some()
+        && match (w.lookup(dir, name)?, n) {
+            (Some(i), Some(n)) => i != WHITEOUT && n.layer == 0 && n.ino == i,
+            (None, Some(n)) => n.layer != 0,
+            (Some(i), None) => i == WHITEOUT,
+            (None, None) => true,
+        };
+    if same { Ok(()) } else { fail(RETRY) }
 }
 
 pub fn split(p: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
