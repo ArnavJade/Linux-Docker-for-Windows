@@ -2426,7 +2426,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 ok(0)
             }
             39 => ok(p.cred.lock().unwrap().caps.nnp as u64),
-            21 => ok(0),     // GET_SECCOMP: no filter
+            21 => ok(crate::seccomp::mode() as u64),
+            22 => match a[1] {
+                1 => crate::seccomp::strict().map(|_| Flow::Ret(0)),
+                2 => seccomp_filter(p, 0, a[2]),
+                _ => Err(EINVAL),
+            },
             29 => ok(0),     // SET_TIMERSLACK
             30 => ok(50000), // GET_TIMERSLACK (ns)
             // PR_CAP_AMBIENT: shortcut: no ambient set; RAISE fails, the rest are empty.
@@ -2836,6 +2841,20 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(0)
         }
+        // seccomp(op, flags, args): strict, filter, GET_ACTION_AVAIL, GET_NOTIF_SIZES
+        317 => match a[0] {
+            0 if a[1] != 0 || a[2] != 0 => Err(EINVAL),
+            0 => crate::seccomp::strict().map(|_| Flow::Ret(0)),
+            1 => seccomp_filter(p, a[1], a[2]),
+            2 if a[1] != 0 => Err(EINVAL),
+            2 => crate::seccomp::action_avail(read_val::<u32>(m, a[2])?).map(|_| Flow::Ret(0)),
+            3 if a[1] != 0 => Err(EINVAL),
+            3 => {
+                write(m, a[2], &[80, 0, 24, 0, 64, 0])?; // seccomp_notif / _resp / data sizes
+                ok(0)
+            }
+            _ => Err(EINVAL),
+        },
         318 => {
             let n = a[1].min(1 << 25) as usize;
             ok(fill(m, a[0], n, false, |b| {
@@ -3175,4 +3194,26 @@ fn restore_mask(old: Option<u64>, r: &R<Flow>) {
             crate::signal::set_mask(old);
         }
     }
+}
+
+/// SECCOMP_SET_MODE_FILTER (seccomp(2) and PR_SET_SECCOMP): needs no_new_privs or
+/// CAP_SYS_ADMIN; `uprog` is a struct sock_fprog.
+fn seccomp_filter(p: &Process, flags: u64, uprog: u64) -> R<Flow> {
+    // TSYNC, LOG, SPEC_ALLOW, TSYNC_ESRCH; NEW_LISTENER (8) is not supported
+    if flags & !(1 | 2 | 4 | 16) != 0 {
+        return Err(EINVAL);
+    }
+    let caps = p.cred.lock().unwrap().caps;
+    if !caps.nnp && caps.eff & (1 << 21) == 0 {
+        return Err(EACCES);
+    }
+    let m = &p.mem;
+    let len = read_val::<u16>(m, uprog)? as usize;
+    let ptr = read_val::<u64>(m, uprog + 8)?;
+    if len == 0 || len > 4096 {
+        return Err(EINVAL);
+    }
+    let prog = crate::guest::copy(m, ptr, len * 8)?;
+    crate::seccomp::install(&prog)?;
+    ok(0)
 }

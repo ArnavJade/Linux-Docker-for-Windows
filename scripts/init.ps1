@@ -90,6 +90,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-jobctl-fixture' '^jobctl OK$' { & $wl run --host-elf target/fixtures/jobctl alpine:3.20 }
     # software ptys (E1): ldisc, ctty, ^C/SIGWINCH/SIGHUP, EIO
     Invoke-Expect 's3-pty-fixture' '^pty OK$' { & $wl run --host-elf target/fixtures/pty alpine:3.20 }
+    # seccomp filters (D99): nnp/EACCES, ERRNO, TRAP siginfo, KILL_PROCESS, fork inheritance, strict
+    Invoke-Expect 's3-seccomp-fixture' '^seccomp OK$' { & $wl run --host-elf target/fixtures/seccomp alpine:3.20 }
     Invoke-Expect 's3-splice-fixture' '^splice OK$' { & $wl run --host-elf target/fixtures/splice alpine:3.20 }
     # MariaDB 11: entrypoint init (temp server), InnoDB redo log via MAP_SHARED_VALIDATE mmap, gosu
     Invoke-Step 'pull-mariadb' { & $wl pull mariadb:11 }

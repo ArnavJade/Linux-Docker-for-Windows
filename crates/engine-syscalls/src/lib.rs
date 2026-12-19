@@ -18,6 +18,7 @@ pub mod proctab;
 pub mod pty;
 pub mod rlimit;
 pub mod rusage;
+pub mod seccomp;
 pub mod shm;
 pub mod sigbox;
 pub mod signal;
@@ -748,6 +749,34 @@ impl Process {
             }
             match self.cpu.run_thread(&mut ctx) {
                 CpuStopReason::Syscall { mut nr, mut args } => {
+                    match seccomp::check(nr, ctx.regs.rip, &args) {
+                        seccomp::Verdict::Allow => {}
+                        seccomp::Verdict::Errno(e) => {
+                            ctx.regs.rax = (-(e as i64)) as u64;
+                            ctx.regs.r11 = ctx.regs.rflags;
+                            continue;
+                        }
+                        seccomp::Verdict::Trap(data) => {
+                            ctx.regs.rax = (-(engine_abi::errno::ENOSYS as i64)) as u64;
+                            ctx.regs.r11 = ctx.regs.rflags;
+                            let info = signal::SigInfo {
+                                signo: 31,
+                                code: 1, // SYS_SECCOMP
+                                pid: 0,
+                                status: nr as i32,
+                                addr: ctx.regs.rip,
+                                value: data as u64,
+                            };
+                            // forced: blocked or ignored SIGSYS kills, as on Linux
+                            if signal::mask() & signal::bit(31) == 0
+                                && self.deliver(&mut ctx, info) == signal::Delivery::Handler
+                            {
+                                continue;
+                            }
+                            return ThreadEnd::Group(Exit::Signal(31));
+                        }
+                        seccomp::Verdict::Kill(s) => return ThreadEnd::Group(Exit::Signal(s)),
+                    }
                     let flow = loop {
                         match sys::dispatch(self, &mut ctx, nr, args) {
                             Flow::Restart(n) => {

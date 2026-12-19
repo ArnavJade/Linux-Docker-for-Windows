@@ -217,6 +217,12 @@ impl SigInfo {
             b[16..20].copy_from_slice(&self.pid.to_le_bytes());
             b[20..24].copy_from_slice(&self.status.to_le_bytes());
             b[24..32].copy_from_slice(&self.value.to_le_bytes());
+        } else if self.signo == 31 && self.code == 1 {
+            // SYS_SECCOMP: si_errno = RET_DATA, si_call_addr, si_syscall, si_arch
+            b[4..8].copy_from_slice(&(self.value as i32).to_le_bytes());
+            b[16..24].copy_from_slice(&self.addr.to_le_bytes());
+            b[24..28].copy_from_slice(&self.status.to_le_bytes());
+            b[28..32].copy_from_slice(&crate::seccomp::AUDIT_ARCH_X86_64.to_le_bytes());
         } else if self.addr != 0 {
             b[16..24].copy_from_slice(&self.addr.to_le_bytes()); // si_addr (SIGSEGV/SIGBUS/SIGILL/SIGFPE)
         } else {

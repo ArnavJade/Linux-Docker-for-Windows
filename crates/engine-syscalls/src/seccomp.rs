@@ -1,0 +1,318 @@
+//! seccomp (D99): strict mode and classic-BPF filters, run on every guest syscall
+//! by the thread loop (`Process::run_thread`). State is per host process, which
+//! hosts exactly one guest process: kept over execve, copied by fork (`save`/`load`).
+//!
+//! shortcut: filters apply to every thread of the process (as if each install used
+//! SECCOMP_FILTER_FLAG_TSYNC), KILL_THREAD kills the whole process, and there is no
+//! tracer or user-notify listener (RET_TRACE returns ENOSYS as with no tracer;
+//! NEW_LISTENER is EINVAL). Upgrade when a workload installs per-thread filters.
+use crate::R;
+use engine_abi::errno::*;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, RwLock};
+
+pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const RET_KILL_PROCESS: u32 = 0x8000_0000;
+const RET_KILL_THREAD: u32 = 0;
+const RET_TRAP: u32 = 0x0003_0000;
+const RET_ERRNO: u32 = 0x0005_0000;
+const RET_USER_NOTIF: u32 = 0x7fc0_0000;
+const RET_TRACE: u32 = 0x7ff0_0000;
+const RET_LOG: u32 = 0x7ffc_0000;
+const RET_ALLOW: u32 = 0x7fff_0000;
+const ACTION: u32 = 0xffff_0000;
+const MAX_LEN: usize = 4096;
+const MAX_TOTAL: usize = 32768;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Insn {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+/// 0 = disabled, 1 = strict, 2 = filter (PR_GET_SECCOMP).
+static MODE: AtomicU8 = AtomicU8::new(0);
+static FILTERS: RwLock<Vec<Arc<Vec<Insn>>>> = RwLock::new(Vec::new());
+
+pub enum Verdict {
+    Allow,
+    /// Skip the call, return -errno (0 = return 0).
+    Errno(i32),
+    /// Skip the call (rax = -ENOSYS) and force SIGSYS (si_errno = data).
+    Trap(u16),
+    /// End the process with this signal (SIGKILL in strict mode, else SIGSYS).
+    Kill(i32),
+}
+
+pub fn mode() -> u8 {
+    MODE.load(Ordering::Relaxed)
+}
+
+pub fn check(nr: u64, ip: u64, args: &[u64; 6]) -> Verdict {
+    match mode() {
+        0 => return Verdict::Allow,
+        1 => {
+            return if matches!(nr, 0 | 1 | 15 | 60) {
+                Verdict::Allow
+            } else {
+                Verdict::Kill(9)
+            };
+        }
+        _ => {}
+    }
+    let mut data = [0u8; 64];
+    data[0..4].copy_from_slice(&(nr as u32).to_le_bytes());
+    data[4..8].copy_from_slice(&AUDIT_ARCH_X86_64.to_le_bytes());
+    data[8..16].copy_from_slice(&ip.to_le_bytes());
+    for (k, a) in args.iter().enumerate() {
+        data[16 + 8 * k..24 + 8 * k].copy_from_slice(&a.to_le_bytes());
+    }
+    // The most restrictive action of all filters wins (signed compare, as Linux).
+    let mut ret = RET_ALLOW;
+    for f in FILTERS.read().unwrap().iter() {
+        let r = run(f, &data);
+        if ((r & ACTION) as i32) < ((ret & ACTION) as i32) {
+            ret = r;
+        }
+    }
+    let d = (ret & 0xffff) as u16;
+    match ret & ACTION {
+        RET_ALLOW | RET_LOG => Verdict::Allow,
+        RET_ERRNO => Verdict::Errno(i32::from(d).min(4095)),
+        RET_TRAP => Verdict::Trap(d),
+        RET_TRACE | RET_USER_NOTIF => Verdict::Errno(ENOSYS),
+        _ => Verdict::Kill(31), // KILL_PROCESS, KILL_THREAD and unknown actions
+    }
+}
+
+/// Runs a validated program over a seccomp_data.
+fn run(prog: &[Insn], data: &[u8; 64]) -> u32 {
+    let (mut a, mut x, mut mem) = (0u32, 0u32, [0u32; 16]);
+    let mut pc = 0;
+    loop {
+        let i = prog[pc];
+        pc += 1;
+        let src = if i.code & 0x08 != 0 { x } else { i.k };
+        match i.code & 7 {
+            0 => {
+                a = match i.code & 0xe0 {
+                    0x00 => i.k,
+                    0x20 => {
+                        u32::from_le_bytes(data[i.k as usize..i.k as usize + 4].try_into().unwrap())
+                    }
+                    0x60 => mem[i.k as usize],
+                    _ => 64, // LEN
+                }
+            }
+            1 => {
+                x = match i.code & 0xe0 {
+                    0x00 => i.k,
+                    0x60 => mem[i.k as usize],
+                    _ => 64,
+                }
+            }
+            2 => mem[i.k as usize] = a,
+            3 => mem[i.k as usize] = x,
+            4 => {
+                a = match i.code & 0xf0 {
+                    0x00 => a.wrapping_add(src),
+                    0x10 => a.wrapping_sub(src),
+                    0x20 => a.wrapping_mul(src),
+                    0x30 if src == 0 => return 0,
+                    0x30 => a / src,
+                    0x40 => a | src,
+                    0x50 => a & src,
+                    0x60 => a.checked_shl(src).unwrap_or(0),
+                    0x70 => a.checked_shr(src).unwrap_or(0),
+                    0x80 => a.wrapping_neg(),
+                    0x90 if src == 0 => return 0,
+                    0x90 => a % src,
+                    _ => a ^ src,
+                }
+            }
+            5 => {
+                let t = match i.code & 0xf0 {
+                    0x00 => {
+                        pc += i.k as usize;
+                        continue;
+                    }
+                    0x10 => a == src,
+                    0x20 => a > src,
+                    0x30 => a >= src,
+                    _ => a & src != 0,
+                };
+                pc += usize::from(if t { i.jt } else { i.jf });
+            }
+            6 => return if i.code & 0x18 == 0x10 { a } else { i.k },
+            _ => {
+                if i.code & 0xf8 == 0 {
+                    x = a; // TAX
+                } else {
+                    a = x; // TXA
+                }
+            }
+        }
+    }
+}
+
+/// The checks of Linux's bpf_check_classic + seccomp_check_filter: only the
+/// opcodes seccomp allows, in-range loads/memory/jumps, ends with RET.
+fn validate(p: &[Insn]) -> bool {
+    if p.is_empty() || p.len() > MAX_LEN || p[p.len() - 1].code & 7 != 6 {
+        return false;
+    }
+    p.iter().enumerate().all(|(pc, i)| {
+        let jump_ok = |off: usize| pc + 1 + off < p.len();
+        match i.code {
+            0x00 | 0x01 | 0x80 | 0x81 | 0x87 | 0x07 => true, // LD/LDX IMM, LD/LDX LEN, TXA, TAX
+            0x20 => i.k < 64 && i.k % 4 == 0,                // LD W ABS
+            0x60 | 0x61 | 0x02 | 0x03 => i.k < 16,           // LD/LDX MEM, ST, STX
+            0x34 | 0x94 => i.k != 0,                         // DIV/MOD K
+            0x04 | 0x14 | 0x24 | 0x44 | 0x54 | 0x64 | 0x74 | 0x84 | 0xa4 => true,
+            0x0c | 0x1c | 0x2c | 0x3c | 0x4c | 0x5c | 0x6c | 0x7c | 0x9c | 0xac => true,
+            0x05 => jump_ok(i.k as usize),
+            0x15 | 0x25 | 0x35 | 0x45 | 0x1d | 0x2d | 0x3d | 0x4d => {
+                jump_ok(i.jt as usize) && jump_ok(i.jf as usize)
+            }
+            0x06 | 0x16 => true,
+            _ => false,
+        }
+    })
+}
+
+fn parse(b: &[u8]) -> Vec<Insn> {
+    b.as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| Insn {
+            code: u16::from_le_bytes([c[0], c[1]]),
+            jt: c[2],
+            jf: c[3],
+            k: u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+        })
+        .collect()
+}
+
+/// SECCOMP_SET_MODE_FILTER with the raw sock_filter array `prog`.
+pub fn install(prog: &[u8]) -> R<()> {
+    let p = parse(prog);
+    if !validate(&p) || mode() == 1 {
+        return Err(EINVAL);
+    }
+    let mut f = FILTERS.write().unwrap();
+    if f.iter().map(|x| x.len() + 4).sum::<usize>() + p.len() > MAX_TOTAL {
+        return Err(ENOMEM);
+    }
+    f.push(Arc::new(p));
+    MODE.store(2, Ordering::SeqCst);
+    Ok(())
+}
+
+pub fn strict() -> R<()> {
+    if mode() == 2 {
+        return Err(EINVAL);
+    }
+    MODE.store(1, Ordering::SeqCst);
+    Ok(())
+}
+
+/// seccomp(2) GET_ACTION_AVAIL: actions this implementation carries out.
+pub fn action_avail(act: u32) -> R<()> {
+    match act {
+        RET_KILL_PROCESS | RET_KILL_THREAD | RET_TRAP | RET_ERRNO | RET_LOG | RET_ALLOW => Ok(()),
+        _ => Err(EOPNOTSUPP),
+    }
+}
+
+/// Fork snapshot: mode, then each filter as (len, sock_filter bytes).
+pub fn save() -> Vec<u8> {
+    let mut o = vec![mode()];
+    for f in FILTERS.read().unwrap().iter() {
+        o.extend((f.len() as u32).to_le_bytes());
+        for i in f.iter() {
+            o.extend(i.code.to_le_bytes());
+            o.extend([i.jt, i.jf]);
+            o.extend(i.k.to_le_bytes());
+        }
+    }
+    o
+}
+
+pub fn load(b: &[u8]) {
+    let Some((&m, mut rest)) = b.split_first() else {
+        return;
+    };
+    let mut f = FILTERS.write().unwrap();
+    while rest.len() >= 4 {
+        let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize * 8;
+        let Some(body) = rest.get(4..4 + n) else {
+            break;
+        };
+        f.push(Arc::new(parse(body)));
+        rest = &rest[4 + n..];
+    }
+    MODE.store(m, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn i(code: u16, jt: u8, jf: u8, k: u32) -> Insn {
+        Insn { code, jt, jf, k }
+    }
+
+    #[test]
+    fn libseccomp_style_filter() {
+        // arch check, then: getpid -> ERRNO(1), uname -> TRAP, kill everything else but write
+        let p = vec![
+            i(0x20, 0, 0, 4),
+            i(0x15, 1, 0, AUDIT_ARCH_X86_64),
+            i(0x06, 0, 0, RET_KILL_PROCESS),
+            i(0x20, 0, 0, 0),
+            i(0x15, 0, 1, 39),
+            i(0x06, 0, 0, RET_ERRNO | 1),
+            i(0x15, 0, 1, 63),
+            i(0x06, 0, 0, RET_TRAP | 7),
+            i(0x15, 0, 1, 1),
+            i(0x06, 0, 0, RET_ALLOW),
+            i(0x06, 0, 0, RET_KILL_THREAD),
+        ];
+        assert!(validate(&p));
+        let d = |nr: u32| {
+            let mut b = [0u8; 64];
+            b[..4].copy_from_slice(&nr.to_le_bytes());
+            b[4..8].copy_from_slice(&AUDIT_ARCH_X86_64.to_le_bytes());
+            b
+        };
+        assert_eq!(run(&p, &d(39)), RET_ERRNO | 1);
+        assert_eq!(run(&p, &d(63)), RET_TRAP | 7);
+        assert_eq!(run(&p, &d(1)), RET_ALLOW);
+        assert_eq!(run(&p, &d(2)), RET_KILL_THREAD);
+        // ALU + memory + TAX/TXA: A = (nr + 3) * 2 stored, reloaded through X
+        let q = vec![
+            i(0x20, 0, 0, 0),
+            i(0x04, 0, 0, 3),
+            i(0x24, 0, 0, 2),
+            i(0x02, 0, 0, 5),
+            i(0x00, 0, 0, 0),
+            i(0x61, 0, 0, 5),
+            i(0x87, 0, 0, 0),
+            i(0x16, 0, 0, 0),
+        ];
+        assert!(validate(&q));
+        assert_eq!(run(&q, &d(10)), 26);
+    }
+
+    #[test]
+    fn rejects_bad_programs() {
+        assert!(!validate(&[]));
+        assert!(!validate(&[i(0x20, 0, 0, 4)])); // no RET at the end
+        assert!(!validate(&[i(0x20, 0, 0, 64), i(0x06, 0, 0, 0)])); // load past seccomp_data
+        assert!(!validate(&[i(0x15, 5, 0, 1), i(0x06, 0, 0, 0)])); // jump out of range
+        assert!(!validate(&[i(0x34, 0, 0, 0), i(0x06, 0, 0, 0)])); // div by constant 0
+        assert!(!validate(&[i(0x28, 0, 0, 0), i(0x06, 0, 0, 0)])); // LD H ABS (not allowed)
+    }
+}

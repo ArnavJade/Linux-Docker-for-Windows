@@ -590,6 +590,7 @@ fn write_snapshot<T: Write>(
         }
     }
     o.bytes(&crate::rlimit::save())?;
+    o.bytes(&crate::seccomp::save())?;
     o.bytes(&p.environ.lock().unwrap())?;
     {
         let s = p.sig.lock().unwrap();
@@ -823,6 +824,7 @@ pub fn child_main(
         };
     }
     crate::rlimit::load(&i.bytes().map_err(e)?);
+    crate::seccomp::load(&i.bytes().map_err(e)?);
     *p.environ.lock().unwrap() = i.bytes().map_err(e)?;
     {
         let mut s = p.sig.lock().unwrap();

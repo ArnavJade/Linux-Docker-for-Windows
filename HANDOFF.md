@@ -1108,6 +1108,22 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   section headers still get the whole-segment sweep (shortcut in rewrite.rs).
   Verified: `cargo new && cargo build && ./target/debug/hello` in
   rust:1-alpine. Test: `elf::code_ranges_tests`.
+* **D99** seccomp is real (`seccomp.rs`): seccomp(2) STRICT / SET_MODE_FILTER /
+  GET_ACTION_AVAIL / GET_NOTIF_SIZES and prctl PR_SET/GET_SECCOMP. Classic-BPF
+  programs are validated like Linux (seccomp opcode subset, aligned loads < 64,
+  forward in-range jumps, ends in RET, <= 4096 insns, 32768 total) and run in
+  `run_thread` before every syscall dispatch: ALLOW/LOG run it, ERRNO(n)
+  returns -n without running it, TRAP forces SIGSYS (si_code SYS_SECCOMP,
+  si_call_addr/si_syscall/si_arch/si_errno), KILL_* end the process with
+  SIGSYS, strict mode allows read/write/exit/rt_sigreturn and SIGKILLs the
+  rest. Installing needs no_new_privs or CAP_SYS_ADMIN (EACCES). State is a
+  per-host-process static (one guest process per host process): kept over
+  exec, copied in the fork snapshot after rlimits. Shortcuts: filters apply to
+  all threads (as TSYNC), KILL_THREAD kills the process, no TRACE/USER_NOTIF
+  (TRACE = ENOSYS, NEW_LISTENER = EINVAL), /proc/<pid>/status still shows
+  `Seccomp: 0`. Fixes archlinux pacman (download sandbox: `pacman -Sy` and
+  `-S which` work; sweep F5). Gate: `s3-seccomp-fixture`; unit tests in
+  `seccomp::tests`.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
