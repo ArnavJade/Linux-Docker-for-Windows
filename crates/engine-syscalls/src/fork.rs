@@ -193,6 +193,18 @@ fn encode_file<T: Write>(
             o.u64(12)?;
             o.u64(t.clock as u64)?;
         }
+        // shortcut: the child gets the same watches and an empty queue (copy, not shared)
+        FileKind::Inotify(n) => {
+            o.u64(14)?;
+            let (next, ws) = n.snapshot();
+            o.u64(next as u64)?;
+            o.u64(ws.len() as u64)?;
+            for (wd, key, mask) in ws {
+                o.u64(wd as u64)?;
+                o.u64(key)?;
+                o.u64(mask as u64)?;
+            }
+        }
         FileKind::Netlink(_) => o.u64(99)?,
     }
     Ok(())
@@ -344,6 +356,18 @@ fn decode_file<T: Read>(
                 }),
                 flags,
             ))
+        }
+        14 => {
+            crate::inotify::set_host(&p.hostname);
+            let next = i.u64().map_err(e)? as i32;
+            let mut ws = Vec::new();
+            for _ in 0..i.u64().map_err(e)? {
+                let wd = i.u64().map_err(e)? as i32;
+                let key = i.u64().map_err(e)?;
+                ws.push((wd, key, i.u64().map_err(e)? as u32));
+            }
+            let n = crate::inotify::Inotify::restore(next, ws);
+            Some(OpenFile::new(FileKind::Inotify(n), flags))
         }
         99 => None,
         _ => return Err("bad file kind in snapshot".into()),
