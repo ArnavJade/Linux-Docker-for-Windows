@@ -29,6 +29,7 @@ unsafe extern "C" {
     fn munlock(addr: *mut u8, len: usize) -> i32;
     fn mlockall(flags: i32) -> i32;
     fn munlockall() -> i32;
+    fn access(path: *const c_char, mode: i32) -> i32;
     fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
     fn __errno_location() -> *mut i32;
 }
@@ -197,9 +198,38 @@ fn mincore_mlock_msync_checks() {
     }
 }
 
+/// A syscall reading a path from a page another thread unmaps and remaps meanwhile
+/// gets EFAULT/ENOENT; the process must not die (D-G13).
+fn unmap_race_checks() {
+    static STOP: AtomicBool = AtomicBool::new(false);
+    let p = map(PG, PROT_RW, MAP_PRIVATE | MAP_ANON, -1) as usize;
+    let t = std::thread::spawn(move || {
+        while !STOP.load(SeqCst) {
+            // SAFETY: toggles our own page; MAP_FIXED re-creates it in place.
+            unsafe {
+                munmap(p as *mut u8, PG);
+                let q = mmap(p as *mut u8, PG, PROT_RW, MAP_PRIVATE | MAP_ANON | 0x10, -1, 0);
+                assert_eq!(q as usize, p);
+                std::ptr::write_bytes(q, b'x', PG - 1);
+            }
+        }
+    });
+    let mut efault = 0;
+    for _ in 0..20000 {
+        // SAFETY: the path pointer may be unmapped: the kernel must return EFAULT.
+        if unsafe { access(p as *const c_char, 0) } != 0 && errno() == 14 {
+            efault += 1;
+        }
+    }
+    STOP.store(true, SeqCst);
+    t.join().unwrap();
+    let _ = efault;
+}
+
 fn main() {
     madvise_checks();
     mprotect_checks();
     mincore_mlock_msync_checks();
+    unmap_race_checks();
     println!("memadv OK");
 }

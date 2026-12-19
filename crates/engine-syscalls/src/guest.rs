@@ -33,15 +33,40 @@ pub fn slice_mut(mem: &GuestMemory, addr: u64, len: usize) -> R<&mut [u8]> {
     Ok(unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) })
 }
 
+// shortcut: `slice`/`slice_mut` borrows are not fault-tolerant: a guest thread that
+// unmaps a buffer while another thread's syscall copies through the borrow still
+// kills the process (D-G13). Copies below go through `copy_guest`; move bulk I/O
+// paths to copies (or a bounce buffer) when this shows up in practice.
+
+/// Copies guest [addr, addr+out.len()) into `out` (EFAULT if unmapped, also when it
+/// is unmapped concurrently).
+pub fn read(mem: &GuestMemory, addr: u64, out: &mut [u8]) -> R<()> {
+    let src = slice(mem, addr, out.len())?.as_ptr();
+    // SAFETY: `out` is a host buffer; the guest source faults are caught.
+    if unsafe { engine_cpu::cpu::copy_guest(out.as_mut_ptr(), src, out.len()) } {
+        Ok(())
+    } else {
+        Err(EFAULT)
+    }
+}
+
 pub fn write(mem: &GuestMemory, addr: u64, b: &[u8]) -> R<()> {
-    slice_mut(mem, addr, b.len())?.copy_from_slice(b);
-    Ok(())
+    let dst = slice_mut(mem, addr, b.len())?.as_mut_ptr();
+    // SAFETY: `b` is a host buffer; guest destination faults are caught.
+    if unsafe { engine_cpu::cpu::copy_guest(dst, b.as_ptr(), b.len()) } {
+        Ok(())
+    } else {
+        Err(EFAULT)
+    }
 }
 
 pub fn read_val<T: Copy>(mem: &GuestMemory, addr: u64) -> R<T> {
-    let b = slice(mem, addr, size_of::<T>())?;
-    // SAFETY: T is a plain-old-data kernel struct; b has size_of::<T>() bytes.
-    Ok(unsafe { std::ptr::read_unaligned(b.as_ptr() as *const T) })
+    let mut v = std::mem::MaybeUninit::<T>::uninit();
+    // SAFETY: v has size_of::<T>() writable bytes.
+    let buf = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, size_of::<T>()) };
+    read(mem, addr, buf)?;
+    // SAFETY: T is a plain-old-data kernel struct, fully initialised by `read`.
+    Ok(unsafe { v.assume_init() })
 }
 
 pub fn write_val<T: Copy>(mem: &GuestMemory, addr: u64, v: &T) -> R<()> {
@@ -54,9 +79,11 @@ pub fn write_val<T: Copy>(mem: &GuestMemory, addr: u64, v: &T) -> R<()> {
 pub fn cstr(mem: &GuestMemory, addr: u64, max: usize) -> R<Vec<u8>> {
     let mut out = Vec::new();
     let mut a = addr;
+    let mut page = [0u8; 4096];
     loop {
         let page_end = (a | 0xfff) + 1;
-        let chunk = slice(mem, a, (page_end - a) as usize)?;
+        let chunk = &mut page[..(page_end - a) as usize];
+        read(mem, a, chunk)?;
         if let Some(i) = chunk.iter().position(|&c| c == 0) {
             out.extend_from_slice(&chunk[..i]);
             return Ok(out);

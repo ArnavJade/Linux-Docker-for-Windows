@@ -175,3 +175,33 @@ fn residency_and_sync() {
     assert_eq!(m.residency(a, a + 3 * P), Err(ENOMEM));
     assert_eq!(m.sync(a, a + 3 * P), Err(ENOMEM));
 }
+
+#[test]
+fn copy_guest_survives_concurrent_unmap() {
+    use engine_cpu::cpu::copy_guest;
+    let m = mem();
+    let a = m
+        .map(0, 2 * P, PROT_READ | PROT_WRITE, false, false, "")
+        .unwrap();
+    bytes(a, 2 * P as usize).fill(0x42);
+    let mut buf = vec![0u8; 2 * P as usize];
+    // SAFETY: buf is ours; guest faults are caught by copy_guest.
+    unsafe {
+        assert!(copy_guest(buf.as_mut_ptr(), a as *const u8, buf.len()));
+        assert!(buf.iter().all(|&b| b == 0x42));
+        // the second page vanishes behind the VMA table's back (racing munmap)
+        VirtualFree((a + P) as _, P as usize, MEM_DECOMMIT);
+        buf.fill(0);
+        assert!(!copy_guest(buf.as_mut_ptr(), a as *const u8, buf.len()));
+        assert_eq!(
+            (buf[0], buf[P as usize - 1]),
+            (0x42, 0x42),
+            "copied up to the fault"
+        );
+        assert!(
+            !copy_guest((a + P) as *mut u8, buf.as_ptr(), 8),
+            "write side too"
+        );
+        assert!(copy_guest(buf.as_mut_ptr(), a as *const u8, 0));
+    }
+}
