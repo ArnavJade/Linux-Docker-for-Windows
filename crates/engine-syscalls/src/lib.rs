@@ -574,7 +574,7 @@ impl Process {
         crate::locks::init(&self.hostname, self.pid);
         match self.thread_loop(ctx) {
             ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => e,
-            ThreadEnd::Group(e) => (self.hard_exit)(e),
+            ThreadEnd::Group(e) => self.exit_now(e),
             ThreadEnd::Thread(code) | ThreadEnd::Zapped(code) => {
                 // Main thread called SYS_exit (or another thread exec'd): the process
                 // lives on until its last thread ends.
@@ -585,6 +585,30 @@ impl Process {
                 Exit::Code(code)
             }
         }
+    }
+
+    /// Ends the whole process from any thread (exit_group with other threads alive,
+    /// fatal signal). Closes the fds first: Windows resets sockets left open at
+    /// ExitProcess (peer sees RST and loses unread data) instead of sending FIN (B-G10).
+    pub fn exit_now(&self, e: Exit) -> ! {
+        // Another thread may hold the table: give up after ~100 ms, never deadlock.
+        for _ in 0..100 {
+            let fds = match self.fds.try_lock() {
+                Ok(mut t) => std::mem::take(&mut t.fds),
+                Err(std::sync::TryLockError::Poisoned(g)) => {
+                    std::mem::take(&mut g.into_inner().fds)
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
+                }
+            };
+            // shortcut: a file another thread still holds (blocked in recv) is not
+            // closed here, until fds get an explicit close-on-exit.
+            drop(fds); // closesocket (graceful), pipe ends, lock release
+            break;
+        }
+        (self.hard_exit)(e)
     }
 
     /// Starts a guest thread (clone with CLONE_THREAD) on a new host thread.
@@ -603,7 +627,7 @@ impl Process {
                 signal::init_thread(mask);
                 match p.thread_loop(ctx) {
                     ThreadEnd::Thread(_) | ThreadEnd::Zapped(_) => p.thread_exit(),
-                    ThreadEnd::Group(e) => (p.hard_exit)(e),
+                    ThreadEnd::Group(e) => p.exit_now(e),
                 }
             })
             .map(|_| ())

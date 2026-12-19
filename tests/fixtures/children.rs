@@ -1,7 +1,8 @@
 // Child-process fixture (B-G6/7/11/23, B-G5 auto-reap): many children reaped from
 // two threads at once, SIGCHLD=SIG_IGN auto-reap, wait4 pgrp selectors and option
 // validation, a signal sent right after fork is handled (not fatal), kill(1, SIGKILL)
-// from a child does not kill init. Prints "children OK".
+// from a child does not kill init, exit_group with a live thread closes sockets
+// gracefully (peer reads all data, then EOF; B-G10). Prints "children OK".
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
@@ -164,11 +165,32 @@ fn init_survives_sigkill() {
     assert_eq!((r, st), (c, 0));
 }
 
+fn fin_after_threaded_exit() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let c = spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        s.write_all(&[7u8; 100_000]).unwrap();
+        std::thread::spawn(|| std::thread::sleep(Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(50));
+        0 // _exit = exit_group with the sleeper alive
+    });
+    let mut k = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut v = Vec::new();
+    let r = k.read_to_end(&mut v);
+    assert!(r.is_ok(), "peer must see FIN, not RST: {r:?} after {} bytes", v.len());
+    assert_eq!(v.len(), 100_000);
+    assert_eq!(wait(c, 0), (c, 0));
+}
+
 fn main() {
     many_two_threads();
     sig_ign_autoreap();
     selectors();
     signal_right_after_fork();
     init_survives_sigkill();
+    fin_after_threaded_exit();
     println!("children OK");
 }

@@ -97,7 +97,7 @@ fn receive(p: &Arc<Process>, sig: u32, from: u32) {
     std::thread::sleep(Duration::from_millis(200));
     let still = p.sig_pending.load(Ordering::SeqCst) & signal::bit(sig) != 0;
     if still && p.sig.lock().unwrap().actions[sig as usize].handler == 0 {
-        (p.hard_exit)(Exit::Signal(sig as i32));
+        p.exit_now(Exit::Signal(sig as i32));
     }
 }
 
