@@ -151,7 +151,13 @@ pub fn send(p: &Process, pid: u32, sig: u32) -> R<()> {
 
 /// `send` with a SIGCHLD job-control notice (si_code << 16 | si_status).
 pub fn send_code(p: &Process, pid: u32, sig: u32, code: u32) -> R<()> {
-    let (sec, ev) = names(&p.hostname, pid);
+    post(&p.hostname, p.pid, pid, sig, code)
+}
+
+/// `send_code` without a `Process` (container `host`, sender pid `from`): the tty
+/// layer raises signals from Drop and from other processes' input.
+pub fn post(host: &[u8], from: u32, pid: u32, sig: u32, code: u32) -> R<()> {
+    let (sec, ev) = names(host, pid);
     // SAFETY: handles and view are local to this call and closed before return.
     unsafe {
         let h = OpenFileMappingW(FILE_MAP_WRITE, 0, sec.as_ptr());
@@ -174,7 +180,7 @@ pub fn send_code(p: &Process, pid: u32, sig: u32, code: u32) -> R<()> {
                 Err(ESRCH)
             } else {
                 let mb = &*(v.Value as *const Mailbox);
-                mb.from[sig as usize].store(p.pid, Ordering::SeqCst);
+                mb.from[sig as usize].store(from, Ordering::SeqCst);
                 mb.code[sig as usize].store(code, Ordering::SeqCst);
                 mb.pending.fetch_or(signal::bit(sig), Ordering::SeqCst);
                 SetEvent(e);

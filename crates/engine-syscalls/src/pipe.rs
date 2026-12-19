@@ -286,6 +286,20 @@ fn write_any(h: HANDLE, buf: &[u8], ov: bool) -> Result<usize, i32> {
     Ok(done)
 }
 
+/// Engine-internal blocking write (fork snapshots): never interrupted by a pending
+/// guest signal, which would fail the fork (Linux fork never fails with EINTR).
+pub fn write_uninterruptible(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
+    let len = buf.len().min(1 << 20) as u32;
+    // SAFETY: buf is valid for len bytes until `io_intr` returns.
+    match io_intr(h, true, false, |n, o| unsafe {
+        WriteFile(h, buf.as_ptr(), len, n, o)
+    }) {
+        Ok(n) => Ok(n as usize),
+        Err(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Err(EPIPE),
+        Err(_) => Err(EIO),
+    }
+}
+
 /// A fresh pipe name for a FIFO inode created by mknod (stored as its inline data).
 pub fn fifo_name() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};

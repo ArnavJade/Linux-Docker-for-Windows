@@ -27,7 +27,7 @@ const ONLCR: u32 = 0o4;
 static TERM: OnceLock<usize> = OnceLock::new();
 static PROC: Mutex<Option<Weak<Process>>> = Mutex::new(None);
 
-fn default_termios() -> Termios {
+pub(crate) fn default_termios() -> Termios {
     let mut t = Termios {
         c_iflag: ICRNL | 0o2000, // ICRNL IXON
         c_oflag: OPOST | ONLCR,

@@ -981,6 +981,75 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   Real images now verified: mariadb:11 (gate s3-mariadb: entrypoint init, gosu,
   InnoDB tables, clean shutdown) and eclipse-temurin:21 JRE/JDK (gate s3-java:
   tests/java/H.java - thread pool, GC, implicit null/bounds checks, child).
+* **D90** (E1, rest of S3-03) Software ptys, `pty.rs`: /dev/ptmx (also
+  /dev/pts/ptmx) opens a new master, /dev/pts/N (N >= 1; 0 stays the host
+  console, D27) the slave. One pty = named section `Local\winlinux-pty-<host>-<n>`
+  (~45 KiB `Shared`: termios, winsize, locked, fg pgrp, sid, slave_seen, the
+  canonical line being edited, `inq` master->slave already cooked, `outq`
+  slave->master) + named mutex `-m`. The N_TTY line discipline runs in the
+  writer's process: master writes do ISTRIP/IGNCR/ICRNL/INLCR, ISIG (VINTR/VQUIT/
+  VSUSP -> signal to the fg group via `sigbox::post`, flush unless NOFLSH),
+  ICANON editing (VERASE/VKILL/VWERASE, VEOF, VEOL/VEOL2), ECHO/ECHOE/ECHOK/
+  ECHONL/ECHOCTL; slave writes do OPOST/ONLCR/OCRNL. Canonical reads return one
+  line (delimiter bit per ring slot; ^D on an empty line = an EOF-marker slot ->
+  read 0); raw reads honour VMIN/VTIME. **Liveness without refcounts**: each
+  master description holds a handle to named event `-M`, each slave one to `-S`;
+  "any slave open" = `OpenEventW(-S)` succeeds. Windows closes those handles
+  when a process dies (even TerminateProcess), so the master reads EIO after the
+  last slave holder exits (after a slave was ever opened, `slave_seen`), and
+  slave reads return 0 / writes EIO once every master is gone. Last master
+  close (Drop) = hangup: SIGHUP+SIGCONT to the session leader, SIGHUP to the fg
+  group. Numbers: lowest n whose section does not exist (CreateFileMapping
+  ERROR_ALREADY_EXISTS -> next), max 255; freed when both ends are closed
+  everywhere. New masters start locked (unlockpt). Controlling tty: a session
+  leader opening a slave without O_NOCTTY acquires it if the pty has no live
+  session (`session_alive` = some proctab row has that sid: a killed leader
+  runs no exit code, so the next claimant checks), TIOCSCTTY/TIOCNOTTY, and
+  /dev/tty of a session whose ctty is a pty opens that slave (`ctty_of` peeks
+  each section's sid; else the console as before). ioctls: TCGETS/TCSETS*/
+  TCSETSF flush, canon->raw moves the partial line to inq, TIOC[GS]WINSZ
+  (SIGWINCH to fg on change), TIOC[GS]PGRP, TIOCGSID, TCFLSH, FIONREAD,
+  TIOCOUTQ, TIOCGPTN, TIOC[GS]PTLCK, TIOCGPTPEER, TCSBRK/TCXONC/TIOC[NE]XCL
+  no-ops. fstat/stat agree (virt_stat of /dev/pts/N: S_IFCHR 0620 rdev 136:N,
+  ino = path hash; master = /dev/ptmx 5:2) so ttyname works; /dev/pts lists
+  live ptys. Fork/SCM_RIGHTS: snapshot kind 15 (n, master) re-attaches by name
+  with the child's own token. Readers/writers poll 1->10 ms (like A1).
+  shortcuts: no packet mode (TIOCPKT only 0), no IUTF8 multibyte erase, no
+  VLNEXT/VREPRINT/VDISCARD, no IXON flow control, no TOSTOP/SIGTTOU/SIGTTIN
+  background checks, echo dropped when outq is full, no orphaned-pgrp rules,
+  a killed (not closed) last master sends no SIGHUP, /proc/<pid>/stat tty_nr is
+  0, slave owner/gid not set (root, 0620), stale `sid` only cleared lazily.
+  Checks: unit tests `pty::tests`, fixture `pty.rs` (EIO on a locked slave,
+  ttyname/isatty, canonical erase + echo + ONLCR, two lines -> two reads, ^D,
+  raw mode, ctty + /dev/tty + tcgetpgrp, ^C -> SIGINT, TIOCSWINSZ -> SIGWINCH,
+  master EIO, SIGHUP on master close), gates `s3-pty-fixture`,
+  `s3-python-pty` (pty.fork), `s3-tmux` (tmux server, send-keys,
+  capture-pane). Also verified by hand: util-linux `script -qc`, coreutils
+  `stty -a` on the pty.
+* **D91** (B1, part) Warm fork spare (`fork.rs` `SPARE`, `start_child`,
+  `take_spare`). Measured with `WINLINUX_TIMING=1` (new debug aid
+  `engine_syscalls::timing`: prints ms since the host process was created at
+  fork/exec phases): a forked child reached `main` ~106 ms after CreateProcess
+  (Windows process startup of the 9 MB winlinux.exe), mount 17 ms, restore 4 ms,
+  exec of busybox 5 ms read + 25 ms ELF/rewrite + 10 ms ld-musl. The snapshot
+  is now split: `start_child` spawns `__fork <h>` and immediately sends the
+  header (magic, entry stub, mount args), so the child mounts the container and
+  blocks on the body; fork() takes the process's spare if it is still alive
+  (else starts one synchronously), writes the body, and a background thread
+  starts the next spare. A spare whose parent ends unused reads EOF before the
+  body and exits 0 silently. Only processes that have forked keep one (one each).
+  `WINLINUX_NO_SPARE=1` disables. Result (noisy machine, interleaved A/B): 30 x
+  `/bin/true` in sh 2.5-7.1 s with spares vs 4.8-9.0 s without (best case
+  84 vs 160 ms per fork+exec). shortcuts: one spare per process (Go's ~13
+  concurrent forks still start most children cold); an idle spare counts as a
+  process for a job ActiveProcessLimit (`--pids-limit`, S4-01): another process
+  can get EAGAIN one fork early; the spare inherits the std handles at its start.
+  Next for exec speed: cache the rewriter's output per (file, load address).
+* **D92** Fork snapshot writes are uninterruptible (`pipe::write_uninterruptible`
+  used by `PipeW`): they went through the guest's interruptible `pipe::write`
+  (D46), so a signal pending in the forking thread while the child was slow to
+  drain the pipe cancelled the write -> "fork: snapshot failed: errno 4" ->
+  fork EAGAIN. Seen once in s3-mariadb under heavy machine load.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1288,6 +1357,15 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   `Set-Content` appends CRLF (use `-NoNewline` for fixture files). The Bash
   tool's safety check also refuses `rmdir` of directories outside the project
   (use the session scratchpad for throwaway host dirs).
+
+* **F56** This machine runs **Sophos Intercept X** (corporate EDR; Defender is
+  passive). Twice a copy of a freshly built winlinux.exe in `.harness/tmp/` was
+  deleted while/after a run that spawned 100+ copies of itself in seconds
+  (children fixture with fork spares); the running container then failed with
+  "fork: spawn failed: Access is denied" (CreateProcess of a pending-delete
+  image). The cargo-built `target/*/release/winlinux.exe` were not touched. If
+  forks suddenly fail with access denied or the exe vanishes, suspect the EDR;
+  run from the cargo output dir and do not copy the exe around.
 
 ## 7. Open issues / TODO list (not yet tickets)
 

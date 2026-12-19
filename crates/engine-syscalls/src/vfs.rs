@@ -40,6 +40,9 @@ pub enum VNode {
     Dev(Dev),
     /// /proc/self/fd/N: reads as a symlink to `path`, opens as the fd's open file.
     FdLink(i32, Vec<u8>),
+    /// /dev/ptmx (opens a new pty master) and /dev/pts/N, N >= 1 (pty.rs).
+    Ptmx,
+    Pts(u32),
 }
 
 pub enum FileKind {
@@ -85,6 +88,8 @@ pub enum FileKind {
     Socket(crate::net::Sock),
     /// AF_NETLINK (NETLINK_ROUTE) socket, synthesized (netlink.rs).
     Netlink(crate::netlink::Netlink),
+    /// One end of a software pseudo-terminal (pty.rs).
+    Pty(crate::pty::Pty),
 }
 
 /// Win32 std handle for a Stdio stream.
@@ -246,6 +251,7 @@ impl OpenFile {
                 }
             }
             FileKind::Inotify(i) => return i.read(buf, self.nonblock()),
+            FileKind::Pty(t) => t.read(buf, self.nonblock())?,
             FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) => return Err(EINVAL),
             FileKind::Dir { .. } => return Err(EISDIR),
         };
@@ -324,6 +330,7 @@ impl OpenFile {
             FileKind::Pipe(h) => crate::pipe::write(h.0, buf)?,
             FileKind::Unix(u) => u.send(None, buf, &[], None, self.nonblock())?,
             FileKind::Netlink(n) => n.send(buf)?,
+            FileKind::Pty(t) => t.write(buf, self.nonblock())?,
             FileKind::EventFd(e) => {
                 let v: [u8; 8] = buf.get(..8).and_then(|b| b.try_into().ok()).ok_or(EINVAL)?;
                 e.write(u64::from_le_bytes(v))?;
@@ -378,7 +385,7 @@ impl OpenFile {
             FileKind::Stdio(Stdio::In) => std::io::stdin().is_terminal(),
             FileKind::Stdio(Stdio::Out) => std::io::stdout().is_terminal(),
             FileKind::Stdio(Stdio::Err) => std::io::stderr().is_terminal(),
-            FileKind::Dev(Dev::Tty) => true,
+            FileKind::Dev(Dev::Tty) | FileKind::Pty(_) => true,
             _ => false,
         }
     }
@@ -497,9 +504,9 @@ pub fn join(c: &[Vec<u8>]) -> Vec<u8> {
 const MOUNTS: [&[u8]; 2] = [b"proc", b"sys"];
 /// Synthetic entries of /dev; everything else in /dev is the container overlay's real,
 /// writable directory (Docker's tmpfs /dev).
-const DEV_NODES: [&[u8]; 12] = [
+const DEV_NODES: [&[u8]; 13] = [
     b"null", b"zero", b"full", b"random", b"urandom", b"tty", b"console", b"stdin", b"stdout",
-    b"stderr", b"fd", b"pts",
+    b"stderr", b"fd", b"pts", b"ptmx",
 ];
 
 impl Vfs {
@@ -703,6 +710,8 @@ impl Vfs {
             VNode::Dev(Dev::Tty) if !crate::procfs::has_console() => return Err(ENXIO),
             VNode::Dev(d) => OpenFile::new(FileKind::Dev(d), flags),
             VNode::Symlink(_) | VNode::FdLink(..) => return Err(ELOOP),
+            // ptys need the container name: Process::open_virt opens them
+            VNode::Ptmx | VNode::Pts(_) => return Err(ENXIO),
         })
     }
 
@@ -768,6 +777,12 @@ pub fn virt_stat(path: &[u8], n: &VNode) -> Stat {
             };
             (S_IFCHR | 0o666, 0, engine_vfs::layer::makedev(maj, min))
         }
+        VNode::Ptmx => (S_IFCHR | 0o666, 0, engine_vfs::layer::makedev(5, 2)),
+        VNode::Pts(n) => (
+            S_IFCHR | 0o620,
+            0,
+            engine_vfs::layer::makedev(136, *n as u64),
+        ),
     };
     let ino = path.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ *b as u64).wrapping_mul(0x100000001b3)
@@ -834,6 +849,7 @@ fn dev_dir() -> VNode {
         ("random", 2),
         ("urandom", 2),
         ("tty", 2),
+        ("ptmx", 2),
         ("stdin", 10),
         ("stdout", 10),
         ("stderr", 10),
@@ -849,8 +865,8 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
         b"dev" => Ok(match r.as_slice() {
             // /dev/console and /dev/pts/0 exist only with a terminal, like docker run -t
             [b"console"] | [b"pts", b"0"] if !crate::procfs::has_console() => return Err(ENOENT),
-            [b"pts"] if !crate::procfs::has_console() => dir(&[]),
             [] => dev_dir(),
+            [b"ptmx"] | [b"pts", b"ptmx"] => VNode::Ptmx,
             [b"null"] => VNode::Dev(Dev::Null),
             [b"zero"] => VNode::Dev(Dev::Zero),
             [b"full"] => VNode::Dev(Dev::Full),
@@ -860,9 +876,21 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             [b"stdout"] => VNode::Symlink(b"/proc/self/fd/1".to_vec()),
             [b"stderr"] => VNode::Symlink(b"/proc/self/fd/2".to_vec()),
             [b"fd"] => VNode::Symlink(b"/proc/self/fd".to_vec()),
-            // the console tty; /proc/self/fd/N of console stdio points here (ttyname)
-            [b"pts"] => dir(&[("0", 2)]),
+            // the console tty (/proc/self/fd/N of console stdio points here, for
+            // ttyname) and the software ptys
+            [b"pts"] => VNode::Dir(
+                (crate::procfs::has_console().then_some(0))
+                    .into_iter()
+                    .chain(crate::pty::list(&pi.hostname))
+                    .map(|n| (n.to_string().into_bytes(), 2))
+                    .chain([(b"ptmx".to_vec(), 2)])
+                    .collect(),
+            ),
             [b"pts", b"0"] => VNode::Dev(Dev::Tty),
+            [b"pts", n] => match std::str::from_utf8(n).ok().and_then(|s| s.parse().ok()) {
+                Some(n) if n > 0 && crate::pty::exists(&pi.hostname, n) => VNode::Pts(n),
+                _ => return Err(ENOENT),
+            },
             _ => return Err(ENOENT),
         }),
         b"proc" => {

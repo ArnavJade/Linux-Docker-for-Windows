@@ -144,6 +144,7 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
             (if n.readable() { events & EPOLLIN } else { 0 }) | (events & EPOLLOUT)
         }
         FileKind::Socket(s) => s.poll_now(events),
+        FileKind::Pty(t) => t.poll(events),
         FileKind::Stdio(Stdio::In) if !f.is_tty() => pipe_in(std_handle(Stdio::In)),
         FileKind::EventFd(e) => {
             let c = *e.count.lock().unwrap();

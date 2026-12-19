@@ -14,6 +14,7 @@ pub mod pidfd;
 pub mod pipe;
 pub mod procfs;
 pub mod proctab;
+pub mod pty;
 pub mod rlimit;
 pub mod rusage;
 pub mod shm;
@@ -419,6 +420,8 @@ impl Process {
             FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
             FileKind::PidFd(_) => b"anon_inode:[pidfd]".to_vec(),
             FileKind::Inotify(_) => b"anon_inode:inotify".to_vec(),
+            FileKind::Pty(t) if t.master => b"/dev/ptmx".to_vec(),
+            FileKind::Pty(t) => format!("/dev/pts/{}", t.n).into_bytes(),
         }
     }
 
@@ -530,12 +533,15 @@ impl Process {
             let _ = self.mem.unmap(s, v.end - s);
             self.cpu.on_code_invalidate(s, v.end - s);
         }
+        timing("exec: files read");
         let main = load_elf(&self.mem, &*self.cpu, &data, true)?;
+        timing("exec: main ELF loaded + rewritten");
         let interp = match &interp_data {
             Some(d) => Some(load_elf(&self.mem, &*self.cpu, d, false)?),
             None => None,
         };
         self.mem.set_brk_base(brk_base_after(&self.mem, main.hi));
+        timing("exec: interpreter loaded + rewritten");
         let rsp = build_stack(&self.mem, &argv, &envp, &path, &main, interp.as_ref())?;
         {
             let mut t = self.fds.lock().unwrap();
@@ -865,4 +871,31 @@ pub fn set_clear_tid(addr: u64) {
 fn exit_docker(e: Exit) -> ! {
     crate::tty::restore_console();
     std::process::exit(e.docker_code())
+}
+
+/// Debug aid: with `WINLINUX_TIMING` set, prints `what` and the milliseconds since
+/// this host process was created (includes CreateProcess + loader time).
+pub fn timing(what: &str) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("WINLINUX_TIMING").is_some()) {
+        return;
+    }
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut t = [FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    }; 5];
+    // SAFETY: plain queries into locals.
+    unsafe {
+        let [c, e, k, u, now] = &mut t;
+        GetProcessTimes(GetCurrentProcess(), c, e, k, u);
+        windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(now);
+    }
+    let ft = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
+    eprintln!(
+        "[timing {}] {what} +{:.1} ms",
+        std::process::id(),
+        (ft(&t[4]) - ft(&t[0])) as f64 / 1e4
+    );
 }

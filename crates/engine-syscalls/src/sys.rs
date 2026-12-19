@@ -160,6 +160,9 @@ impl Process {
                 s
             }
             FileKind::Dev(d) => virt_stat(&self.file_path(f), &VNode::Dev(*d)),
+            // same ino/rdev as stat("/dev/pts/N"): ttyname() compares them
+            FileKind::Pty(t) if t.master => virt_stat(&self.file_path(f), &VNode::Ptmx),
+            FileKind::Pty(t) => virt_stat(&self.file_path(f), &VNode::Pts(t.n)),
             FileKind::Unix(_) | FileKind::Socket(_) | FileKind::Netlink(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFSOCK | 0o777;
@@ -325,7 +328,7 @@ impl Process {
                 if flags & O_DIRECTORY != 0 && !matches!(node, VNode::Dir(_)) {
                     return Err(ENOTDIR);
                 }
-                self.vfs.open_virt(path, node, flags)?
+                self.open_virt(path, node, flags)?
             }
         };
         ok(self
@@ -688,8 +691,31 @@ impl Process {
         }
     }
 
+    /// Opens a virtual node; ptys and /dev/tty depend on the container and session.
+    fn open_virt(&self, path: Vec<u8>, node: VNode, flags: u32) -> R<Arc<OpenFile>> {
+        use crate::pty::{Pty, ctty_of, open_slave};
+        let pty = match node {
+            VNode::Ptmx => Pty::create(&self.hostname)?,
+            VNode::Pts(n) => open_slave(self, n, flags & O_NOCTTY != 0)?,
+            // /dev/tty of a session whose controlling terminal is a pty
+            VNode::Dev(Dev::Tty) if path == b"/dev/tty" => {
+                match ctty_of(&self.hostname, crate::proctab::my_ids(self).1) {
+                    Some(n) => Pty::attach(&self.hostname, n, false, false)?,
+                    None => return self.vfs.open_virt(path, node, flags),
+                }
+            }
+            _ => return self.vfs.open_virt(path, node, flags),
+        };
+        Ok(OpenFile::new(FileKind::Pty(pty), flags))
+    }
+
     fn ioctl(&self, fd: u64, req: u32, arg: u64) -> R<Flow> {
         let f = self.fd(fd)?;
+        if let FileKind::Pty(t) = &f.kind
+            && let Some(r) = crate::pty::ioctl(self, t, req, arg)
+        {
+            return r.map(Flow::Ret);
+        }
         let tty = f.is_tty();
         if (0x8910..=0x8950).contains(&req)
             && matches!(

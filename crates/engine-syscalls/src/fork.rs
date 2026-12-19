@@ -65,7 +65,8 @@ impl<T: Read> Rd<T> {
 struct PipeW(Handle);
 impl Write for PipeW {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        pipe::write(self.0.0, b).map_err(|e| std::io::Error::other(format!("errno {e}")))
+        pipe::write_uninterruptible(self.0.0, b)
+            .map_err(|e| std::io::Error::other(format!("errno {e}")))
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -204,6 +205,12 @@ fn encode_file<T: Write>(
                 o.u64(key)?;
                 o.u64(mask as u64)?;
             }
+        }
+        // the receiver attaches to the same named pty (pty.rs) with its own token
+        FileKind::Pty(t) => {
+            o.u64(15)?;
+            o.u64(t.n as u64)?;
+            o.u64(t.master as u64)?;
         }
         FileKind::Netlink(_) => o.u64(99)?,
     }
@@ -369,6 +376,13 @@ fn decode_file<T: Read>(
             let n = crate::inotify::Inotify::restore(next, ws);
             Some(OpenFile::new(FileKind::Inotify(n), flags))
         }
+        15 => {
+            let n = i.u64().map_err(e)? as u32;
+            let master = i.u64().map_err(e)? != 0;
+            crate::pty::Pty::attach(&p.hostname, n, master, false)
+                .ok()
+                .map(|t| OpenFile::new(FileKind::Pty(t), flags))
+        }
         99 => None,
         _ => return Err("bad file kind in snapshot".into()),
     };
@@ -418,26 +432,20 @@ pub fn fork(
     pidfd: u64,
 ) -> R<u32> {
     crate::rlimit::check_nproc(p)?;
-    let (r, w) = pipe::pipe()?;
-    // SAFETY: r is our own handle. It is the only guest-side handle the child
-    // inherits; every fd handle is duplicated into it explicitly (F30).
-    unsafe {
-        windows_sys::Win32::Foundation::SetHandleInformation(
-            r.0,
-            windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
-            windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
-        )
+    let (child, w) = match take_spare() {
+        Some(sp) => sp,
+        None => start_child(p)?,
     };
-    let exe = std::env::current_exe().map_err(|_| ENOENT)?;
-    let child = std::process::Command::new(exe)
-        .arg("__fork")
-        .arg(r.raw().to_string())
-        .spawn()
-        .map_err(|e| {
-            eprintln!("winlinux: fork: spawn failed: {e}");
-            EAGAIN
-        })?;
-    drop(r);
+    if spares_wanted() {
+        // the next fork of this process finds a child already started and mounted
+        let p = p.clone();
+        std::thread::spawn(move || {
+            if let Ok(sp) = start_child(&p) {
+                *SPARE.lock().unwrap() = Some(sp);
+            }
+        });
+    }
+    crate::timing("fork parent: child ready");
     let pid = child.id();
     let ch = Arc::new(Child {
         pid,
@@ -446,7 +454,7 @@ pub fn fork(
         pgid: crate::proctab::my_ids(p).0.into(),
         job_seen: Default::default(),
     });
-    let mut out = W(BufWriter::with_capacity(1 << 20, PipeW(w)));
+    let mut out = W(BufWriter::with_capacity(1 << 20, w));
     let child_h = ch.h.0 as usize;
     // The child's mailbox and proctab row exist before fork() returns (B-G11).
     crate::sigbox::precreate(p, pid, child_h);
@@ -462,6 +470,7 @@ pub fn fork(
         return Err(EAGAIN);
     }
     drop(out);
+    crate::timing("fork parent: snapshot sent");
     if flags & CLONE_PARENT_SETTID != 0 {
         crate::guest::write_val(&p.mem, ptid, &pid)?;
     }
@@ -484,6 +493,64 @@ pub fn fork(
     Ok(pid)
 }
 
+/// A started `__fork` child that already has the snapshot header (and so has
+/// mounted the container) and waits for the body. Process creation of
+/// winlinux.exe costs ~100 ms before `main`: a spare takes it off fork()'s path.
+/// One per process; it exits silently at EOF when this process ends unused.
+static SPARE: std::sync::Mutex<Option<(std::process::Child, PipeW)>> = std::sync::Mutex::new(None);
+
+/// Spares are only kept by processes that fork (the first fork starts one).
+/// `WINLINUX_NO_SPARE=1` turns them off (debugging, tight --pids-limit).
+fn spares_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WINLINUX_NO_SPARE").is_none_or(|v| v != "1"))
+}
+
+fn take_spare() -> Option<(std::process::Child, PipeW)> {
+    let (mut c, w) = SPARE.lock().unwrap().take()?;
+    matches!(c.try_wait(), Ok(None)).then_some((c, w))
+}
+
+/// Spawns `winlinux.exe __fork <h>` and sends it the snapshot header.
+fn start_child(p: &Process) -> R<(std::process::Child, PipeW)> {
+    let (r, w) = pipe::pipe()?;
+    // SAFETY: r is our own handle. It is the only guest-side handle the child
+    // inherits; every fd handle is duplicated into it explicitly (F30).
+    unsafe {
+        windows_sys::Win32::Foundation::SetHandleInformation(
+            r.0,
+            windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
+            windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
+        )
+    };
+    let exe = std::env::current_exe().map_err(|_| ENOENT)?;
+    let child = std::process::Command::new(exe)
+        .arg("__fork")
+        .arg(r.raw().to_string())
+        .spawn()
+        .map_err(|e| {
+            eprintln!("winlinux: fork: spawn failed: {e}");
+            EAGAIN
+        })?;
+    drop(r);
+    let mut o = W(PipeW(w));
+    let hdr = (|| -> std::io::Result<()> {
+        o.0.write_all(MAGIC)?;
+        o.u64(engine_cpu::cpu::syscall_entry_stub())?;
+        o.u64(p.mount_args.len() as u64)?;
+        for a in &p.mount_args {
+            o.bytes(a.as_bytes())?;
+        }
+        Ok(())
+    })();
+    if hdr.is_err() {
+        let mut c = child;
+        let _ = c.kill();
+        return Err(EAGAIN);
+    }
+    Ok((child, o.0))
+}
+
 fn write_snapshot<T: Write>(
     p: &Process,
     ctx: &ThreadCtx,
@@ -494,12 +561,7 @@ fn write_snapshot<T: Write>(
     ctid: u64,
     tls: u64,
 ) -> std::io::Result<()> {
-    o.0.write_all(MAGIC)?;
-    o.u64(engine_cpu::cpu::syscall_entry_stub())?;
-    o.u64(p.mount_args.len() as u64)?;
-    for a in &p.mount_args {
-        o.bytes(a.as_bytes())?;
-    }
+    // (the header - magic, stub, mount args - was sent by start_child)
     // process
     o.u64(p.strace as u64)?;
     o.bytes(&p.hostname)?;
@@ -692,6 +754,7 @@ pub fn child_main(
     handle: u64,
     mount: impl FnOnce(&[String]) -> Result<Overlay, String>,
 ) -> Result<Exit, String> {
+    crate::timing("fork child: main");
     let e = |e: std::io::Error| format!("fork snapshot: {e}");
     let mut i = Rd(BufReader::with_capacity(
         1 << 20,
@@ -708,8 +771,13 @@ pub fn child_main(
     for _ in 0..n {
         args.push(String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned());
     }
+    crate::timing("fork child: snapshot header read");
     let ov = mount(&args)?;
-    let strace = i.u64().map_err(e)? != 0;
+    crate::timing("fork child: container mounted");
+    // EOF here = a spare whose parent ended without forking again: nothing to say
+    let Ok(strace) = i.u64().map(|v| v != 0) else {
+        std::process::exit(0);
+    };
     let hostname = String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned();
     let mut p = Process::new(ov, &hostname, strace)?;
     p.mount_args = args;
@@ -914,6 +982,7 @@ pub fn child_main(
     p.hard_exit = exit_win;
     let p = Arc::new(p);
     crate::rlimit::start(&p);
+    crate::timing("fork child: snapshot restored, running");
     Ok(p.run(ctx))
 }
 

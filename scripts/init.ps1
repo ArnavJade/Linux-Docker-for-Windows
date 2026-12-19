@@ -86,6 +86,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }
     # job control: SIGSTOP/SIGCONT, wait4 WUNTRACED/WCONTINUED, SIGTERM held while stopped
     Invoke-Expect 's3-jobctl-fixture' '^jobctl OK$' { & $wl run --host-elf target/fixtures/jobctl alpine:3.20 }
+    # software ptys (E1): ldisc, ctty, ^C/SIGWINCH/SIGHUP, EIO
+    Invoke-Expect 's3-pty-fixture' '^pty OK$' { & $wl run --host-elf target/fixtures/pty alpine:3.20 }
     Invoke-Expect 's3-splice-fixture' '^splice OK$' { & $wl run --host-elf target/fixtures/splice alpine:3.20 }
     # MariaDB 11: entrypoint init (temp server), InnoDB redo log via MAP_SHARED_VALIDATE mmap, gosu
     Invoke-Step 'pull-mariadb' { & $wl pull mariadb:11 }
@@ -146,6 +148,19 @@ if ($Stage -ge 0) {
     Invoke-Step 'pull-redis' { & $wl pull redis:7-alpine }
     # fork snapshot (BGSAVE) of a 20k-key dataset, then reload it in a new server
     Invoke-Expect 's3-redis-bgsave' '^20000$' { & $wl run redis:7-alpine sh -c 'cd /data; redis-server --port 16379 --daemonize yes --enable-debug-command yes >/dev/null; sleep 0.5; redis-cli -p 16379 DEBUG POPULATE 20000 >/dev/null; redis-cli -p 16379 BGSAVE >/dev/null; sleep 1.5; redis-cli -p 16379 SHUTDOWN NOSAVE; sleep 0.5; redis-server --port 16379 --daemonize yes >/dev/null; sleep 1; redis-cli -p 16379 DBSIZE; redis-cli -p 16379 SHUTDOWN NOSAVE' }
+    # python pty.fork (openpty + login_tty): child on /dev/pts/1, echo, exit status
+    Invoke-Expect 's3-python-pty' 'child /dev/pts/1 True.*hello bob.* 3$' { & $wl run python:3.12-alpine python3 -c 'import pty,os,sys
+pid,fd=pty.fork()
+if pid==0:
+    print(''child'', os.ttyname(0), os.getsid(0)==os.getpid()); print(''hello'', input()); sys.exit(3)
+os.write(fd,b''bob\n''); out=b''''
+while True:
+    try: d=os.read(fd,1024)
+    except OSError: break
+    out+=d
+print(repr(out), os.waitpid(pid,0)[1]>>8)' }
+    # tmux server + client over AF_UNIX with a shell on a pty
+    Invoke-Expect 's3-tmux' '^pane-42$' { & $wl run alpine:3.20 sh -c 'apk add -q tmux >/dev/null 2>&1; tmux new-session -d -s t -x 80 -y 24 sh; sleep 1; tmux send-keys -t t ''echo pane-$((6*7))'' Enter; sleep 1; tmux capture-pane -p -t t; tmux kill-server' }
     Invoke-Step 'pull-postgres' { & $wl pull postgres:16-alpine }
     # Stage 3 exit gate: initdb, postmaster, SQL over TCP + AF_UNIX, clean SIGTERM shutdown.
     Invoke-Expect 's3-postgres' '^42-500500-down$' { & $wl run postgres:16-alpine sh -c 'su postgres -c ''initdb -D /tmp/pg'' >/dev/null 2>&1; su postgres -c ''postgres -D /tmp/pg -c listen_addresses=127.0.0.1 -p 15432'' >>/tmp/pg.log 2>&1 & sleep 6; a=$(psql -U postgres -h 127.0.0.1 -p 15432 -tAc ''select 40+2''); b=$(psql -U postgres -h /var/run/postgresql -p 15432 -tAc ''create table t(a int); insert into t select generate_series(1,1000); select sum(a) from t'' | tail -1); kill -TERM $(head -1 /tmp/pg/postmaster.pid); sleep 4; grep -q ''system is shut down'' /tmp/pg.log && ! pgrep postgres >/dev/null && echo $a-$b-down' }
