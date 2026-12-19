@@ -97,6 +97,11 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-alarm-spin' '^ok$' { & $wl run python:3.12-slim python3 -c 'import signal,os; signal.signal(14, lambda *a: print(chr(111)+chr(107), flush=True) or os._exit(0)); signal.alarm(1); sum(1 for _ in iter(int,1))' }
     Invoke-Expect 's3-python-mp-pool' '^\[1, 4, 9\]$' { & $wl run python:3.12-slim python3 -c 'import multiprocessing as m; print(m.Pool(2).map(abs,[-1,-4,-9]))' }
     Invoke-Expect 's3-mkdir-p-root' '^ok$' { & $wl run alpine:3.20 sh -c 'mkdir -p /proc /tmp/a/b && echo ok' }
+    # EF-runcfg: --user via the image's /etc/passwd + /etc/group, env dedup by key, -w creation
+    Invoke-Expect 'ef-runcfg-user' '^uid=65534\(nobody\) gid=65534\(nobody\) groups=65534\(nobody\) HOME=/$' { & $wl run -u nobody alpine:3.20 sh -c 'echo $(id) HOME=$HOME' }
+    Invoke-Expect 'ef-runcfg-env' '^2-1-/x/y$' { & $wl run -e A=1 -e A=2 -w /x/y alpine:3.20 sh -c 'echo $A-$(env | grep -c ^A=)-$(pwd)' }
+    # EF-G23 rlimits: soft/hard store, no CAP_SYS_RESOURCE, /proc/self/limits
+    Invoke-Expect 'ef-rlimit' '^eperm-Max open files +4096 +4096 +files' { & $wl run alpine:3.20 sh -c 'ulimit -n 4096; ulimit -Hn 9999 2>/dev/null || echo -n eperm-; grep open.files /proc/self/limits' }
     Invoke-Step 'pull-nginx' { & $wl pull nginx:alpine }
     # prefork server: master + 2 workers over EPOLLET, HTTP 200, graceful quit (SIGQUIT via channel)
     Invoke-Expect 's3-nginx' '^served-2-quit-ok$' { & $wl run nginx:alpine sh -c 'sed -i s/80/18080/ /etc/nginx/conf.d/default.conf; sed -i s/auto/2/ /etc/nginx/nginx.conf; nginx 2>/dev/null; sleep 1; r=$(wget -qO- http://127.0.0.1:18080/ | grep -c Welcome); nginx -s quit 2>/dev/null; sleep 2; pgrep nginx || echo served-$r-quit-ok' }

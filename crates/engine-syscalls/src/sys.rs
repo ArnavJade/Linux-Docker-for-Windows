@@ -890,19 +890,25 @@ pub(crate) fn console_size() -> (u16, u16) {
     ((w.Bottom - w.Top + 1) as u16, (w.Right - w.Left + 1) as u16)
 }
 
-fn rlimit(res: u64) -> Rlimit {
-    const INF: u64 = u64::MAX;
-    let (cur, max) = match res {
-        3 => (8 << 20, INF),      // RLIMIT_STACK
-        7 => (1024, 1024 * 1024), // RLIMIT_NOFILE
-        4 => (0, INF),            // RLIMIT_CORE
-        6 | 8 => (INF, INF),      // NPROC / MEMLOCK
-        _ => (INF, INF),
-    };
-    Rlimit {
-        rlim_cur: cur,
-        rlim_max: max,
+/// prlimit64/getrlimit/setrlimit on this process; `pid` 0 = self.
+fn prlimit(p: &Process, pid: u32, res: u64, new: u64, old: u64) -> R<Flow> {
+    if pid != 0 && pid != p.pid && pid != crate::current_tid() {
+        // shortcut: other processes' limits live in their own address space.
+        return Err(if crate::proctab::get(pid).is_some() {
+            EPERM
+        } else {
+            ESRCH
+        });
     }
+    let cur = crate::rlimit::get(res)?;
+    if new != 0 {
+        let caps = p.cred.lock().unwrap().caps.eff;
+        crate::rlimit::set(res, read_val(&p.mem, new)?, caps)?;
+    }
+    if old != 0 {
+        write_val(&p.mem, old, &cur)?;
+    }
+    ok(0)
 }
 
 fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
@@ -1215,7 +1221,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if a[0] == a[1] {
                 return if nr == 292 { Err(EINVAL) } else { ok(a[1]) };
             }
-            if a[1] as i32 >= 1024 * 1024 || (a[1] as i32) < 0 {
+            if a[1] as i32 as usize >= crate::rlimit::nofile() || (a[1] as i32) < 0 {
                 return Err(EBADF);
             }
             p.fds.lock().unwrap().set(
@@ -1844,10 +1850,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(0)
         }
-        97 => {
-            write_val(m, a[1], &rlimit(a[0]))?;
-            ok(0)
-        }
+        97 => prlimit(p, 0, a[0], 0, a[1]),
+        160 => prlimit(p, 0, a[0], a[1], 0),
         98 => {
             write(m, a[1], &[0u8; 144])?;
             ok(0)
@@ -1937,7 +1941,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         122 => ok(p.cred.lock().unwrap().uid[1]), // setfsuid: returns old fsuid (= euid)
         123 => ok(p.cred.lock().unwrap().gid[1]),
-        160 | 141 | 203 | 324 => ok(0), // setrlimit setpriority sched_setaffinity membarrier
+        141 | 203 | 324 => ok(0), // setpriority sched_setaffinity membarrier
         109 => {
             // setpgid(pid, pgid): self or a child, not a session leader.
             let pid = if a[0] == 0 { p.pid } else { a[0] as u32 };
@@ -2459,12 +2463,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 _ => Err(EOPNOTSUPP),
             }
         }
-        302 => {
-            if a[3] != 0 {
-                write_val(m, a[3], &rlimit(a[1]))?;
-            }
-            ok(0)
-        }
+        302 => prlimit(p, a[0] as u32, a[1], a[2], a[3]),
         309 => {
             for at in [a[0], a[1]] {
                 if at != 0 {

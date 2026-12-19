@@ -354,7 +354,11 @@ impl FdTable {
         let i = (min..)
             .find(|&i| self.fds.get(i).is_none_or(|e| e.is_none()))
             .unwrap();
-        if i >= 1024 * 1024 {
+        let lim = crate::rlimit::nofile();
+        if min >= lim {
+            return Err(EINVAL); // F_DUPFD at/above RLIMIT_NOFILE
+        }
+        if i >= lim {
             return Err(EMFILE);
         }
         if self.fds.len() <= i {
@@ -396,6 +400,7 @@ pub enum Target {
 pub struct ProcInfo {
     pub exe: Vec<u8>,
     pub cmdline: Vec<u8>,
+    pub environ: Vec<u8>,
     pub fd_paths: Vec<(i32, Vec<u8>)>,
     pub maps: String,
     pub cwd: Vec<u8>,
@@ -809,13 +814,15 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     ("mountinfo", 8),
                     ("cgroup", 8),
                     ("environ", 8),
+                    ("limits", 8),
                 ]),
                 [b"self", b"comm"] => VNode::File([&pi.me.comm[..], b"\n"].concat()),
                 [b"self", b"exe"] => VNode::Symlink(pi.exe.clone()),
                 [b"self", b"cwd"] => VNode::Symlink(pi.cwd.clone()),
                 [b"self", b"root"] => VNode::Symlink(b"/".to_vec()),
                 [b"self", b"cmdline"] => VNode::File(pi.cmdline.clone()),
-                [b"self", b"environ"] => VNode::File(Vec::new()),
+                [b"self", b"environ"] => VNode::File(pi.environ.clone()),
+                [b"self", b"limits"] => VNode::File(crate::rlimit::proc_limits().into_bytes()),
                 [b"self", b"maps"] => VNode::File(pi.maps.clone().into_bytes()),
                 [b"self", b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
                 [b"self", b"stat"] => {
