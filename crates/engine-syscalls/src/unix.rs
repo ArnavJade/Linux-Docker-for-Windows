@@ -508,7 +508,8 @@ impl Unix {
         st.local = addr.to_vec();
         st.name = Some(name.clone());
         if self.ty == DGRAM {
-            st.pump = Some(Pump::start(name, true, 0, st.reserve.take()));
+            let first = st.reserve.take().or_else(|| instance(&name, false).ok());
+            st.pump = Some(Pump::start(name, true, 0, first));
         }
         Ok(())
     }
@@ -524,7 +525,9 @@ impl Unix {
         let backlog = backlog.clamp(1, 128);
         st.backlog = Some(backlog);
         if st.pump.is_none() {
-            let first = st.reserve.take();
+            // F50: the first instance exists when listen() returns; left to the pump
+            // thread, a connect right after could find no instance (ENOENT -> ECONNREFUSED).
+            let first = st.reserve.take().or_else(|| instance(&name, false).ok());
             st.pump = Some(Pump::start(name, false, backlog, first));
         }
         Ok(())
@@ -618,10 +621,21 @@ impl Unix {
                 let name = resolve(p, addr, DGRAM)?;
                 let mut st = self.st.lock().unwrap();
                 if st.dest.as_ref().is_none_or(|(n, _)| *n != name) {
-                    let h = open_client(&name).map_err(|e| match e {
-                        ERROR_PIPE_BUSY if nonblock => EAGAIN,
-                        _ => ECONNREFUSED,
-                    })?;
+                    // F50: every instance can be momentarily taken (the receiver's pump
+                    // re-arms after each sender); wait like connect() does.
+                    let h = loop {
+                        match open_client(&name) {
+                            Ok(h) => break h,
+                            Err(ERROR_PIPE_BUSY) if nonblock => return Err(EAGAIN),
+                            Err(ERROR_PIPE_BUSY) if p.signal_pending() => return Err(EINTR),
+                            Err(ERROR_PIPE_BUSY) => {
+                                let w = wide(&name);
+                                // SAFETY: w is NUL-terminated.
+                                unsafe { WaitNamedPipeW(w.as_ptr(), 50) };
+                            }
+                            Err(_) => return Err(ECONNREFUSED),
+                        }
+                    };
                     st.dest = Some((name, h));
                 }
                 let h = st.dest.as_ref().unwrap().1.0;
