@@ -4,6 +4,7 @@
 use crate::inode::{Data, Inode};
 use crate::store::Store;
 use engine_abi::flags::*;
+use redb::backends::FileBackend;
 use redb::{
     Builder, ConcurrencyMode, Database, ReadOnlyDatabase, ReadTransaction, ReadableDatabase,
     ReadableTable, Table, TableDefinition,
@@ -63,7 +64,18 @@ impl Layer {
         let held = gate.enter()?; // the open and the root-inode write run alone
         let mut b = Builder::new();
         b.set_concurrency_mode(ConcurrencyMode::MultiWriter);
-        let db = b.create(path).map_err(dberr)?;
+        let db = if upper_dir.is_some() {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_WRITE_THROUGH)
+                .open(path)?;
+            b.create_with_backend(WriteThrough(FileBackend::new(file)))
+        } else {
+            b.create(path) // image import: one big commit, synced once
+        }
+        .map_err(dberr)?;
         if let Some(d) = &upper_dir {
             std::fs::create_dir_all(d)?;
         }
@@ -161,6 +173,59 @@ impl Layer {
         };
         tx.commit().map_err(dberr)?;
         Ok(r)
+    }
+}
+
+/// C-G14: the upper layer's file is opened FILE_FLAG_WRITE_THROUGH, so every write
+/// (and the metadata change it causes) reaches the disk before WriteFile returns, in
+/// order; redb's per-commit FlushFileBuffers is then redundant and skipped. Commits stay
+/// crash-consistent at a fraction of the cost (see HANDOFF / commitbench example).
+/// (redb 5 refuses `Durability::None` on multi-process databases, and skipping the
+/// flush on a cached handle would let a power loss tear its commit protocol.)
+#[derive(Debug)]
+struct WriteThrough(FileBackend);
+
+const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+
+type B<T> = Result<T, redb::BackendError>;
+type Bd = std::ops::Bound<u64>;
+
+impl redb::StorageBackend for WriteThrough {
+    fn len(&self) -> B<u64> {
+        self.0.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> B<()> {
+        self.0.read(offset, out)
+    }
+    fn set_len(&self, len: u64) -> B<()> {
+        self.0.set_len(len)
+    }
+    fn sync_data(&self) -> B<()> {
+        Ok(()) // every write was already written through
+    }
+    fn write(&self, offset: u64, data: &[u8]) -> B<()> {
+        self.0.write(offset, data)
+    }
+    fn close(&self) -> B<()> {
+        self.0.close()
+    }
+    fn try_lock_range(&self, s: Bd, e: Bd) -> B<bool> {
+        self.0.try_lock_range(s, e)
+    }
+    fn try_lock_shared_range(&self, s: Bd, e: Bd) -> B<bool> {
+        self.0.try_lock_shared_range(s, e)
+    }
+    fn lock_range(&self, s: Bd, e: Bd) -> B<()> {
+        self.0.lock_range(s, e)
+    }
+    fn lock_shared_range(&self, s: Bd, e: Bd) -> B<()> {
+        self.0.lock_shared_range(s, e)
+    }
+    fn unlock_range(&self, s: Bd, e: Bd) -> B<()> {
+        self.0.unlock_range(s, e)
+    }
+    fn query_lock_range(&self, s: Bd, e: Bd) -> B<bool> {
+        self.0.query_lock_range(s, e)
     }
 }
 
