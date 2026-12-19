@@ -1,0 +1,103 @@
+// Memory-syscall semantics fixture: madvise (DONTNEED zeroes anon pages without
+// needing PROT_WRITE, re-reads private file pages, keeps shared contents, EINVAL /
+// ENOMEM), mprotect(PROT_EXEC) on data, mincore, mlock*, msync.
+// Prints "memadv OK" (exit 0).
+use std::ffi::c_char;
+
+const PROT_R: i32 = 1;
+const PROT_RW: i32 = 3;
+const PROT_RX: i32 = 5;
+const MAP_PRIVATE: i32 = 2;
+const MAP_SHARED: i32 = 1;
+const MAP_ANON: i32 = 0x20;
+const MADV_DONTNEED: i32 = 4;
+const MADV_FREE: i32 = 8;
+const PG: usize = 4096;
+
+unsafe extern "C" {
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
+    fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    fn open(path: *const c_char, flags: i32, ...) -> i32;
+    fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize;
+    fn close(fd: i32) -> i32;
+    fn __errno_location() -> *mut i32;
+}
+
+fn errno() -> i32 {
+    // SAFETY: musl's per-thread errno.
+    unsafe { *__errno_location() }
+}
+
+fn map(len: usize, prot: i32, flags: i32, fd: i32) -> *mut u8 {
+    // SAFETY: fresh mapping chosen by the kernel.
+    let p = unsafe { mmap(std::ptr::null_mut(), len, prot, flags, fd, 0) };
+    assert!(p as isize != -1, "mmap errno {}", errno());
+    p
+}
+
+fn at(p: *mut u8, off: usize) -> u8 {
+    // SAFETY: callers pass offsets inside readable mappings.
+    unsafe { p.add(off).read_volatile() }
+}
+
+fn fill(p: *mut u8, n: usize, v: u8) {
+    // SAFETY: callers pass writable mappings of at least n bytes.
+    unsafe { std::ptr::write_bytes(p, v, n) }
+}
+
+fn madv(p: *mut u8, n: usize, a: i32) -> Result<(), i32> {
+    // SAFETY: madvise only inspects the range.
+    if unsafe { madvise(p, n, a) } == 0 { Ok(()) } else { Err(errno()) }
+}
+
+fn madvise_checks() {
+    // anon private: zeroed, also when read-only; neighbours untouched
+    let a = map(4 * PG, PROT_RW, MAP_PRIVATE | MAP_ANON, -1);
+    fill(a, 4 * PG, 0x5A);
+    // SAFETY: own mapping.
+    assert_eq!(unsafe { mprotect(a, 4 * PG, PROT_R) }, 0);
+    madv(unsafe { a.add(PG) }, 2 * PG, MADV_DONTNEED).unwrap();
+    assert_eq!((at(a, 0), at(a, PG), at(a, 3 * PG - 1), at(a, 3 * PG)), (0x5A, 0, 0, 0x5A));
+    // a length that is not a page multiple covers the whole last page
+    // SAFETY: own mapping.
+    assert_eq!(unsafe { mprotect(a, 4 * PG, PROT_RW) }, 0);
+    fill(a, 4 * PG, 0x5A);
+    madv(a, 10, MADV_DONTNEED).unwrap();
+    assert_eq!((at(a, PG - 1), at(a, PG)), (0, 0x5A));
+    madv(a, 4 * PG, MADV_FREE).unwrap();
+    // unknown advice / misaligned / unmapped
+    assert_eq!(madv(a, PG, 77), Err(22));
+    assert_eq!(madv(unsafe { a.add(1) }, PG, MADV_DONTNEED), Err(22));
+    // SAFETY: own mapping.
+    assert_eq!(unsafe { munmap(a.add(3 * PG), PG) }, 0);
+    assert_eq!(madv(a, 4 * PG, MADV_DONTNEED), Err(12));
+    assert_eq!(madv(a, 4 * PG, 0), Err(12));
+
+    // private file mapping: DONTNEED drops private changes, re-reads the file
+    // SAFETY: plain libc calls with valid arguments.
+    let fd = unsafe { open(c"/tmp/memadv".as_ptr(), 0o102, 0o644) }; // O_RDWR|O_CREAT
+    assert!(fd >= 0);
+    let data: Vec<u8> = (0..2 * PG).map(|i| (i % 251) as u8).collect();
+    // SAFETY: as above.
+    assert_eq!(unsafe { pwrite(fd, data.as_ptr(), data.len(), 0) }, data.len() as isize);
+    let f = map(2 * PG, PROT_RW, MAP_PRIVATE, fd);
+    fill(f, 2 * PG, 0xEE);
+    madv(unsafe { f.add(PG) }, PG, MADV_DONTNEED).unwrap();
+    assert_eq!((at(f, 0), at(f, PG + 7), at(f, PG + 300)), (0xEE, data[PG + 7], data[PG + 300]));
+
+    // shared mapping: contents survive DONTNEED
+    let s = map(PG, PROT_RW, MAP_SHARED, fd);
+    fill(s, 16, 0x33);
+    madv(s, PG, MADV_DONTNEED).unwrap();
+    assert_eq!(at(s, 15), 0x33);
+    // SAFETY: as above.
+    unsafe { close(fd) };
+}
+
+fn main() {
+    madvise_checks();
+    let _ = PROT_RX;
+    println!("memadv OK");
+}

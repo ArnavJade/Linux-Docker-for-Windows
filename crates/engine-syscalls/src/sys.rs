@@ -477,6 +477,13 @@ impl Process {
         let start = self
             .mem
             .map(addr, len, PROT_READ | PROT_WRITE, fixed, noreplace, &name)?;
+        if matches!(f.kind, FileKind::Host { .. }) {
+            let backing = engine_cpu::mem::Backing {
+                file: f.clone(),
+                offset: off,
+            };
+            self.mem.set_backing(start, backing);
+        }
         let n = (len as usize).min(f.size().saturating_sub(off) as usize);
         if n > 0 {
             let buf = slice_mut(&self.mem, start, n)?;
@@ -534,6 +541,51 @@ impl Process {
         }
         self.mem.protect(addr, len, prot)?;
         ok(0)
+    }
+
+    /// madvise(2). Only the advice that changes contents does anything; the rest are
+    /// hints (eager commit makes WILLNEED/POPULATE_* true already).
+    fn madvise(&self, addr: u64, len: u64, advice: i32) -> R<Flow> {
+        if addr & 0xfff != 0 {
+            return Err(EINVAL);
+        }
+        let end = addr.checked_add(page_up(len)).ok_or(EINVAL)?;
+        if len == 0 {
+            return ok(0);
+        }
+        match advice {
+            // DONTNEED, FREE, DONTNEED_LOCKED
+            MADV_DONTNEED | MADV_FREE | 24 => {
+                let refill = &mut |dst: &mut [u8], b: &engine_cpu::mem::Backing, off: u64| {
+                    let Some(f) = b.file.downcast_ref::<OpenFile>() else {
+                        return;
+                    };
+                    let mut done = 0;
+                    while done < dst.len() {
+                        match f.read(&mut dst[done..], Some(off + done as u64)) {
+                            Ok(k) if k > 0 => done += k,
+                            _ => break, // past EOF stays zero
+                        }
+                    }
+                };
+                self.mem.discard(addr, end, advice == MADV_FREE, refill)?;
+                ok(0)
+            }
+            // REMOVE needs hole punching in a shared mapping; Linux returns EINVAL for
+            // private ones and file systems without support, which callers handle.
+            // shortcut: EINVAL also for shared mappings; implement if a user needs it.
+            9 => Err(EINVAL),
+            // NORMAL..WILLNEED, DONTFORK..COLLAPSE (WIPEONFORK/DONTFORK are accepted but
+            // not honoured by fork; shortcut: record them in the VMA when fork.rs can).
+            0..=3 | 10..=23 | 25 => {
+                if !self.mem.check_mapped(addr, end - addr) {
+                    return Err(ENOMEM);
+                }
+                ok(0)
+            }
+            100 | 101 => Err(EPERM), // HWPOISON / SOFT_OFFLINE need CAP_SYS_ADMIN
+            _ => Err(EINVAL),
+        }
     }
 
     fn ioctl(&self, fd: u64, req: u32, arg: u64) -> R<Flow> {
@@ -1068,19 +1120,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 .remap(a[0], a[1], a[2], a[3] & MREMAP_MAYMOVE as u64 != 0)?)
         }
         26 | 27 => ok(0), // msync, mincore-ish no-ops
-        28 => {
-            if a[0] & 0xfff != 0 {
-                return Err(EINVAL);
-            }
-            // DONTNEED zero-fills private memory; shared pages keep their contents
-            if matches!(a[2] as i32, MADV_DONTNEED)
-                && p.mem.check(a[0], a[1], PROT_WRITE)
-                && !p.mem.vma_at(a[0]).is_some_and(|(_, v)| v.shared)
-            {
-                slice_mut(m, a[0], a[1] as usize)?.fill(0);
-            }
-            ok(0)
-        }
+        28 => p.madvise(a[0], a[1], a[2] as i32),
         32 => {
             let f = p.fd(a[0])?;
             ok(p.fds.lock().unwrap().insert(f, false)?)

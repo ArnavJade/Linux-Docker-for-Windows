@@ -12,8 +12,9 @@
 //! shared memory are unsupported; upgrade to VirtualAlloc2 placeholders if needed.
 use engine_abi::errno::*;
 use engine_abi::flags::*;
+use std::any::Any;
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use windows_sys::Win32::System::Memory::*;
 
 pub const PAGE: u64 = 0x1000;
@@ -37,6 +38,28 @@ pub struct Vma {
     pub name: String,
     /// Backed by a section view (MAP_SHARED), not private committed pages.
     pub shared: bool,
+    /// File behind a private file mapping (MADV_DONTNEED re-reads it).
+    pub backing: Option<Backing>,
+}
+
+/// An opaque file owner (engine-syscalls' open file) and the file offset of the
+/// VMA start; `carve` keeps the offset right for split pieces.
+#[derive(Clone)]
+pub struct Backing {
+    pub file: Arc<dyn Any + Send + Sync>,
+    pub offset: u64,
+}
+
+impl PartialEq for Backing {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.file, &o.file) && self.offset == o.offset
+    }
+}
+impl Eq for Backing {}
+impl std::fmt::Debug for Backing {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "Backing(+{:#x})", self.offset)
+    }
 }
 
 /// A mapped section view: `section` is owned (closed when the view goes away).
@@ -117,6 +140,10 @@ impl Inner {
                         ..v.clone()
                     },
                 );
+                let mut v = v;
+                if let Some(b) = &mut v.backing {
+                    b.offset += at - s;
+                }
                 self.vmas.insert(at, v);
             }
         }
@@ -345,6 +372,7 @@ impl GuestMemory {
                 prot,
                 name: name.to_string(),
                 shared: true,
+                backing: None,
             },
         );
         set_prot(base, start - base, PROT_NONE)?;
@@ -388,6 +416,7 @@ impl GuestMemory {
                 prot,
                 name: name.to_string(),
                 shared: true,
+                backing: None,
             },
         );
         Ok(())
@@ -444,6 +473,7 @@ impl GuestMemory {
                 prot,
                 name: name.to_string(),
                 shared: false,
+                backing: None,
             },
         );
         Ok(start)
@@ -681,7 +711,61 @@ impl GuestMemory {
         Ok(new)
     }
 
-    fn check_mapped(&self, addr: u64, len: u64) -> bool {
+    /// Records the file behind the private file mapping that starts at `start`.
+    pub fn set_backing(&self, start: u64, backing: Backing) {
+        if let Some(v) = self.inner.lock().unwrap().vmas.get_mut(&start) {
+            v.backing = Some(backing);
+        }
+    }
+
+    /// madvise(MADV_DONTNEED / MADV_FREE) of private memory in [lo, hi) (page
+    /// aligned): anonymous pages read back as zero and their physical memory goes back
+    /// to Windows (decommit + recommit, nothing is touched). Private file pages are
+    /// re-read through `refill(dst, backing, file_offset)`; with `anon_only` (MADV_FREE)
+    /// they are skipped. Shared pages keep their contents. Err(ENOMEM) if part of the
+    /// range is unmapped; the mapped parts are still processed, as on Linux.
+    pub fn discard(
+        &self,
+        lo: u64,
+        hi: u64,
+        anon_only: bool,
+        refill: &mut dyn FnMut(&mut [u8], &Backing, u64),
+    ) -> Result<(), i32> {
+        let m = self.inner.lock().unwrap();
+        for (s, a, b, v) in m.pieces(lo, hi) {
+            // Code of file/ELF mappings was rewritten in place: re-reading it would bring
+            // back raw syscalls, so it (and files whose backing is unknown) keeps its bytes.
+            // shortcut: no backing after fork/mremap => contents kept, not re-read.
+            let file_like = v.backing.is_some() || v.name.starts_with('/') || v.name == "[image]";
+            let refile = v.backing.as_ref().filter(|_| v.prot & PROT_EXEC == 0);
+            if v.shared || (file_like && (anon_only || refile.is_none())) {
+                continue;
+            }
+            m.decommit(a, b)?;
+            if v.prot == PROT_NONE {
+                continue; // a later mprotect commits fresh zero pages
+            }
+            let Some(bk) = refile else {
+                m.commit(a, b, v.prot)?;
+                continue;
+            };
+            m.commit(a, b, PROT_READ | PROT_WRITE)?;
+            // SAFETY: [a, b) was just committed RW, and the lock keeps it mapped.
+            let dst = unsafe { std::slice::from_raw_parts_mut(a as *mut u8, (b - a) as usize) };
+            refill(dst, bk, bk.offset + (a - s));
+            if v.prot != PROT_READ | PROT_WRITE {
+                m.commit(a, b, v.prot)?;
+            }
+        }
+        if m.covered(lo, hi) {
+            Ok(())
+        } else {
+            Err(ENOMEM)
+        }
+    }
+
+    /// True if every byte of [addr, addr+len) is inside some VMA (any protection).
+    pub fn check_mapped(&self, addr: u64, len: u64) -> bool {
         self.inner.lock().unwrap().covered(addr, addr + len)
     }
 }
@@ -717,6 +801,20 @@ fn set_prot(at: u64, len: u64, prot: u32) -> Result<(), i32> {
 }
 
 impl Inner {
+    /// VMAs overlapping [lo, hi) as (vma start, piece lo, piece hi, vma), clipped.
+    fn pieces(&self, lo: u64, hi: u64) -> Vec<(u64, u64, u64, Vma)> {
+        let first = self
+            .vmas
+            .range(..lo)
+            .next_back()
+            .filter(|(_, v)| v.end > lo)
+            .map_or(lo, |(&s, _)| s);
+        self.vmas
+            .range(first..hi)
+            .map(|(&s, v)| (s, s.max(lo), v.end.min(hi), v.clone()))
+            .collect()
+    }
+
     fn covered(&self, lo: u64, hi: u64) -> bool {
         let mut cur = lo;
         while cur < hi {
