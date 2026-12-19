@@ -600,3 +600,63 @@ fn metacopy_and_rename_hardlink_noop() {
         ENOTEMPTY
     );
 }
+
+/// C-G7: st_ino survives copy-up (metadata and data) of files and directories.
+#[test]
+fn st_ino_stable_across_copy_up() {
+    let s = tmp_store();
+    let o = mount(&s, &[tar_bytes(&[E::Dir("etc"), E::File("etc/f", b"x")])]);
+    let (d0, f0) = (found(&o, "/etc").unwrap(), found(&o, "/etc/f").unwrap());
+    assert_ne!(d0.layer, 0);
+    o.set_meta(&comps("etc/f"), |i| i.uid = 5).unwrap();
+    let f1 = found(&o, "/etc/f").unwrap();
+    let f2 = o.copy_up(&comps("etc/f")).unwrap();
+    let d1 = found(&o, "/etc").unwrap();
+    assert_eq!((f1.layer, d1.layer), (0, 0));
+    assert_eq!([f1.st_ino(), f2.st_ino()], [f0.st_ino(); 2]);
+    assert_eq!(d1.st_ino(), d0.st_ino());
+    // ... and through a rename; upper-only objects keep their own number
+    o.rename(&comps("etc"), b"f", &[], b"g", false).unwrap();
+    assert_eq!(found(&o, "/g").unwrap().st_ino(), f0.st_ino());
+    let n = o.create(&[], b"new", reg()).unwrap();
+    assert_eq!(n.st_ino(), n.ino);
+    assert_ne!(n.st_ino(), f0.st_ino());
+}
+
+/// C-G6: writes move an upper file's mtime (from NTFS); chmod moves only ctime;
+/// entry changes move the directory's mtime; utimes reaches the host file;
+/// copy-up keeps the lower mtime.
+#[test]
+fn timestamps_follow_changes() {
+    let s = tmp_store();
+    let o = mount(&s, &[tar_bytes(&[E::Dir("d"), E::File("d/old", b"x")])]);
+    let times = |p: &str| o.size_times(&found(&o, p).unwrap()).1;
+    let lower_m = times("/d/old")[1];
+    o.copy_up(&comps("d/old")).unwrap();
+    assert_eq!(times("/d/old")[1], lower_m, "copy-up keeps mtime");
+    let dir0 = times("/d");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let n = o.create(&comps("d"), b"f", reg()).unwrap();
+    let dir1 = times("/d");
+    assert!(dir1[1] > dir0[1] && dir1[2] > dir0[2], "{dir0:?} {dir1:?}");
+    let t0 = times("/d/f");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(o.data_path(&n).unwrap(), b"more").unwrap();
+    let t1 = times("/d/f");
+    assert!(
+        t1[1] > t0[1] && t1[2] >= t1[1] && t1[0] >= t1[1],
+        "{t0:?} {t1:?}"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    o.set_meta(&comps("d/f"), |i| i.mode = S_IFREG | 0o600)
+        .unwrap();
+    let t2 = times("/d/f");
+    assert!(t2[1] == t1[1] && t2[2] > t1[2], "chmod: {t1:?} {t2:?}");
+    o.set_meta(&comps("d/f"), |i| {
+        (i.mtime, i.mtime_nsec) = (1_000_000_000, 5_000_000)
+    })
+    .unwrap();
+    assert_eq!(times("/d/f")[1], (1_000_000_000, 5_000_000), "utimes");
+    o.remove(&comps("d"), b"old", false).unwrap();
+    assert!(times("/d")[1] > dir1[1], "unlink moves dir mtime");
+}

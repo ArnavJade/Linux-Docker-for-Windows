@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, i32>;
 pub type Comps = Vec<Vec<u8>>;
@@ -58,9 +59,12 @@ pub struct Node {
 }
 
 impl Node {
-    /// Stable st_ino across the overlay.
+    /// st_ino, stable across copy-up: a copied-up inode reports its lower origin.
     pub fn st_ino(&self) -> u64 {
-        ((self.layer as u64) << 48) ^ self.ino
+        match self.inode.origin {
+            0 => ((self.layer as u64) << 48) ^ self.ino,
+            o => o,
+        }
     }
 }
 
@@ -292,12 +296,25 @@ impl Overlay {
 
     /// Current size (upper files are measured on disk since writes bypass the DB).
     pub fn size_of(&self, n: &Node) -> u64 {
-        match n.inode.data {
-            Data::Upper => std::fs::metadata(self.upper_file(n.ino))
-                .map(|m| m.len())
-                .unwrap_or(0),
-            _ => n.inode.size,
+        self.size_times(n).0
+    }
+
+    /// Size and [atime, mtime, ctime] for stat. Upper data files take size and mtime
+    /// from the host file (NTFS updates them on every write, from any process); ctime
+    /// is the later of that and the record's; atime never precedes mtime (noatime-like:
+    /// only utimensat stores an atime).
+    pub fn size_times(&self, n: &Node) -> (u64, [(i64, u32); 3]) {
+        let i = &n.inode;
+        let (mut size, mut m, mut c) = (i.size, (i.mtime, i.mtime_nsec), (i.ctime, i.ctime_nsec));
+        if i.data == Data::Upper {
+            let md = std::fs::metadata(self.upper_file(n.ino));
+            size = md.as_ref().map_or(0, |m| m.len());
+            if let Some(t) = md.ok().and_then(|m| m.modified().ok()) {
+                m = unix_time(t);
+                c = c.max(m);
+            }
         }
+        (size, [(i.atime, i.atime_nsec).max(m), m, c])
     }
 
     /// Ensures the object at `comps` lives in the upper layer with its own data file
@@ -321,6 +338,14 @@ impl Overlay {
             Some(s) => std::fs::copy(s, &tmp).map(drop),
             None => std::fs::File::create(&tmp).map(drop),
         };
+        // the host file's LastWriteTime is the mtime from now on: keep the lower one
+        let mtime = sys_time(n.inode.mtime, n.inode.mtime_nsec);
+        let copied = copied.and_then(|()| {
+            std::fs::File::options()
+                .write(true)
+                .open(&tmp)?
+                .set_modified(mtime)
+        });
         let r = copied.and_then(|()| {
             self.layers[0].write(|w| {
                 let Some(mut i) = w.inode(n.ino)? else {
@@ -367,7 +392,10 @@ impl Overlay {
             return Ok(n);
         }
         let mut inode = n.inode.clone();
+        inode.origin = n.st_ino();
         if inode.is_reg() {
+            // shortcut: the other lower names of a hard-linked file keep the same st_ino
+            // while this one diverges; give lower hard links an index when an image needs it.
             inode.nlink = 1; // lower hard links split at copy-up (overlayfs without index)
         }
         if inode.is_dir() {
@@ -437,7 +465,11 @@ impl Overlay {
     /// Creates a new object `name` in directory `parent`. Regular files get an empty upper
     /// data file. The existence check and the insert are one transaction, so exactly one
     /// of racing O_EXCL / mkdir callers wins.
-    pub fn create(&self, parent: &[Vec<u8>], name: &[u8], inode: Inode) -> Res<Node> {
+    pub fn create(&self, parent: &[Vec<u8>], name: &[u8], mut inode: Inode) -> Res<Node> {
+        let t = now();
+        (inode.mtime, inode.mtime_nsec) = t;
+        (inode.atime, inode.atime_nsec) = t;
+        (inode.ctime, inode.ctime_nsec) = t;
         self.optimistic(|| {
             let pnode = self.walk(parent)?;
             if self.lookup(&pnode, name)?.is_some() {
@@ -448,9 +480,7 @@ impl Overlay {
             let mut inode = inode.clone();
             self.layers[0]
                 .write(|w| {
-                    if w.inode(up.ino)?.is_none() {
-                        return fail(RETRY); // parent removed meanwhile
-                    }
+                    touch(w, up.ino, true)?; // RETRY if the parent was removed meanwhile
                     match w.lookup(up.ino, name)? {
                         // re-creating over a whiteout: hide the lower dir's contents
                         Some(WHITEOUT) => inode.opaque = inode.is_dir() && in_lower,
@@ -501,7 +531,7 @@ impl Overlay {
                     if whiteout {
                         w.set_dirent(up.ino, name, WHITEOUT)?;
                     }
-                    Ok(())
+                    touch(w, up.ino, true)
                 })
                 .map_err(ioe)
         })
@@ -538,6 +568,7 @@ impl Overlay {
         };
         if !n.is_dir() && n.nlink > 1 {
             n.nlink -= 1;
+            (n.ctime, n.ctime_nsec) = now();
             return w.put_inode(ino, &n);
         }
         if n.is_dir() {
@@ -618,7 +649,12 @@ impl Overlay {
                         i.opaque = true;
                         w.put_inode(s.ino, &i)?;
                     }
-                    w.set_dirent(dup.ino, dn, s.ino)
+                    w.set_dirent(dup.ino, dn, s.ino)?;
+                    touch(w, sup.ino, true)?;
+                    if dup.ino != sup.ino {
+                        touch(w, dup.ino, true)?;
+                    }
+                    touch(w, s.ino, false)
                 })
                 .map_err(ioe)
         })
@@ -648,10 +684,9 @@ impl Overlay {
                     let Some(mut i) = w.inode(t.ino)? else {
                         return fail(RETRY); // target unlinked meanwhile
                     };
-                    if w.inode(dup.ino)?.is_none() {
-                        return fail(RETRY);
-                    }
+                    touch(w, dup.ino, true)?;
                     i.nlink += 1;
+                    (i.ctime, i.ctime_nsec) = now();
                     w.put_inode(t.ino, &i)?;
                     w.set_dirent(dup.ino, dn, t.ino)
                 })
@@ -668,12 +703,67 @@ impl Overlay {
                 let Some(mut i) = w.inode(n.ino)? else {
                     return fail(ENOENT);
                 };
+                // An upper data file's mtime lives on the host file (see `size_times`).
+                let host = (i.data == Data::Upper).then(|| self.upper_file(n.ino));
+                if let Some(p) = &host
+                    && let Ok(t) = std::fs::metadata(p).and_then(|m| m.modified())
+                {
+                    (i.mtime, i.mtime_nsec) = unix_time(t);
+                }
+                let before = (i.mtime, i.mtime_nsec);
                 f(&mut i);
+                (i.ctime, i.ctime_nsec) = now();
+                if let Some(p) = &host
+                    && before != (i.mtime, i.mtime_nsec)
+                {
+                    let f = std::fs::File::options().write(true).open(p)?;
+                    f.set_modified(sys_time(i.mtime, i.mtime_nsec))?;
+                }
                 w.put_inode(n.ino, &i)?;
                 Ok(i)
             })
             .map_err(ioe)?;
         Ok(Node { inode: i, ..n })
+    }
+}
+
+/// Inside a write: sets the ctime of upper inode `ino` (and its mtime too when
+/// `entries`: a directory whose entries changed) to now; RETRY if it is gone.
+fn touch(w: &mut crate::layer::Writer, ino: u64, entries: bool) -> io::Result<()> {
+    let Some(mut i) = w.inode(ino)? else {
+        return fail(RETRY);
+    };
+    let t = now();
+    (i.ctime, i.ctime_nsec) = t;
+    if entries {
+        (i.mtime, i.mtime_nsec) = t;
+    }
+    w.put_inode(ino, &i)
+}
+
+fn now() -> (i64, u32) {
+    unix_time(SystemTime::now())
+}
+
+/// SystemTime -> (seconds, nanoseconds) since the Unix epoch, nsec always positive.
+pub fn unix_time(t: SystemTime) -> (i64, u32) {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            match d.subsec_nanos() {
+                0 => (-(d.as_secs() as i64), 0),
+                ns => (-(d.as_secs() as i64) - 1, 1_000_000_000 - ns),
+            }
+        }
+    }
+}
+
+fn sys_time(s: i64, ns: u32) -> SystemTime {
+    let ns = Duration::from_nanos(ns.min(999_999_999) as u64);
+    match u64::try_from(s) {
+        Ok(s) => UNIX_EPOCH + Duration::from_secs(s) + ns,
+        Err(_) => UNIX_EPOCH - Duration::from_secs(s.unsigned_abs()) + ns,
     }
 }
 

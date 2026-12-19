@@ -467,7 +467,7 @@ impl Vfs {
 
     pub fn stat_node(&self, n: &Node) -> Stat {
         let i = &n.inode;
-        let size = self.ov.size_of(n);
+        let (size, [a, m, c]) = self.ov.size_times(n);
         Stat {
             st_dev: 0x2a,
             st_ino: n.st_ino(),
@@ -479,12 +479,12 @@ impl Vfs {
             st_size: if i.is_dir() { 4096 } else { size as i64 },
             st_blksize: 4096,
             st_blocks: size.div_ceil(512) as i64,
-            st_atime: i.mtime,
-            st_atime_nsec: i.mtime_nsec as i64,
-            st_mtime: i.mtime,
-            st_mtime_nsec: i.mtime_nsec as i64,
-            st_ctime: i.mtime,
-            st_ctime_nsec: i.mtime_nsec as i64,
+            st_atime: a.0,
+            st_atime_nsec: a.1 as i64,
+            st_mtime: m.0,
+            st_mtime_nsec: m.1 as i64,
+            st_ctime: c.0,
+            st_ctime_nsec: c.1 as i64,
             ..Default::default()
         }
     }

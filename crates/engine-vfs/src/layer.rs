@@ -345,6 +345,8 @@ fn extract_into(store: &Store, stream: impl Read, w: &mut Writer) -> io::Result<
                 }
             }
         }
+        (node.atime, node.atime_nsec) = (node.mtime, node.mtime_nsec);
+        (node.ctime, node.ctime_nsec) = (node.mtime, node.mtime_nsec);
         let perm = hdr.mode().unwrap_or(0o644) & 0o7777;
         let Some((name, dirs)) = comps.split_last() else {
             // "./" itself: root directory metadata

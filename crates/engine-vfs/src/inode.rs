@@ -31,6 +31,14 @@ pub struct Inode {
     pub opaque: bool,
     pub data: Data,
     pub xattrs: Vec<(Vec<u8>, Vec<u8>)>,
+    // Encoding v2 fields (v1 records decode with atime = ctime = mtime, origin = 0).
+    pub atime: i64,
+    pub atime_nsec: u32,
+    pub ctime: i64,
+    pub ctime_nsec: u32,
+    /// Upper inodes made by copy-up: the lower object's st_ino, kept so st_ino
+    /// survives copy-up (0 = none).
+    pub origin: u64,
 }
 
 impl Inode {
@@ -56,7 +64,7 @@ impl Inode {
 
     pub fn encode(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(64);
-        b.push(1u8); // encoding version
+        b.push(2u8); // encoding version
         for v in [self.mode, self.uid, self.gid] {
             b.extend_from_slice(&v.to_le_bytes());
         }
@@ -86,6 +94,11 @@ impl Inode {
             b.extend_from_slice(&(v.len() as u32).to_le_bytes());
             b.extend_from_slice(v);
         }
+        b.extend_from_slice(&self.atime.to_le_bytes());
+        b.extend_from_slice(&self.atime_nsec.to_le_bytes());
+        b.extend_from_slice(&self.ctime.to_le_bytes());
+        b.extend_from_slice(&self.ctime_nsec.to_le_bytes());
+        b.extend_from_slice(&self.origin.to_le_bytes());
         b
     }
 
@@ -102,7 +115,8 @@ impl Inode {
         fn u64_(b: &mut &[u8]) -> Option<u64> {
             Some(u64::from_le_bytes(take(b, 8)?.try_into().ok()?))
         }
-        if take(&mut b, 1)? != [1] {
+        let ver = take(&mut b, 1)?[0];
+        if ver != 1 && ver != 2 {
             return None;
         }
         let mut n = Inode {
@@ -133,6 +147,14 @@ impl Inode {
             let vl = u32_(&mut b)? as usize;
             n.xattrs.push((k, take(&mut b, vl)?.to_vec()));
         }
+        if ver == 1 {
+            (n.atime, n.atime_nsec) = (n.mtime, n.mtime_nsec);
+            (n.ctime, n.ctime_nsec) = (n.mtime, n.mtime_nsec);
+        } else {
+            (n.atime, n.atime_nsec) = (u64_(&mut b)? as i64, u32_(&mut b)?);
+            (n.ctime, n.ctime_nsec) = (u64_(&mut b)? as i64, u32_(&mut b)?);
+            n.origin = u64_(&mut b)?;
+        }
         Some(n)
     }
 }
@@ -159,6 +181,11 @@ mod tests {
                     (b"user.a".to_vec(), vec![0, 1, 2]),
                     (b"security.capability".to_vec(), vec![]),
                 ],
+                atime: 7,
+                atime_nsec: 8,
+                ctime: -9,
+                ctime_nsec: 10,
+                origin: (3 << 48) ^ 77,
             },
             Inode {
                 mode: S_IFLNK | 0o777,
@@ -176,5 +203,26 @@ mod tests {
             assert_eq!(Inode::decode(&c.encode()), Some(c));
         }
         assert_eq!(Inode::decode(&[1, 2, 3]), None);
+    }
+
+    /// Upper layers written before encoding v2 still decode (times from mtime).
+    #[test]
+    fn decodes_v1() {
+        let mut v1 = Inode {
+            mode: S_IFREG | 0o644,
+            mtime: 1234,
+            mtime_nsec: 5,
+            data: Data::Upper,
+            ..Default::default()
+        }
+        .encode();
+        v1[0] = 1;
+        v1.truncate(v1.len() - 32); // drop the v2 tail
+        let n = Inode::decode(&v1).unwrap();
+        assert_eq!(
+            (n.atime, n.ctime, n.ctime_nsec, n.origin),
+            (1234, 1234, 5, 0)
+        );
+        assert_eq!(n.data, Data::Upper);
     }
 }
