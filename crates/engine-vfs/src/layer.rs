@@ -110,6 +110,27 @@ impl Layer {
         Ok(r.map(|g| g.value()))
     }
 
+    /// A dirent and its child's inode from one read transaction, so a concurrent
+    /// rename-over or unlink cannot fall between the two reads.
+    pub fn lookup_inode(
+        &self,
+        parent: u64,
+        name: &[u8],
+    ) -> io::Result<Option<(u64, Option<Inode>)>> {
+        let _g = self.gated()?; // declared first: dropped after the transaction
+        let tx = self.rtx()?;
+        let d = tx.open_table(DIRENTS).map_err(dberr)?;
+        let Some(c) = d.get((parent, name)).map_err(dberr)?.map(|g| g.value()) else {
+            return Ok(None);
+        };
+        if c == WHITEOUT {
+            return Ok(Some((c, None)));
+        }
+        let t = tx.open_table(INODES).map_err(dberr)?;
+        let r = t.get(c).map_err(dberr)?;
+        Ok(Some((c, r.and_then(|g| Inode::decode(g.value())))))
+    }
+
     /// Entries of `parent` sorted by name (whiteouts included as WHITEOUT).
     pub fn list(&self, parent: u64) -> io::Result<Vec<(Vec<u8>, u64)>> {
         let _g = self.gated()?; // declared first: dropped after the transaction

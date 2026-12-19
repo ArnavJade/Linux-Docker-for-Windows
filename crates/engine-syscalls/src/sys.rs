@@ -292,7 +292,11 @@ impl Process {
                     return Err(EISDIR);
                 }
                 let m = mode & !self.umask.load(Ordering::Relaxed);
-                let node = self.vfs.create_file(&parent, &name, m, self.owner())?;
+                let node = match self.vfs.create_file(&parent, &name, m, self.owner()) {
+                    // another process created it since the lookup: plain O_CREAT opens it
+                    Err(EEXIST) if !excl => return self.openat(dirfd, pathp, flags, mode),
+                    r => r?,
+                };
                 let mut comps = parent;
                 comps.push(name);
                 self.vfs.open_node(comps, node, flags & !O_TRUNC)?

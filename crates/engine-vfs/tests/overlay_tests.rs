@@ -367,3 +367,236 @@ fn upper_layer_gate_two_handles_many_threads() {
     }
     assert_eq!(a.list(1).unwrap().len() as u64, 40 * nt);
 }
+
+/// A second handle on the overlay `mount` built (like another process of the container).
+fn reopen(store: &Store, n_layers: usize) -> Overlay {
+    let lower = (0..n_layers)
+        .rev()
+        .map(|i| Layer::open_ro(&store.layer_db_path(&format!("l{i}"))).unwrap())
+        .collect();
+    let dir = store.container_dir("c");
+    let upper = Layer::open_rw(&dir.join("upper.redb"), Some(dir.join("upper"))).unwrap();
+    Overlay::new(store.clone(), upper, lower)
+}
+
+fn reg() -> Inode {
+    Inode {
+        mode: S_IFREG | 0o644,
+        nlink: 1,
+        ..Default::default()
+    }
+}
+
+/// C-G1: O_EXCL create and mkdir from many "processes" at once: exactly one winner,
+/// everyone else EEXIST, and the winner's object is the one left in the tree.
+#[test]
+fn race_excl_create_and_mkdir_one_winner() {
+    let s = tmp_store();
+    let o = mount(&s, &[tar_bytes(&[E::Dir("etc"), E::File("etc/x", b"x")])]);
+    let o2 = reopen(&s, 1);
+    for round in 0..8 {
+        let (f, d) = (format!("f{round}"), format!("d{round}"));
+        let wins: Vec<(u64, u64)> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..8)
+                .map(|t| {
+                    let (o, f, d) = (if t % 2 == 0 { &o } else { &o2 }, &f, &d);
+                    sc.spawn(move || {
+                        let a = match o.create(&comps("etc"), f.as_bytes(), reg()) {
+                            Ok(n) => n.ino,
+                            Err(e) => {
+                                assert_eq!(e, EEXIST);
+                                0
+                            }
+                        };
+                        let b = match o.create(&comps("etc"), d.as_bytes(), Inode::dir(0o755)) {
+                            Ok(n) => n.ino,
+                            Err(e) => {
+                                assert_eq!(e, EEXIST);
+                                0
+                            }
+                        };
+                        (a, b)
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let file_winners: Vec<u64> = wins.iter().map(|w| w.0).filter(|&i| i != 0).collect();
+        let dir_winners: Vec<u64> = wins.iter().map(|w| w.1).filter(|&i| i != 0).collect();
+        assert_eq!(file_winners.len(), 1, "round {round}: {wins:?}");
+        assert_eq!(dir_winners.len(), 1, "round {round}: {wins:?}");
+        assert_eq!(
+            found(&o, &format!("/etc/{f}")).unwrap().ino,
+            file_winners[0]
+        );
+        assert_eq!(
+            found(&o2, &format!("/etc/{d}")).unwrap().ino,
+            dir_winners[0]
+        );
+    }
+}
+
+/// C-G2: racing copy-ups of one lower file end on the same upper inode, so writes
+/// made through every racer's node land in the one visible file.
+#[test]
+fn race_copy_up_no_lost_writes() {
+    use std::io::Write;
+    let s = tmp_store();
+    let o = mount(
+        &s,
+        &[tar_bytes(&[E::Dir("var"), E::File("var/log", b"base\n")])],
+    );
+    let o2 = reopen(&s, 1);
+    std::thread::scope(|sc| {
+        for t in 0..8 {
+            let o = if t % 2 == 0 { &o } else { &o2 };
+            sc.spawn(move || {
+                let n = o.copy_up(&comps("var/log")).unwrap();
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(o.data_path(&n).unwrap())
+                    .unwrap();
+                writeln!(f, "line{t}").unwrap();
+            });
+        }
+    });
+    let text = String::from_utf8(read(&o2, "/var/log")).unwrap();
+    assert!(text.starts_with("base\n"), "{text}");
+    for t in 0..8 {
+        assert!(text.contains(&format!("line{t}\n")), "line{t} lost: {text}");
+    }
+    let upper = s.container_dir("c").join("upper");
+    let files: Vec<_> = std::fs::read_dir(upper).unwrap().collect();
+    assert_eq!(files.len(), 1, "orphaned or temp copies left: {files:?}");
+}
+
+/// C-G3: rename-over-existing is atomic: readers never see the name missing.
+#[test]
+fn rename_over_never_enoent() {
+    let s = tmp_store();
+    let o = mount(
+        &s,
+        &[tar_bytes(&[E::Dir("etc"), E::File("etc/conf", b"v0")])],
+    );
+    let o2 = reopen(&s, 1);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        let readers: Vec<_> = (0..3)
+            .map(|t| {
+                let (o, done) = (if t % 2 == 0 { &o } else { &o2 }, &done);
+                sc.spawn(move || {
+                    let mut n = 0;
+                    while !done.load(Ordering::Relaxed) {
+                        assert!(found(o, "/etc/conf").is_some(), "ENOENT during rename");
+                        n += 1;
+                    }
+                    n
+                })
+            })
+            .collect();
+        for i in 0..60 {
+            let o = if i % 2 == 0 { &o } else { &o2 };
+            let tmp = format!("conf.tmp{i}");
+            let n = o.create(&comps("etc"), tmp.as_bytes(), reg()).unwrap();
+            std::fs::write(o.data_path(&n).unwrap(), format!("v{i}")).unwrap();
+            o.rename(&comps("etc"), tmp.as_bytes(), &comps("etc"), b"conf", false)
+                .unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        for r in readers {
+            assert!(r.join().unwrap() > 0);
+        }
+    });
+    assert_eq!(read(&o, "/etc/conf"), b"v59");
+    assert_eq!(names(&o, "/etc"), ["conf"]);
+    // only the live file's data remains in the upper dir
+    let upper = s.container_dir("c").join("upper");
+    assert_eq!(std::fs::read_dir(upper).unwrap().count(), 1);
+}
+
+/// Racing rename of one source to different names: exactly one succeeds.
+#[test]
+fn race_rename_one_winner() {
+    let s = tmp_store();
+    let o = mount(&s, &[tar_bytes(&[E::Dir("d")])]);
+    let o2 = reopen(&s, 1);
+    for round in 0..6 {
+        let src = format!("s{round}");
+        o.create(&comps("d"), src.as_bytes(), reg()).unwrap();
+        let ok: usize = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..6)
+                .map(|t| {
+                    let (o, src) = (if t % 2 == 0 { &o } else { &o2 }, &src);
+                    sc.spawn(move || {
+                        let dst = format!("t{round}-{t}");
+                        match o.rename(
+                            &comps("d"),
+                            src.as_bytes(),
+                            &comps("d"),
+                            dst.as_bytes(),
+                            false,
+                        ) {
+                            Ok(()) => 1,
+                            Err(e) => {
+                                assert_eq!(e, ENOENT);
+                                0
+                            }
+                        }
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(ok, 1, "round {round}");
+    }
+    assert_eq!(names(&o, "/d").len(), 6);
+}
+
+/// Metadata-only copy-up: chmod/rename of a lower file copies no data; the first
+/// write-open does. Renaming onto another hard link of the same inode is a no-op.
+#[test]
+fn metacopy_and_rename_hardlink_noop() {
+    let s = tmp_store();
+    let o = mount(
+        &s,
+        &[tar_bytes(&[
+            E::Dir("usr"),
+            E::File("usr/big", b"payload"),
+            E::Hard("usr/big2", "usr/big"),
+        ])],
+    );
+    let blob = o.data_path(&found(&o, "/usr/big").unwrap()).unwrap();
+    let n = o
+        .set_meta(&comps("usr/big"), |i| i.mode = S_IFREG | 0o600)
+        .unwrap();
+    assert_eq!((n.layer, o.data_path(&n).as_ref()), (0, Some(&blob)));
+    o.rename(&comps("usr"), b"big", &[], b"moved", false)
+        .unwrap();
+    let upper = s.container_dir("c").join("upper");
+    assert_eq!(
+        std::fs::read_dir(&upper).unwrap().count(),
+        0,
+        "no data copied"
+    );
+    assert_eq!(read(&o, "/moved"), b"payload");
+    let n = o.copy_up(&comps("moved")).unwrap();
+    assert_ne!(o.data_path(&n).unwrap(), blob);
+    std::fs::write(o.data_path(&n).unwrap(), b"changed").unwrap();
+    assert_eq!(read(&o, "/moved"), b"changed");
+    assert_eq!(std::fs::read(&blob).unwrap(), b"payload", "blob untouched");
+    assert_eq!(found(&o, "/moved").unwrap().inode.mode & 0o777, 0o600);
+    // hard links in the upper layer: rename one onto the other keeps both
+    o.link(&comps("moved"), &[], b"moved2").unwrap();
+    o.rename(&[], b"moved", &[], b"moved2", false).unwrap();
+    assert_eq!(read(&o, "/moved"), b"changed");
+    assert_eq!(read(&o, "/moved2"), b"changed");
+    // rename a dir over an empty dir; over a non-empty one fails
+    o.create(&[], b"a", Inode::dir(0o755)).unwrap();
+    o.create(&[], b"b", Inode::dir(0o755)).unwrap();
+    o.rename(&[], b"a", &[], b"b", false).unwrap();
+    assert!(found(&o, "/a").is_none());
+    assert_eq!(
+        o.rename(&[], b"b", &[], b"usr", false).unwrap_err(),
+        ENOTEMPTY
+    );
+}

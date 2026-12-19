@@ -92,6 +92,8 @@ if ($Stage -ge 0) {
     # D30: SIGALRM reaches a thread spinning in bytecode without syscalls.
     Invoke-Expect 's3-alarm-spin' '^ok$' { & $wl run python:3.12-slim python3 -c 'import signal,os; signal.signal(14, lambda *a: print(chr(111)+chr(107), flush=True) or os._exit(0)); signal.alarm(1); sum(1 for _ in iter(int,1))' }
     Invoke-Expect 's3-python-mp-pool' '^\[1, 4, 9\]$' { & $wl run python:3.12-slim python3 -c 'import multiprocessing as m; print(m.Pool(2).map(abs,[-1,-4,-9]))' }
+    # C-G1..G3: racing mkdir/O_EXCL have one winner, racing copy-ups lose no write, rename-over is never ENOENT
+    Invoke-Expect 's3-fs-races' '^races mkdir=4 excl=4 copyup=X{16} missing=0 final=v40$' { & $wl run alpine:3.20 sh -c (Get-Content -Raw scripts/fs-races.sh) }
     Invoke-Expect 's3-mkdir-p-root' '^ok$' { & $wl run alpine:3.20 sh -c 'mkdir -p /proc /tmp/a/b && echo ok' }
     Invoke-Step 'pull-nginx' { & $wl pull nginx:alpine }
     # prefork server: master + 2 workers over EPOLLET, HTTP 200, graceful quit (SIGQUIT via channel)

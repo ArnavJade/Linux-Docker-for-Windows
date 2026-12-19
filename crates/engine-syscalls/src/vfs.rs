@@ -545,7 +545,7 @@ impl Vfs {
             };
         }
         let write = acc != O_RDONLY || flags & O_TRUNC != 0;
-        let node = if write && node.layer != 0 {
+        let node = if write && node.inode.data != Data::Upper {
             self.ov.copy_up(&comps)?
         } else {
             node
