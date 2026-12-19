@@ -823,6 +823,24 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   the image used to sit right above the break, so `brk(+1 MiB)` failed.
   `map_near` also skips the window for later stubs. Check: `memadv.rs`
   brk_growth (+64 MiB; old build fails).
+* **D78** (F50 fix) AF_UNIX datagram/listen setup: `bind` (SOCK_DGRAM) and
+  `listen` now create the first named-pipe server instance synchronously
+  (`st.reserve.take().or_else(|| instance(&name, false).ok())`) instead of
+  leaving it to the Pump thread, so a peer's `send_to`/`connect` right after
+  bind no longer sees ERROR_FILE_NOT_FOUND (-> ECONNREFUSED). A datagram send
+  that hits ERROR_PIPE_BUSY (all instances in use) waits with
+  `WaitNamedPipeW(50 ms)` in a loop (EAGAIN if nonblocking, EINTR on a signal).
+  Check: unix fixture 11/15 -> 20/20, and 12/12 under 8 CPU burners.
+* **D79** (A13) splice family in `splice.rs`: `splice` (one side must be a
+  pipe or a std stream, else EINVAL; offset pointer on a pipe -> ESPIPE;
+  SPLICE_F_NONBLOCK on an empty pipe -> EAGAIN), `tee` (PeekNamedPipe via
+  `pipe::peek`, does not consume; 1 ms polling wait while empty),
+  `copy_file_range` (regular files, flags must be 0, O_APPEND out -> EBADF,
+  loops up to 16 MiB per call), `vmsplice` = writev (readv on a read end).
+  All copy through a <=1 MiB bounce buffer (no zero-copy). A file input
+  advances only by bytes written (like sendfile). shortcut: bytes taken from a
+  pipe input are dropped if a later write to the output fails. Fixture
+  `splice.rs`, gate `s3-splice-fixture`.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1108,7 +1126,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   identical for `id`). Not runtime-verified (no Docker here).
 * **F50** `s3-unix-fixture` failed once (worker run) at unix.rs:141 with
   ECONNREFUSED on a path-bound AF_UNIX datagram `send_to`; passed on reruns.
-  Suspect a bind/send race in unix.rs datagram setup. Not investigated.
+  Suspect a bind/send race in unix.rs datagram setup. **RESOLVED (D78)**: debug
+  showed ERROR_FILE_NOT_FOUND - the first pipe instance was created later by
+  the Pump thread; PIPE_BUSY retry alone was not enough (11/15).
 * **F51** Subagents started with `isolation: worktree` may branch from an OLD
   commit (session 7: two of three started at 76af4d3, before sessions 5-6),
   so their gates do not test current main. Tell workers to run
@@ -1317,6 +1337,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * `--user` rules checked against moby source (F49). Worker findings F48, F50.
 * Merged-tree Stage 3 gate at 744b478: ALL GREEN (66 steps).
 * F48 fixed (D77); upper-layer crash-recovery test added (§4 after D77).
+* F50 fixed (D78); A13 splice family (D79).
 
 ## 9. How to continue (instructions for the next agent)
 
@@ -1335,12 +1356,11 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 7): F50 AF_UNIX datagram flake;
-   orphan upper data files sweep (after killed writers); write-through
+7. Recommended next order (after session 7): orphan upper data files sweep (after killed writers); write-through
    durability on volatile-cache disks (needs hardware); D72 left
    items (restart_block remaining time, console Ctrl-Z -> SIGTSTP); C1 permission
-   checks + capability enforcement; C3 inotify; C4 bind mounts/volumes; A13
-   splice family; B7 pidfd / B8 clone3; then the larger designs (A1 event-driven
+   checks + capability enforcement; C3 inotify; C4 bind mounts/volumes;
+   B7 pidfd / B8 clone3 (C3/C4/B7/B8 were given to session-7 workers: check §8); then the larger designs (A1 event-driven
    readiness, B2 ChildTable, D-G1/2 placeholder views, E1/E2 ldisc + ptmx).
    Older list: rest of S3-03 = software /dev/ptmx (plan in §7, step 2),
    inotify (S3-01), host bind mounts `-v` (S0-04), then Stage 4 (job-object

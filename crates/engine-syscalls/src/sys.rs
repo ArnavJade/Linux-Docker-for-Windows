@@ -1516,6 +1516,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(w)
         }
         41..=55 | 288 | 299 | 307 => crate::net::call(p, nr, a),
+        275 | 276 | 326 => crate::splice::call(p, nr, a),
+        // vmsplice: user pages into (or out of) a pipe = writev (readv on a read end)
+        278 => p.rw_vec(a[0], a[1], a[2], None, p.fd(a[0])?.writable()),
         56 => {
             if a[0] & crate::fork::CLONE_THREAD != 0 {
                 return ok(clone_thread(p, ctx, a)?);

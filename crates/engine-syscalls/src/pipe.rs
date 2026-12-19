@@ -108,6 +108,24 @@ pub fn available(h: HANDLE) -> Option<u32> {
     (ok != 0).then_some(avail)
 }
 
+/// Copies buffered bytes without consuming them (tee); None if the write side is gone.
+pub fn peek(h: HANDLE, buf: &mut [u8]) -> Option<usize> {
+    let mut n = 0u32;
+    let len = buf.len().min(u32::MAX as usize) as u32;
+    // SAFETY: valid pipe handle; buf is valid for len bytes; out-pointer is a local.
+    let ok = unsafe {
+        PeekNamedPipe(
+            h,
+            buf.as_mut_ptr().cast(),
+            len,
+            &mut n,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(n as usize)
+}
+
 thread_local! {
     /// Manual-reset event for this thread's overlapped pipe I/O (never closed: lives as long as the thread).
     static IO_EVENT: HANDLE = {

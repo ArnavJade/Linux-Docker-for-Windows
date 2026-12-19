@@ -16,6 +16,7 @@ pub mod rusage;
 pub mod shm;
 pub mod sigbox;
 pub mod signal;
+pub mod splice;
 pub mod sys;
 pub mod sysvshm;
 pub mod timer;

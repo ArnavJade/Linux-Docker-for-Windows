@@ -1,0 +1,154 @@
+// splice / tee / vmsplice / copy_file_range (A13): data, offset pointers, file
+// positions, and the Linux error cases. Prints "splice OK".
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::FileExt;
+
+unsafe extern "C" {
+    fn syscall(n: i64, ...) -> i64;
+    fn pipe(fds: *mut i32) -> i32;
+    fn read(fd: i32, b: *mut u8, n: usize) -> isize;
+    fn write(fd: i32, b: *const u8, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
+}
+
+const SPLICE: i64 = 275;
+const TEE: i64 = 276;
+const VMSPLICE: i64 = 278;
+const COPY_FILE_RANGE: i64 = 326;
+
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap()
+}
+
+fn mkpipe() -> (i32, i32) {
+    let mut f = [0i32; 2];
+    assert_eq!(unsafe { pipe(f.as_mut_ptr()) }, 0);
+    (f[0], f[1])
+}
+
+fn rd(fd: i32, n: usize) -> Vec<u8> {
+    let mut v = vec![0u8; n];
+    let mut got = 0;
+    while got < n {
+        let r = unsafe { read(fd, v[got..].as_mut_ptr(), n - got) };
+        assert!(r > 0, "read {r}");
+        got += r as usize;
+    }
+    v
+}
+
+fn wr(fd: i32, b: &[u8]) {
+    assert_eq!(unsafe { write(fd, b.as_ptr(), b.len()) }, b.len() as isize);
+}
+
+fn main() {
+    let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+    std::fs::write("/tmp/sp-a", &data).unwrap();
+    let a = File::open("/tmp/sp-a").unwrap();
+    let (fa, (pr, pw)) = (a.as_raw_fd() as i64, mkpipe());
+
+    // file -> pipe with an offset pointer: pointer advances, file position does not.
+    let mut off: i64 = 1000;
+    let n = unsafe { syscall(SPLICE, fa, &mut off as *mut i64, pw as i64, 0i64, 32768i64, 0i64) };
+    assert!(n > 0 && n <= 32768, "splice file->pipe {n}");
+    assert_eq!(off, 1000 + n);
+    assert_eq!(rd(pr, n as usize), &data[1000..1000 + n as usize]);
+    assert_eq!((&a).stream_position().unwrap(), 0);
+
+    // file -> pipe without a pointer: file position advances.
+    let n = unsafe { syscall(SPLICE, fa, 0i64, pw as i64, 0i64, 100i64, 0i64) };
+    assert_eq!(n, 100);
+    assert_eq!(rd(pr, 100), &data[..100]);
+    assert_eq!((&a).stream_position().unwrap(), 100);
+
+    // tee duplicates without consuming.
+    let (qr, qw) = mkpipe();
+    wr(pw, b"hello");
+    assert_eq!(unsafe { syscall(TEE, pr as i64, qw as i64, 100i64, 0i64) }, 5);
+    assert_eq!(rd(qr, 5), b"hello");
+    assert_eq!(rd(pr, 5), b"hello");
+
+    // pipe -> file at an offset.
+    let b = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("/tmp/sp-b")
+        .unwrap();
+    let fb = b.as_raw_fd() as i64;
+    wr(pw, b"world");
+    let mut ob: i64 = 10;
+    let n = unsafe { syscall(SPLICE, pr as i64, 0i64, fb, &mut ob as *mut i64, 5i64, 0i64) };
+    assert_eq!((n, ob), (5, 15));
+    let mut got = [0u8; 5];
+    b.read_exact_at(&mut got, 10).unwrap();
+    assert_eq!(&got, b"world");
+
+    // vmsplice = writev into the pipe.
+    let (x, y) = (b"ab", b"cd");
+    let iov: [(usize, usize); 2] = [(x.as_ptr() as usize, 2), (y.as_ptr() as usize, 2)];
+    assert_eq!(unsafe { syscall(VMSPLICE, pw as i64, iov.as_ptr(), 2i64, 0i64) }, 4);
+    assert_eq!(rd(pr, 4), b"abcd");
+
+    // copy_file_range with NULL offsets: both positions advance; caller loops.
+    let mut c = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("/tmp/sp-c")
+        .unwrap();
+    (&a).seek(SeekFrom::Start(0)).unwrap();
+    let mut total = 0;
+    loop {
+        let n = unsafe {
+            syscall(COPY_FILE_RANGE, fa, 0i64, c.as_raw_fd() as i64, 0i64, 1i64 << 30, 0i64)
+        };
+        assert!(n >= 0, "copy_file_range errno {}", errno());
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    assert_eq!(total, data.len() as i64);
+    assert_eq!((&a).stream_position().unwrap(), data.len() as u64);
+    assert_eq!(c.stream_position().unwrap(), data.len() as u64);
+    let mut back = Vec::new();
+    c.seek(SeekFrom::Start(0)).unwrap();
+    c.read_to_end(&mut back).unwrap();
+    assert!(back == data, "copy_file_range data");
+
+    // copy_file_range with both pointers: positions untouched.
+    let (mut oi, mut oo): (i64, i64) = (5, 0);
+    let n = unsafe {
+        syscall(COPY_FILE_RANGE, fa, &mut oi as *mut i64, fb, &mut oo as *mut i64, 7i64, 0i64)
+    };
+    assert_eq!((n, oi, oo), (7, 12, 7));
+    let mut got = [0u8; 7];
+    b.read_exact_at(&mut got, 0).unwrap();
+    assert_eq!(&got, &data[5..12]);
+    c.flush().unwrap();
+
+    // Errors.
+    let e = |r: i64| if r == -1 { errno() } else { 0 };
+    assert_eq!(e(unsafe { syscall(SPLICE, fa, 0i64, fb, 0i64, 10i64, 0i64) }), 22); // EINVAL
+    let mut z: i64 = 0;
+    let r = unsafe { syscall(SPLICE, pr as i64, &mut z as *mut i64, fb, 0i64, 10i64, 0i64) };
+    assert_eq!(e(r), 29); // ESPIPE
+    assert_eq!(e(unsafe { syscall(TEE, fa, qw as i64, 10i64, 0i64) }), 22);
+    let r = unsafe { syscall(COPY_FILE_RANGE, fa, 0i64, fb, 0i64, 10i64, 1i64) };
+    assert_eq!(e(r), 22);
+    let r = unsafe { syscall(SPLICE, pr as i64, 0i64, fb, 0i64, 10i64, 2i64) };
+    assert_eq!(e(r), 11); // SPLICE_F_NONBLOCK on an empty pipe: EAGAIN
+    let r = unsafe { syscall(TEE, pr as i64, qw as i64, 10i64, 2i64) };
+    assert_eq!(e(r), 11);
+
+    // EOF: writer closed, splice returns 0.
+    unsafe { close(pw) };
+    assert_eq!(unsafe { syscall(SPLICE, pr as i64, 0i64, fb, 0i64, 10i64, 0i64) }, 0);
+    println!("splice OK");
+}
+
