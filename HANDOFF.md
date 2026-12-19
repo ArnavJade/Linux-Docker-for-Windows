@@ -1096,6 +1096,18 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   which erl_child_setup received by SCM_RIGHTS, and hung. Rule (F30): no guest
   handle may ever be inheritable; only the fork pipe's read end is, briefly.
   Fixture: unix (closes a received pipe write end after a fork; expects EOF).
+* **D98** The syscall/fs: rewriter sweeps only SHF_EXECINSTR sections of an
+  executable segment (main exe + interpreter: goblin section headers in
+  `load_elf`; ld.so-mapped libs: `elf::code_ranges` reads the file's section
+  headers in `Process::rewrite_exec`, for mmap PROT_EXEC and mprotect +X).
+  Binaries linked with one R+X LOAD from offset 0 (lld `--no-rosegment`:
+  rustup's musl `cargo`, `rustc`, `librustc_driver.so`) carry .dynsym/
+  .dynstr/.rela/.rodata in the executable segment; the linear sweep decoded
+  their bytes as `fs:`/`syscall` sites and patched them, so ld-musl printed
+  "Error relocating ...: <garbage>: symbol not found" (sweep F1). Files without
+  section headers still get the whole-segment sweep (shortcut in rewrite.rs).
+  Verified: `cargo new && cargo build && ./target/debug/hello` in
+  rust:1-alpine. Test: `elf::code_ranges_tests`.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with

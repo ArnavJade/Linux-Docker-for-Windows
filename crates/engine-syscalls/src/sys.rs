@@ -563,8 +563,7 @@ impl Process {
             }
         }
         if prot & PROT_EXEC != 0 {
-            self.cpu
-                .on_exec_mapping(&self.mem, start, page_up(len))
+            self.rewrite_exec(start, page_up(len), Some((&f, off)))
                 .map_err(|e| {
                     eprintln!("winlinux: rewrite of {name} failed: {e}");
                     ENOMEM
@@ -574,6 +573,26 @@ impl Process {
             self.mem.protect(start, page_up(len), prot)?;
         }
         ok(start)
+    }
+
+    /// Rewrites newly executable code; of a file mapping only its SHF_EXECINSTR
+    /// sections, since an executable segment may also hold .dynstr/.rela/.rodata
+    /// that the linear sweep would corrupt (D98).
+    fn rewrite_exec(
+        &self,
+        start: u64,
+        len: u64,
+        file: Option<(&OpenFile, u64)>,
+    ) -> Result<(), String> {
+        let read =
+            |f: &OpenFile, at: u64, b: &mut [u8]| f.read(b, Some(at)).is_ok_and(|n| n == b.len());
+        let parts = file
+            .and_then(|(f, off)| engine_cpu::elf::code_ranges(&|at, b| read(f, at, b), off, len))
+            .unwrap_or_else(|| vec![(0, len)]);
+        for (a, b) in parts {
+            self.cpu.on_exec_mapping(&self.mem, start + a, b - a)?;
+        }
+        Ok(())
     }
 
     fn mmap_exec(&self, start: u64, len: u64, prot: u32, name: &str) -> R<Flow> {
@@ -605,8 +624,12 @@ impl Process {
             // already executable are left alone (D-G4/D-G5, mem.rs exec_sweep_ranges).
             for (lo, hi) in self.mem.exec_sweep_ranges(addr, len) {
                 self.mem.protect(lo, hi - lo, PROT_READ | PROT_WRITE)?;
-                self.cpu
-                    .on_exec_mapping(&self.mem, lo, hi - lo)
+                let file = self.mem.vma_at(lo).and_then(|(s, v)| {
+                    let b = v.backing?;
+                    let f = b.file.downcast::<OpenFile>().ok()?;
+                    Some((f, b.offset + (lo - s)))
+                });
+                self.rewrite_exec(lo, hi - lo, file.as_ref().map(|(f, o)| (&**f, *o)))
                     .map_err(|e| {
                         eprintln!("winlinux: rewrite at {lo:#x} failed: {e}");
                         ENOMEM

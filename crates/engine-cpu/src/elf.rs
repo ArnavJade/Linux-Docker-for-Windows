@@ -96,13 +96,36 @@ pub fn load_elf(
             funcs.insert(bias + s.st_value);
         }
     }
+    // Sweep only the code sections of an executable segment: a single R+X LOAD
+    // (lld --no-rosegment: Rust's musl cargo) also holds .dynstr/.rela/.rodata,
+    // whose bytes decode as fs:/syscall sites and got "patched" (corrupted symbol
+    // names). Without section headers the whole segment is swept.
+    let code: Vec<(u64, u64)> = elf
+        .section_headers
+        .iter()
+        .filter(|h| {
+            h.sh_flags & goblin::elf::section_header::SHF_EXECINSTR as u64 != 0
+                && h.sh_type != goblin::elf::section_header::SHT_NOBITS
+                && h.sh_addr != 0
+        })
+        .map(|h| (h.sh_addr, h.sh_addr + h.sh_size))
+        .collect();
     for p in loads.iter().filter(|p| p.p_flags & ph::PF_X != 0) {
-        crate::rewrite::rewrite_region_with(mem, bias + p.p_vaddr, p.p_filesz, &funcs).map_err(
-            |e| {
+        let (lo, hi) = (p.p_vaddr, p.p_vaddr + p.p_filesz);
+        let mut parts: Vec<(u64, u64)> = code
+            .iter()
+            .map(|&(a, b)| (a.max(lo), b.min(hi)))
+            .filter(|(a, b)| a < b)
+            .collect();
+        if code.is_empty() {
+            parts.push((lo, hi));
+        }
+        for (a, b) in parts {
+            crate::rewrite::rewrite_region_with(mem, bias + a, b - a, &funcs).map_err(|e| {
                 eprintln!("winlinux: rewrite failed: {e}");
                 ENOEXEC
-            },
-        )?;
+            })?;
+        }
         cpu.on_code_invalidate(0, 0);
     }
     // Final protections; a page shared by adjacent segments gets the union.
@@ -154,6 +177,46 @@ pub fn load_elf(
         phnum: elf.header.e_phnum as u64,
         interp: elf.interpreter.map(str::to_string),
     })
+}
+
+/// Code (SHF_EXECINSTR) parts of a file mapping [off, off+len), as offsets into the
+/// mapping, read from the file's section headers via `read(file_off, buf)` (true =
+/// filled). None = not ELF64 or no section headers: sweep the whole mapping. Data
+/// in an executable segment must not be swept (see `load_elf`).
+pub fn code_ranges(
+    read: &dyn Fn(u64, &mut [u8]) -> bool,
+    off: u64,
+    len: u64,
+) -> Option<Vec<(u64, u64)>> {
+    let mut eh = [0u8; 64];
+    if !read(0, &mut eh) || eh[..5] != *b"\x7fELF\x02" {
+        return None;
+    }
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as u64;
+    let u64_at = |b: &[u8], i: usize| u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+    let (shoff, shentsize, shnum) = (u64_at(&eh, 0x28), u16_at(&eh, 0x3a), u16_at(&eh, 0x3c));
+    if shoff == 0 || shnum == 0 || shentsize < 64 {
+        return None;
+    }
+    let mut sh = vec![0u8; (shentsize * shnum) as usize];
+    if !read(shoff, &mut sh) {
+        return None;
+    }
+    const SHF_EXECINSTR: u64 = 4;
+    const SHT_NOBITS: u32 = 8;
+    let mut out = Vec::new();
+    for h in sh.chunks_exact(shentsize as usize) {
+        let ty = u32::from_le_bytes(h[4..8].try_into().unwrap());
+        if u64_at(h, 8) & SHF_EXECINSTR == 0 || ty == SHT_NOBITS {
+            continue;
+        }
+        let (a, b) = (u64_at(h, 24), u64_at(h, 24).saturating_add(u64_at(h, 32)));
+        let (a, b) = (a.max(off), b.min(off + len));
+        if a < b {
+            out.push((a - off, b - off));
+        }
+    }
+    Some(out)
 }
 
 pub const STACK_SIZE: u64 = 8 << 20;
@@ -260,4 +323,47 @@ pub fn brk_base_after(mem: &GuestMemory, hi: u64) -> u64 {
         .filter(|(s, v)| v.end > lo && *s < top)
         .map(|(_, v)| v.end)
         .fold(lo, u64::max)
+}
+
+#[cfg(test)]
+mod code_ranges_tests {
+    #[test]
+    fn only_exec_sections_inside_the_mapping() {
+        let mut f = vec![0u8; 0x400];
+        f[..5].copy_from_slice(b"\x7fELF\x02");
+        f[0x28..0x30].copy_from_slice(&0x200u64.to_le_bytes()); // e_shoff
+        f[0x3a..0x3c].copy_from_slice(&64u16.to_le_bytes());
+        f[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        // (flags, type, offset, size): .dynstr, .text, .bss-like exec NOBITS
+        for (k, (fl, ty, o, n)) in [
+            (2u64, 3u32, 0x40u64, 0x40u64),
+            (6, 1, 0x1100, 0x300),
+            (6, 8, 0x1400, 0x100),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let h = 0x200 + k * 64;
+            f[h + 4..h + 8].copy_from_slice(&ty.to_le_bytes());
+            f[h + 8..h + 16].copy_from_slice(&fl.to_le_bytes());
+            f[h + 24..h + 32].copy_from_slice(&o.to_le_bytes());
+            f[h + 32..h + 40].copy_from_slice(&n.to_le_bytes());
+        }
+        let read = |at: u64, b: &mut [u8]| {
+            let at = at as usize;
+            f.get(at..at + b.len())
+                .map(|s| b.copy_from_slice(s))
+                .is_some()
+        };
+        assert_eq!(
+            super::code_ranges(&read, 0x1000, 0x1000),
+            Some(vec![(0x100, 0x400)])
+        );
+        assert_eq!(
+            super::code_ranges(&read, 0x1200, 0x1000),
+            Some(vec![(0, 0x200)])
+        );
+        assert_eq!(super::code_ranges(&read, 0, 0x1000), Some(vec![]));
+        assert_eq!(super::code_ranges(&|_, _| false, 0, 0x1000), None);
+    }
 }
