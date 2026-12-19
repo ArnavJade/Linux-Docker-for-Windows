@@ -32,7 +32,10 @@ struct Slot {
     comm: [AtomicU8; 16],
     cmdline_len: AtomicU32,
     cmdline: [AtomicU8; CMDLINE],
-    _pad: [u8; 20],
+    /// Job-control event for the parent's wait4: seq << 16 | kind << 8 | sig
+    /// (kind JOB_STOPPED / JOB_CONTINUED; 0 = none yet).
+    job: AtomicU32,
+    _pad: [u8; 16],
 }
 const _: () = assert!(size_of::<Slot>() == 512);
 
@@ -50,6 +53,8 @@ pub struct Info {
     pub start_ns: u64,
     pub comm: Vec<u8>,
     pub cmdline: Vec<u8>,
+    /// See `Slot::job`.
+    pub job: u32,
     /// Full credentials: only known for the calling process.
     pub cred: Option<crate::Cred>,
 }
@@ -108,6 +113,7 @@ impl Slot {
             start_ns: self.start_ns.load(SeqCst),
             comm: comm.split(|&b| b == 0).next().unwrap_or(&[]).to_vec(),
             cmdline: get(&self.cmdline, clen),
+            job: self.job.load(SeqCst),
             cred: None,
         }
     }
@@ -205,6 +211,7 @@ fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): 
                 .is_ok()
         {
             s.winpid.store(winpid, SeqCst);
+            s.job.store(0, SeqCst);
             s.ppid.store(ppid, SeqCst);
             s.pgid.store(pgid, SeqCst);
             s.sid.store(sid, SeqCst);
@@ -245,6 +252,23 @@ fn fill(s: &Slot, p: &Process) {
     put_bytes(&s.comm, &c16);
     let n = put_bytes(&s.cmdline, &p.cmdline.lock().unwrap());
     s.cmdline_len.store(n as u32, SeqCst);
+}
+
+pub const JOB_STOPPED: u32 = 1;
+pub const JOB_CONTINUED: u32 = 2;
+
+/// Publishes a stop (`kind` JOB_STOPPED, by `sig`) or continue for the parent's wait4.
+pub fn set_job(kind: u32, sig: u32) {
+    if let Some(s) = my_slot() {
+        let seq = (s.job.load(SeqCst) >> 16).wrapping_add(1) & 0xffff;
+        s.job.store(seq << 16 | kind << 8 | sig, SeqCst);
+    }
+}
+
+impl Info {
+    pub fn stopped(&self) -> bool {
+        self.job >> 8 & 0xff == JOB_STOPPED
+    }
 }
 
 /// Live rows, ordered by pid.
@@ -344,10 +368,11 @@ pub fn stat_line(i: &Info, vsize: u64) -> String {
         (0, -1)
     };
     format!(
-        "{} ({}) R {} {} {} {tty} {tpgid} 4194560 0 0 0 0 {ut} {st} 0 0 20 0 {} 0 {start} {vsize} {} \
+        "{} ({}) {} {} {} {} {tty} {tpgid} 4194560 0 0 0 0 {ut} {st} 0 0 20 0 {} 0 {start} {vsize} {} \
          18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
         i.pid,
         String::from_utf8_lossy(&i.comm),
+        if i.stopped() { 'T' } else { 'R' },
         i.ppid,
         i.pgid,
         i.sid,
@@ -387,7 +412,7 @@ pub fn status(i: &Info, vsize: u64) -> String {
     let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
     let kb = |b: u64| b / 1024;
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
+        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
          TracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n\
          VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:8} kB\n\
          VmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\n\
@@ -398,6 +423,11 @@ pub fn status(i: &Info, vsize: u64) -> String {
          NoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed_list:\t0-{}\n\
          voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         String::from_utf8_lossy(&i.comm),
+        if i.stopped() {
+            "T (stopped)"
+        } else {
+            "R (running)"
+        },
         i.ppid,
         u[0],
         u[1],

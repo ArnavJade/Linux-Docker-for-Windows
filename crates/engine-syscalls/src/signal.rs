@@ -14,7 +14,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const SIGKILL: u32 = 9;
 pub const SIGSTOP: u32 = 19;
+pub const SIGCONT: u32 = 18;
+/// SIGSTOP SIGTSTP SIGTTIN SIGTTOU.
+const STOP_SET: u64 = 0xf << 18;
+
+/// Job control: the signal that stopped the process (0 = running). Guest threads
+/// park in `stop_point` at their delivery points until SIGCONT.
+#[derive(Default)]
+pub struct Stop {
+    sig: std::sync::Mutex<u32>,
+    cv: std::sync::Condvar,
+}
+
 pub const SIGCHLD: u32 = 17;
+pub const SA_NOCLDSTOP: u64 = 1;
 const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_RESTART: u64 = 0x1000_0000;
 /// uc_flags bit marking a frame whose syscall restarts at rt_sigreturn (SA_RESTART);
@@ -235,6 +248,7 @@ impl Process {
     /// thread that does not block it notice even if it spins in guest code.
     pub fn raise(&self, info: SigInfo) {
         let sig = info.signo as u32;
+        self.job_generate(sig);
         if self.discards(sig, None) {
             return;
         }
@@ -245,6 +259,7 @@ impl Process {
 
     /// tgkill/tkill to thread `tid` of this process.
     pub fn raise_tid(&self, tid: u32, sig: u32) -> R<()> {
+        self.job_generate(sig);
         if self.discards(sig, Some(tid)) {
             return if tid == crate::current_tid()
                 || self.gthreads.lock().unwrap().contains_key(&tid)
@@ -264,6 +279,104 @@ impl Process {
         drop(g);
         self.kick(sig, Some(tid));
         Ok(())
+    }
+
+    /// Generation side of job control: SIGCONT resumes a stopped process (whatever
+    /// its disposition) and drops pending stop signals; a stop signal drops a
+    /// pending SIGCONT.
+    fn job_generate(&self, sig: u32) {
+        if STOP_SET & bit(sig) != 0 {
+            self.sig_pending.fetch_and(!bit(SIGCONT), Ordering::SeqCst);
+            return;
+        }
+        if sig != SIGCONT {
+            return;
+        }
+        self.sig_pending.fetch_and(!STOP_SET, Ordering::SeqCst);
+        for t in self.gthreads.lock().unwrap().values() {
+            t.sig.pending.fetch_and(!STOP_SET, Ordering::SeqCst);
+        }
+        let was = std::mem::take(&mut *self.stop.sig.lock().unwrap());
+        self.stop.cv.notify_all();
+        if was != 0 {
+            crate::proctab::set_job(crate::proctab::JOB_CONTINUED, SIGCONT);
+            self.notify_parent(6, SIGCONT); // CLD_CONTINUED
+        }
+    }
+
+    /// A syscall returned EINTR: if every deliverable pending signal is a stop signal
+    /// with its default action, takes them, stops the process, and returns true once
+    /// continued so the caller redoes the call (Linux restarts it: no handler ran).
+    pub fn stopped_for(&self) -> bool {
+        let pend = (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask();
+        if pend == 0 || pend & !STOP_SET != 0 {
+            return false;
+        }
+        {
+            let s = self.sig.lock().unwrap();
+            if (19..=22).any(|g| pend & bit(g) != 0 && s.actions[g as usize].handler != 0) {
+                return false; // a SIGTSTP/TTIN/TTOU handler: EINTR + handler
+            }
+        }
+        self.sig_pending.fetch_and(!pend, Ordering::SeqCst);
+        TSIG.with(|t| t.pending.fetch_and(!pend, Ordering::SeqCst));
+        if self.pid != 1 {
+            self.do_stop(pend.trailing_zeros() + 1);
+        }
+        true
+    }
+
+    pub fn stopped(&self) -> bool {
+        *self.stop.sig.lock().unwrap() != 0
+    }
+
+    /// Parks the calling guest thread while the process is stopped.
+    fn stop_point(&self) {
+        let mut s = self.stop.sig.lock().unwrap();
+        while *s != 0 && !self.zapped() {
+            s = self.stop.cv.wait(s).unwrap();
+        }
+    }
+
+    /// Default action of a stop signal: stop every thread (the others park at their
+    /// next delivery point; spinning ones are kicked there) and tell the parent.
+    /// shortcut: a thread the kick cannot reach within ~50 ms (inside a stub) keeps
+    /// running guest code until its next syscall.
+    fn do_stop(&self, sig: u32) {
+        *self.stop.sig.lock().unwrap() = sig;
+        crate::proctab::set_job(crate::proctab::JOB_STOPPED, sig);
+        self.notify_parent(5, sig); // CLD_STOPPED
+        let me = crate::current_tid();
+        for _ in 0..50 {
+            let mut retry = false;
+            {
+                let g = self.gthreads.lock().unwrap();
+                for (t, e) in g.iter() {
+                    if *t == me || !self.stopped() {
+                        continue;
+                    }
+                    // SAFETY: entries are removed (under this lock) before their
+                    // thread exits or frees its ctx, so handle and ctx are live.
+                    let k = unsafe {
+                        engine_cpu::cpu::interrupt(e.handle as _, e.ctx as *mut ThreadCtx)
+                    };
+                    retry |= k == engine_cpu::cpu::Kick::Retry;
+                }
+            }
+            if !retry {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.stop_point();
+    }
+
+    /// SIGCHLD with CLD_STOPPED/CLD_CONTINUED to the parent (none for init).
+    fn notify_parent(&self, code: u32, status: u32) {
+        let pp = crate::proctab::ppid(self);
+        if pp != 0 {
+            let _ = crate::sigbox::send_code(self, pp, SIGCHLD, code << 16 | status);
+        }
     }
 
     /// Linux discards an ignored signal when it is generated (so it never interrupts
@@ -376,6 +489,7 @@ impl Process {
     /// Delivers at most one pending signal to the calling thread's `ctx`.
     /// Returns Some(sig) if its default action terminates the process.
     pub fn deliver_pending(&self, ctx: &mut ThreadCtx) -> Option<u32> {
+        self.stop_point();
         loop {
             let tp = tp() & !mask();
             let pp = self.sig_pending.load(Ordering::SeqCst) & !mask();
@@ -415,8 +529,14 @@ impl Process {
         };
         match act.handler {
             1 => return Delivery::Ignored,
-            // SIGCHLD SIGCONT SIGURG SIGWINCH ignore; stop signals: no job control yet.
-            0 if matches!(sig, 17 | 18 | 23 | 28 | 19 | 20 | 21 | 22) => return Delivery::Ignored,
+            // SIGCHLD SIGCONT SIGURG SIGWINCH ignore; stop signals stop (init ignores).
+            0 if matches!(sig, 17 | 18 | 23 | 28) => return Delivery::Ignored,
+            0 if STOP_SET & bit(sig) != 0 => {
+                if self.pid != 1 {
+                    self.do_stop(sig);
+                }
+                return Delivery::Ignored;
+            }
             0 => return Delivery::Fatal,
             _ => {}
         }
@@ -524,8 +644,7 @@ impl Process {
         let fpstate = mc[23];
         if fpstate != 0 {
             let xs = engine_cpu::cpu::xsave_size().min(ctx.xsave.len());
-            let b = crate::guest::slice(&self.mem, fpstate, xs)?;
-            ctx.xsave[..xs].copy_from_slice(b);
+            crate::guest::read(&self.mem, fpstate, &mut ctx.xsave[..xs])?;
         }
         set_mask(u[(UC_SIGMASK / 8) as usize]);
         Ok(restart_of(u[0]))

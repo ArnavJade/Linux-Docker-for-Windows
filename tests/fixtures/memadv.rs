@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn munlockall() -> i32;
     fn access(path: *const c_char, mode: i32) -> i32;
     fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
+    fn syscall(nr: i64, ...) -> i64;
     fn __errno_location() -> *mut i32;
 }
 
@@ -214,12 +215,38 @@ fn unmap_race_checks() {
             }
         }
     });
+    // Host code fills these buffers (a /proc file, getrandom, getdents64): it must
+    // copy fault-tolerantly, not through a borrow of guest memory.
+    // SAFETY: NUL-terminated literal paths.
+    let (pf, df) = unsafe {
+        (
+            open(c"/proc/self/status".as_ptr(), 0),
+            open(c"/".as_ptr(), 0o200000), // O_DIRECTORY
+        )
+    };
+    assert!(pf >= 0 && df >= 0);
     let mut efault = 0;
-    for _ in 0..20000 {
-        // SAFETY: the path pointer may be unmapped: the kernel must return EFAULT.
-        if unsafe { access(p as *const c_char, 0) } != 0 && errno() == 14 {
+    for i in 0..20000 {
+        // SAFETY: the buffer may be unmapped: the call must return EFAULT, not crash.
+        let r = unsafe {
+            match i % 4 {
+                0 => access(p as *const c_char, 0) as i64,
+                1 => pread(pf, p as *mut u8, PG, 0) as i64,
+                2 => syscall(318, p as i64, PG as i64, 0i64), // getrandom
+                _ => {
+                    syscall(8, df as i64, 0i64, 0i64); // lseek(df, 0, SEEK_SET)
+                    syscall(217, df as i64, p as i64, PG as i64) // getdents64
+                }
+            }
+        };
+        if r < 0 && errno() == 14 {
             efault += 1;
         }
+    }
+    // SAFETY: our own fds.
+    unsafe {
+        close(pf);
+        close(df);
     }
     STOP.store(true, SeqCst);
     t.join().unwrap();

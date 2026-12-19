@@ -33,10 +33,54 @@ pub fn slice_mut(mem: &GuestMemory, addr: u64, len: usize) -> R<&mut [u8]> {
     Ok(unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) })
 }
 
-// shortcut: `slice`/`slice_mut` borrows are not fault-tolerant: a guest thread that
-// unmaps a buffer while another thread's syscall copies through the borrow still
-// kills the process (D-G13). Copies below go through `copy_guest`; move bulk I/O
-// paths to copies (or a bounce buffer) when this shows up in practice.
+// `slice`/`slice_mut` borrows are not fault-tolerant: host code that touches them
+// while another guest thread unmaps the range crashes the process (D-G13). Hand them
+// only to the OS (ReadFile/WriteFile/Winsock probe the buffer and fail cleanly);
+// everything host code reads or writes goes through `copy`/`fill`/`drain`.
+
+/// Longest bounce buffer of one `fill`/`drain` (a longer request is a short read/write).
+const BOUNCE: usize = 16 << 20;
+
+/// Guest [addr, addr+len) copied into a new Vec (EFAULT if unmapped, also concurrently).
+pub fn copy(mem: &GuestMemory, addr: u64, len: usize) -> R<Vec<u8>> {
+    let mut v = vec![0u8; len];
+    read(mem, addr, &mut v)?;
+    Ok(v)
+}
+
+/// A read into guest memory by `f`, which returns the byte count. `direct`: only the
+/// OS touches the buffer, so guest memory is passed through; otherwise `f` fills a
+/// host bounce buffer that is copied out fault-tolerantly.
+pub fn fill(
+    mem: &GuestMemory,
+    addr: u64,
+    len: usize,
+    direct: bool,
+    f: impl FnOnce(&mut [u8]) -> R<usize>,
+) -> R<usize> {
+    if direct {
+        return f(slice_mut(mem, addr, len)?);
+    }
+    slice_mut(mem, addr, len)?; // EFAULT before any side effect (probe only)
+    let mut b = vec![0u8; len.min(BOUNCE)];
+    let n = f(&mut b)?;
+    write(mem, addr, &b[..n.min(b.len())])?;
+    Ok(n)
+}
+
+/// A write of guest memory by `f` (see `fill`).
+pub fn drain(
+    mem: &GuestMemory,
+    addr: u64,
+    len: usize,
+    direct: bool,
+    f: impl FnOnce(&[u8]) -> R<usize>,
+) -> R<usize> {
+    if direct {
+        return f(slice(mem, addr, len)?);
+    }
+    f(&copy(mem, addr, len.min(BOUNCE))?)
+}
 
 /// Copies guest [addr, addr+out.len()) into `out` (EFAULT if unmapped, also when it
 /// is unmapped concurrently).

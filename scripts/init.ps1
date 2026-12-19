@@ -84,6 +84,9 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-locks-fixture' '^locks OK$' { & $wl run --host-elf target/fixtures/locks alpine:3.20 }
     # wait/auto-reap/pgrp selectors, signal right after fork, init survives kill -9, FIN at exit
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }
+    # job control: SIGSTOP/SIGCONT, wait4 WUNTRACED/WCONTINUED, SIGTERM held while stopped
+    Invoke-Expect 's3-jobctl-fixture' '^jobctl OK$' { & $wl run --host-elf target/fixtures/jobctl alpine:3.20 }
+    Invoke-Expect 's3-stop-term-cont' '^T-alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 5 & p=$!; sleep 0.3; kill -STOP $p; sleep 0.3; read x y s z < /proc/$p/stat; kill -TERM $p; sleep 0.3; kill -0 $p && a=alive; kill -CONT $p; wait $p; echo $s-$a-$?' }
     Invoke-Expect 's3-futex-ops-fixture' '^futex_ops OK$' { & $wl run --host-elf target/fixtures/futex_ops alpine:3.20 }
     # mkfifo: reader-first, writer-first (blocks until a reader), O_RDWR open
     # fork children share the parent's file offset (fpos.rs)

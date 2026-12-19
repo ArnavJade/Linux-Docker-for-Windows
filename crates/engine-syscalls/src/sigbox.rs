@@ -18,6 +18,8 @@ use windows_sys::Win32::System::Threading::*;
 struct Mailbox {
     pending: AtomicU64,
     from: [AtomicU32; 65],
+    /// si_code << 16 | si_status for SIGCHLD job-control notices; 0 = SI_USER.
+    code: [AtomicU32; 65],
 }
 
 fn wide(s: String) -> Vec<u16> {
@@ -72,7 +74,8 @@ pub fn listen(p: &Arc<Process>) {
                 while bits != 0 {
                     let sig = bits.trailing_zeros() + 1;
                     bits &= bits - 1;
-                    receive(&p, sig, mb.from[sig as usize].load(Ordering::SeqCst));
+                    let code = mb.code[sig as usize].swap(0, Ordering::SeqCst);
+                    receive(&p, sig, mb.from[sig as usize].load(Ordering::SeqCst), code);
                 }
             }
         });
@@ -106,7 +109,18 @@ pub fn precreate(p: &Process, pid: u32, child_h: usize) {
     }
 }
 
-fn receive(p: &Arc<Process>, sig: u32, from: u32) {
+fn receive(p: &Arc<Process>, sig: u32, from: u32, code: u32) {
+    if sig == signal::SIGCHLD && code != 0 {
+        // A child stopped or continued: wake wait4(WUNTRACED/WCONTINUED) at once.
+        p.children.wake();
+        if p.sig.lock().unwrap().actions[sig as usize].flags & crate::signal::SA_NOCLDSTOP != 0 {
+            return;
+        }
+        let mut info = SigInfo::user(sig, from);
+        (info.code, info.status) = ((code >> 16) as i32, (code & 0xffff) as i32);
+        p.raise(info);
+        return;
+    }
     let dfl = p.sig.lock().unwrap().actions[sig as usize].handler == 0;
     // The container's init ignores signals it has no handler for (Linux pid-ns rule)
     // unless it blocks them (sigwait/signalfd).
@@ -123,7 +137,8 @@ fn receive(p: &Arc<Process>, sig: u32, from: u32) {
     // shortcut: until async injection exists (S2-03), see HANDOFF D28.
     std::thread::sleep(Duration::from_millis(200));
     let still = p.sig_pending.load(Ordering::SeqCst) & signal::bit(sig) != 0;
-    if still && p.sig.lock().unwrap().actions[sig as usize].handler == 0 {
+    // A stopped process keeps the signal pending until SIGCONT (Linux).
+    if still && !p.stopped() && p.sig.lock().unwrap().actions[sig as usize].handler == 0 {
         p.exit_now(Exit::Signal(sig as i32));
     }
 }
@@ -131,6 +146,11 @@ fn receive(p: &Arc<Process>, sig: u32, from: u32) {
 /// kill(pid, sig) to another winlinux process of this container. sig 0 only
 /// checks that it exists. ESRCH if `pid` has no mailbox.
 pub fn send(p: &Process, pid: u32, sig: u32) -> R<()> {
+    send_code(p, pid, sig, 0)
+}
+
+/// `send` with a SIGCHLD job-control notice (si_code << 16 | si_status).
+pub fn send_code(p: &Process, pid: u32, sig: u32, code: u32) -> R<()> {
     let (sec, ev) = names(&p.hostname, pid);
     // SAFETY: handles and view are local to this call and closed before return.
     unsafe {
@@ -155,6 +175,7 @@ pub fn send(p: &Process, pid: u32, sig: u32) -> R<()> {
             } else {
                 let mb = &*(v.Value as *const Mailbox);
                 mb.from[sig as usize].store(p.pid, Ordering::SeqCst);
+                mb.code[sig as usize].store(code, Ordering::SeqCst);
                 mb.pending.fetch_or(signal::bit(sig), Ordering::SeqCst);
                 SetEvent(e);
                 Ok(())

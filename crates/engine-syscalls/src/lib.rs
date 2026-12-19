@@ -173,6 +173,8 @@ pub struct Process {
     pub gthreads: Mutex<std::collections::BTreeMap<u32, signal::GThread>>,
     /// Bumped by execve: threads of an older image must end (see `zapped`).
     pub epoch: AtomicU32,
+    /// Job control (SIGSTOP/SIGCONT).
+    pub stop: signal::Stop,
 }
 
 /// How the guest process ended.
@@ -261,6 +263,7 @@ impl Process {
             timers: Default::default(),
             gthreads: Default::default(),
             epoch: AtomicU32::new(0),
+            stop: Default::default(),
         })
     }
 
@@ -362,6 +365,7 @@ impl Process {
             start_ns: crate::proctab::get(self.pid).map_or(0, |i| i.start_ns),
             comm: self.comm.lock().unwrap().clone(),
             cmdline: Vec::new(),
+            job: 0, // a stopped process cannot read its own /proc
             cred: Some(c.clone()),
         };
         drop(c);
@@ -691,6 +695,13 @@ impl Process {
                                 let r = &ctx.regs;
                                 (nr, args) = (n, [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9]);
                             }
+                            // A stop signal (no handler) interrupted the call: Linux
+                            // restarts it after SIGCONT instead of returning EINTR.
+                            // shortcut: relative timeouts (nanosleep, poll) restart in full,
+                            // Linux continues with the time left; fix with restart_block.
+                            Flow::Ret(v)
+                                if v == (-(engine_abi::errno::EINTR as i64)) as u64
+                                    && self.stopped_for() => {}
                             f => break f,
                         }
                     };

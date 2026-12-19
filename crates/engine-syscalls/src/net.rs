@@ -4,7 +4,7 @@
 //! non-blocking; Linux blocking semantics (and SO_RCVTIMEO/SO_SNDTIMEO, EINTR) are
 //! emulated with WSAPoll so a blocked thread still notices signals.
 //! AF_UNIX sockets are in unix.rs; `call` routes them to `unix_call`.
-use crate::guest::{read_val, slice, slice_mut, write, write_val};
+use crate::guest::{copy, fill, read_val, slice, slice_mut, write, write_val};
 use crate::vfs::{FileKind, OpenFile};
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
@@ -595,7 +595,7 @@ fn read_addr(p: &Process, a: u64, len: u64) -> R<Vec<u8>> {
     if len > 128 {
         return Err(EINVAL);
     }
-    to_win(slice(&p.mem, a, len as usize)?.to_vec())
+    to_win(copy(&p.mem, a, len as usize)?)
 }
 
 fn sock_of(f: &OpenFile) -> R<&Sock> {
@@ -620,7 +620,7 @@ fn gather(p: &Process, iov: u64, cnt: u64) -> R<Vec<u8>> {
             read_val(&p.mem, iov + i * 16)?,
             read_val(&p.mem, iov + i * 16 + 8)?,
         );
-        out.extend_from_slice(slice(&p.mem, base, len as usize)?);
+        out.extend_from_slice(&copy(&p.mem, base, len as usize)?);
     }
     Ok(out)
 }
@@ -665,13 +665,13 @@ fn sendmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
         }
         FileKind::Unix(u) => {
             let to = if name != 0 && namelen != 0 {
-                Some(crate::unix::parse_addr(slice(m, name, namelen as usize)?)?)
+                Some(crate::unix::parse_addr(&copy(m, name, namelen as usize)?)?)
             } else {
                 None
             };
             let (ctl, ctllen): (u64, u64) = (read_val(m, msg + 32)?, read_val(m, msg + 40)?);
             let files = if ctl != 0 && ctllen != 0 {
-                crate::unix::cmsg_fds(p, slice(m, ctl, ctllen.min(1 << 16) as usize)?)?
+                crate::unix::cmsg_fds(p, &copy(m, ctl, ctllen.min(1 << 16) as usize)?)?
             } else {
                 Vec::new()
             };
@@ -943,7 +943,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let f = p.fd(a[0])?;
             match &f.kind {
                 FileKind::Socket(s) => {
-                    s.setopt(a[1], a[2], slice(m, a[3], (a[4] as usize).min(256))?)?;
+                    s.setopt(a[1], a[2], &copy(m, a[3], (a[4] as usize).min(256))?)?;
                     ok(0)
                 }
                 _ => Err(ENOTSOCK),
@@ -970,15 +970,19 @@ fn netlink_call(p: &Process, nr: u64, a: [u64; 6], n: &crate::netlink::Netlink) 
     let m = &p.mem;
     let kernel = crate::netlink::Netlink::sockaddr(0);
     match nr {
-        44 => ok(n.send(slice(m, a[1], a[2] as usize)?)?), // sendto (to the kernel)
+        44 => ok(n.send(&copy(m, a[1], (a[2] as usize).min(1 << 20))?)?), // sendto (to the kernel)
         46 => {
             let data = gather(p, read_val(m, a[1] + 16)?, read_val(m, a[1] + 24)?)?;
             ok(n.send(&data)?)
         }
         45 => {
             // recvfrom(fd, buf, len, flags, addr, alen)
-            let buf = slice_mut(m, a[1], a[2] as usize)?;
-            let (k, full) = n.recv(buf, a[3] as u32 & MSG_PEEK != 0)?;
+            let mut full = 0;
+            let k = fill(m, a[1], a[2] as usize, false, |b| {
+                let (k, f) = n.recv(b, a[3] as u32 & MSG_PEEK != 0)?;
+                full = f;
+                Ok(k)
+            })?;
             put_addr(p, a[4], a[5], &kernel)?;
             ok(if a[3] as u32 & MSG_TRUNC != 0 {
                 full
@@ -1054,7 +1058,7 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
         if len > 110 {
             return Err(EINVAL);
         }
-        crate::unix::parse_addr(slice(m, ptr, len as usize)?)
+        crate::unix::parse_addr(&copy(m, ptr, len as usize)?)
     };
     match nr {
         42 => {
@@ -1069,7 +1073,7 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
             ok(p.fds.lock().unwrap().insert(nf, flags & O_CLOEXEC != 0)?)
         }
         44 => {
-            let buf = slice(m, a[1], a[2] as usize)?;
+            let buf = &copy(m, a[1], (a[2] as usize).min(16 << 20))?;
             let to = if a[4] != 0 && a[5] != 0 {
                 Some(addr(a[4], a[5])?)
             } else {
@@ -1079,8 +1083,14 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
             ok(u.send(Some(p), buf, &[], to.as_deref(), nb)?)
         }
         45 => {
-            let buf = slice_mut(m, a[1], a[2] as usize)?;
-            let r = u.recv(Some(p), buf, a[3] as u32, f.nonblock())?;
+            let mut r = None;
+            fill(m, a[1], a[2] as usize, false, |b| {
+                let x = u.recv(Some(p), b, a[3] as u32, f.nonblock())?;
+                let n = x.n;
+                r = Some(x);
+                Ok(n)
+            })?;
+            let r = r.unwrap();
             if a[4] != 0 {
                 put_addr(p, a[4], a[5], &crate::unix::sockaddr(&r.from))?;
             }
@@ -1110,7 +1120,7 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
             ok(0)
         }
         54 => {
-            u.setopt(a[1], a[2], slice(m, a[3], (a[4] as usize).min(256))?);
+            u.setopt(a[1], a[2], &copy(m, a[3], (a[4] as usize).min(256))?);
             ok(0)
         }
         55 => {

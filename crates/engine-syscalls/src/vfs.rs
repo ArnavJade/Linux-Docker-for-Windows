@@ -293,6 +293,24 @@ impl OpenFile {
         Ok(n)
     }
 
+    /// read/write bytes of this kind are moved by the OS alone (it probes the buffer
+    /// and fails cleanly on a fault), so guest memory may be passed through unbounced.
+    pub fn direct_io(&self, write: bool) -> bool {
+        match &self.kind {
+            FileKind::Host { .. }
+            | FileKind::Pipe(_)
+            | FileKind::Socket(_)
+            | FileKind::Empty { .. }
+            | FileKind::Dev(Dev::Null) => true,
+            // writes go to WriteFile / are discarded; reads fix up console input or
+            // fill in host code
+            FileKind::Stdio(_) | FileKind::Dev(Dev::Tty | Dev::Zero | Dev::Random | Dev::Full) => {
+                write
+            }
+            _ => false,
+        }
+    }
+
     pub fn size(&self) -> u64 {
         match &self.kind {
             FileKind::Host { file, .. } => file.metadata().map(|m| m.len()).unwrap_or(0),

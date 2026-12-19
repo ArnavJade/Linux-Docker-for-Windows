@@ -1,7 +1,9 @@
 //! Syscall dispatcher (x86-64 numbers): what static/dynamic musl and glibc programs
 //! need to start, do file I/O, fork/exec/wait and use pipes. Threads (CLONE_THREAD),
 //! sockets, epoll and signal delivery are later tickets and return ENOSYS for now.
-use crate::guest::{self, cstr, path as gpath, read_val, slice, slice_mut, write, write_val};
+use crate::guest::{
+    self, cstr, drain, fill, path as gpath, read_val, slice, slice_mut, write, write_val,
+};
 use crate::vfs::{
     Dev, FdEntry, FileKind, OpenFile, Target, VNode, getrandom, join, stat_to_statx, virt_stat,
 };
@@ -325,7 +327,8 @@ impl Process {
     fn getdents64(&self, fd: u64, buf: u64, count: u64) -> R<Flow> {
         let f = self.fd(fd)?;
         let ents = self.vfs.dir_entries(&f)?;
-        let out = slice_mut(&self.mem, buf, count as usize)?;
+        slice_mut(&self.mem, buf, count as usize)?; // EFAULT probe
+        let mut out = vec![0u8; (count as usize).min(1 << 20)];
         let mut pos = f.pos.lock().unwrap();
         let mut w = 0usize;
         while (*pos as usize) < ents.len() {
@@ -347,6 +350,7 @@ impl Process {
             w += reclen;
             *pos += 1;
         }
+        write(&self.mem, buf, &out[..w])?;
         ok(w)
     }
 
@@ -428,9 +432,15 @@ impl Process {
             }
             let at = off.map(|o| o + total);
             let n = if is_write {
-                f.write(slice(&self.mem, v.iov_base, v.iov_len as usize)?, at)
+                let d = f.direct_io(true);
+                drain(&self.mem, v.iov_base, v.iov_len as usize, d, |b| {
+                    f.write(b, at)
+                })
             } else {
-                f.read(slice_mut(&self.mem, v.iov_base, v.iov_len as usize)?, at)
+                let d = f.direct_io(false);
+                fill(&self.mem, v.iov_base, v.iov_len as usize, d, |b| {
+                    f.read(b, at)
+                })
             };
             let n = match n {
                 Ok(n) => n as u64,
@@ -519,10 +529,12 @@ impl Process {
         }
         let n = (len as usize).min(f.size().saturating_sub(off) as usize);
         if n > 0 {
-            let buf = slice_mut(&self.mem, start, n)?;
-            let mut done = 0;
+            let (mut done, d) = (0, f.direct_io(false));
             while done < n {
-                match f.read(&mut buf[done..], Some(off + done as u64))? {
+                let at = Some(off + done as u64);
+                match fill(&self.mem, start + done as u64, n - done, d, |b| {
+                    f.read(b, at)
+                })? {
                     0 => break,
                     k => done += k,
                 }
@@ -1005,11 +1017,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
     match nr {
         0 => {
             let f = p.fd(a[0])?;
-            ok(f.read(slice_mut(m, a[1], a[2].min(0x7fff_f000) as usize)?, None)?)
+            let n = a[2].min(0x7fff_f000) as usize;
+            ok(fill(m, a[1], n, f.direct_io(false), |b| f.read(b, None))?)
         }
         1 => {
             let f = p.fd(a[0])?;
-            ok(f.write(slice(m, a[1], a[2].min(0x7fff_f000) as usize)?, None)?)
+            let n = a[2].min(0x7fff_f000) as usize;
+            ok(drain(m, a[1], n, f.direct_io(true), |b| f.write(b, None))?)
         }
         2 => p.openat(AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32),
         3 => ok(p.fds.lock().unwrap().close(a[0] as i32).map(|_| 0)?),
@@ -1167,14 +1181,17 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         16 => p.ioctl(a[0], a[1] as u32, a[2]),
         17 => {
             let f = p.fd(a[0])?;
-            ok(f.read(
-                slice_mut(m, a[1], a[2].min(0x7fff_f000) as usize)?,
-                Some(a[3]),
-            )?)
+            let n = a[2].min(0x7fff_f000) as usize;
+            ok(fill(m, a[1], n, f.direct_io(false), |b| {
+                f.read(b, Some(a[3]))
+            })?)
         }
         18 => {
             let f = p.fd(a[0])?;
-            ok(f.write(slice(m, a[1], a[2].min(0x7fff_f000) as usize)?, Some(a[3]))?)
+            let n = a[2].min(0x7fff_f000) as usize;
+            ok(drain(m, a[1], n, f.direct_io(true), |b| {
+                f.write(b, Some(a[3]))
+            })?)
         }
         19 => p.rw_vec(a[0], a[1], a[2], None, false),
         20 => p.rw_vec(a[0], a[1], a[2], None, true),
@@ -1554,7 +1571,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 n if n < 0 => Sel::Pgrp(n.unsigned_abs()),
                 n => Sel::Pid(n as u32),
             };
-            let (pid, status) = crate::fork::wait(p, sel, a[2] & 1 != 0, false, true)?;
+            let (pid, status) = crate::fork::wait(p, sel, a[2] & 1 != 0, false, true, a[2] & 0xa)?;
             if a[1] != 0 && pid != 0 {
                 write_val(m, a[1], &status)?;
             }
@@ -1586,12 +1603,16 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 _ => return Err(EINVAL),
             };
             let (cpid, status) =
-                crate::fork::wait(p, sel, o & 1 != 0, o & 0x100_0000 != 0, o & 4 != 0)?;
+                crate::fork::wait(p, sel, o & 1 != 0, o & 0x100_0000 != 0, o & 4 != 0, o & 0xa)?;
             if a[2] != 0 {
                 let mut si = [0u8; 128];
                 if cpid != 0 {
-                    let (code, st) = if status & 0x7f == 0 {
-                        (1i32, (status >> 8) & 0xff)
+                    let (code, st) = if status == 0xffff {
+                        (6i32, 18) // CLD_CONTINUED by SIGCONT
+                    } else if status & 0xff == 0x7f {
+                        (5, (status >> 8) & 0xff) // CLD_STOPPED
+                    } else if status & 0x7f == 0 {
+                        (1, (status >> 8) & 0xff)
                     } else {
                         (2, status & 0x7f)
                     };
@@ -2583,8 +2604,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         318 => {
-            getrandom(slice_mut(m, a[0], a[1].min(1 << 25) as usize)?);
-            ok(a[1].min(1 << 25))
+            let n = a[1].min(1 << 25) as usize;
+            ok(fill(m, a[0], n, false, |b| {
+                getrandom(b);
+                Ok(b.len())
+            })?)
         }
         436 => {
             let mut t = p.fds.lock().unwrap();

@@ -318,7 +318,7 @@ fn interrupt_never_stops_inside_fs_stub() {
         let mut top = a.create_label();
         let mut bad = a.create_label();
         a.mov(r11, 0x1122_3344u64)?;
-        a.mov(rcx, 400_000_000u64)?;
+        a.mov(rcx, u64::MAX >> 1)?; // ends when the host sets rcx = 1 (load-independent)
         a.set_label(&mut top)?;
         a.mov(rax, qword_ptr(0).fs())?;
         a.cmp(r11, 0x1122_3344)?;
@@ -348,6 +348,7 @@ fn interrupt_never_stops_inside_fs_stub() {
     });
     let disp = engine_cpu::cpu::scratch_slot_disp() as u64;
     let mut stops = 0;
+    let t0 = std::time::Instant::now();
     let r = loop {
         match run(&mut t) {
             CpuStopReason::Interrupted => {
@@ -356,7 +357,7 @@ fn interrupt_never_stops_inside_fs_stub() {
                 unsafe {
                     std::arch::asm!("mov gs:[{d}], {v}", d = in(reg) disp, v = in(reg) 0xdead_u64)
                 };
-                if stops == 3_000 {
+                if stops == 3_000 || t0.elapsed() > std::time::Duration::from_secs(60) {
                     t.regs.rcx = 1; // enough kicks: finish the loop
                 }
             }

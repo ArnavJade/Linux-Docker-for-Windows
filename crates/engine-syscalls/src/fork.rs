@@ -362,6 +362,7 @@ pub fn fork(
         h: Handle(std::os::windows::io::IntoRawHandle::into_raw_handle(child) as _),
         code: Default::default(),
         pgid: crate::proctab::my_ids(p).0.into(),
+        job_seen: Default::default(),
     });
     let mut out = W(BufWriter::with_capacity(1 << 20, PipeW(w)));
     let child_h = ch.h.0 as usize;
@@ -854,6 +855,8 @@ pub struct Child {
     code: std::sync::OnceLock<u32>,
     /// Last known process group, for wait(-pgid) after the child's row is gone.
     pgid: std::sync::atomic::AtomicU32,
+    /// Last job-control event (proctab `job`) reported by wait.
+    job_seen: std::sync::atomic::AtomicU32,
 }
 
 impl Child {
@@ -873,6 +876,12 @@ pub struct Children {
 }
 
 impl Children {
+    /// Wakes blocked waiters (a child stopped or continued).
+    pub fn wake(&self) {
+        drop(self.m.lock().unwrap());
+        self.cv.notify_all();
+    }
+
     pub fn get(&self, pid: u32) -> Option<Arc<Child>> {
         self.m.lock().unwrap().get(&pid).cloned()
     }
@@ -890,7 +899,16 @@ pub enum Sel {
 /// nothing ready. `nowait` (WNOWAIT) reports the child without reaping it;
 /// `exited` = false (waitid without WEXITED) reports nothing. Blocking waits
 /// return EINTR when a signal is pending (bash `trap ... TERM; wait $child`).
-pub fn wait(p: &Process, sel: Sel, nohang: bool, nowait: bool, exited: bool) -> R<(u32, i32)> {
+/// `jobs`: WUNTRACED/WSTOPPED (2) and WCONTINUED (8) also report a stopped
+/// (status sig << 8 | 0x7f) or continued (0xffff) child once per event.
+pub fn wait(
+    p: &Process,
+    sel: Sel,
+    nohang: bool,
+    nowait: bool,
+    exited: bool,
+    jobs: u64,
+) -> R<(u32, i32)> {
     let c = &p.children;
     let mut m = c.m.lock().unwrap();
     loop {
@@ -916,6 +934,23 @@ pub fn wait(p: &Process, sel: Sel, nohang: bool, nowait: bool, exited: bool) -> 
             {
                 done = Some((ch.pid, code));
                 break;
+            }
+            if hit
+                && jobs != 0
+                && ch.code.get().is_none()
+                && let Some(i) = crate::proctab::get(ch.pid)
+                && i.job != ch.job_seen.load(Ordering::Relaxed)
+            {
+                let (kind, sig) = (i.job >> 8 & 0xff, (i.job & 0xff) as i32);
+                let st = match kind {
+                    crate::proctab::JOB_STOPPED if jobs & 2 != 0 => sig << 8 | 0x7f,
+                    crate::proctab::JOB_CONTINUED if jobs & 8 != 0 => 0xffff,
+                    _ => continue,
+                };
+                if !nowait {
+                    ch.job_seen.store(i.job, Ordering::Relaxed);
+                }
+                return Ok((ch.pid, st));
             }
         }
         if let Some((pid, code)) = done {
