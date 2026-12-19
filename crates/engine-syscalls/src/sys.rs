@@ -2569,7 +2569,8 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         };
         Ok(Some(std::time::Instant::now() + t.saturating_sub(now)))
     };
-    let cross = op & 128 == 0 && p.mem.vma_at(addr).is_some_and(|(_, v)| v.shared);
+    // Shared mapping without FUTEX_PRIVATE_FLAG: wakers may live in other processes.
+    let shared = || op & 128 == 0 && p.mem.vma_at(addr).is_some_and(|(_, v)| v.shared);
     // Second futex word at a[4] (requeue, wake_op, requeue_pi), checked writable.
     let word2 = || -> R<&AtomicU32> {
         if a[4] & 3 != 0 {
@@ -2581,7 +2582,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
     };
     // PI owner check: a private futex's owner tid must be one of our threads.
     let alive = |t: u32| p.gthreads.lock().unwrap().contains_key(&t);
-    let owner_alive: Option<&dyn Fn(u32) -> bool> = (!cross).then_some(&alive);
+    let owner_alive = |cross: bool| (!cross).then_some(&alive as &dyn Fn(u32) -> bool);
     match op & 0x7f {
         0 | 9 => {
             let bitset = if op & 0x7f == 9 { a[5] as u32 } else { !0 };
@@ -2597,7 +2598,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
                 deadline,
                 bitset,
                 &|| p.signal_pending(),
-                cross,
+                shared(),
             )?;
             ok(0)
         }
@@ -2614,12 +2615,13 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         // LOCK_PI (absolute CLOCK_REALTIME timeout), TRYLOCK_PI, LOCK_PI2 (clock per flag)
         6 | 8 | 13 => {
             let deadline = abs_deadline(op & 0x7f == 6 || realtime)?;
+            let cross = shared();
             p.futex.lock_pi(
                 addr,
                 word,
                 deadline,
                 op & 0x7f == 8,
-                owner_alive,
+                owner_alive(cross),
                 &|| p.zapped(),
                 cross,
             )?;
@@ -2636,6 +2638,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
             }
             let w2 = word2()?;
             let deadline = abs_deadline(realtime)?;
+            let cross = shared();
             let intr = || p.signal_pending();
             p.futex.wait(addr, word, val, deadline, !0, &intr, cross)?;
             p.futex.lock_pi(
@@ -2643,7 +2646,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
                 w2,
                 deadline,
                 false,
-                owner_alive,
+                owner_alive(cross),
                 &|| p.zapped(),
                 cross,
             )?;
