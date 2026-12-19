@@ -267,6 +267,12 @@ impl Process {
         }
     }
 
+    /// `parent_of` for a path about to be created: a virtual entry already exists.
+    fn new_parent_of(&self, dirfd: u64, pathp: u64) -> R<(Vec<Vec<u8>>, Vec<u8>, bool)> {
+        self.parent_of(dirfd, pathp)
+            .map_err(|e| if e == EPERM { EEXIST } else { e })
+    }
+
     fn openat(&self, dirfd: u64, pathp: u64, flags: u32, mode: u32) -> R<Flow> {
         let path = self.path_arg(pathp)?;
         if flags & O_TMPFILE == O_TMPFILE {
@@ -1501,7 +1507,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             } else {
                 (a[0], a[1], a[2] as u32)
             };
-            let (parent, name, exists) = p.parent_of(d, pp)?;
+            let (parent, name, exists) = p.new_parent_of(d, pp)?;
             if exists {
                 return Err(EEXIST);
             }
@@ -1566,7 +1572,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 (a[0], a[1], a[2], a[3], a[4] as u32)
             };
             let src = p.ov_comps(od, op, fl & AT_SYMLINK_FOLLOW != 0, fl & AT_EMPTY_PATH != 0)?;
-            let (dp, dn, exists) = p.parent_of(nd, np)?;
+            let (dp, dn, exists) = p.new_parent_of(nd, np)?;
             if exists {
                 return Err(EEXIST);
             }
@@ -1580,7 +1586,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 (a[0], a[1], a[2])
             };
             let target = p.path_arg(target)?;
-            let (parent, name, exists) = p.parent_of(d, np)?;
+            let (parent, name, exists) = p.new_parent_of(d, np)?;
             if exists {
                 return Err(EEXIST);
             }
