@@ -34,7 +34,7 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S1-04 boot syscalls + run | DONE | `engine-syscalls` (~150 syscalls), `winlinux run [--strace]` |
 | S3-04 fork/execve/wait4 | DONE (no broker; §4 D16) | `engine-syscalls/src/fork.rs`, `pipe.rs`; process table + groups/sessions + /proc/<pid> (`proctab.rs`, D37); `init.ps1 -Stage 3` |
 | S2-02 threads + futex | DONE | `lib.rs` spawn_thread/thread_loop, `futex.rs`; fixture `threads.rs` |
-| S2-03 signals | DONE (gaps in §7) | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; cross-process kill() (`sigbox.rs`, D28); async injection into threads spinning in guest code + thread-directed tgkill (D30); fs: rewrite (D31); interruptible wait (D32); interruptible pipe reads + SA_RESTART + ignored-signal discard (D35) |
+| S2-03 signals | DONE (gaps in §7) | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; job control SIGSTOP/SIGCONT + wait4 WUNTRACED/WCONTINUED (D72); cross-process kill() (`sigbox.rs`, D28); async injection into threads spinning in guest code + thread-directed tgkill (D30); fs: rewrite (D31); interruptible wait (D32); interruptible pipe reads + SA_RESTART + ignored-signal discard (D35) |
 | S2-04 clocks/timers | DONE (limits pending S4) | `timer.rs` (D29): alarm/setitimer/getitimer, timer_create/settime/gettime/getoverrun/delete, clock_nanosleep, system-wide CLOCK_MONOTONIC; mountinfo (cgroup2, devpts, sysfs, shm), cgroup v2 files, real /proc/meminfo (D37). cgroup limits read `max` until Stage 4 job objects |
 | S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd, timerfd, signalfd (polling readiness), mkfifo FIFOs (D36); inotify TODO |
 | S3-02 sockets | DONE | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22); synthesized NETLINK_ROUTE + SIOCGIF* (`netlink.rs`, D38); cross-process accept lock (D39) |
@@ -111,6 +111,12 @@ Verified real-world results so far:
   inotify, bind mounts, shared file offsets across fork, ...).
 
 ## 2a. Work in progress
+
+**Session 7** (see §8): F44 fixed (D70), fs: scratch slot saved in signal
+frames (D71), job control (D72), EFAULT-safe host copies (D73); three Sonnet
+worker streams merged: C-G5 fd identity across fork/SCM_RIGHTS (D74), writable
+/dev (D75), rlimit enforcement (D76). Check the §8 session 7 entry for whether
+the merged-tree gate was green and what is committed.
 
 Session 5: all code up to 363a995 is committed; see the §8 entry.
 **Session 6: four parallel fix streams, all merged into main** (subagents in
@@ -727,6 +733,105 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   /dev/console, /dev/pts/0 do not exist (like `docker run` without -t);
   tty_nr/tpgid only with a console. Gate `ef-dev-tty`. Left: writable /dev.
 
+* **D70** (F44 fix) The child watcher raises SIGCHLD *before* waking wait4
+  (Linux: SIGCHLD is queued before the zombie is waitable). Before, under load
+  the SIGCHLD of an already-reaped child landed during the parent's next
+  blocking call (ash's FIFO open -> EINTR -> the reader waited forever).
+  open/openat/openat2 are SA_RESTART-restartable (FIFO opens: ERESTARTSYS).
+  Check: `children.rs` sigchld_before_reap (8 spinning threads preempt the
+  reaper; old build fails 3/3), `s3-fifo` 15/15 under 8 CPU burners.
+* **D71** Signal frames save the TEB `fs:`-stub scratch slot (D31) in
+  `uc_mcontext.__reserved1[0]`; rt_sigreturn restores it (`cpu::scratch_get/
+  scratch_set`). A synchronous fault on the memory operand inside an fs: stub
+  whose handler returns no longer clobbers the stub's temp register (fixture
+  `sigstress.rs` sync_fault_in_stub; old build: r11 = 0xdead).
+* **D72** Job control (`signal.rs` `Stop`, `job_generate`, `do_stop`,
+  `stop_point`, `stopped_for`). A stop signal with SIG_DFL (SIGSTOP always;
+  TSTP/TTIN/TTOU without handler) stops the process: the delivering thread
+  sets `stop.sig`, publishes the event in its proctab row (`Slot::job` =
+  seq<<16|kind<<8|sig, /proc state `T`), sends the parent SIGCHLD with
+  CLD_STOPPED via the sigbox (mailbox now carries `code` = si_code<<16|status;
+  the parent drops it under SA_NOCLDSTOP and wakes its wait4 at once), kicks
+  every other guest thread (up to 50 x 1 ms Retry) and parks. Threads park in
+  `stop_point` at the start of `deliver_pending` (syscall return, async kick,
+  fault). SIGCONT acts at *generation* (raise/raise_tid): clears pending stop
+  signals, resumes, publishes JOB_CONTINUED and sends CLD_CONTINUED; a new
+  stop signal clears a pending SIGCONT. wait4 WUNTRACED|WCONTINUED and waitid
+  WSTOPPED|WCONTINUED read the child's row and report each event once
+  (`Child::job_seen`): status sig<<8|0x7f / 0xffff, waitid CLD_STOPPED(5) /
+  CLD_CONTINUED(6). A syscall that returned EINTR only because of default stop
+  signals is redone after SIGCONT (`stopped_for` in the thread loop), like
+  Linux. Fatal signals sent to a stopped process wait for SIGCONT (sigbox's
+  200 ms kill fallback skips stopped processes). init (pid 1) ignores stop
+  signals. Fixture `jobctl.rs`, gates `s3-jobctl-fixture`, `s3-stop-term-cont`.
+  Left: relative timeouts (nanosleep/poll) restart in full after SIGCONT
+  (Linux: remaining time); a thread the kick cannot reach within ~50 ms keeps
+  running guest code until its next syscall; no orphaned-pgrp rule for
+  TSTP/TTIN/TTOU; console Ctrl-Z does not send SIGTSTP; no /proc state for
+  threads.
+* **D73** Host code never dereferences guest memory through `slice`/`slice_mut`
+  borrows any more (D60 leftover). `OpenFile::direct_io(write)`: host files,
+  pipes, sockets, Empty, /dev/null (and writes to stdio/tty/zero/random/full)
+  pass guest memory straight to ReadFile/WriteFile/Winsock, which probe the
+  buffer and fail cleanly; every other kind (/proc Mem files, /dev/zero and
+  random reads, console input fix-up, AF_UNIX framing, netlink, eventfd...)
+  goes through `guest::fill`/`drain` (bounce buffer <= 16 MiB, copied with the
+  fault-tolerant `copy_guest`). getdents64, getrandom, mmap file population,
+  sockaddr/cmsg/setsockopt parsing, netlink and AF_UNIX send/recv use copies.
+  `memadv.rs` unmap race now also races pread(/proc/self/status), getrandom
+  and getdents64 (old build: host access violation 2/3 runs; new 5/5 OK).
+  Remaining `slice_mut` uses only probe (no dereference) or hand memory to the OS.
+* **D74** (C-G5, worker stream) Regular-file descriptions cross fork and
+  SCM_RIGHTS as a *duplicated host handle* plus metadata (path comps, node
+  layer/ino/inode, is_host, shared offset cell, OFD lock description), not a
+  re-open by path: memfd, mkstemp+unlink, renamed and deleted-but-open files
+  stay the same file; no extra copy-up for an O_WRONLY lower file.
+  `readlink /proc/self/fd/N` (and maps) show ` (deleted)` when the path no
+  longer resolves to the same (layer, ino). Fixture `fdident.rs`, gates
+  `s3-fdident-fixture`, `s3-python-memfd-fork`. Left: directory fds are still
+  re-opened by path (renamed dir -> old path / dropped); a handle that cannot
+  be duplicated (SCM_RIGHTS sender already exited) falls back to the path.
+* **D75** (worker stream) Writable /dev like Docker's tmpfs: /dev is the
+  container overlay's real directory; only the synthetic names (null zero full
+  random urandom tty console stdin stdout stderr fd pts) are mount points
+  (`Vfs::is_mount` matches `[dev, name]`); `Overlay::resolve` now checks
+  `is_mount` *before* looking a component up, so a mount point need not exist
+  in the image (also fixes "/proc, /sys need the image's directories") and
+  wins over an image file of the same name. readdir of /dev merges the
+  synthetic entries; creating over one gives EEXIST (`new_parent_of` in
+  sys.rs). /dev/shm is now just a real directory (the `dev_real` hack is
+  gone). busybox syslogd binds /dev/log and `logger` reaches it. Gates
+  `s3-dev-writable`, `s3-dev-syslog`. Left: `rm /dev/null` (synthetic) is
+  EPERM; mknod of char/block devices EPERM; no /dev/ptmx, /dev/mqueue.
+* **D76** (worker stream) rlimit enforcement (`rlimit.rs`, `mem.rs`):
+  FSIZE (write/pwrite/writev/sendfile to regular files write what fits, else
+  SIGXFSZ + EFBIG; truncate/ftruncate/fallocate EFBIG + SIGXFSZ), AS and DATA
+  (`AS_LIMIT`/`DATA_LIMIT` checked in `Inner::map` and `map_shared`: mmap,
+  brk, mremap growth; DATA = private writable VMAs except the stack; a forked
+  child applies limits only after its memory is restored), NPROC (fork and
+  clone_thread: threads of the caller's euid in proctab >= soft -> EAGAIN
+  unless CAP_SYS_ADMIN/CAP_SYS_RESOURCE; Docker root is limited), CPU (a
+  watcher thread per process when finite: SIGXCPU at soft and every second
+  after, SIGKILL at hard; ~100 ms accuracy). Fixture `rlimits.rs`, gates
+  `s3-rlimits-fixture`, `ef-rlimit-fsize` (`ulimit -f 1; dd` -> 153). Left:
+  STACK not enforced (stored, shown in /proc/self/limits); AS/DATA sum the VMA
+  map per map call while a limit is finite; MAP_FIXED replace not subtracted;
+  a moving mremap briefly counts old+new.
+* **D77** (F48 fix) Heap placement: `elf::brk_base_after` starts the break
+  above every VMA inside the heap's growth window (`mem::BRK_MAX` = 1 GiB after
+  the image end): load-time `[syscall stubs]` placed by `map_near` just above
+  the image used to sit right above the break, so `brk(+1 MiB)` failed.
+  `map_near` also skips the window for later stubs. Check: `memadv.rs`
+  brk_growth (+64 MiB; old build fails).
+* **Upper-layer crash recovery** (session 7, previously untested):
+  `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
+  (create dir/file + write data + some unlinks in a loop, like `tar x`) with
+  TerminateProcess 4 times mid-run; the layer reopens, every dirent resolves,
+  every file is whole or empty (the one being written), creates continue.
+  Data files are created before the inode commit, so a kill can leave orphan
+  data files (space only) but never a dirent without data. Power loss / disk
+  cache durability is still unverified (needs real hardware: D64).
+
 ## 5. Architecture as built (update as code lands)
 
 ```
@@ -978,6 +1083,41 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F45** Windows' TCP table lists a dual-stack listener in both tcp and tcp6
   (Linux: tcp6 only).
 
+* **F44 resolved** (D70): root cause was SIGCHLD raised *after* wait4 was
+  woken; a late SIGCHLD with ash's handler interrupted the next FIFO open.
+* **F46** PowerShell 5.1 strips/mangles `"` inside a single-quoted script block
+  argument passed to a native exe: gate commands must avoid double quotes (use
+  `''x''` for a quoted string, `chr()` in python one-liners, `read a b c < f`
+  instead of `cut -d" "`).
+* **F47** `cpu_tests::interrupt_never_stops_inside_fs_stub` flaked under load
+  (guest loop finished after 21 kicks); now time-bounded (rcx = MAX, host sets
+  rcx = 1 after 3000 stops or 60 s).
+* **F48** Open bug (worker report, not investigated): `brk(cur + 1 MiB)` fails
+  in a plain static fixture with no limit set while +4/+16 KiB work; some
+  mapping sits within 1 MiB above the heap start (heap base 0x1000_0007_6000:
+  `brk_base_after` puts the heap right after the image *inside the arena*,
+  where the next mmap can land). glibc/musl fall back to mmap, so it is mostly
+  invisible; fix by reserving a heap gap (Linux leaves a random gap and mmaps
+  top-down far away).
+* **F49** `--user` resolution checked against the moby source
+  (daemon/oci_linux.go getUser, moby/sys/user GetExecUser): uid/gid/home from
+  passwd; explicit group => no /etc/group memberships; numeric uid not in
+  passwd => gid 0, groups [0]; empty spec => first uid-0 entry and its
+  memberships; AdditionalGids = [primary gid] + memberships + --group-add.
+  Moby does NOT de-duplicate the primary gid; runcfg.rs does (setgroups output
+  identical for `id`). Not runtime-verified (no Docker here).
+* **F50** `s3-unix-fixture` failed once (worker run) at unix.rs:141 with
+  ECONNREFUSED on a path-bound AF_UNIX datagram `send_to`; passed on reruns.
+  Suspect a bind/send race in unix.rs datagram setup. Not investigated.
+* **F51** Subagents started with `isolation: worktree` may branch from an OLD
+  commit (session 7: two of three started at 76af4d3, before sessions 5-6),
+  so their gates do not test current main. Tell workers to run
+  `git merge --ff-only main` (or check `git log -1`) first, and always gate
+  the merged tree.
+* **F52** The Bash tool's safety check blocks commands containing `rm` inside
+  `sh -c` strings; use `unlink` in manual Bash-tool runs (PowerShell gate
+  steps are unaffected).
+
 ## 7. Open issues / TODO list (not yet tickets)
 
 * Host bind mounts (`-v host:guest[:ro]`) not implemented yet (design S0-04
@@ -1020,6 +1160,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
     a per-thread host stack before calling anything big (the exception record
     itself is already written by then, so this needs Windows' behaviour
     measured first), or make the ud2 fallback rarer (bigger stub windows).
+  - (session 7) job control D72, fs: scratch save D71, EFAULT-safe copies D73,
+    fd identity across fork D74, writable /dev D75, rlimits D76 are done.
   - (fixed in session 4, D35) pipe-read EINTR and SA_RESTART. Still open:
     blocking pipe *writes* (pipe full) and AF_UNIX reads are not interrupted.
   - `pidfd_open`/`pidfd_send_signal` are ENOSYS (Go and systemd fall back).
@@ -1162,6 +1304,20 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Measured: upper-layer commit 4.9 -> 0.8 ms; madvise(DONTNEED) of 1 GiB 7 ms;
   ~10/3000 tgkills corrupted a register before the stub guard.
 
+### Session 7 (2026-12-19)
+* F44 root cause + fix (D70), fs: scratch slot in signal frames (D71), job
+  control (D72), EFAULT-safe host copies (D73) — each with a fixture that
+  fails on the old build. Gates ALL GREEN at f5fda03 (58 steps) and 5664ca9
+  (60 steps).
+* Three Sonnet workers in worktrees: C-G5 (D74), writable /dev (D75),
+  rlimits (D76); merged into main (93f05c6, fce0642, 744b478) with conflict
+  resolutions in fork.rs (lock description adopt after handle decode),
+  vfs.rs (console rules kept + dev_dir()), init.ps1. F51: two workers were
+  based on an old commit.
+* `--user` rules checked against moby source (F49). Worker findings F48, F50.
+* Merged-tree Stage 3 gate at 744b478: ALL GREEN (66 steps).
+* F48 fixed (D77); upper-layer crash-recovery test added (§4 after D77).
+
 ## 9. How to continue (instructions for the next agent)
 
 0. Check §2a for uncommitted work in progress (none at the end of session 4).
@@ -1179,10 +1335,10 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 6): F44 FIFO open EINTR hang; C-G5
-   fork/SCM_RIGHTS dup the host handle instead of reopening by path (memfd,
-   unlinked files); signal frame saves the TEB scratch slot (sync faults in
-   fs: stubs, D56); `slice`/`slice_mut` EFAULT-safe (D60); C1 permission
+7. Recommended next order (after session 7): F50 AF_UNIX datagram flake;
+   orphan upper data files sweep (after killed writers); write-through
+   durability on volatile-cache disks (needs hardware); D72 left
+   items (restart_block remaining time, console Ctrl-Z -> SIGTSTP); C1 permission
    checks + capability enforcement; C3 inotify; C4 bind mounts/volumes; A13
    splice family; B7 pidfd / B8 clone3; then the larger designs (A1 event-driven
    readiness, B2 ChildTable, D-G1/2 placeholder views, E1/E2 ldisc + ptmx).

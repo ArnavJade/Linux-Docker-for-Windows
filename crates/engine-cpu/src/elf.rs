@@ -245,9 +245,13 @@ pub fn build_stack(
 
 /// First page after `hi` not covered by any mapping (initial program break).
 pub fn brk_base_after(mem: &GuestMemory, hi: u64) -> u64 {
-    let mut b = page_up(hi);
-    while let Some((_, v)) = mem.vma_at(b) {
-        b = v.end;
-    }
-    b
+    // Start above anything (load-time syscall stubs) inside the heap's growth window,
+    // or brk could not grow past it (F48).
+    let lo = page_up(hi);
+    let top = lo + crate::mem::BRK_MAX;
+    mem.vmas()
+        .iter()
+        .filter(|(s, v)| v.end > lo && *s < top)
+        .map(|(_, v)| v.end)
+        .fold(lo, u64::max)
 }

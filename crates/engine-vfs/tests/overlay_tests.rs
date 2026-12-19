@@ -660,3 +660,74 @@ fn timestamps_follow_changes() {
     o.remove(&comps("d"), b"old", false).unwrap();
     assert!(times("/d")[1] > dir1[1], "unlink moves dir mtime");
 }
+
+/// A writer process (like `tar x`) killed mid-way, 4 times: the upper layer reopens,
+/// every entry resolves with its data file, contents are whole or still being
+/// written, and creates continue. The child mode runs when the env var is set.
+#[test]
+fn upper_layer_survives_killed_writer() {
+    let ow = |root: &str| {
+        let s = Store::new(root).unwrap();
+        reopen(&s, 1)
+    };
+    if let Ok(root) = std::env::var("WINLINUX_CRASH_WRITER") {
+        let o = ow(&root);
+        let round = std::env::var("WINLINUX_CRASH_ROUND").unwrap();
+        // runs until the parent kills it
+        for i in 0..u64::MAX {
+            let name = format!("r{round}-{i}");
+            let d = format!("r{round}-{}", i / 50);
+            let _ = o.create(&comps("x"), d.as_bytes(), Inode::dir(0o755));
+            let n = o
+                .create(&comps(&format!("x/{d}")), name.as_bytes(), reg())
+                .unwrap();
+            std::fs::write(o.data_path(&n).unwrap(), name.repeat(200)).unwrap();
+            if i % 7 == 0 {
+                o.remove(&comps(&format!("x/{d}")), name.as_bytes(), false)
+                    .unwrap();
+            }
+        }
+        return;
+    }
+    let s = tmp_store();
+    let root = s.root.to_string_lossy().into_owned();
+    drop(mount(&s, &[tar_bytes(&[E::Dir("x")])]));
+    let exe = std::env::current_exe().unwrap();
+    for round in 0..4u64 {
+        let mut c = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "upper_layer_survives_killed_writer",
+                "--nocapture",
+            ])
+            .env("WINLINUX_CRASH_WRITER", &root)
+            .env("WINLINUX_CRASH_ROUND", round.to_string())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(700 + 211 * round));
+        c.kill().unwrap(); // TerminateProcess: mid-transaction or mid-write
+        c.wait().unwrap();
+    }
+    let o = ow(&root);
+    let (mut files, mut partial) = (0, 0);
+    for d in names(&o, "/x") {
+        for f in names(&o, &format!("/x/{d}")) {
+            let body = read(&o, &format!("/x/{d}/{f}"));
+            let whole = f.repeat(200);
+            assert!(
+                body.is_empty() || body == whole.as_bytes(),
+                "{d}/{f}: torn content"
+            );
+            partial += body.is_empty() as u32;
+            files += 1;
+        }
+    }
+    assert!(files > 100, "writer made too little progress: {files}");
+    assert!(
+        partial <= 4,
+        "{partial} empty files: at most one per killed round"
+    );
+    o.create(&comps("x"), b"after", reg()).unwrap();
+    assert!(found(&o, "/x/after").is_some());
+}

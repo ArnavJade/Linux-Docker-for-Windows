@@ -253,7 +253,20 @@ fn unmap_race_checks() {
     let _ = efault;
 }
 
+/// F48: the heap can grow by a large step (no stub pages right above the break).
+fn brk_growth() {
+    // SAFETY: brk(0) queries; growth/shrink of our own heap; the new range is RW.
+    unsafe {
+        let cur = syscall(12, 0i64);
+        let want = cur + (64 << 20);
+        assert_eq!(syscall(12, want), want, "brk +64 MiB failed");
+        std::ptr::write_bytes((want - 4096) as *mut u8, 7, 4096);
+        assert_eq!(syscall(12, cur), cur);
+    }
+}
+
 fn main() {
+    brk_growth();
     madvise_checks();
     mprotect_checks();
     mincore_mlock_msync_checks();

@@ -81,7 +81,7 @@
    ],
    "passes": true,
    "verified_commit": "1f222c5",
-   "notes": " Session 6: atomic overlay mutations, metacopy copy-up, stable st_ino, real timestamps, write-through upper DB (D61-D64, 4a1b3ed)."
+   "notes": " Session 6: atomic overlay mutations, metacopy copy-up, stable st_ino, real timestamps, write-through upper DB (D61-D64, 4a1b3ed). Session 7: writable /dev (D75); upper layer survives killed writers (test upper_layer_survives_killed_writer)."
   },
   {
    "id": "S1-01",
@@ -183,7 +183,7 @@
    ],
    "passes": true,
    "verified_commit": "540277f",
-   "notes": "MAP_SHARED via section views (anon/file//dev/shm), fork-shared; memfd_create; SysV shm (D40); gaps: MAP_SHARED|MAP_FIXED, shrinking a mapped file (HANDOFF D24) Session 6: madvise decommit, mprotect exec policy, mincore/mlock/msync, EFAULT-safe copies (D57-D60)."
+   "notes": "MAP_SHARED via section views (anon/file//dev/shm), fork-shared; memfd_create; SysV shm (D40); gaps: MAP_SHARED|MAP_FIXED, shrinking a mapped file (HANDOFF D24) Session 6: madvise decommit, mprotect exec policy, mincore/mlock/msync, EFAULT-safe copies (D57-D60). Session 7: EFAULT-safe host copies (D73); heap placed above load-time stubs (D77, F48); AS/DATA rlimits (D76)."
   },
   {
    "id": "S2-02",
@@ -225,7 +225,7 @@
    ],
    "passes": true,
    "verified_commit": "363a995",
-   "notes": "async injection (D30), tgkill, fs: rewrite (D31), interruptible wait (D32), interruptible pipe reads + SA_RESTART + ignored-signal discard (D35), interruptible pipe writes + AF_UNIX reads (D45/D46), exec kills other threads (D49), SI_TKILL + SIGCHLD always raised (D50). Gaps: guest faults on guest stack (F27), kick inside fs: stubs (B-G4) Session 6: stub-safe async kicks (D56), init ignores SIGKILL (D55)."
+   "notes": "async injection (D30), tgkill, fs: rewrite (D31), interruptible wait (D32), interruptible pipe reads + SA_RESTART + ignored-signal discard (D35), interruptible pipe writes + AF_UNIX reads (D45/D46), exec kills other threads (D49), SI_TKILL + SIGCHLD always raised (D50). Gaps: guest faults on guest stack (F27), kick inside fs: stubs (B-G4) Session 6: stub-safe async kicks (D56), init ignores SIGKILL (D55). Session 7: job control SIGSTOP/SIGCONT + wait4 WUNTRACED/WCONTINUED (D72), SIGCHLD before waitable (D70), fs: scratch slot saved in frames (D71)."
   },
   {
    "id": "S2-04",
@@ -245,7 +245,7 @@
    ],
    "passes": false,
    "verified_commit": null,
-   "notes": "timers done (D29); real /proc/meminfo, mountinfo, cgroup v2 files (D37); cgroup limits read max until Stage 4 job objects -> passes stays false"
+   "notes": "timers done (D29); real /proc/meminfo, mountinfo, cgroup v2 files (D37); cgroup limits read max until Stage 4 job objects -> passes stays false Session 7: rlimits FSIZE/AS/DATA/NPROC/CPU enforced (D76); cgroup limits still pending Stage 4."
   },
   {
    "id": "S3-01",
@@ -265,7 +265,7 @@
    ],
    "passes": false,
    "verified_commit": null,
-   "notes": "pipes, poll/select, epoll (EPOLLET D34), eventfd, timerfd, signalfd, FIFOs (D36), fd inheritance across fork (D41), wave-0 fixes + nonblocking pipe writes + pipe POLLOUT (D45/D46); remaining: inotify, event-driven epoll (A1)"
+   "notes": "pipes, poll/select, epoll (EPOLLET D34), eventfd, timerfd, signalfd, FIFOs (D36), fd inheritance across fork (D41), wave-0 fixes + nonblocking pipe writes + pipe POLLOUT (D45/D46); remaining: inotify, event-driven epoll (A1) Session 7: FIFO open restartable (D70); fd identity across fork/SCM_RIGHTS (D74)."
   },
   {
    "id": "S3-02",

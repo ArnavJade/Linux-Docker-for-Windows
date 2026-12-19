@@ -26,6 +26,8 @@ pub static AS_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 pub static DATA_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 const GRAN: u64 = 0x10000;
 const ARENA_BASE: u64 = 0x1000_0000_0000;
+/// Largest heap (brk) growth; `map_near` keeps stubs out of this window.
+pub const BRK_MAX: u64 = 1 << 30;
 const ARENA_SIZE: u64 = 0x100_0000_0000; // 1 TiB of address space, reserved only
 const SHARED_BASE: u64 = 0x3000_0000_0000;
 const SHARED_SIZE: u64 = 0x100_0000_0000;
@@ -552,9 +554,13 @@ impl GuestMemory {
         let len = page_up(len);
         let up = (hi + GRAN - 1) & !(GRAN - 1);
         let down = lo.saturating_sub(len) & !(GRAN - 1);
+        // Keep out of the heap's growth window (brk allows base + 1 GiB): stubs placed
+        // right above the break made brk growth fail (F48).
+        let heap = self.brk_state().0;
+        let in_heap = |c: u64| heap != 0 && c < heap + BRK_MAX && c + len > heap;
         for i in 0..(1u64 << 14) {
             for cand in [up.wrapping_add(i * GRAN), down.wrapping_sub(i * GRAN)] {
-                if cand == 0 || cand.saturating_add(len) >= (1 << 47) {
+                if cand == 0 || cand.saturating_add(len) >= (1 << 47) || in_heap(cand) {
                     continue;
                 }
                 if let Ok(a) = self.map(cand, len, prot, false, true, name) {
@@ -693,7 +699,7 @@ impl GuestMemory {
             let m = self.inner.lock().unwrap();
             (m.brk_base, m.brk_cur)
         };
-        if new < base || new > base + (1 << 30) {
+        if new < base || new > base + BRK_MAX {
             return cur;
         }
         let (old_top, new_top) = (page_up(cur), page_up(new));
