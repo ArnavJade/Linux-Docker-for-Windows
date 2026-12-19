@@ -1,6 +1,6 @@
 // DAC permission checks (C1): as root build files/dirs with modes, drop to uid
 // 1000 and check open/create/unlink/rename/sticky/chmod/chown/utimes/access/
-// truncate/link/chdir results; then exec a set-uid-root copy of this binary.
+// truncate/link/chdir/path-search results; then exec a set-uid-root copy of this binary.
 // Prints "perm OK".
 use std::ffi::CString;
 use std::fs;
@@ -63,6 +63,8 @@ fn main() {
     }
     fs::write("/tmp/sticky/rootfile", b"x").unwrap();
     mode("/tmp/sticky/rootfile", 0o666);
+    fs::write("/tmp/p/noexec/f", b"x").unwrap();
+    mode("/tmp/p/noexec/f", 0o644);
     mode("/tmp/sticky", 0o1777);
     mode("/tmp/p", 0o755);
     mode("/tmp/p/noexec", 0o700);
@@ -115,6 +117,14 @@ fn main() {
     let l = unsafe { link(c("/tmp/p/secret").as_ptr(), c("/tmp/sticky/l").as_ptr()) };
     assert_eq!(e(l), EPERM); // fs.protected_hardlinks
     assert_eq!(e(unsafe { chdir(c("/tmp/p/noexec").as_ptr()) }), EACCES);
+    // search (x) on every directory walked: a 0644 file in a 0700 root dir
+    assert_eq!(io(fs::read("/tmp/p/noexec/f")), EACCES);
+    assert_eq!(io(fs::metadata("/tmp/p/noexec/f")), EACCES);
+    assert_eq!(io(fs::read("/tmp/p/../p/pub")), 0);
+    // virtual /dev and /proc lookups as non-root (once deadlocked: cred lock held
+    // across the walk while proc_info() locked it again)
+    assert_eq!(io(fs::write("/dev/null", b"x")), 0);
+    assert_eq!(io(fs::read("/proc/self/status")), 0);
     // set-uid exec: euid 0 again, real uid stays 1000
     let (p, a) = (c("/tmp/suid"), c("suid"));
     let argv = [p.as_ptr(), a.as_ptr(), std::ptr::null()];

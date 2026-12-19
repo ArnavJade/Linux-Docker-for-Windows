@@ -438,7 +438,18 @@ impl Process {
                 _ => return Err(ENOTDIR),
             }
         };
-        self.vfs.resolve(&base, path, follow, &|| self.proc_info())
+        // The guard must be gone before the walk: proc_info() (virtual /proc, /dev
+        // lookups) locks `cred` again. (Shadowing a guard does not drop it.)
+        let c = {
+            let g = self.cred.lock().unwrap();
+            (!g.cap(crate::perm::CAP_DAC_OVERRIDE)).then(|| g.clone())
+        };
+        let Some(c) = c else {
+            return self.vfs.resolve(&base, path, follow, &|| self.proc_info());
+        };
+        let search = |i: &engine_vfs::inode::Inode| c.may(i, crate::perm::MAY_EXEC);
+        self.vfs
+            .resolve_as(&base, path, follow, &|| self.proc_info(), &search)
     }
 
     /// An executable's bytes, canonical path and inode (for set-id bits).

@@ -917,10 +917,7 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   `perm.rs` (as uid 1000: 20 operations + set-uid-root re-exec gives
   (uid,euid)=(1000,0)), gate `s3-perm-fixture`, `s3-dac-nobody` (busybox as
   nobody: /etc/shadow and / denied, /tmp ok).
-  Left (C1 part 2): search (x) permission on every traversed directory needs a
-  callback in `Overlay::resolve` (deferred while the C4 bind-mount worker edits
-  overlay.rs) - until then `cat /root/f` as non-root succeeds if f itself is
-  readable; getxattr/setxattr checks; S_ISGID directory group inheritance (C7);
+  Left: (traversal search check: done, D86); getxattr/setxattr checks; S_ISGID directory group inheritance (C7);
   setfsuid; file capabilities.
 * **D84** Crash-consistency bug in unlink (found by the C4 worker from a
   crash-test failure: a dirent whose data file was missing -> NotFound):
@@ -959,6 +956,16 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   readdir; no `--mount type=bind` syntax; no inotify events for bind mounts.
   Gates: s3-bind-rw, s3-bind-host-check, s3-bind-ro, s3-bind-fork-mmap,
   s3-bind-host-check2, s3-bind-user.
+* **D86** (C1 part 2) Search permission on every directory a path walks:
+  `Overlay::resolve_as(.., search)` calls `search(dir_inode)` before each name
+  lookup (`resolve` = no-op search, so engine-internal resolution - put_file,
+  fork's reopen, the CLI - stays exempt); the cwd prefix of a relative path is
+  not re-checked (Linux starts at the cwd). `Vfs::resolve_as` threads it
+  through virtual-mount restarts; `Process::lookup` skips it entirely for
+  CAP_DAC_OVERRIDE (root) and otherwise checks MAY_EXEC with a cloned Cred.
+  `..` is not checked (Linux checks it too; minor). Fixture `perm.rs` +4 checks
+  (0644 file inside a 0700 root dir: read and stat EACCES; /dev/null write and
+  /proc/self/status read as non-root).
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1258,6 +1265,10 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F53** `Invoke-Step` logs (`.harness/logs/<step>.log`) are UTF-16 with BOM:
   `tr -d '\000'` before grep. They hold stdout only - a failing Rust test's
   panic message is on stderr: rerun the test alone to see it.
+* **F55** Shadowing a MutexGuard (`let c = c.clone();` where `c` was the
+  guard) does NOT drop it: the lock stays held to the end of the scope. This
+  deadlocked every non-root /dev and /proc lookup in D86's first version
+  (proc_info() re-locks `cred`). Scope the guard in a block instead.
 * **F54** Debian's `ln` says "Invalid cross-device link" (lowercase c); PS 5.1
   `Set-Content` appends CRLF (use `-NoNewline` for fixture files). The Bash
   tool's safety check also refuses `rmdir` of directories outside the project
@@ -1488,8 +1499,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
 7. Recommended next order (after session 7): D72 left items (restart_block
    remaining time, console Ctrl-Z -> SIGTSTP - needs the E1 console-input
-   watcher, a foreground job usually is not reading the console); C1 part 2
-   (traversal search check, D83 "Left"); then the larger designs (A1 event-driven readiness
+   watcher, a foreground job usually is not reading the console); C1 leftovers
+   (xattr checks, S_ISGID dirs = C7, setfsuid; D83); then the larger designs (A1 event-driven readiness
    - would also replace inotify's 2 ms reader polling, B2 ChildTable, D-G1/2
    placeholder views, E1/E2 ldisc + software /dev/ptmx = rest of S3-03), then
    Stage 4 (job-object limits) and S5 Docker API. Write-through durability on

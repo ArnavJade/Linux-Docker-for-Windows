@@ -519,10 +519,25 @@ impl Vfs {
         follow: bool,
         pi: &dyn Fn() -> ProcInfo,
     ) -> R<Target> {
+        self.resolve_as(base, path, follow, pi, &|_| Ok(()))
+    }
+
+    /// `resolve` with a search-permission check on every overlay directory walked.
+    pub fn resolve_as(
+        &self,
+        base: &[Vec<u8>],
+        path: &[u8],
+        follow: bool,
+        pi: &dyn Fn() -> ProcInfo,
+        search: &dyn Fn(&engine_vfs::inode::Inode) -> R<()>,
+    ) -> R<Target> {
         let mut path = path.to_vec();
         let mut base = base.to_vec();
         for _ in 0..8 {
-            match self.ov.resolve(&base, &path, follow, &Self::is_mount)? {
+            match self
+                .ov
+                .resolve_as(&base, &path, follow, &Self::is_mount, search)?
+            {
                 Resolved::Found { comps, node } => return Ok(Target::Ov { comps, node }),
                 Resolved::Missing { parent, name, .. } => {
                     return Ok(Target::OvMissing { parent, name });
