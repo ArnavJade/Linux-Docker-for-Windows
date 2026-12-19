@@ -159,3 +159,19 @@ fn mprotect_mixed_shared_private_applies_both() {
     );
     assert_eq!(m.vma_at(p).unwrap().1.prot, PROT_READ);
 }
+
+#[test]
+fn residency_and_sync() {
+    let m = mem();
+    let a = m
+        .map(0, 5 * P, PROT_READ | PROT_WRITE, false, false, "")
+        .unwrap();
+    m.protect(a + 3 * P, 2 * P, PROT_NONE).unwrap();
+    let mut never = |_: &mut [u8], _: &Backing, _: u64| panic!("anon must not refill");
+    m.discard(a + 3 * P, a + 5 * P, false, &mut never).unwrap();
+    assert_eq!(m.residency(a, a + 5 * P), Ok(vec![1, 1, 1, 0, 0]));
+    assert_eq!(m.sync(a, a + 3 * P), Ok(()));
+    m.unmap(a + P, P).unwrap();
+    assert_eq!(m.residency(a, a + 3 * P), Err(ENOMEM));
+    assert_eq!(m.sync(a, a + 3 * P), Err(ENOMEM));
+}

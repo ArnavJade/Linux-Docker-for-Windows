@@ -550,6 +550,32 @@ impl Process {
         ok(0)
     }
 
+    /// msync(2): writes shared file views in the range back to their files.
+    fn msync(&self, addr: u64, len: u64, flags: u64) -> R<Flow> {
+        const MS_ASYNC: u64 = 1;
+        const MS_SYNC: u64 = 4;
+        if addr & 0xfff != 0
+            || flags & !7 != 0
+            || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC
+        {
+            return Err(EINVAL);
+        }
+        let end = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
+        self.mem.sync(addr, end)?;
+        ok(0)
+    }
+
+    /// mincore(2): one byte per page, 1 = resident (every committed page is).
+    fn mincore(&self, addr: u64, len: u64, vec: u64) -> R<Flow> {
+        if addr & 0xfff != 0 {
+            return Err(EINVAL);
+        }
+        let end = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
+        let v = self.mem.residency(addr, end)?;
+        crate::guest::write(&self.mem, vec, &v)?;
+        ok(0)
+    }
+
     /// madvise(2). Only the advice that changes contents does anything; the rest are
     /// hints (eager commit makes WILLNEED/POPULATE_* true already).
     fn madvise(&self, addr: u64, len: u64, advice: i32) -> R<Flow> {
@@ -1126,7 +1152,25 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(p.mem
                 .remap(a[0], a[1], a[2], a[3] & MREMAP_MAYMOVE as u64 != 0)?)
         }
-        26 | 27 => ok(0), // msync, mincore-ish no-ops
+        26 => p.msync(a[0], a[1], a[2]),
+        27 => p.mincore(a[0], a[1], a[2]),
+        // mlock, munlock, mlock2: succeed on mapped ranges (RLIMIT_MEMLOCK reports
+        // unlimited). No VirtualLock: it fails past the small default working-set
+        // quota, and "never swapped" means little on a pageable host anyway.
+        149 | 150 | 325 => {
+            if nr == 325 && a[2] & !1 != 0 {
+                return Err(EINVAL); // only MLOCK_ONFAULT
+            }
+            let lo = engine_cpu::mem::page_down(a[0]);
+            let len = page_up((a[0] - lo).checked_add(a[1]).ok_or(EINVAL)?);
+            if !p.mem.check_mapped(lo, len) {
+                return Err(ENOMEM);
+            }
+            ok(0)
+        }
+        // mlockall: MCL_CURRENT | MCL_FUTURE [| MCL_ONFAULT]; munlockall
+        151 if a[0] & !7 != 0 || a[0] & 3 == 0 => Err(EINVAL),
+        151 | 152 => ok(0),
         28 => p.madvise(a[0], a[1], a[2] as i32),
         32 => {
             let f = p.fd(a[0])?;

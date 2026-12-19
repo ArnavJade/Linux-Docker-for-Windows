@@ -23,6 +23,13 @@ unsafe extern "C" {
     fn open(path: *const c_char, flags: i32, ...) -> i32;
     fn pwrite(fd: i32, buf: *const u8, n: usize, off: i64) -> isize;
     fn close(fd: i32) -> i32;
+    fn pread(fd: i32, buf: *mut u8, n: usize, off: i64) -> isize;
+    fn mincore(addr: *mut u8, len: usize, vec: *mut u8) -> i32;
+    fn mlock(addr: *mut u8, len: usize) -> i32;
+    fn munlock(addr: *mut u8, len: usize) -> i32;
+    fn mlockall(flags: i32) -> i32;
+    fn munlockall() -> i32;
+    fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
     fn __errno_location() -> *mut i32;
 }
 
@@ -149,8 +156,50 @@ fn mprotect_checks() {
     assert_eq!(errno(), 12);
 }
 
+fn rc(r: i32) -> Result<(), i32> {
+    if r == 0 { Ok(()) } else { Err(errno()) }
+}
+
+fn mincore_mlock_msync_checks() {
+    let a = map(4 * PG, PROT_RW, MAP_PRIVATE | MAP_ANON, -1);
+    fill(a, 4 * PG, 1);
+    let mut v = [9u8; 4];
+    // SAFETY (whole block): libc calls on our own mappings and buffers.
+    unsafe {
+        rc(mincore(a, 4 * PG, v.as_mut_ptr())).unwrap();
+        assert_eq!(v, [1; 4], "mincore vector");
+        assert_eq!(rc(mincore(a.add(1), PG, v.as_mut_ptr())), Err(22));
+        rc(mlock(a.add(5), PG)).unwrap(); // unaligned start is fine for mlock
+        rc(munlock(a, 4 * PG)).unwrap();
+        rc(mlockall(3)).unwrap(); // MCL_CURRENT | MCL_FUTURE
+        assert_eq!(rc(mlockall(0)), Err(22));
+        rc(munlockall()).unwrap();
+        // msync of a shared file mapping reaches the file
+        let fd = open(c"/tmp/msync".as_ptr(), 0o102, 0o644);
+        assert!(fd >= 0);
+        assert_eq!(pwrite(fd, [0u8; 4096].as_ptr(), 4096, 0), 4096);
+        let s = map(PG, PROT_RW, MAP_SHARED, fd);
+        fill(s, 8, 0x77);
+        rc(msync(s, PG, 4)).unwrap(); // MS_SYNC
+        rc(msync(s, PG, 2)).unwrap(); // MS_INVALIDATE
+        let mut b = [0u8; 8];
+        assert_eq!(pread(fd, b.as_mut_ptr(), 8, 0), 8);
+        assert_eq!(b, [0x77; 8]);
+        assert_eq!(rc(msync(s, PG, 5)), Err(22)); // MS_ASYNC | MS_SYNC
+        assert_eq!(rc(msync(s, PG, 8)), Err(22));
+        rc(msync(a, PG, 4)).unwrap(); // private: nothing to do
+        // unmapped parts: ENOMEM
+        assert_eq!(munmap(a.add(2 * PG), PG), 0);
+        assert_eq!(rc(mincore(a, 4 * PG, v.as_mut_ptr())), Err(12));
+        assert_eq!(rc(mlock(a, 4 * PG)), Err(12));
+        assert_eq!(rc(msync(a, 4 * PG, 4)), Err(12));
+        close(fd);
+    }
+}
+
 fn main() {
     madvise_checks();
     mprotect_checks();
+    mincore_mlock_msync_checks();
     println!("memadv OK");
 }

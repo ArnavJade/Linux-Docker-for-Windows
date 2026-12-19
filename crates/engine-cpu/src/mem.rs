@@ -762,6 +762,49 @@ impl GuestMemory {
         }
     }
 
+    /// msync: flushes the shared views in [lo, hi) to their files (FlushViewOfFile
+    /// hands dirty pages to the file system). Err(ENOMEM) if part of the range is
+    /// unmapped; the mapped parts are still flushed, as on Linux.
+    /// shortcut: MS_SYNC does not FlushFileBuffers (no file handle in View); data
+    /// reaches the OS cache, not the disk, until a guest fsync. Store the file handle
+    /// when a durable mmapped DB needs it.
+    pub fn sync(&self, lo: u64, hi: u64) -> Result<(), i32> {
+        let m = self.inner.lock().unwrap();
+        for (_, a, b, v) in m.pieces(lo, hi) {
+            if v.shared {
+                // SAFETY: [a, b) lies in one of our mapped views (the lock keeps it).
+                // Fails harmlessly for pagefile-backed sections.
+                unsafe { FlushViewOfFile(a as _, (b - a) as usize) };
+            }
+        }
+        if m.covered(lo, hi) {
+            Ok(())
+        } else {
+            Err(ENOMEM)
+        }
+    }
+
+    /// mincore: one byte per page of [lo, hi), 1 if committed (resident as far as the
+    /// guest can tell), 0 if only reserved. Err(ENOMEM) if part of it is unmapped.
+    pub fn residency(&self, lo: u64, hi: u64) -> Result<Vec<u8>, i32> {
+        let m = self.inner.lock().unwrap();
+        if !m.covered(lo, hi) {
+            return Err(ENOMEM);
+        }
+        let mut out = Vec::with_capacity(((hi - lo) / PAGE) as usize);
+        let mut cur = lo;
+        while cur < hi {
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: querying our own address range into a local struct.
+            unsafe { VirtualQuery(cur as _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            let end = (mbi.BaseAddress as u64 + mbi.RegionSize as u64).clamp(cur + PAGE, hi);
+            let r = (mbi.State == MEM_COMMIT) as u8;
+            out.resize(out.len() + ((end - cur) / PAGE) as usize, r);
+            cur = end;
+        }
+        Ok(out)
+    }
+
     /// True if every byte of [addr, addr+len) is inside some VMA (any protection).
     pub fn check_mapped(&self, addr: u64, len: u64) -> bool {
         self.inner.lock().unwrap().covered(addr, addr + len)
@@ -821,19 +864,23 @@ impl Inner {
         })
     }
 
-    /// True if the run of adjacent anonymous private VMAs containing the one at `s`
-    /// starts with an ELF header (walks back at most 256 VMAs).
+    /// True if a VMA in the run of adjacent anonymous private VMAs ending with the one
+    /// at `s` starts with an ELF header (walks back at most 256 VMAs). Any VMA, not just
+    /// the lowest: unrelated later mmaps land right below (top-down allocation).
     fn anon_region_is_elf(&self, s: u64) -> bool {
         let mut start = s;
         for _ in 0..256 {
+            let v = &self.vmas[&start];
+            // SAFETY: a private VMA that is not PROT_NONE is committed and host-readable.
+            if v.prot != PROT_NONE && unsafe { (start as *const [u8; 4]).read() } == *b"\x7fELF" {
+                return true;
+            }
             match self.vmas.range(..start).next_back() {
                 Some((&p, v)) if v.end == start && !v.shared && v.name.is_empty() => start = p,
                 _ => break,
             }
         }
-        // SAFETY: a private VMA that is not PROT_NONE is committed and host-readable.
-        self.vmas[&start].prot != PROT_NONE
-            && unsafe { (start as *const [u8; 4]).read() } == *b"\x7fELF"
+        false
     }
 
     /// VMAs overlapping [lo, hi) as (vma start, piece lo, piece hi, vma), clipped.
