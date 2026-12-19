@@ -16,6 +16,7 @@ use engine_cpu::cpu::XSAVE_SIZE;
 use engine_cpu::mem::PAGE;
 use engine_vfs::Overlay;
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -88,9 +89,20 @@ fn encode_file<T: Write>(
     o.u64(f.flags.load(Ordering::Relaxed) as u64)?;
     o.u64(*f.pos.lock().unwrap())?;
     match &f.kind {
-        FileKind::Host { comps, .. } | FileKind::Empty { comps, .. } => {
+        FileKind::Host { comps, node, .. } | FileKind::Empty { comps, node } => {
             o.u64(0)?;
+            // The path is metadata only (readlink, copy-up on metadata calls); the
+            // data is the duplicated handle, so unlinked/renamed files stay the same file.
             o.bytes(&join(comps))?;
+            o.u64(node.layer as u64)?;
+            o.u64(node.ino)?;
+            o.bytes(&node.inode.encode())?;
+            let host = matches!(f.kind, FileKind::Host { .. });
+            o.u64(host as u64)?;
+            o.u64(match &f.kind {
+                FileKind::Host { file, .. } => put_h(file.as_raw_handle() as u64),
+                _ => 0,
+            })?;
             // the offset is shared with the receiver, as on Linux
             let sh = matches!(f.kind, FileKind::Host { .. })
                 .then(|| f.pos.share())
@@ -203,8 +215,35 @@ fn decode_file<T: Read>(
     };
     let f = match kind {
         0 => {
-            let f = reopen(&i.bytes().map_err(e)?);
+            let path = i.bytes().map_err(e)?;
+            let (layer, ino) = (i.u64().map_err(e)? as usize, i.u64().map_err(e)?);
+            let inode = engine_vfs::inode::Inode::decode(&i.bytes().map_err(e)?);
+            let host = i.u64().map_err(e)? != 0;
+            let h = get_h(i.u64().map_err(e)?);
             let (sec, mtx) = (get_h(i.u64().map_err(e)?), get_h(i.u64().map_err(e)?));
+            let comps: Vec<Vec<u8>> = engine_vfs::overlay::split(&path).collect();
+            let fl = flags & !(O_CREAT | O_EXCL | O_TRUNC);
+            let f = match inode.filter(|_| !host || h != 0) {
+                Some(inode) => {
+                    let node = engine_vfs::Node {
+                        layer,
+                        ino,
+                        inode,
+                        dirs: Vec::new(),
+                    };
+                    if host {
+                        // SAFETY: `h` is a file handle duplicated into this process for us.
+                        let file = unsafe { std::fs::File::from_raw_handle(h as _) };
+                        Some(OpenFile::new(FileKind::Host { file, node, comps }, fl))
+                    } else {
+                        Some(OpenFile::new(FileKind::Empty { node, comps }, fl))
+                    }
+                }
+                None => None,
+            };
+            // shortcut: a handle that could not be duplicated (SCM_RIGHTS sender already
+            // gone) falls back to re-opening by path; an unlinked file is then lost.
+            let f = f.or_else(|| reopen(&path));
             if sec != 0 && mtx != 0 {
                 match &f {
                     Some(f) => f.pos.adopt(sec as usize, mtx as usize),
