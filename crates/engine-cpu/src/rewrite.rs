@@ -277,7 +277,7 @@ pub fn rewrite_region_with(
             start + len,
             stub_len,
             PROT_READ | PROT_WRITE,
-            "[syscall stubs]",
+            cpu::STUB_VMA,
         )
         .map_err(|e| format!("no stub memory near {start:#x}: errno {e}"))?;
     let mut stub_ip = stub_base;

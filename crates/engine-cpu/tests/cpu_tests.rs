@@ -306,6 +306,76 @@ fn interrupt_stops_spinning_guest_and_resumes() {
 }
 
 #[test]
+fn interrupt_never_stops_inside_fs_stub() {
+    // D-G24: the guest spins on `mov rax, fs:[0]` (stub uses r11 as scratch) with a
+    // magic value in r11. Another thread kicks it thousands of times; after each stop
+    // the host clobbers the TEB scratch slot like a signal handler's own fs: stubs
+    // would. A stop inside the stub would resume with r11 = clobbered -> exit(60).
+    let tls = mem()
+        .map(0, 0x1000, PROT_READ | PROT_WRITE, false, false, "tls-kick")
+        .unwrap();
+    let (entry, st) = code(|a| {
+        let mut top = a.create_label();
+        let mut bad = a.create_label();
+        a.mov(r11, 0x1122_3344u64)?;
+        a.mov(rcx, 400_000_000u64)?;
+        a.set_label(&mut top)?;
+        a.mov(rax, qword_ptr(0).fs())?;
+        a.cmp(r11, 0x1122_3344)?;
+        a.jne(bad)?;
+        a.dec(rcx)?;
+        a.jnz(top)?;
+        a.mov(eax, 39)?;
+        a.syscall()?;
+        a.set_label(&mut bad)?;
+        a.mov(eax, 60)?;
+        a.syscall()?;
+        Ok(())
+    });
+    assert_eq!(st.fs_patched, 1);
+    let mut t = thread(entry);
+    t.regs.fs_base = tls;
+    let tp = &mut *t as *mut ThreadCtx as usize;
+    let me = engine_cpu::cpu::current_thread_handle() as usize;
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let d2 = done.clone();
+    let h = std::thread::spawn(move || {
+        while !d2.load(std::sync::atomic::Ordering::Relaxed) {
+            // SAFETY: `me` runs `tp` until `done`; the test joins before dropping it.
+            let _ = unsafe { engine_cpu::cpu::interrupt(me as _, tp as *mut ThreadCtx) };
+            std::thread::yield_now();
+        }
+    });
+    let disp = engine_cpu::cpu::scratch_slot_disp() as u64;
+    let mut stops = 0;
+    let r = loop {
+        match run(&mut t) {
+            CpuStopReason::Interrupted => {
+                stops += 1;
+                // SAFETY: writes this thread's own TEB TLS slot (the guest's scratch).
+                unsafe {
+                    std::arch::asm!("mov gs:[{d}], {v}", d = in(reg) disp, v = in(reg) 0xdead_u64)
+                };
+                if stops == 3_000 {
+                    t.regs.rcx = 1; // enough kicks: finish the loop
+                }
+            }
+            r => break r,
+        }
+    };
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    h.join().unwrap();
+    match r {
+        CpuStopReason::Syscall { nr: 39, .. } => {}
+        r => panic!(
+            "r11 corrupted after {stops} stops: {r:?} r11={:#x}",
+            t.regs.r11
+        ),
+    }
+    assert!(stops > 1000, "only {stops} kicks landed");
+}
+
+#[test]
 fn fs_operand_forms_rewritten() {
     // fs:[base], fs:[base+index*8+disp], fs: store, cmp with fs: (flags kept for jne),
     // using the registers the expansion would like as scratch (r11, r10).

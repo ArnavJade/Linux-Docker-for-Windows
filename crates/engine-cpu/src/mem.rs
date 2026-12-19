@@ -215,6 +215,9 @@ impl Inner {
         let mut shared = false;
         for k in keys {
             let v = self.vmas.remove(&k).unwrap();
+            if v.name == crate::cpu::STUB_VMA {
+                crate::cpu::unregister_stub_range(k, v.end);
+            }
             if v.shared {
                 shared = true;
                 let mut old = 0;
@@ -541,8 +544,11 @@ impl GuestMemory {
             m.commit(lo, hi, prot)?;
         }
         m.carve(lo, hi);
-        for (_, v) in m.vmas.range_mut(lo..hi) {
+        for (&s, v) in m.vmas.range_mut(lo..hi) {
             v.prot = prot;
+            if prot & PROT_EXEC != 0 && v.name == crate::cpu::STUB_VMA {
+                crate::cpu::register_stub_range(s, v.end);
+            }
         }
         Ok(())
     }

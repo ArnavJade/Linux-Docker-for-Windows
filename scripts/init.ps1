@@ -65,6 +65,8 @@ if ($Stage -ge 0) {
   if ($Stage -ge 2) {
     # fixtures that end with a deliberate non-zero code map it to 0 when it is the expected one
     Invoke-Expect 's2-threads-fixture' '^threads OK$' { & $wl run --host-elf target/fixtures/threads alpine:3.20; if ($LASTEXITCODE -eq 5) { $global:LASTEXITCODE = 0 } }
+    # D-G24: thousands of tgkills into fs:-stub-heavy code never corrupt a register
+    Invoke-Expect 's2-sigstress-fixture' '^sigstress OK$' { & $wl run --host-elf target/fixtures/sigstress alpine:3.20 }
     Invoke-Expect 's2-signals-fixture' '^signals OK$' { & $wl run --host-elf target/fixtures/signals alpine:3.20; if ($LASTEXITCODE -eq 7) { $global:LASTEXITCODE = 0 } }
   }
   if ($Stage -ge 3) {
