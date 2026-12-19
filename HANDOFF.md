@@ -121,8 +121,7 @@ git worktree/branch, merged into main by the coordinating session after review +
      stable st_ino + real timestamps (engine-vfs, vfs.rs stat).
   2. Memory/CPU: B-G4/D-G24 kick inside fs: stub, D-G3 madvise, D-G4/5/9
      mprotect, D4/D5 mincore/mlock/msync (engine-cpu, sys.rs memory arms).
-  3. Process: B-G8/9 futex requeue + WAKE_OP, B-G10 hard_exit closes fds,
-     B-G11 parent-created mailbox, B-G7 wait race (futex.rs, fork.rs, sigbox.rs).
+  3. Process: MERGED (b76feed): D51-D55, fixtures `children.rs`, `futex_ops.rs`.
   4. Containment: runcfg (image User/--user/--entrypoint/env/PATH/TERM/HOME/
      workdir), rlimits, sysinfo, getrusage/times, /proc quick wins, /dev/tty
      ENXIO (cli-runner, sys.rs rlimit arms, vfs.rs /proc, proctab.rs). The full issue inventory is `ISSUES.md` (local,
@@ -620,6 +619,31 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   (`mem.frozen`, B-G3) so another thread's munmap/mprotect cannot fault the
   copy; threads still running guest code can tear it (D8).
 
+* **D51** Child table (B-G7/B-G5/B-G6, b76feed range): `fork::Children` =
+  `Mutex<BTreeMap<pid, Arc<Child>>>` + Condvar; `Child` owns its process handle
+  (closed when the last Arc drops, so a waiter never sees a reused value), the
+  exit code (OnceLock) and a pgid cache. One watcher thread per child records the
+  code under the lock and notifies; SIGCHLD = SIG_IGN or SA_NOCLDWAIT auto-reaps
+  (wait then ECHILD). wait sleeps on the condvar in 50 ms slices (EINTR-able),
+  no 64-child limit. Selectors Any/Pid/Pgrp (pid 0 / < -1 via proctab pgid);
+  unknown wait4 options EINVAL; waitid P_PGID, requires WEXITED|WSTOPPED|WCONTINUED.
+  Left: rusage zero, no WUNTRACED/WCONTINUED, no reparenting, no zombie rows.
+* **D52** Futex: waiters carry the key of the queue they sit in (requeue updates
+  it; timeout/EINTR dequeues from the current queue, a racing wake wins).
+  FUTEX_WAKE_OP, LOCK_PI/LOCK_PI2/TRYLOCK_PI/UNLOCK_PI (Linux TID-word rules,
+  FUTEX_WAITERS, OWNER_DIED kept, EDEADLK/EPERM/ESRCH), WAIT_REQUEUE_PI and
+  CMP_REQUEUE_PI (as "wake n, each contends"). No priority boosting, no robust
+  list walk at thread exit (B-G22); owners in other processes are polled 2 ms.
+* **D53** `Process::exit_now` drops the fd table (try_lock, gives up after
+  ~100 ms) before `hard_exit` on exit_group-with-threads and fatal signals:
+  sockets close gracefully (FIN, unread data delivered) instead of RST (F37).
+* **D54** fork pre-publishes the child's sigbox mailbox (`sigbox::precreate`,
+  handles moved into the child) and its proctab row (`proctab::register_child`);
+  the child adopts both, so a signal or setpgid right after fork works.
+* **D55** init (pid 1) ignores SIGKILL/SIGSTOP sent from inside the container
+  (F38); PR_SET_NAME names the calling thread (process comm follows the main
+  thread only; no /proc/<pid>/task/<tid>/comm yet).
+
 ## 5. Architecture as built (update as code lands)
 
 ```
@@ -846,6 +870,14 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F36** Rust `FileExt::seek_write(buf, u64::MAX)` reaches NtWriteFile with
   ByteOffset = -1 (FILE_WRITE_TO_END_OF_FILE): atomic append on a normal
   synchronous handle; 2 processes x 200 lines -> 400 intact lines.
+
+* **F37** ExitProcess with open Winsock sockets resets them: a peer of a
+  process that wrote 100000 bytes and called `_exit` read 0 bytes +
+  ConnectionResetError; closing the sockets first delivers all bytes + EOF.
+* **F38** `kill -9 1` never killed the container: OpenProcess(1) fails on
+  Windows, so it returned ESRCH. Now it is ignored like Linux init.
+* **F39** musl's PI mutex uses FUTEX_LOCK_PI/UNLOCK_PI | PRIVATE (0x86/0x87);
+  glibc 2.36 PTHREAD_PRIO_INHERIT mutexes use the same ops.
 
 ## 7. Open issues / TODO list (not yet tickets)
 
