@@ -9,7 +9,10 @@ pub mod locks;
 pub mod net;
 pub mod netlink;
 pub mod pipe;
+pub mod procfs;
 pub mod proctab;
+pub mod rlimit;
+pub mod rusage;
 pub mod shm;
 pub mod sigbox;
 pub mod signal;
@@ -67,7 +70,7 @@ impl Default for Caps {
 }
 
 /// [real, effective, saved] uid and gid + supplementary groups.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct Cred {
     pub uid: [u32; 3],
     pub gid: [u32; 3],
@@ -137,6 +140,8 @@ pub struct Process {
     pub exe: Mutex<Vec<u8>>,
     pub cmdline: Mutex<Vec<u8>>,
     pub comm: Mutex<Vec<u8>>,
+    /// The envp of the last execve, NUL-separated (/proc/self/environ).
+    pub environ: Mutex<Vec<u8>>,
     pub umask: AtomicU32,
     /// Credentials. shortcut: tracked and reported only; file permission checks are
     /// not enforced (every process acts as root on the overlay).
@@ -233,6 +238,7 @@ impl Process {
             exe: Mutex::new(Vec::new()),
             cmdline: Mutex::new(Vec::new()),
             comm: Mutex::new(Vec::new()),
+            environ: Mutex::new(Vec::new()),
             umask: AtomicU32::new(0o022),
             cred: Mutex::new(Cred::default()),
             sig: Mutex::new(Signals {
@@ -356,6 +362,7 @@ impl Process {
             start_ns: crate::proctab::get(self.pid).map_or(0, |i| i.start_ns),
             comm: self.comm.lock().unwrap().clone(),
             cmdline: Vec::new(),
+            cred: Some(c.clone()),
         };
         drop(c);
         ProcInfo {
@@ -363,6 +370,8 @@ impl Process {
             vsize,
             exe: self.exe.lock().unwrap().clone(),
             cmdline: self.cmdline.lock().unwrap().clone(),
+            environ: self.environ.lock().unwrap().clone(),
+            hostname: self.hostname.clone(),
             fd_paths,
             maps,
             cwd: join(&self.cwd.lock().unwrap()),
@@ -516,6 +525,10 @@ impl Process {
         self.timers.clear_posix();
         *self.exe.lock().unwrap() = canon;
         *self.cmdline.lock().unwrap() = argv
+            .iter()
+            .flat_map(|a| a.iter().copied().chain([0]))
+            .collect();
+        *self.environ.lock().unwrap() = envp
             .iter()
             .flat_map(|a| a.iter().copied().chain([0]))
             .collect();

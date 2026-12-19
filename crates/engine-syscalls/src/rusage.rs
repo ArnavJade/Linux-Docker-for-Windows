@@ -1,0 +1,167 @@
+//! getrusage/times and per-process memory counters from the Windows process.
+//! RUSAGE_CHILDREN is accumulated by `reaped`, called by fork::wait once per reaped
+//! child while its process handle is still open; wait4 reads it back via `last_reaped`.
+//! shortcut: a child's own waited-for descendants are not folded into its times
+//! (Windows has no cutime), until the B2 child table carries child rusage back.
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Threading::*;
+
+/// struct rusage as 18 longs: utime{sec,usec}, stime{sec,usec}, maxrss (KiB), ixrss,
+/// idrss, isrss, minflt, majflt, nswap, inblock, oublock, msgsnd, msgrcv, nsignals,
+/// nvcsw, nivcsw.
+pub type Rusage = [i64; 18];
+
+/// Accumulated rusage of reaped children (RUSAGE_CHILDREN).
+static CHILDREN: std::sync::Mutex<Rusage> = std::sync::Mutex::new([0; 18]);
+
+thread_local! {
+    /// The child this thread reaped last (wait4's rusage argument).
+    static LAST: std::cell::Cell<Rusage> = const { std::cell::Cell::new([0; 18]) };
+}
+
+pub fn last_reaped() -> Rusage {
+    LAST.get()
+}
+
+fn ft(f: FILETIME) -> u64 {
+    (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
+}
+
+/// (user, kernel) CPU time of a process (or thread) handle, in 100 ns units.
+fn cpu_times(h: HANDLE, thread: bool) -> (u64, u64) {
+    let z = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+    // SAFETY: query into locals; h is a valid process/thread handle of the caller.
+    unsafe {
+        if thread {
+            GetThreadTimes(h, &mut c, &mut e, &mut k, &mut u);
+        } else {
+            GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
+        }
+    }
+    (ft(u), ft(k))
+}
+
+/// Memory counters of a process handle (zeroed on failure).
+fn mem(h: HANDLE) -> PROCESS_MEMORY_COUNTERS {
+    // SAFETY: plain-data struct with cb set as the API requires.
+    let mut m: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+    m.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    // SAFETY: valid out-pointer and size.
+    unsafe { K32GetProcessMemoryInfo(h, &mut m, m.cb) };
+    m
+}
+
+/// (resident bytes, peak resident bytes, committed bytes) of a winlinux process.
+pub fn mem_of(winpid: u32) -> (u64, u64, u64) {
+    let m = if winpid == std::process::id() {
+        // SAFETY: pseudo-handle of this process.
+        mem(unsafe { GetCurrentProcess() })
+    } else {
+        // SAFETY: query-only handle, closed before return.
+        unsafe {
+            let h = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                0,
+                winpid,
+            );
+            if h.is_null() {
+                return (0, 0, 0);
+            }
+            let m = mem(h);
+            CloseHandle(h);
+            m
+        }
+    };
+    (
+        m.WorkingSetSize as u64,
+        m.PeakWorkingSetSize as u64,
+        m.PagefileUsage as u64,
+    )
+}
+
+fn fill(r: &mut Rusage, (u, k): (u64, u64), m: &PROCESS_MEMORY_COUNTERS) {
+    r[0] = (u / 10_000_000) as i64;
+    r[1] = (u % 10_000_000 / 10) as i64;
+    r[2] = (k / 10_000_000) as i64;
+    r[3] = (k % 10_000_000 / 10) as i64;
+    r[4] = (m.PeakWorkingSetSize / 1024) as i64;
+    r[8] = m.PageFaultCount as i64;
+}
+
+/// getrusage(who): RUSAGE_SELF 0, RUSAGE_CHILDREN -1, RUSAGE_THREAD 1.
+pub fn rusage(who: i32) -> Option<Rusage> {
+    let mut r = [0; 18];
+    // SAFETY: pseudo-handles of this process / thread.
+    let (proc_h, thr_h) = unsafe { (GetCurrentProcess(), GetCurrentThread()) };
+    match who {
+        0 => fill(&mut r, cpu_times(proc_h, false), &mem(proc_h)),
+        1 => {
+            let m = mem(proc_h);
+            fill(&mut r, cpu_times(thr_h, true), &m);
+            r[8] = 0; // shortcut: faults are only counted per process
+        }
+        -1 => r = *CHILDREN.lock().unwrap(),
+        _ => return None,
+    }
+    Some(r)
+}
+
+/// Records a reaped child (handle still open) in RUSAGE_CHILDREN and returns its own
+/// rusage for wait4's 4th argument.
+pub fn reaped(h: HANDLE) -> Rusage {
+    let mut r = [0; 18];
+    fill(&mut r, cpu_times(h, false), &mem(h));
+    LAST.set(r);
+    let mut c = CHILDREN.lock().unwrap();
+    let usec = |s: i64, u: i64| s * 1_000_000 + u;
+    let ut = usec(c[0], c[1]) + usec(r[0], r[1]);
+    let st = usec(c[2], c[3]) + usec(r[2], r[3]);
+    let (maxrss, flt) = (c[4].max(r[4]), c[8] + r[8]);
+    *c = [0; 18];
+    c[..4].copy_from_slice(&[
+        ut / 1_000_000,
+        ut % 1_000_000,
+        st / 1_000_000,
+        st % 1_000_000,
+    ]);
+    (c[4], c[8]) = (maxrss, flt);
+    r
+}
+
+/// times(): (struct tms in USER_HZ=100 ticks, return value = ticks since boot).
+pub fn times() -> ([i64; 4], u64) {
+    let tick = |s: i64, us: i64| s * 100 + us / 10_000;
+    let me = rusage(0).unwrap_or_default();
+    let ch = *CHILDREN.lock().unwrap();
+    (
+        [
+            tick(me[0], me[1]),
+            tick(me[2], me[3]),
+            tick(ch[0], ch[1]),
+            tick(ch[2], ch[3]),
+        ],
+        crate::timer::mono().as_millis() as u64 / 10,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn self_usage_is_live() {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed().as_millis() < 50 {
+            std::hint::black_box(0u64);
+        }
+        let r = super::rusage(0).unwrap();
+        assert!(r[0] * 1_000_000 + r[1] + r[2] * 1_000_000 + r[3] > 0);
+        assert!(r[4] > 100, "maxrss {} KiB", r[4]);
+        assert!(super::rusage(7).is_none());
+        let (rss, peak, _) = super::mem_of(std::process::id());
+        assert!(rss > 0 && peak >= rss);
+    }
+}

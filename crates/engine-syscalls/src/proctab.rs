@@ -50,6 +50,8 @@ pub struct Info {
     pub start_ns: u64,
     pub comm: Vec<u8>,
     pub cmdline: Vec<u8>,
+    /// Full credentials: only known for the calling process.
+    pub cred: Option<crate::Cred>,
 }
 
 struct Table {
@@ -106,6 +108,7 @@ impl Slot {
             start_ns: self.start_ns.load(SeqCst),
             comm: comm.split(|&b| b == 0).next().unwrap_or(&[]).to_vec(),
             cmdline: get(&self.cmdline, clen),
+            cred: None,
         }
     }
 
@@ -324,40 +327,103 @@ pub fn set_sid(p: &Process) {
 }
 
 /// /proc/<pid>/stat for a row (fields as Linux 6.x; times in 100 Hz ticks).
+/// (resident bytes, vsize) of a row; others' vsize = their committed bytes.
+fn mem(i: &Info, vsize: u64) -> (u64, u64) {
+    let (rss, _, commit) = crate::rusage::mem_of(i.winpid);
+    (rss, vsize.max(commit).max(rss))
+}
+
 pub fn stat_line(i: &Info, vsize: u64) -> String {
     let (ut, st) = cpu_ticks(i.winpid);
     let start = i.start_ns / 10_000_000;
+    let (rss, vsize) = mem(i, vsize);
+    // tty_nr /dev/pts/0 (136,0) and its foreground group only with a real console
+    let (tty, tpgid) = if crate::procfs::has_console() {
+        (34816, i.pgid as i64)
+    } else {
+        (0, -1)
+    };
     format!(
-        "{} ({}) R {} {} {} 34816 {} 4194560 0 0 0 0 {ut} {st} 0 0 20 0 {} 0 {start} {vsize} 0 \
+        "{} ({}) R {} {} {} {tty} {tpgid} 4194560 0 0 0 0 {ut} {st} 0 0 20 0 {} 0 {start} {vsize} {} \
          18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
         i.pid,
         String::from_utf8_lossy(&i.comm),
         i.ppid,
         i.pgid,
         i.sid,
-        i.pgid,
         i.threads.max(1),
+        rss / 4096,
     )
 }
 
-/// /proc/<pid>/status for a row.
-pub fn status(i: &Info) -> String {
+/// /proc/<pid>/statm: size resident shared text lib data dt, in pages.
+pub fn statm(i: &Info, vsize: u64) -> String {
+    let (rss, vsize) = mem(i, vsize);
+    let commit = crate::rusage::mem_of(i.winpid).2;
+    format!(
+        "{} {} 0 0 0 {} 0\n",
+        vsize / 4096,
+        rss / 4096,
+        commit / 4096
+    )
+}
+
+pub fn status(i: &Info, vsize: u64) -> String {
+    let (rss, vsize) = mem(i, vsize);
+    let (_, peak, commit) = crate::rusage::mem_of(i.winpid);
+    // others: caps implied by the euid (Docker's set for root, none otherwise)
+    let c = i.cred.clone().unwrap_or_else(|| {
+        let mut c = crate::Cred::default();
+        if i.uid != 0 {
+            (c.caps.eff, c.caps.perm) = (0, 0);
+        }
+        c
+    });
+    let k = c.caps;
+    let (u, g) = match &i.cred {
+        Some(c) => (c.uid, c.gid),
+        None => ([i.uid; 3], [i.gid; 3]),
+    };
+    let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
+    let kb = |b: u64| b / 1024;
     format!(
         "Name:\t{}\nUmask:\t0022\nState:\tR (running)\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
-         TracerPid:\t0\nUid:\t{u}\t{u}\t{u}\t{u}\nGid:\t{g}\t{g}\t{g}\t{g}\nFDSize:\t64\n\
+         TracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n\
+         VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:8} kB\n\
+         VmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\n\
+         VmData:\t{:8} kB\nVmStk:\t     132 kB\nVmExe:\t       0 kB\nVmLib:\t       0 kB\n\
+         VmPTE:\t       0 kB\nVmSwap:\t       0 kB\n\
          Threads:\t{}\nSigQ:\t0/63438\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n\
-         CapEff:\t00000000a80425fb\nCpus_allowed_list:\t0-{}\n",
+         CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\n\
+         NoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed_list:\t0-{}\n\
+         voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         String::from_utf8_lossy(&i.comm),
         i.ppid,
+        u[0],
+        u[1],
+        u[2],
+        u[1],
+        g[0],
+        g[1],
+        g[2],
+        g[1],
+        kb(vsize.max(peak)),
+        kb(vsize),
+        kb(peak),
+        kb(rss),
+        kb(rss),
+        kb(commit),
         i.threads.max(1),
+        k.inh,
+        k.perm,
+        k.eff,
+        k.bnd,
+        k.nnp as u8,
         std::thread::available_parallelism().map_or(0, |n| n.get() - 1),
         pid = i.pid,
-        u = i.uid,
-        g = i.gid,
     )
 }
 
-/// (user, system) CPU time of a Windows process in 100 Hz ticks.
 fn cpu_ticks(winpid: u32) -> (u64, u64) {
     let z = FILETIME {
         dwLowDateTime: 0,

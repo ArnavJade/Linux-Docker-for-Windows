@@ -431,6 +431,8 @@ fn write_snapshot<T: Write>(
             o.u64(v)?;
         }
     }
+    o.bytes(&crate::rlimit::save())?;
+    o.bytes(&p.environ.lock().unwrap())?;
     {
         let s = p.sig.lock().unwrap();
         for a in &s.actions {
@@ -656,6 +658,8 @@ pub fn child_main(
             nnp: nnp != 0,
         };
     }
+    crate::rlimit::load(&i.bytes().map_err(e)?);
+    *p.environ.lock().unwrap() = i.bytes().map_err(e)?;
     {
         let mut s = p.sig.lock().unwrap();
         for a in s.actions.iter_mut() {
@@ -916,7 +920,10 @@ pub fn wait(p: &Process, sel: Sel, nohang: bool, nowait: bool, exited: bool) -> 
         }
         if let Some((pid, code)) = done {
             if !nowait {
-                m.remove(&pid); // drops the handle once the watcher is done too
+                // drops the handle once the watcher is done too
+                if let Some(ch) = m.remove(&pid) {
+                    crate::rusage::reaped(ch.h.0);
+                }
             }
             return Ok((pid, wait_status(code)));
         }

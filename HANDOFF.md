@@ -113,21 +113,10 @@ Verified real-world results so far:
 ## 2a. Work in progress
 
 Session 5: all code up to 363a995 is committed; see the §8 entry.
-**Session 6 (in progress): four parallel fix streams**, each a subagent in its own
-git worktree/branch, merged into main by the coordinating session after review +
-`init.ps1 -Stage 3`. If this note is still here, check `git branch -a` /
-`git worktree list` for unmerged `worktree-*` branches before redoing work:
-  1. VFS: C-G1/2/3 atomic overlay mutations + metadata-only copy-up, C-G6/7
-     stable st_ino + real timestamps (engine-vfs, vfs.rs stat).
-  2. Memory/CPU: MERGED (D56-D60), fixtures `sigstress.rs`, `memadv.rs`,
-     `crates/engine-cpu/tests/mem_tests.rs`; merged Stage 3 gate 50/50 green.
-  3. Process: MERGED (b76feed): D51-D55, fixtures `children.rs`, `futex_ops.rs`.
-  4. Containment: runcfg (image User/--user/--entrypoint/env/PATH/TERM/HOME/
-     workdir), rlimits, sysinfo, getrusage/times, /proc quick wins, /dev/tty
-     ENXIO (cli-runner, sys.rs rlimit arms, vfs.rs /proc, proctab.rs). The full issue inventory is `ISSUES.md` (local,
-gitignored) and the per-area research with designs and ordered fix lists is
-`docs/research/{A-io-ipc,B-process-signals,C-filesystem,D-memory-cpu,
-E-F-tty-containment}.md` (finding ids A-G*, B-G*, C-G*, D-G*, EF-G*).
+**Session 6: four parallel fix streams, all merged into main** (subagents in
+worktrees; Stage 3 gate on the final merged tree: ALL GREEN, 58 steps):
+VFS D61-D64, memory/CPU D56-D60, process D51-D55, containment D65-D69.
+Nothing is in progress. Open bug found on the way: F44 (FIFO open EINTR hang).
 Earlier sessions: everything is committed (session 4 ends with the D40/D41 commit). (Session 1 left S2-01 uncommitted; session 2
 finished, verified and committed it. Its design is now in §4 D24 and §5.)
 
@@ -676,6 +665,68 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   EFAULT. A thread munmapping a page during 20000 `access()` calls crashed the
   old build every time. Left: `slice`/`slice_mut` borrows (~135 call sites).
 
+* **D61** One transaction per overlay mutation (C-G1/2/3): create, remove,
+  rename, link and set_meta do lookups and copy-ups first, then apply all
+  changes in ONE upper write transaction that re-checks the upper dirents it
+  relies on (`unchanged`); a change aborts with RETRY and `optimistic` re-runs
+  the operation (max 1000 tries, then EIO). errno travels out of the write
+  closure as a private `Errno` error. Racing O_EXCL/mkdir: one winner;
+  rename-over replaces atomically (readers never see ENOENT); rename onto a
+  hard link of the same inode is a no-op; concurrent chmod+chown both land.
+  `Layer::lookup_inode` reads dirent + inode in one read transaction (F40).
+  openat retries on EEXIST without O_EXCL (F41). Tests in
+  `engine-vfs/tests/overlay_tests.rs`, gate `s3-fs-races` (`scripts/fs-races.sh`).
+  Left: a racing rename of an ancestor directory is not detected.
+* **D62** Metadata-only copy-up: a copied-up file keeps `Data::Blob` until the
+  first write-open (`open_node` copies when `write && data != Upper`); the
+  data copy runs outside the gate into `upper/<ino>.<pid>.<seq>.tmp` and the
+  winner publishes it in a transaction (loser deletes its copy).
+* **D63** Inode format v2 (`origin`, atime, ctime with ns); v1 records still
+  decode (times = mtime). st_ino = origin if set, else (layer<<48)^ino, so it
+  survives copy-up (the locks.rs key is now stable). Upper data files take size
+  and mtime from NTFS LastWriteTime, ctime = max(that, record), atime >= mtime;
+  parent dir mtime/ctime and object ctime update inside the mutation's
+  transaction; utimes on upper data sets LastWriteTime. Gate `s3-fs-ino-times`.
+  Upper layers written by this build cannot be read by older binaries.
+  Left: statx btime = mtime; utimensat ignores atime; lower hard links split at
+  copy-up and can share an st_ino.
+* **D64** Upper layer DB opened FILE_FLAG_WRITE_THROUGH (`WriteThrough`
+  backend in layer.rs) with redb's sync_data a no-op: redb 5 refuses
+  Durability::None in multi-process mode (F42). 4.9 -> 0.8 ms/commit; 2000
+  creates 13.3 -> ~5 s; `tar x` of 1465 entries 40 -> 25 s. Not verified: crash
+  recovery mid-`tar x`; whether cached write-through requests FUA on disks
+  with volatile caches.
+* **D65** `docker run` config (`cli-runner/src/runcfg.rs`): moby's
+  Entrypoint/Cmd merge (`--entrypoint` one word, replaces image Entrypoint and
+  drops image Cmd); env = default PATH, HOSTNAME, TERM only with -t, then image
+  Env and -e deduplicated by key (last value wins, `-e KEY` takes the host
+  value or removes it); HOME from passwd else /; User/--user resolved like
+  runc against the image's /etc/passwd and /etc/group (supplementary groups
+  only when no group given; primary gid included - unverified against a real
+  Docker); -w/WorkingDir created if missing; exit 125/126/127 like Docker;
+  flags -t/-i. Gates `ef-runcfg-user`, `ef-runcfg-env`.
+  Left: --env-file, --group-add, /.dockerenv, -t does not gate console attach.
+* **D66** rlimits (`rlimit.rs`): Docker-host defaults (NOFILE 1048576,
+  STACK 8M/unlimited, MEMLOCK 8M, ...), get/setrlimit + prlimit64 (self only;
+  other live pid EPERM), soft <= hard, raising hard needs CAP_SYS_RESOURCE,
+  carried by fork, kept by exec; NOFILE enforced in the fd table and dup2;
+  /proc/self/limits. Only NOFILE is enforced. Gate `ef-rlimit`.
+* **D67** getrusage/times/sysinfo (`rusage.rs`): GetProcessTimes/
+  GetThreadTimes + K32GetProcessMemoryInfo; RUSAGE_CHILDREN accumulated at
+  reap (`rusage::reaped` in `fork::wait`), wait4 fills its rusage; sysinfo
+  shares /proc/meminfo's and /proc/uptime's sources. Gate `ef-rusage`.
+* **D68** /proc (`procfs.rs`): statm; real rss and Vm* in stat/status;
+  Groups, Cap* and NoNewPrivs from the caller's credentials (other pids
+  inferred from euid); /proc/cgroups; read-only /proc/sys table (~50 keys;
+  overcommit_memory=1 to quiet redis, max_map_count=262144); /proc/net/
+  {tcp,tcp6,udp,udp6} = this container's sockets from GetExtendedTcp/UdpTable
+  (inode 0; unix header only); cpuinfo from CPUID (+registry MHz, cache
+  topology); /proc/stat per-CPU from NtQuerySystemInformation, correct btime;
+  /proc/self/environ = last exec's envp (carried by fork). Gate `ef-procfs`.
+* **D69** /dev/tty: without a console (std handles), open = ENXIO and
+  /dev/console, /dev/pts/0 do not exist (like `docker run` without -t);
+  tty_nr/tpgid only with a console. Gate `ef-dev-tty`. Left: writable /dev.
+
 ## 5. Architecture as built (update as code lands)
 
 ```
@@ -911,6 +962,22 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F39** musl's PI mutex uses FUTEX_LOCK_PI/UNLOCK_PI | PRIVATE (0x86/0x87);
   glibc 2.36 PTHREAD_PRIO_INHERIT mutexes use the same ops.
 
+* **F40** Readers racing a rename-over saw EIO when the dirent and the inode
+  were read in two read transactions (the inode was freed in between).
+* **F41** With atomic create, a racing plain O_CREAT gets EEXIST from the
+  overlay and must reopen; Linux never returns EEXIST without O_EXCL.
+* **F42** redb 5.0.1: `set_durability(Durability::None)` on a multi-process
+  database returns NonDurableCommitUnsupported. FlushFileBuffers per commit
+  costs ~5 ms under disk load; FILE_FLAG_WRITE_THROUGH costs 0.8-2 ms.
+* **F43** `:` is a POSIX special builtin: a redirection error on it
+  (`: >/dev/tty`) exits a non-interactive sh; use `true` in gate commands.
+* **F44** Open bug: `s3-fifo` hung once under load: the writer's FIFO open got
+  EINTR ("Interrupted system call"), and the reader then blocked forever in
+  `pipe::open_fifo` waiting for a writer that had exited. Not reproduced alone
+  (10/10). Suspect a spurious EINTR in the FIFO open path.
+* **F45** Windows' TCP table lists a dual-stack listener in both tcp and tcp6
+  (Linux: tcp6 only).
+
 ## 7. Open issues / TODO list (not yet tickets)
 
 * Host bind mounts (`-v host:guest[:ro]`) not implemented yet (design S0-04
@@ -1084,6 +1151,17 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   setuid with 3 threads in 0.02 s; tini-style sigtimedwait(SIGCHLD) < 1 s;
   150 forks during an mmap/munmap loop -> 0 failures.
 
+### Session 6 (2026-12-19)
+* Four parallel streams (subagents, one git worktree each), merged one by one
+  with a Stage 3 gate on each merged tree (50 then 58 steps green):
+  process (B-G5/6/7/8/9/10/11/18/23 -> D51-D55, fixtures children.rs,
+  futex_ops.rs), memory/CPU (B-G4/D-G24, D-G3/4/5/9/13, D4/D5 -> D56-D60,
+  fixtures sigstress.rs, memadv.rs, engine-cpu mem_tests), VFS (C-G1/2/3/6/7/14
+  -> D61-D64, overlay race tests, scripts/fs-races.sh), containment (runcfg,
+  rlimits, rusage, /proc, /dev/tty -> D65-D69, 6 `ef-*` gate steps).
+* Measured: upper-layer commit 4.9 -> 0.8 ms; madvise(DONTNEED) of 1 GiB 7 ms;
+  ~10/3000 tgkills corrupted a register before the stub guard.
+
 ## 9. How to continue (instructions for the next agent)
 
 0. Check §2a for uncommitted work in progress (none at the end of session 4).
@@ -1101,15 +1179,12 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (session 5 audit, P0/P1 first): C-G1/2/3 atomic
-   overlay mutations + metadata-only copy-up; C-G6/7 stable st_ino (also the
-   locks.rs key) + real timestamps; C-G5 fork/SCM_RIGHTS dup the host handle
-   instead of reopening by path (memfd, unlinked files); B-G4/D-G24 signal
-   kick inside an fs: stub (Retry); B-G8/9 futex requeue timeout + WAKE_OP;
-   B-G10 close fds before hard_exit; B-G11 parent-created mailbox; D-G3
-   madvise DONTNEED = decommit; D-G4/5 mprotect(PROT_EXEC) sweep policy;
-   EF runcfg (image User/--user, --entrypoint, env dedup, PATH/TERM/HOME);
-   real rlimits/sysinfo/getrusage; then the larger designs (A1 event-driven
+7. Recommended next order (after session 6): F44 FIFO open EINTR hang; C-G5
+   fork/SCM_RIGHTS dup the host handle instead of reopening by path (memfd,
+   unlinked files); signal frame saves the TEB scratch slot (sync faults in
+   fs: stubs, D56); `slice`/`slice_mut` EFAULT-safe (D60); C1 permission
+   checks + capability enforcement; C3 inotify; C4 bind mounts/volumes; A13
+   splice family; B7 pidfd / B8 clone3; then the larger designs (A1 event-driven
    readiness, B2 ChildTable, D-G1/2 placeholder views, E1/E2 ldisc + ptmx).
    Older list: rest of S3-03 = software /dev/ptmx (plan in §7, step 2),
    inotify (S3-01), host bind mounts `-v` (S0-04), then Stage 4 (job-object
