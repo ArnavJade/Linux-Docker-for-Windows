@@ -168,6 +168,13 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
                 0
             }
         }
+        FileKind::Inotify(i) => {
+            if i.ready() {
+                events & EPOLLIN
+            } else {
+                0
+            }
+        }
         FileKind::Epoll(ep) => {
             if ep.collect(1).is_empty() {
                 0

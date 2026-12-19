@@ -76,6 +76,7 @@ pub enum FileKind {
     TimerFd(crate::timer::TimerFd),
     /// signalfd: the signal mask it reads.
     SignalFd(std::sync::atomic::AtomicU64),
+    Inotify(crate::inotify::Inotify),
     /// AF_UNIX socket (software, over named pipes; see unix.rs).
     Unix(crate::unix::Unix),
     /// AF_INET/AF_INET6 socket on Winsock.
@@ -106,6 +107,28 @@ pub struct OpenFile {
     pub eagain: AtomicU32,
     /// Identity for OFD/flock locks (locks.rs).
     pub lock: crate::locks::Desc,
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        use crate::inotify::*;
+        let (comps, key, dir, w) = match &self.kind {
+            FileKind::Host { node, comps, .. } => (comps, node.st_ino(), false, self.writable()),
+            FileKind::Empty { node, comps } => (comps, node.st_ino(), false, false),
+            FileKind::Dir {
+                node: Some(n),
+                comps,
+                ..
+            } => (comps, n.st_ino(), true, false),
+            _ => return,
+        };
+        event_at(
+            if w { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE },
+            comps,
+            key,
+            dir,
+        );
+    }
 }
 
 impl OpenFile {
@@ -220,6 +243,7 @@ impl OpenFile {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
+            FileKind::Inotify(i) => return i.read(buf, self.nonblock()),
             FileKind::Epoll(_) | FileKind::Socket(_) => return Err(EINVAL),
             FileKind::Dir { .. } => return Err(EISDIR),
         };
@@ -249,7 +273,7 @@ impl OpenFile {
             return s.send(buf, 0, self.nonblock(), None);
         }
         let n = match &self.kind {
-            FileKind::Host { file, .. } => {
+            FileKind::Host { file, node, comps } => {
                 let mut pos = self.pos.lock().unwrap();
                 // Linux: pwrite on an O_APPEND fd appends too (and leaves the position alone).
                 let append = self.flags.load(Ordering::Relaxed) & O_APPEND != 0;
@@ -282,6 +306,14 @@ impl OpenFile {
                 } else if off.is_none() {
                     *pos = at + n as u64;
                 }
+                if n > 0 {
+                    crate::inotify::event_at(
+                        crate::inotify::IN_MODIFY,
+                        comps,
+                        node.st_ino(),
+                        false,
+                    );
+                }
                 return Ok(n);
             }
             FileKind::Stdio(s) => crate::pipe::write_std(std_handle(*s), buf)?,
@@ -298,6 +330,7 @@ impl OpenFile {
             FileKind::Epoll(_)
             | FileKind::Socket(_)
             | FileKind::TimerFd(_)
+            | FileKind::Inotify(_)
             | FileKind::SignalFd(_) => return Err(EINVAL),
             FileKind::Dev(Dev::Full) => return Err(ENOSPC),
             FileKind::Dev(_) => buf.len(),
@@ -547,7 +580,7 @@ impl Vfs {
         owner: (u32, u32),
     ) -> R<Node> {
         let now = now_secs();
-        self.ov.create(
+        let n = self.ov.create(
             parent,
             name,
             Inode {
@@ -558,11 +591,29 @@ impl Vfs {
                 mtime: now,
                 ..Default::default()
             },
-        )
+        )?;
+        crate::inotify::created(parent, name, false);
+        Ok(n)
     }
 
     /// Opens an overlay node as a file description.
     pub fn open_node(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
+        use crate::inotify::*;
+        let (key, dir) = (node.st_ino(), node.inode.is_dir());
+        let f = self.open_node_raw(comps, node, flags)?;
+        if let FileKind::Host { comps, .. }
+        | FileKind::Empty { comps, .. }
+        | FileKind::Dir { comps, .. } = &f.kind
+        {
+            event_at(IN_OPEN, comps, key, dir);
+            if flags & O_TRUNC != 0 && f.writable() {
+                event_at(IN_MODIFY, comps, key, false);
+            }
+        }
+        Ok(f)
+    }
+
+    fn open_node_raw(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
         let acc = flags & O_ACCMODE;
         if node.inode.is_dir() {
             if acc != O_RDONLY {

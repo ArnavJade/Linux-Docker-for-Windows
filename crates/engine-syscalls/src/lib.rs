@@ -5,6 +5,7 @@ pub mod fork;
 pub mod fpos;
 pub mod futex;
 pub mod guest;
+pub mod inotify;
 pub mod locks;
 pub mod net;
 pub mod netlink;
@@ -296,7 +297,10 @@ impl Process {
         mut i: engine_vfs::inode::Inode,
     ) -> R<engine_vfs::Node> {
         (i.uid, i.gid) = self.owner();
-        self.vfs.ov.create(parent, name, i)
+        let dir = i.is_dir();
+        let n = self.vfs.ov.create(parent, name, i)?;
+        crate::inotify::created(parent, name, dir);
+        Ok(n)
     }
 
     /// Creates or truncates a container file and writes `data` (resolv.conf etc.).
@@ -407,6 +411,7 @@ impl Process {
             FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
             FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
             FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
+            FileKind::Inotify(_) => b"anon_inode:inotify".to_vec(),
         }
     }
 
@@ -594,6 +599,7 @@ impl Process {
         self.threads.fetch_add(1, Ordering::SeqCst);
         crate::tty::attach(self);
         crate::sigbox::listen(self);
+        crate::inotify::bind(self);
         crate::proctab::register(self);
         crate::locks::init(&self.hostname, self.pid);
         match self.thread_loop(ctx) {

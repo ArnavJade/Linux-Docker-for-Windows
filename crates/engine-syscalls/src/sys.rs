@@ -167,6 +167,7 @@ impl Process {
             FileKind::Epoll(_)
             | FileKind::EventFd(_)
             | FileKind::TimerFd(_)
+            | FileKind::Inotify(_)
             | FileKind::SignalFd(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = 0o600;
@@ -723,7 +724,8 @@ impl Process {
                 ok(0)
             }
             FIONREAD => {
-                let left = match f.kind {
+                let left = match &f.kind {
+                    FileKind::Inotify(i) => i.pending() as u64,
                     FileKind::Pipe(_) | FileKind::Socket(_) | FileKind::Unix(_) => f.size(),
                     _ => f.size().saturating_sub(*f.pos.lock().unwrap()),
                 };
@@ -907,6 +909,7 @@ impl Process {
             self.vfs
                 .ov
                 .set_meta(comps, |i| (i.mtime, i.mtime_nsec) = (s, ns))?;
+            crate::inotify::attrib(comps);
         }
         ok(0)
     }
@@ -1796,7 +1799,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 return Err(ENOENT);
             }
             let (dp, dn, _) = p.parent_of(nd, np)?;
+            let (src, dst) = (
+                crate::inotify::probe(&sp, &sn),
+                crate::inotify::probe(&dp, &dn),
+            );
             p.vfs.ov.rename(&sp, &sn, &dp, &dn, fl & 1 != 0)?;
+            crate::inotify::renamed(&sp, &sn, &dp, &dn, src, dst);
             ok(0)
         }
         83 | 258 => {
@@ -1879,7 +1887,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if !exists {
                 return Err(ENOENT);
             }
+            let pre = crate::inotify::probe(&parent, &name);
             p.vfs.ov.remove(&parent, &name, dir)?;
+            crate::inotify::removed(&parent, &name, pre);
             ok(0)
         }
         86 | 265 => {
@@ -1894,6 +1904,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 return Err(EEXIST);
             }
             p.vfs.ov.link(&src, &dp, &dn)?;
+            crate::inotify::created(&dp, &dn, false);
+            crate::inotify::attrib(&src);
             ok(0)
         }
         88 | 266 => {
@@ -1929,6 +1941,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             p.vfs.ov.set_meta(&comps, |i| {
                 i.mode = (i.mode & S_IFMT) | (mode as u32 & 0o7777)
             })?;
+            crate::inotify::attrib(&comps);
             ok(0)
         }
         92 | 93 | 94 | 260 => {
@@ -1961,6 +1974,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     i.gid = gid;
                 }
             })?;
+            crate::inotify::attrib(&comps);
             ok(0)
         }
         95 => ok(p.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed)),
@@ -2407,6 +2421,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 p.vfs.ov.set_meta(&comps, |i| {
                     (i.mtime, i.mtime_nsec) = (t[1].tv_sec, t[1].tv_usec as u32 * 1000)
                 })?;
+                crate::inotify::attrib(&comps);
                 ok(0)
             }
         }
@@ -2521,6 +2536,47 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             let f = OpenFile::new(FileKind::EventFd(e), O_RDWR | (fl & O_NONBLOCK));
             ok(p.fds.lock().unwrap().insert(f, fl & O_CLOEXEC != 0)?)
+        }
+        253 | 294 => {
+            let fl = if nr == 294 { a[0] as u32 } else { 0 };
+            if fl & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+                return Err(EINVAL);
+            }
+            let k = FileKind::Inotify(crate::inotify::Inotify::new());
+            let f = OpenFile::new(k, O_RDONLY | (fl & O_NONBLOCK));
+            ok(p.fds.lock().unwrap().insert(f, fl & O_CLOEXEC != 0)?)
+        }
+        254 => {
+            use crate::inotify::*;
+            let f = p.fd(a[0])?;
+            let FileKind::Inotify(i) = &f.kind else {
+                return Err(EINVAL);
+            };
+            let mask = a[2] as u32;
+            let path = p.path_arg(a[1])?;
+            if mask & 0xfff == 0 {
+                return Err(EINVAL);
+            }
+            let key = match p.lookup(AT_FDCWD, &path, mask & IN_DONT_FOLLOW == 0)? {
+                Target::Ov { node, .. } => {
+                    if mask & IN_ONLYDIR != 0 && !node.inode.is_dir() {
+                        return Err(ENOTDIR);
+                    }
+                    node.st_ino()
+                }
+                Target::OvMissing { .. } => return Err(ENOENT),
+                // shortcut: /proc and /sys accept watches that never fire
+                Target::Virt { .. } => u64::MAX,
+            };
+            ok(i.add(key, mask)? as usize)
+        }
+        255 => {
+            let f = p.fd(a[0])?;
+            let FileKind::Inotify(i) = &f.kind else {
+                return Err(EINVAL);
+            };
+            i.rm(a[1] as i32)?;
+            ok(0)
         }
         125 | 126 => {
             // capget/capset(hdr {version, pid}, data[n] {eff, perm, inh}).
@@ -2809,10 +2865,11 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
 
 fn truncate(f: &OpenFile, len: u64) -> R<Flow> {
     match &f.kind {
-        FileKind::Host { file, .. } if f.writable() => {
+        FileKind::Host { file, node, comps } if f.writable() => {
             crate::rlimit::check_fsize(len)?;
             file.set_len(len)
                 .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+            crate::inotify::event_at(crate::inotify::IN_MODIFY, comps, node.st_ino(), false);
             ok(0)
         }
         FileKind::Dir { .. } => Err(EISDIR),
