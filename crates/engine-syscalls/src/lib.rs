@@ -385,9 +385,16 @@ impl Process {
     /// Path of an open file as /proc/self/fd shows it.
     pub fn file_path(&self, f: &OpenFile) -> Vec<u8> {
         match &f.kind {
-            FileKind::Host { comps, .. }
-            | FileKind::Empty { comps, .. }
-            | FileKind::Dir { comps, .. } => join(comps),
+            FileKind::Host { comps, node, .. } | FileKind::Empty { comps, node } => {
+                let mut p = join(comps);
+                // the path no longer names this inode (unlinked, or replaced): as Linux
+                if !matches!(self.vfs.ov.walk(comps), Ok(n) if (n.layer, n.ino) == (node.layer, node.ino))
+                {
+                    p.extend_from_slice(b" (deleted)");
+                }
+                p
+            }
+            FileKind::Dir { comps, .. } => join(comps),
             FileKind::Mem { path, .. } => path.clone(),
             FileKind::Dev(d) => format!("/dev/{}", format!("{d:?}").to_lowercase()).into_bytes(),
             FileKind::Stdio(_) if f.is_tty() => b"/dev/pts/0".to_vec(),

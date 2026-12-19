@@ -88,6 +88,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-jobctl-fixture' '^jobctl OK$' { & $wl run --host-elf target/fixtures/jobctl alpine:3.20 }
     Invoke-Expect 's3-stop-term-cont' '^T-alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 5 & p=$!; sleep 0.3; kill -STOP $p; sleep 0.3; read x y s z < /proc/$p/stat; kill -TERM $p; sleep 0.3; kill -0 $p && a=alive; kill -CONT $p; wait $p; echo $s-$a-$?' }
     Invoke-Expect 's3-futex-ops-fixture' '^futex_ops OK$' { & $wl run --host-elf target/fixtures/futex_ops alpine:3.20 }
+    Invoke-Expect 's3-fdident-fixture' '^fdident OK$' { & $wl run --host-elf target/fixtures/fdident alpine:3.20 }
+    Invoke-Expect 's3-python-memfd-fork' '^mfd-c-t-c$' { & $wl run python:3.12-slim python3 -c 'import os,tempfile,sys; fd=os.memfd_create(chr(109)); os.write(fd,bytes([109,102,100,45])); t=tempfile.TemporaryFile(); p=os.fork(); (sys.stdout.write(os.pread(fd,4,0).decode()+chr(99)+chr(45)), sys.stdout.flush(), t.write(bytes([116,45,99])), t.flush(), os._exit(0)) if p==0 else None; os.waitpid(p,0); t.seek(0); print(t.read().decode())' }
     # mkfifo: reader-first, writer-first (blocks until a reader), O_RDWR open
     # fork children share the parent's file offset (fpos.rs)
     Invoke-Expect 's3-shared-offset' '^abcd$' { & $wl run alpine:3.20 sh -c 'exec 4>/tmp/f; echo a >&4; sh -c ''echo b >&4''; (echo c >&4); echo d >&4; tr -d ''\n'' </tmp/f; echo' }
