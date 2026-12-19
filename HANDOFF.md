@@ -933,6 +933,32 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   (fixed 700 ms sleep from spawn, startup under load ate it): the writer now
   prints "ready" after 25 files and the parent times the kill from there.
   16/16 runs (6 under 12 CPU burners) after both fixes; before: 4/6 + 1/6 fails.
+* **D85** (C4/S0-04, worker branch f553d65, merged aee5820) host bind mounts
+  `winlinux run -v HOST:GUEST[:ro|:rw]` (repeatable). `engine-vfs/src/hostfs.rs`:
+  host objects are overlay `Node`s with `layer == HOST` (usize::MAX) and the
+  host path in `inode.data = Inline(path)`, so they stay `Target::Ov` and
+  vfs.rs/sys.rs needed no change (`FileKind::Host` reused: fork and SCM_RIGHTS
+  work). `Overlay.mounts`/`add_mount`; walk/resolve switch to the host root at
+  a mount point (`..` leaves it naturally); lookup/readdir/data_path/size_times
+  (fresh host metadata) and create/remove/rename/link/set_meta/copy_up dispatch
+  on host nodes; copy_up of a `:ro` mount = EROFS. The CLI creates a missing
+  host dir (like docker), canonicalizes to `\\?\`, creates the guest mount
+  point (placeholder file for a file mount) and appends the specs to
+  `mount_args` so every forked child re-adds them. Parser: trailing `:ro/:rw`
+  first, then HOST/GUEST split at the last `:` (drive letters, UNC ok).
+  Semantics: POSIX unlink/rename (FILE_SHARE_DELETE), hard links inside one
+  mount, EXDEV across the boundary (mv falls back), EBUSY for the mount point.
+  Modes: 0777 for everything, 0555 for files with the read-only attribute
+  (changed at merge from 0755 so `--user` containers can write their volumes
+  under C1; Docker Desktop shows 0777 too). shortcuts (in hostfs.rs): NTFS
+  case-insensitive; all root-owned, no per-file exec bit, chown ignored, chmod
+  only toggles read-only; host symlinks followed, symlink/FIFO/socket/device
+  creation EPERM; st_ino = hash of the lowercased path (changes on rename),
+  nlink 1; reserved names (CON, NUL) not special; renaming a dir with open
+  handles inside -> EACCES; RENAME_NOREPLACE racy; non-UTF-8 names skipped in
+  readdir; no `--mount type=bind` syntax; no inotify events for bind mounts.
+  Gates: s3-bind-rw, s3-bind-host-check, s3-bind-ro, s3-bind-fork-mmap,
+  s3-bind-host-check2, s3-bind-user.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1229,6 +1255,13 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F52** The Bash tool's safety check blocks commands containing `rm` inside
   `sh -c` strings; use `unlink` in manual Bash-tool runs (PowerShell gate
   steps are unaffected).
+* **F53** `Invoke-Step` logs (`.harness/logs/<step>.log`) are UTF-16 with BOM:
+  `tr -d '\000'` before grep. They hold stdout only - a failing Rust test's
+  panic message is on stderr: rerun the test alone to see it.
+* **F54** Debian's `ln` says "Invalid cross-device link" (lowercase c); PS 5.1
+  `Set-Content` appends CRLF (use `-NoNewline` for fixture files). The Bash
+  tool's safety check also refuses `rmdir` of directories outside the project
+  (use the session scratchpad for throwaway host dirs).
 
 ## 7. Open issues / TODO list (not yet tickets)
 
@@ -1432,6 +1465,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * F50 fixed (D78); A13 splice family (D79).
 * Batch-2 workers: pidfd/clone3 (D80) and inotify (D81) merged; snapshot file
   kind collision (both used 13) resolved by renumbering inotify to 14.
+* Stale container sweep (D82: 308 leaked dirs / 431 MB). C1 DAC checks part 1
+  (D83). Unlink crash-consistency bug + crash-test timing fixed (D84). C4 bind
+  mounts merged (D85) with modes 0777 for C1. Gate ALL GREEN, 80 steps.
 
 ## 9. How to continue (instructions for the next agent)
 
@@ -1450,9 +1486,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 7): C4 host bind mounts `-v`
-   (a worker branch was in flight at the end of session 7: see §8 and
-   `git branch --list "worktree-agent-*"`); D72 left items (restart_block
+7. Recommended next order (after session 7): D72 left items (restart_block
    remaining time, console Ctrl-Z -> SIGTSTP - needs the E1 console-input
    watcher, a foreground job usually is not reading the console); C1 part 2
    (traversal search check, D83 "Left"); then the larger designs (A1 event-driven readiness

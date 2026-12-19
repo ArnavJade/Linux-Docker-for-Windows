@@ -81,7 +81,7 @@
    ],
    "passes": true,
    "verified_commit": "1f222c5",
-   "notes": " Session 6: atomic overlay mutations, metacopy copy-up, stable st_ino, real timestamps, write-through upper DB (D61-D64, 4a1b3ed). Session 7: writable /dev (D75); upper layer survives killed writers (test upper_layer_survives_killed_writer)."
+   "notes": " Session 6: atomic overlay mutations, metacopy copy-up, stable st_ino, real timestamps, write-through upper DB (D61-D64, 4a1b3ed). Session 7: writable /dev (D75); upper layer survives killed writers (test upper_layer_survives_killed_writer). Host bind mounts -v HOST:GUEST[:ro] (D85); unlink crash-consistency fix (D84); stale container sweep (D82)."
   },
   {
    "id": "S1-01",

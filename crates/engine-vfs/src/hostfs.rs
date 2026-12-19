@@ -4,8 +4,9 @@
 //! every operation on such a node or path here. Known differences from Linux
 //! (shortcuts): NTFS is case-insensitive (and case-preserving); names Windows cannot
 //! store (`< > : " | ? * \`, control chars, trailing dot/space) are ENOENT on lookup
-//! and EINVAL on create; every file is owned by root with mode 0755 (0555 when the
-//! read-only attribute is set; shortcut: no per-file exec bit, map it from the
+//! and EINVAL on create; every object is owned by root with mode 0777 (0555 when
+//! the read-only attribute is set) like Docker Desktop's bind mounts, so a `--user`
+//! container can write its volumes under the DAC checks (perm.rs); shortcut: no per-file exec bit, map it from the
 //! extension if a program needs 0644 files); symlinks are followed and cannot be
 //! created (EPERM); st_ino is a hash of the path; chown is ignored; chmod only maps
 //! "no write bits" to the read-only attribute.
@@ -123,11 +124,7 @@ fn node(p: &Path, md: &Metadata) -> Node {
         layer: HOST,
         ino: h.finish(),
         inode: Inode {
-            mode: if dir {
-                S_IFDIR | 0o755
-            } else {
-                S_IFREG | if ro { 0o555 } else { 0o755 }
-            },
+            mode: if dir { S_IFDIR } else { S_IFREG } | if ro && !dir { 0o555 } else { 0o777 },
             size: md.len(),
             mtime,
             mtime_nsec,

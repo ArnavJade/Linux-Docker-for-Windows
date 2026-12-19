@@ -164,6 +164,8 @@ if ($Stage -ge 0) {
     # forked child (multiprocessing) sees the mount; mmap of a bind-mounted file; unlink of an open file; EXDEV
     Invoke-Expect 's3-bind-fork-mmap' '^kid-XYZdef-3-exdev$' { & $wl run -v ('{0}:/data' -f $bm) python:3.12-slim python3 -c 'import multiprocessing as m,mmap,os; open(''/data/m.bin'',''wb'').write(b''abcdef''); p=m.Process(target=lambda: open(''/data/kid.txt'',''w'').write(''kid'')); p.start(); p.join(); f=open(''/data/m.bin'',''r+b''); mm=mmap.mmap(f.fileno(),0); mm[0:3]=b''XYZ''; mm.flush(); g=open(''/data/u.txt'',''w''); os.unlink(''/data/u.txt''); g.write(''abc''); g.flush(); print(open(''/data/kid.txt'').read()+''-''+mm[:6].decode()+''-''+str(os.fstat(g.fileno()).st_size)+''-''+(''exdev'' if ''ross'' in str(__import__(''subprocess'').run([''ln'',''/data/m.bin'',''/tmp/x''],capture_output=True).stderr) else ''no''))' }
     Invoke-Expect 's3-bind-host-check2' '^host-ok$' { if ((Get-Content (Join-Path $bm 'kid.txt')) -eq 'kid' -and (Get-Content (Join-Path $bm 'm.bin')) -eq 'XYZdef' -and -not (Test-Path (Join-Path $bm 'u.txt'))) { 'host-ok' } }
+    # a --user container writes its volume (bind mounts report 0777 like Docker Desktop; C1 checks)
+    Invoke-Expect 's3-bind-user' '^1000-hi-ok$' { & $wl run --user 1000 -v ('{0}:/data' -f $bm) alpine:3.20 sh -c 'echo hi > /data/uf && printf %s- $(id -u) $(cat /data/uf) && unlink /data/uf && echo ok' }
   }
 }
 Write-Host 'ALL GREEN'
