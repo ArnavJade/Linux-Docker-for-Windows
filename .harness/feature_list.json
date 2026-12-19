@@ -80,7 +80,8 @@
     "winlinux inspect-fs alpine:3.20 /bin"
    ],
    "passes": true,
-   "verified_commit": "1f222c5"
+   "verified_commit": "1f222c5",
+   "notes": " Session 6: atomic overlay mutations, metacopy copy-up, stable st_ino, real timestamps, write-through upper DB (D61-D64, 4a1b3ed)."
   },
   {
    "id": "S1-01",
@@ -182,7 +183,7 @@
    ],
    "passes": true,
    "verified_commit": "540277f",
-   "notes": "MAP_SHARED via section views (anon/file//dev/shm), fork-shared; memfd_create; SysV shm (D40); gaps: MAP_SHARED|MAP_FIXED, shrinking a mapped file (HANDOFF D24)"
+   "notes": "MAP_SHARED via section views (anon/file//dev/shm), fork-shared; memfd_create; SysV shm (D40); gaps: MAP_SHARED|MAP_FIXED, shrinking a mapped file (HANDOFF D24) Session 6: madvise decommit, mprotect exec policy, mincore/mlock/msync, EFAULT-safe copies (D57-D60)."
   },
   {
    "id": "S2-02",
@@ -201,7 +202,8 @@
     "powershell -NoProfile -File scripts/init.ps1 -Stage 2"
    ],
    "passes": true,
-   "verified_commit": "a875e58"
+   "verified_commit": "a875e58",
+   "notes": " Session 6: futex requeue fix, WAKE_OP, PI ops (D52)."
   },
   {
    "id": "S2-03",
@@ -223,7 +225,7 @@
    ],
    "passes": true,
    "verified_commit": "363a995",
-   "notes": "async injection (D30), tgkill, fs: rewrite (D31), interruptible wait (D32), interruptible pipe reads + SA_RESTART + ignored-signal discard (D35), interruptible pipe writes + AF_UNIX reads (D45/D46), exec kills other threads (D49), SI_TKILL + SIGCHLD always raised (D50). Gaps: guest faults on guest stack (F27), kick inside fs: stubs (B-G4)"
+   "notes": "async injection (D30), tgkill, fs: rewrite (D31), interruptible wait (D32), interruptible pipe reads + SA_RESTART + ignored-signal discard (D35), interruptible pipe writes + AF_UNIX reads (D45/D46), exec kills other threads (D49), SI_TKILL + SIGCHLD always raised (D50). Gaps: guest faults on guest stack (F27), kick inside fs: stubs (B-G4) Session 6: stub-safe async kicks (D56), init ignores SIGKILL (D55)."
   },
   {
    "id": "S2-04",
@@ -323,7 +325,7 @@
    ],
    "passes": true,
    "verified_commit": "540277f",
-   "notes": "fork via snapshot; process table/groups/sessions/real /proc (D37); postgres:16-alpine Stage 3 exit gate green (s3-postgres). file offsets shared across fork (D42). Gap: advisory locks are no-ops"
+   "notes": "fork via snapshot; process table/groups/sessions/real /proc (D37); postgres:16-alpine Stage 3 exit gate green (s3-postgres). file offsets shared across fork (D42). Gap: advisory locks are no-ops Session 6: child table + auto-reap + wait selectors, graceful exit, parent-created mailbox (D51-D54); docker run config, rlimits, rusage, /proc (D65-D69)."
   },
   {
    "id": "S4-01",
