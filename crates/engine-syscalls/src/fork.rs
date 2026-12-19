@@ -434,12 +434,16 @@ pub fn fork(
     crate::rlimit::check_nproc(p)?;
     let (child, w) = match take_spare() {
         Some(sp) => sp,
-        None => start_child(p)?,
+        None => start_child(p)
+            .inspect_err(|e| eprintln!("winlinux: fork: {e}"))
+            .map_err(|_| EAGAIN)?,
     };
     if spares_wanted() {
         // the next fork of this process finds a child already started and mounted
         let p = p.clone();
         std::thread::spawn(move || {
+            // a failed spare (e.g. job pids limit, ERROR_NOT_ENOUGH_QUOTA) is silent:
+            // the next fork just spawns its own child and reports there
             if let Ok(sp) = start_child(&p) {
                 *SPARE.lock().unwrap() = Some(sp);
             }
@@ -512,8 +516,8 @@ fn take_spare() -> Option<(std::process::Child, PipeW)> {
 }
 
 /// Spawns `winlinux.exe __fork <h>` and sends it the snapshot header.
-fn start_child(p: &Process) -> R<(std::process::Child, PipeW)> {
-    let (r, w) = pipe::pipe()?;
+fn start_child(p: &Process) -> Result<(std::process::Child, PipeW), String> {
+    let (r, w) = pipe::pipe().map_err(|e| format!("pipe: errno {e}"))?;
     // SAFETY: r is our own handle. It is the only guest-side handle the child
     // inherits; every fd handle is duplicated into it explicitly (F30).
     unsafe {
@@ -523,15 +527,12 @@ fn start_child(p: &Process) -> R<(std::process::Child, PipeW)> {
             windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
         )
     };
-    let exe = std::env::current_exe().map_err(|_| ENOENT)?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let child = std::process::Command::new(exe)
         .arg("__fork")
         .arg(r.raw().to_string())
         .spawn()
-        .map_err(|e| {
-            eprintln!("winlinux: fork: spawn failed: {e}");
-            EAGAIN
-        })?;
+        .map_err(|e| format!("spawn failed: {e}"))?;
     drop(r);
     let mut o = W(PipeW(w));
     let hdr = (|| -> std::io::Result<()> {
@@ -546,7 +547,7 @@ fn start_child(p: &Process) -> R<(std::process::Child, PipeW)> {
     if hdr.is_err() {
         let mut c = child;
         let _ = c.kill();
-        return Err(EAGAIN);
+        return Err("child closed the snapshot pipe".into());
     }
     Ok((child, o.0))
 }
