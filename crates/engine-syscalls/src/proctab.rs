@@ -161,12 +161,36 @@ pub fn register(p: &Process) {
         }
     });
     let Some(t) = t else { return };
+    let me = std::process::id();
+    // A fork child adopts the row its parent made before it ran (B-G11).
+    if let Some(i) = t
+        .slots
+        .iter()
+        .position(|s| s.pid.load(SeqCst) == p.pid && s.winpid.load(SeqCst) == me)
+    {
+        t.mine.store(i as u32, SeqCst);
+        update(p);
+        return;
+    }
     // Inherit the parent's group and session (fork); init leads both.
     let (pgid, sid) = if p.pid == 1 {
         (1, 1)
     } else {
         get(p.ppid).map_or((p.pid, p.pid), |i| (i.pgid, i.sid))
     };
+    claim(t, p, me, p.pid, p.ppid, (pgid, sid));
+}
+
+/// Parent side of fork: publishes the child's row before the child runs, so
+/// setpgid(child), kill(-pgid) and ps see it at once (B-G11).
+pub fn register_child(p: &Process, pid: u32) {
+    let Some(t) = table() else { return };
+    claim(t, p, pid, pid, p.pid, my_ids(p));
+}
+
+/// Claims a free (or dead) slot for `winpid`, filled from `p` (the process itself,
+/// or the parent whose state a fork child copies).
+fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): (u32, u32)) {
     let me = std::process::id();
     for (i, s) in t.slots.iter().enumerate() {
         let cur = s.pid.load(SeqCst);
@@ -177,15 +201,17 @@ pub fn register(p: &Process) {
                 .compare_exchange(cur, u32::MAX, SeqCst, SeqCst)
                 .is_ok()
         {
-            s.winpid.store(me, SeqCst);
-            s.ppid.store(p.ppid, SeqCst);
+            s.winpid.store(winpid, SeqCst);
+            s.ppid.store(ppid, SeqCst);
             s.pgid.store(pgid, SeqCst);
             s.sid.store(sid, SeqCst);
             s.start_ns
                 .store(crate::timer::mono().as_nanos() as u64, SeqCst);
-            t.mine.store(i as u32, SeqCst);
-            update(p);
-            s.pid.store(p.pid, SeqCst); // published last
+            if winpid == me {
+                t.mine.store(i as u32, SeqCst);
+            }
+            fill(s, p);
+            s.pid.store(pid, SeqCst); // published last
             return;
         }
     }
@@ -198,7 +224,12 @@ fn my_slot() -> Option<&'static Slot> {
 
 /// Refreshes comm/cmdline/ids/threads of this process's row (exec, prctl, setuid).
 pub fn update(p: &Process) {
-    let Some(s) = my_slot() else { return };
+    if let Some(s) = my_slot() {
+        fill(s, p);
+    }
+}
+
+fn fill(s: &Slot, p: &Process) {
     let c = p.cred.lock().unwrap();
     s.uid.store(c.uid[1], SeqCst);
     s.gid.store(c.gid[1], SeqCst);

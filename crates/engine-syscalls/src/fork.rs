@@ -365,6 +365,9 @@ pub fn fork(
     });
     let mut out = W(BufWriter::with_capacity(1 << 20, PipeW(w)));
     let child_h = ch.h.0 as usize;
+    // The child's mailbox and proctab row exist before fork() returns (B-G11).
+    crate::sigbox::precreate(p, pid, child_h);
+    crate::proctab::register_child(p, pid);
     if let Err(e) = write_snapshot(p, ctx, &mut out, (pid, child_h), flags, newsp, ctid, tls) {
         // The child died while reading: say how (exit code / NTSTATUS) for diagnosis.
         std::thread::sleep(std::time::Duration::from_millis(200));

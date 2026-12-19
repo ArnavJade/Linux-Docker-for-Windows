@@ -79,6 +79,33 @@ pub fn listen(p: &Arc<Process>) {
     });
 }
 
+/// Parent side of fork: creates the child's mailbox before the child runs and moves
+/// the handles into it (keeping the objects alive), so a signal sent right after
+/// fork() is queued for the child's listener instead of killing it (B-G11).
+pub fn precreate(p: &Process, pid: u32, child_h: usize) {
+    let (sec, ev) = names(&p.hostname, pid);
+    // SAFETY: handles created here are duplicated into the child with
+    // DUPLICATE_CLOSE_SOURCE (which closes ours even on failure).
+    unsafe {
+        let h = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            4096,
+            sec.as_ptr(),
+        );
+        let e = CreateEventW(std::ptr::null(), 0, 0, ev.as_ptr());
+        for x in [h, e] {
+            let mut out = std::ptr::null_mut();
+            if !x.is_null() {
+                let flags = DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE;
+                DuplicateHandle(GetCurrentProcess(), x, child_h as _, &mut out, 0, 0, flags);
+            }
+        }
+    }
+}
+
 fn receive(p: &Arc<Process>, sig: u32, from: u32) {
     let dfl = p.sig.lock().unwrap().actions[sig as usize].handler == 0;
     // The container's init ignores signals it has no handler for (Linux pid-ns rule)
