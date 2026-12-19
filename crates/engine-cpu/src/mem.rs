@@ -28,7 +28,9 @@ const GRAN: u64 = 0x10000;
 const ARENA_BASE: u64 = 0x1000_0000_0000;
 /// Largest heap (brk) growth; `map_near` keeps stubs out of this window.
 pub const BRK_MAX: u64 = 1 << 30;
-const ARENA_SIZE: u64 = 0x100_0000_0000; // 1 TiB of address space, reserved only
+// 16 TiB of address space, reserved only (no cost until committed): MariaDB 11
+// reserves innodb_buffer_pool_size_max = 8 TiB up front (PROT_NONE, NORESERVE).
+const ARENA_SIZE: u64 = 0x1000_0000_0000;
 const SHARED_BASE: u64 = 0x3000_0000_0000;
 const SHARED_SIZE: u64 = 0x100_0000_0000;
 

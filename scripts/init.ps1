@@ -87,6 +87,12 @@ if ($Stage -ge 0) {
     # job control: SIGSTOP/SIGCONT, wait4 WUNTRACED/WCONTINUED, SIGTERM held while stopped
     Invoke-Expect 's3-jobctl-fixture' '^jobctl OK$' { & $wl run --host-elf target/fixtures/jobctl alpine:3.20 }
     Invoke-Expect 's3-splice-fixture' '^splice OK$' { & $wl run --host-elf target/fixtures/splice alpine:3.20 }
+    # MariaDB 11: entrypoint init (temp server), InnoDB redo log via MAP_SHARED_VALIDATE mmap, gosu
+    Invoke-Step 'pull-mariadb' { & $wl pull mariadb:11 }
+    Invoke-Expect 's3-mariadb' '^2-a,b-0$' { & $wl run -e MARIADB_ROOT_PASSWORD=pw mariadb:11 bash -c 'docker-entrypoint.sh mariadbd > /tmp/db.log 2>&1 & for i in $(seq 1 150); do [ $(grep -c ready.for.connections /tmp/db.log) -ge 2 ] && break; sleep 1; done; r=$(mariadb -uroot -ppw -N -e ''create database t; create table t.x(a int primary key, b text) engine=InnoDB; insert into t.x values (1,0x61),(2,0x62); select concat(count(*),0x2d,group_concat(b)) from t.x''); echo $r-$(grep -ci .error. /tmp/db.log); mariadb-admin -uroot -ppw shutdown; wait' }
+    # HotSpot JVM (temurin 21): single-file source launch compiles with javac in-process
+    Invoke-Step 'pull-jdk' { & $wl pull eclipse-temurin:21-jdk-alpine }
+    Invoke-Expect 's3-java' '^sum=3142690 child=child rc=0 ' { & $wl run -v ('{0}:/src:ro' -f (Join-Path $root 'tests/java')) eclipse-temurin:21-jdk-alpine java /src/H.java }
     # DAC permission checks (C1)
     Invoke-Expect 's3-perm-fixture' '^perm OK$' { & $wl run --host-elf target/fixtures/perm alpine:3.20 }
     Invoke-Expect 's3-dac-nobody' '^denied-denied-ok$' { & $wl run --user nobody alpine:3.20 sh -c 'cat /etc/shadow 2>/dev/null || printf denied-; touch /x 2>/dev/null || printf denied-; touch /tmp/y && echo ok' }

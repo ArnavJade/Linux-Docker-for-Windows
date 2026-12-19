@@ -467,10 +467,21 @@ impl Process {
     }
 
     fn mmap(&self, a: [u64; 6]) -> R<Flow> {
-        let (addr, len, prot, flags, fd, off) =
+        let (addr, len, prot, mut flags, fd, off) =
             (a[0], a[1], a[2] as u32, a[3] as u32, a[4] as i32, a[5]);
         if len == 0 || off & 0xfff != 0 {
             return Err(EINVAL);
+        }
+        // MAP_SHARED_VALIDATE (3) = MAP_SHARED, but MAP_SYNC needs a DAX file system:
+        // EOPNOTSUPP (InnoDB probes it for its redo log, then uses plain MAP_SHARED).
+        // Before this, 3 fell through to the private-copy path and writes were lost.
+        const MAP_SHARED_VALIDATE: u32 = 3;
+        const MAP_SYNC: u32 = 0x80000;
+        if flags & 3 == MAP_SHARED_VALIDATE {
+            if flags & MAP_SYNC != 0 {
+                return Err(EOPNOTSUPP);
+            }
+            flags = flags & !3 | MAP_SHARED;
         }
         let fixed = flags & MAP_FIXED != 0;
         let noreplace = flags & MAP_FIXED_NOREPLACE != 0;

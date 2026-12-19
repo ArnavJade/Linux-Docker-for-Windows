@@ -141,6 +141,21 @@ fn main() {
         assert!(t0.elapsed() < Duration::from_secs(2), "poll hung behind read()");
         assert_eq!(write(wr, b"ping".as_ptr().cast(), 4), 4);
         assert_eq!(t.join().unwrap(), 4);
+
+        // MAP_SHARED_VALIDATE (3) writes reach the file; with MAP_SYNC (no DAX):
+        // EOPNOTSUPP. (InnoDB's redo log: was a silent private copy.)
+        std::fs::write("/tmp/msv", [0u8; 8192]).unwrap();
+        let f = std::fs::OpenOptions::new().read(true).write(true).open("/tmp/msv").unwrap();
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+        let bad = mmap(std::ptr::null_mut(), 8192, PROT_RW, 3 | 0x80000, fd, 0);
+        assert_eq!(bad as isize, -1, "MAP_SYNC must fail");
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(95));
+        let m = mmap(std::ptr::null_mut(), 8192, PROT_RW, 3, fd, 0);
+        assert!(m as isize > 0, "MAP_SHARED_VALIDATE");
+        *m.add(100) = 0x5a;
+        let mut c = [0u8; 1];
+        assert_eq!(pread(fd, c.as_mut_ptr(), 1, 100), 1);
+        assert_eq!(c[0], 0x5a, "MAP_SHARED_VALIDATE write not in the file");
     }
     println!("shm OK");
 }

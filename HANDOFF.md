@@ -971,6 +971,16 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   S_ISGID (Debian /usr/local, /var/mail are `drwxrwsr-x root staff`). Fixture
   `perm.rs` checks both. Not done: stripping a requested S_ISGID from a new
   group-exec file when the creator is not in the group.
+* **D88** Guest arena 1 TiB -> 16 TiB (`mem::ARENA_SIZE`, reserve only; fork
+  cost unchanged, ~75 ms/fork+exec). MariaDB 11.8 reserves
+  innodb_buffer_pool_size_max = 8 TiB (PROT_NONE|MAP_NORESERVE) at start.
+* **D89** mmap MAP_SHARED_VALIDATE (3) = MAP_SHARED; with MAP_SYNC -> EOPNOTSUPP
+  (no DAX). Before, flags 3 fell into the private-copy path: InnoDB's redo log
+  (innodb_log_file_mmap=ON) was written to a private copy and ib_logfile0 stayed
+  zeros -> "redo log created before 10.2.2". Fixture shm.rs checks both cases.
+  Real images now verified: mariadb:11 (gate s3-mariadb: entrypoint init, gosu,
+  InnoDB tables, clean shutdown) and eclipse-temurin:21 JRE/JDK (gate s3-java:
+  tests/java/H.java - thread pool, GC, implicit null/bounds checks, child).
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1484,6 +1494,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Stale container sweep (D82: 308 leaked dirs / 431 MB). C1 DAC checks part 1
   (D83). Unlink crash-consistency bug + crash-test timing fixed (D84). C4 bind
   mounts merged (D85) with modes 0777 for C1. Gate ALL GREEN, 80 steps.
+* C1 part 2 (D86), C7 (D87); Java + MariaDB 11.8 work after D88/D89.
+  Gate ALL GREEN 82 steps before the s3-java step was added (that step was
+  checked by hand only: rerun the full gate first next session).
 
 ## 9. How to continue (instructions for the next agent)
 
