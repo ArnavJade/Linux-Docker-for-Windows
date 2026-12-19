@@ -920,7 +920,10 @@ pub fn wait(p: &Process, sel: Sel, nohang: bool, nowait: bool, exited: bool) -> 
         }
         if let Some((pid, code)) = done {
             if !nowait {
-                m.remove(&pid); // drops the handle once the watcher is done too
+                // drops the handle once the watcher is done too
+                if let Some(ch) = m.remove(&pid) {
+                    crate::rusage::reaped(ch.h.0);
+                }
             }
             return Ok((pid, wait_status(code)));
         }

@@ -1464,7 +1464,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 write_val(m, a[1], &status)?;
             }
             if a[3] != 0 {
-                write(m, a[3], &[0u8; 144])?;
+                let ru = if pid != 0 {
+                    crate::rusage::last_reaped()
+                } else {
+                    [0; 18]
+                };
+                write_val(m, a[3], &ru)?;
             }
             ok(pid)
         }

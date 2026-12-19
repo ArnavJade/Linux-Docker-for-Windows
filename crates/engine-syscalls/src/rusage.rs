@@ -1,6 +1,6 @@
 //! getrusage/times and per-process memory counters from the Windows process.
-//! RUSAGE_CHILDREN is accumulated by `reaped`, which wait4/waitid must call once per
-//! reaped child while its process handle is still open.
+//! RUSAGE_CHILDREN is accumulated by `reaped`, called by fork::wait once per reaped
+//! child while its process handle is still open; wait4 reads it back via `last_reaped`.
 //! shortcut: a child's own waited-for descendants are not folded into its times
 //! (Windows has no cutime), until the B2 child table carries child rusage back.
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
@@ -12,8 +12,17 @@ use windows_sys::Win32::System::Threading::*;
 /// nvcsw, nivcsw.
 pub type Rusage = [i64; 18];
 
-/// (utime, stime) in 100 ns units.
+/// Accumulated rusage of reaped children (RUSAGE_CHILDREN).
 static CHILDREN: std::sync::Mutex<Rusage> = std::sync::Mutex::new([0; 18]);
+
+thread_local! {
+    /// The child this thread reaped last (wait4's rusage argument).
+    static LAST: std::cell::Cell<Rusage> = const { std::cell::Cell::new([0; 18]) };
+}
+
+pub fn last_reaped() -> Rusage {
+    LAST.get()
+}
 
 fn ft(f: FILETIME) -> u64 {
     (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64
@@ -107,6 +116,7 @@ pub fn rusage(who: i32) -> Option<Rusage> {
 pub fn reaped(h: HANDLE) -> Rusage {
     let mut r = [0; 18];
     fill(&mut r, cpu_times(h, false), &mem(h));
+    LAST.set(r);
     let mut c = CHILDREN.lock().unwrap();
     let usec = |s: i64, u: i64| s * 1_000_000 + u;
     let ut = usec(c[0], c[1]) + usec(r[0], r[1]);
