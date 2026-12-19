@@ -14,7 +14,8 @@ use iced_x86::{Decoder, DecoderOptions, Register};
 use std::arch::{asm, global_asm};
 use std::collections::HashSet;
 use std::mem::offset_of;
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::Debug::*;
 use windows_sys::Win32::System::Memory::*;
@@ -161,6 +162,26 @@ global_asm!(
     "mov qword ptr [r11 + {stop}], 3",
     "jmp winlinux_exit_to_host",
 
+    // Host copy to/from guest memory that survives a concurrent munmap/mprotect
+    // (D-G13): win64 (dst, src, n) -> 0, or 1 if `rep movsb` faulted (the VEH moves
+    // RIP from copy_insn to copy_fixup).
+    ".globl winlinux_copy_guest",
+    "winlinux_copy_guest:",
+    "push rdi", "push rsi",
+    "mov rdi, rcx", "mov rsi, rdx", "mov rcx, r8",
+    "cld",
+    ".globl winlinux_copy_insn",
+    "winlinux_copy_insn:",
+    "rep movsb",
+    "xor eax, eax",
+    "pop rsi", "pop rdi",
+    "ret",
+    ".globl winlinux_copy_fixup",
+    "winlinux_copy_fixup:",
+    "mov eax, 1",
+    "pop rsi", "pop rdi",
+    "ret",
+
     // Entered via VEH redirect after a guest fault; GPRs already copied by the VEH.
     ".globl winlinux_fault_entry",
     "winlinux_fault_entry:",
@@ -184,6 +205,21 @@ unsafe extern "win64" {
     fn winlinux_syscall_entry();
     fn winlinux_fault_entry();
     fn winlinux_async_entry();
+    fn winlinux_copy_guest(dst: *mut u8, src: *const u8, n: usize) -> u32;
+    fn winlinux_copy_insn();
+    fn winlinux_copy_fixup();
+}
+
+/// Copies `n` bytes from `src` to `dst`, either of which may be guest memory that
+/// another guest thread unmaps or protects meanwhile: returns false instead of
+/// crashing the process if an access faults (the bytes before it are copied).
+/// # Safety
+/// The ranges must not overlap and must not cover host memory other than plain
+/// buffers owned by the caller (a fault there is also turned into `false`).
+pub unsafe fn copy_guest(dst: *mut u8, src: *const u8, n: usize) -> bool {
+    let _ = g(); // the VEH that does the fix-up
+    // SAFETY: per the contract; faults are caught by the VEH (see winlinux_copy_insn).
+    n == 0 || unsafe { winlinux_copy_guest(dst, src, n) } == 0
 }
 
 struct Globals {
@@ -320,6 +356,75 @@ pub fn register_ud2_site(rip: u64) {
     g().ud2_sites.write().unwrap().insert(rip);
 }
 
+/// Name of the VMAs holding rewriter stubs (see `mem.rs`, which registers them here).
+pub const STUB_VMA: &str = "[syscall stubs]";
+
+/// `[lo, hi)` pairs of stub code that `interrupt` must not stop a thread in: an `fs:`
+/// stub keeps a live guest register in the single TEB scratch slot, which a signal
+/// handler's own stubs would overwrite (D-G24). Lock-free for `interrupt`, whose
+/// target thread is suspended and may hold any lock. Free slots are (0, 0).
+const MAX_STUB_RANGES: usize = 4096;
+static STUB_RANGES: [AtomicU64; 2 * MAX_STUB_RANGES] =
+    [const { AtomicU64::new(0) }; 2 * MAX_STUB_RANGES];
+static STUB_USED: AtomicUsize = AtomicUsize::new(0);
+static STUB_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn register_stub_range(lo: u64, hi: u64) {
+    let _g = STUB_LOCK.lock().unwrap();
+    let n = STUB_USED.load(Ordering::Relaxed);
+    let slot = (0..n).find(|&i| STUB_RANGES[2 * i + 1].load(Ordering::Relaxed) == 0);
+    if (0..n).any(|i| {
+        STUB_RANGES[2 * i].load(Ordering::Relaxed) == lo
+            && STUB_RANGES[2 * i + 1].load(Ordering::Relaxed) == hi
+    }) {
+        return;
+    }
+    let i = match slot {
+        Some(i) => i,
+        None if n < MAX_STUB_RANGES => n,
+        // shortcut: past 4096 live stub regions async signals may again land in a stub
+        // (D-G24); grow the table if dlopen-heavy images ever get here.
+        None => return,
+    };
+    // lo first, hi (Release) last: a reader that sees hi also sees lo.
+    STUB_RANGES[2 * i].store(lo, Ordering::Relaxed);
+    STUB_RANGES[2 * i + 1].store(hi, Ordering::Release);
+    if i == n {
+        STUB_USED.store(n + 1, Ordering::Release);
+    }
+}
+
+/// Forgets stub ranges wholly inside [lo, hi) (the VMA was unmapped). A partly
+/// unmapped range stays registered: a spurious Retry only delays a signal.
+pub fn unregister_stub_range(lo: u64, hi: u64) {
+    let _g = STUB_LOCK.lock().unwrap();
+    for i in 0..STUB_USED.load(Ordering::Relaxed) {
+        let (a, b) = (
+            STUB_RANGES[2 * i].load(Ordering::Relaxed),
+            STUB_RANGES[2 * i + 1].load(Ordering::Relaxed),
+        );
+        if b != 0 && a >= lo && b <= hi {
+            STUB_RANGES[2 * i + 1].store(0, Ordering::Release);
+            STUB_RANGES[2 * i].store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// True if `rip` is inside rewriter stub code or the syscall entry stub page.
+pub fn in_stub(rip: u64) -> bool {
+    if G.get()
+        .is_some_and(|g| rip.wrapping_sub(g.entry_stub) < 4096)
+    {
+        return true;
+    }
+    let n = STUB_USED.load(Ordering::Acquire);
+    (0..n).any(|i| {
+        let hi = STUB_RANGES[2 * i + 1].load(Ordering::Acquire);
+        let lo = STUB_RANGES[2 * i].load(Ordering::Relaxed);
+        lo <= rip && rip < hi
+    })
+}
+
 /// True if the CPU and OS allow user-mode WRFSBASE (CPUID.7.0:EBX[0]).
 pub fn has_fsgsbase() -> bool {
     let r = std::arch::x86_64::__cpuid_count(7, 0);
@@ -423,8 +528,10 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
             Kick::Retry
         } else if std::ptr::read_volatile(&(*ctx).in_guest) == 0 {
             Kick::InHost
-        } else if is_host_code(c.0.Rip) {
-            Kick::Retry // enter/exit asm, the VEH, or an exception dispatch
+        } else if is_host_code(c.0.Rip) || in_stub(c.0.Rip) {
+            // enter/exit asm, the VEH, an exception dispatch, or a rewriter stub that may
+            // hold a guest register in the TEB scratch slot (D-G24)
+            Kick::Retry
         } else {
             let (rip, r11) = (c.0.Rip, c.0.R11);
             c.0.Rip = winlinux_async_entry as *const () as u64;
@@ -448,6 +555,15 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     let Some(gl) = G.get() else {
         return CONTINUE_SEARCH;
     };
+    // 0. A host copy of guest memory faulted (D-G13): make it return the error.
+    // SAFETY: the OS passes valid pointers.
+    let (rec0, c0) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if rec0.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && c0.Rip == winlinux_copy_insn as *const () as u64
+    {
+        c0.Rip = winlinux_copy_fixup as *const () as u64;
+        return CONTINUE_EXECUTION;
+    }
     // SAFETY: TlsGetValue on our own slot; null for non-guest threads.
     let ctxp = unsafe { TlsGetValue(gl.tls_index) } as *mut ThreadCtx;
     if ctxp.is_null() {

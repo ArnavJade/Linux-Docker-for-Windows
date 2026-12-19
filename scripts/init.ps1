@@ -65,6 +65,8 @@ if ($Stage -ge 0) {
   if ($Stage -ge 2) {
     # fixtures that end with a deliberate non-zero code map it to 0 when it is the expected one
     Invoke-Expect 's2-threads-fixture' '^threads OK$' { & $wl run --host-elf target/fixtures/threads alpine:3.20; if ($LASTEXITCODE -eq 5) { $global:LASTEXITCODE = 0 } }
+    # D-G24: thousands of tgkills into fs:-stub-heavy code never corrupt a register
+    Invoke-Expect 's2-sigstress-fixture' '^sigstress OK$' { & $wl run --host-elf target/fixtures/sigstress alpine:3.20 }
     Invoke-Expect 's2-signals-fixture' '^signals OK$' { & $wl run --host-elf target/fixtures/signals alpine:3.20; if ($LASTEXITCODE -eq 7) { $global:LASTEXITCODE = 0 } }
   }
   if ($Stage -ge 3) {
@@ -75,6 +77,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-net-fixture' '^net OK$' { & $wl run --host-elf target/fixtures/net alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
+    # madvise/mprotect/mincore/mlock/msync semantics (D-G3..D-G11)
+    Invoke-Expect 's3-memadv-fixture' '^memadv OK$' { & $wl run --host-elf target/fixtures/memadv alpine:3.20 }
     Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
     Invoke-Expect 's3-restart-fixture' '^restart OK$' { & $wl run --host-elf target/fixtures/restart alpine:3.20 }
     Invoke-Expect 's3-locks-fixture' '^locks OK$' { & $wl run --host-elf target/fixtures/locks alpine:3.20 }

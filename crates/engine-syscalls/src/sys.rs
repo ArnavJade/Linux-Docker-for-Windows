@@ -506,6 +506,13 @@ impl Process {
         let start = self
             .mem
             .map(addr, len, PROT_READ | PROT_WRITE, fixed, noreplace, &name)?;
+        if matches!(f.kind, FileKind::Host { .. }) {
+            let backing = engine_cpu::mem::Backing {
+                file: f.clone(),
+                offset: off,
+            };
+            self.mem.set_backing(start, backing);
+        }
         let n = (len as usize).min(f.size().saturating_sub(off) as usize);
         if n > 0 {
             let buf = slice_mut(&self.mem, start, n)?;
@@ -551,18 +558,96 @@ impl Process {
             return Err(EINVAL);
         }
         let len = page_up(len);
-        if prot & PROT_EXEC != 0 && !self.mem.check(addr, len, PROT_EXEC) {
-            // Newly executable code (JIT, loader without PROT_EXEC at mmap time): rewrite it.
-            self.mem.protect(addr, len, PROT_READ | PROT_WRITE)?;
-            self.cpu
-                .on_exec_mapping(&self.mem, addr, len)
-                .map_err(|e| {
-                    eprintln!("winlinux: rewrite at {addr:#x} failed: {e}");
-                    ENOMEM
-                })?;
+        if !self.mem.check_mapped(addr, len) {
+            return Err(ENOMEM);
+        }
+        if prot & PROT_EXEC != 0 {
+            // Newly executable loaded code (loader without PROT_EXEC at mmap time):
+            // rewrite only the pieces that hold it; JIT/stack memory and code that is
+            // already executable are left alone (D-G4/D-G5, mem.rs exec_sweep_ranges).
+            for (lo, hi) in self.mem.exec_sweep_ranges(addr, len) {
+                self.mem.protect(lo, hi - lo, PROT_READ | PROT_WRITE)?;
+                self.cpu
+                    .on_exec_mapping(&self.mem, lo, hi - lo)
+                    .map_err(|e| {
+                        eprintln!("winlinux: rewrite at {lo:#x} failed: {e}");
+                        ENOMEM
+                    })?;
+            }
         }
         self.mem.protect(addr, len, prot)?;
         ok(0)
+    }
+
+    /// msync(2): writes shared file views in the range back to their files.
+    fn msync(&self, addr: u64, len: u64, flags: u64) -> R<Flow> {
+        const MS_ASYNC: u64 = 1;
+        const MS_SYNC: u64 = 4;
+        if addr & 0xfff != 0
+            || flags & !7 != 0
+            || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC
+        {
+            return Err(EINVAL);
+        }
+        let end = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
+        self.mem.sync(addr, end)?;
+        ok(0)
+    }
+
+    /// mincore(2): one byte per page, 1 = resident (every committed page is).
+    fn mincore(&self, addr: u64, len: u64, vec: u64) -> R<Flow> {
+        if addr & 0xfff != 0 {
+            return Err(EINVAL);
+        }
+        let end = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
+        let v = self.mem.residency(addr, end)?;
+        crate::guest::write(&self.mem, vec, &v)?;
+        ok(0)
+    }
+
+    /// madvise(2). Only the advice that changes contents does anything; the rest are
+    /// hints (eager commit makes WILLNEED/POPULATE_* true already).
+    fn madvise(&self, addr: u64, len: u64, advice: i32) -> R<Flow> {
+        if addr & 0xfff != 0 {
+            return Err(EINVAL);
+        }
+        let end = addr.checked_add(page_up(len)).ok_or(EINVAL)?;
+        if len == 0 {
+            return ok(0);
+        }
+        match advice {
+            // DONTNEED, FREE, DONTNEED_LOCKED
+            MADV_DONTNEED | MADV_FREE | 24 => {
+                let refill = &mut |dst: &mut [u8], b: &engine_cpu::mem::Backing, off: u64| {
+                    let Some(f) = b.file.downcast_ref::<OpenFile>() else {
+                        return;
+                    };
+                    let mut done = 0;
+                    while done < dst.len() {
+                        match f.read(&mut dst[done..], Some(off + done as u64)) {
+                            Ok(k) if k > 0 => done += k,
+                            _ => break, // past EOF stays zero
+                        }
+                    }
+                };
+                self.mem.discard(addr, end, advice == MADV_FREE, refill)?;
+                ok(0)
+            }
+            // REMOVE needs hole punching in a shared mapping; Linux returns EINVAL for
+            // private ones and file systems without support, which callers handle.
+            // shortcut: EINVAL also for shared mappings; implement if a user needs it.
+            9 => Err(EINVAL),
+            // NORMAL..WILLNEED, DONTFORK..COLLAPSE (WIPEONFORK/DONTFORK are accepted but
+            // not honoured by fork; shortcut: record them in the VMA when fork.rs can).
+            0..=3 | 10..=23 | 25 => {
+                if !self.mem.check_mapped(addr, end - addr) {
+                    return Err(ENOMEM);
+                }
+                ok(0)
+            }
+            100 | 101 => Err(EPERM), // HWPOISON / SOFT_OFFLINE need CAP_SYS_ADMIN
+            _ => Err(EINVAL),
+        }
     }
 
     fn ioctl(&self, fd: u64, req: u32, arg: u64) -> R<Flow> {
@@ -1192,20 +1277,26 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(p.mem
                 .remap(a[0], a[1], a[2], a[3] & MREMAP_MAYMOVE as u64 != 0)?)
         }
-        26 | 27 => ok(0), // msync, mincore-ish no-ops
-        28 => {
-            if a[0] & 0xfff != 0 {
-                return Err(EINVAL);
+        26 => p.msync(a[0], a[1], a[2]),
+        27 => p.mincore(a[0], a[1], a[2]),
+        // mlock, munlock, mlock2: succeed on mapped ranges (RLIMIT_MEMLOCK reports
+        // unlimited). No VirtualLock: it fails past the small default working-set
+        // quota, and "never swapped" means little on a pageable host anyway.
+        149 | 150 | 325 => {
+            if nr == 325 && a[2] & !1 != 0 {
+                return Err(EINVAL); // only MLOCK_ONFAULT
             }
-            // DONTNEED zero-fills private memory; shared pages keep their contents
-            if matches!(a[2] as i32, MADV_DONTNEED)
-                && p.mem.check(a[0], a[1], PROT_WRITE)
-                && !p.mem.vma_at(a[0]).is_some_and(|(_, v)| v.shared)
-            {
-                slice_mut(m, a[0], a[1] as usize)?.fill(0);
+            let lo = engine_cpu::mem::page_down(a[0]);
+            let len = page_up((a[0] - lo).checked_add(a[1]).ok_or(EINVAL)?);
+            if !p.mem.check_mapped(lo, len) {
+                return Err(ENOMEM);
             }
             ok(0)
         }
+        // mlockall: MCL_CURRENT | MCL_FUTURE [| MCL_ONFAULT]; munlockall
+        151 if a[0] & !7 != 0 || a[0] & 3 == 0 => Err(EINVAL),
+        151 | 152 => ok(0),
+        28 => p.madvise(a[0], a[1], a[2] as i32),
         32 => {
             let f = p.fd(a[0])?;
             ok(p.fds.lock().unwrap().insert(f, false)?)

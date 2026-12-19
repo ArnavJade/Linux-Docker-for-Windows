@@ -119,8 +119,8 @@ git worktree/branch, merged into main by the coordinating session after review +
 `git worktree list` for unmerged `worktree-*` branches before redoing work:
   1. VFS: C-G1/2/3 atomic overlay mutations + metadata-only copy-up, C-G6/7
      stable st_ino + real timestamps (engine-vfs, vfs.rs stat).
-  2. Memory/CPU: B-G4/D-G24 kick inside fs: stub, D-G3 madvise, D-G4/5/9
-     mprotect, D4/D5 mincore/mlock/msync (engine-cpu, sys.rs memory arms).
+  2. Memory/CPU: MERGED (D56-D60), fixtures `sigstress.rs`, `memadv.rs`,
+     `crates/engine-cpu/tests/mem_tests.rs`; merged Stage 3 gate 50/50 green.
   3. Process: MERGED (b76feed): D51-D55, fixtures `children.rs`, `futex_ops.rs`.
   4. Containment: runcfg (image User/--user/--entrypoint/env/PATH/TERM/HOME/
      workdir), rlimits, sysinfo, getrusage/times, /proc quick wins, /dev/tty
@@ -643,6 +643,38 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
 * **D55** init (pid 1) ignores SIGKILL/SIGSTOP sent from inside the container
   (F38); PR_SET_NAME names the calling thread (process comm follows the main
   thread only; no /proc/<pid>/task/<tid>/comm yet).
+
+* **D56** Async kicks never stop a thread inside rewriter stubs (B-G4/D-G24):
+  `cpu::interrupt` returns Kick::Retry when RIP is in `[syscall stubs]` or the
+  entry-stub page; stub ranges are a lock-free 4096-slot table (the suspended
+  target may hold any lock) fed by `GuestMemory::protect` when a `cpu::STUB_VMA`
+  VMA becomes executable (covers fork children) and cleared on unmap. Without
+  it ~10/3000 tgkills into fs:-heavy code corrupted a register (fixture
+  `sigstress.rs`, gate `s2-sigstress-fixture`). Left: a synchronous fault on
+  the memory operand inside an fs: stub whose handler returns can still clobber
+  the scratch register (signal frame should save the TEB scratch slot).
+* **D57** madvise (D-G3): DONTNEED/FREE decommit+recommit private anon memory
+  with the VMA's protection (1 GiB in ~7 ms, no page touched); private file
+  pages are re-read through `Vma.backing` (set for host files in mmap);
+  executable / unknown-backing file pages keep their bytes (re-reading would
+  undo the syscall rewrite); shared mappings keep contents; partial ranges
+  ENOMEM; REMOVE EINVAL; unknown advice EINVAL. Left: backing lost after fork
+  or mremap; WIPEONFORK/DONTFORK accepted but not honoured.
+* **D58** mprotect(PROT_EXEC) policy (D-G4/5/9): sweep only private,
+  not-yet-executable file-backed, `[image]` or ELF-headed anonymous pieces;
+  never JIT, stack, heap or shared memory; executable pages are never made RW
+  (no X-strip race). Protection is applied per VMA (Windows first, then
+  metadata) for mixed shared/private ranges; ENOMEM if not fully mapped.
+  Left: mmap(MAP_SHARED|PROT_EXEC) still sweeps at mmap time (D-G18).
+* **D59** mincore (committed = resident), mlock/munlock/mlock2/mlockall/
+  munlockall (validate + ENOMEM, no VirtualLock), msync (FlushViewOfFile;
+  MS_SYNC does not FlushFileBuffers yet). Fixture `memadv.rs`, gate
+  `s3-memadv-fixture`.
+* **D60** Fault-tolerant host copies (D-G13): `cpu::copy_guest` is an asm
+  `rep movsb` with a VEH fix-up (checked first) that returns failure on an
+  access violation; `guest::{read, write, read_val, cstr}` use it and return
+  EFAULT. A thread munmapping a page during 20000 `access()` calls crashed the
+  old build every time. Left: `slice`/`slice_mut` borrows (~135 call sites).
 
 ## 5. Architecture as built (update as code lands)
 
