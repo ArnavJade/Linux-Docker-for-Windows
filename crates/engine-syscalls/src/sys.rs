@@ -1853,15 +1853,24 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         97 => prlimit(p, 0, a[0], 0, a[1]),
         160 => prlimit(p, 0, a[0], a[1], 0),
         98 => {
-            write(m, a[1], &[0u8; 144])?;
+            let r = crate::rusage::rusage(a[0] as i32).ok_or(EINVAL)?;
+            write_val(m, a[1], &r)?;
             ok(0)
         }
         99 => {
+            // same source as /proc/meminfo and /proc/uptime
+            let (total, _, free, swap, swap_free) = crate::vfs::host_mem();
             let si = Sysinfo {
                 uptime: crate::timer::mono().as_secs() as i64,
-                totalram: 16 << 30,
-                freeram: 8 << 30,
-                procs: 1,
+                totalram: total,
+                freeram: free,
+                totalswap: swap,
+                freeswap: swap_free,
+                procs: crate::proctab::list()
+                    .iter()
+                    .map(|i| i.threads.max(1))
+                    .sum::<u32>()
+                    .max(1) as u16,
                 mem_unit: 1,
                 ..Default::default()
             };
@@ -1869,10 +1878,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         100 => {
+            let (tms, ticks) = crate::rusage::times();
             if a[0] != 0 {
-                write(m, a[0], &[0u8; 32])?;
+                write_val(m, a[0], &tms)?;
             }
-            ok(p.start.elapsed().as_millis() as u64 / 10)
+            ok(ticks)
         }
         110 => ok(crate::proctab::ppid(p)),
         102 => ok(p.cred.lock().unwrap().uid[0]),

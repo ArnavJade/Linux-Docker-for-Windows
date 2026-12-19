@@ -11,6 +11,7 @@ pub mod netlink;
 pub mod pipe;
 pub mod proctab;
 pub mod rlimit;
+pub mod rusage;
 pub mod shm;
 pub mod sigbox;
 pub mod signal;

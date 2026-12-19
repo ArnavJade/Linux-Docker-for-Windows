@@ -936,7 +936,7 @@ const MOUNTINFO: &str = "1 0 0:42 / / rw,relatime - overlay overlay rw\n2 1 0:3 
 7 3 0:9 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k\n";
 
 /// (total, avail phys, free phys, total pagefile, avail pagefile) in bytes.
-fn host_mem() -> (u64, u64, u64, u64, u64) {
+pub(crate) fn host_mem() -> (u64, u64, u64, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: MEMORYSTATUSEX is plain data with dwLength set as the API requires.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
