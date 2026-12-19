@@ -111,6 +111,13 @@ pub fn rusage(who: i32) -> Option<Rusage> {
     Some(r)
 }
 
+/// User + kernel CPU seconds of this process.
+pub fn cpu_secs() -> u64 {
+    // SAFETY: pseudo-handle of this process.
+    let (u, k) = cpu_times(unsafe { GetCurrentProcess() }, false);
+    (u + k) / 10_000_000
+}
+
 /// Records a reaped child (handle still open) in RUSAGE_CHILDREN and returns its own
 /// rusage for wait4's 4th argument.
 pub fn reaped(h: HANDLE) -> Rusage {

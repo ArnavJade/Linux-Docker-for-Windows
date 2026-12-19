@@ -980,7 +980,7 @@ pub(crate) fn console_size() -> (u16, u16) {
 }
 
 /// prlimit64/getrlimit/setrlimit on this process; `pid` 0 = self.
-fn prlimit(p: &Process, pid: u32, res: u64, new: u64, old: u64) -> R<Flow> {
+fn prlimit(p: &Arc<Process>, pid: u32, res: u64, new: u64, old: u64) -> R<Flow> {
     if pid != 0 && pid != p.pid && pid != crate::current_tid() {
         // shortcut: other processes' limits live in their own address space.
         return Err(if crate::proctab::get(pid).is_some() {
@@ -993,6 +993,7 @@ fn prlimit(p: &Process, pid: u32, res: u64, new: u64, old: u64) -> R<Flow> {
     if new != 0 {
         let caps = p.cred.lock().unwrap().caps.eff;
         crate::rlimit::set(res, read_val(&p.mem, new)?, caps)?;
+        crate::rlimit::start(p);
     }
     if old != 0 {
         write_val(&p.mem, old, &cur)?;
@@ -2622,6 +2623,7 @@ fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
     if flags & CLONE_VM == 0 {
         return Err(EINVAL);
     }
+    crate::rlimit::check_nproc(p)?;
     let tid = p.next_tid.fetch_add(1, Ordering::Relaxed);
     let mut c = ThreadCtx::new();
     c.regs = ctx.regs.clone();
@@ -2778,6 +2780,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
 fn truncate(f: &OpenFile, len: u64) -> R<Flow> {
     match &f.kind {
         FileKind::Host { file, .. } if f.writable() => {
+            crate::rlimit::check_fsize(len)?;
             file.set_len(len)
                 .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
             ok(0)

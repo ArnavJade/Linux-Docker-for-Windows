@@ -3,19 +3,31 @@
 //! (fork.rs `save`/`load`) and execve keeps it, like Linux.
 //! Defaults = what a container gets on a stock Docker host (containerd's unit:
 //! LimitNOFILE/NPROC/CORE=infinity; kernel defaults for the rest).
-//! shortcut: only RLIMIT_NOFILE is enforced (fd table); CPU/FSIZE/AS/NPROC are stored
-//! and reported, until Stage 4 job objects.
+//! Enforced: NOFILE (fd table), FSIZE (vfs write / truncate), AS + DATA (engine-cpu
+//! mem.rs, fed through `apply`), NPROC (fork/clone), CPU (`start`'s watcher thread).
+//! shortcut: STACK, RSS, MEMLOCK, ... are stored and reported only.
+use crate::Process;
 use crate::R;
 use engine_abi::Rlimit;
 use engine_abi::errno::*;
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const NLIMITS: usize = 16;
 pub const NOFILE: usize = 7;
+const CPU: usize = 0;
+const FSIZE: usize = 1;
+const DATA: usize = 2;
+const NPROC: usize = 6;
+const AS: usize = 9;
+const SIGXCPU: u32 = 24;
+const SIGXFSZ: u32 = 25;
 /// fs.nr_open: the highest RLIMIT_NOFILE anyone may set.
 pub const NR_OPEN: u64 = 1 << 20;
 const INF: u64 = u64::MAX;
 const CAP_SYS_RESOURCE: u64 = 1 << 24;
+const CAP_SYS_ADMIN: u64 = 1 << 21;
 
 const fn l(cur: u64, max: u64) -> Rlimit {
     Rlimit {
@@ -61,7 +73,77 @@ pub fn set(res: u64, new: Rlimit, cap_eff: u64) -> R<()> {
     let old = t.get_mut(res as usize).ok_or(EINVAL)?;
     check(old, &new, cap_eff, res as usize)?;
     *old = new;
+    drop(t);
+    apply();
     Ok(())
+}
+
+/// Publishes the AS/DATA soft limits to the memory manager.
+pub fn apply() {
+    let t = *LIMITS.lock().unwrap();
+    engine_cpu::mem::AS_LIMIT.store(t[AS].rlim_cur, Ordering::Relaxed);
+    engine_cpu::mem::DATA_LIMIT.store(t[DATA].rlim_cur, Ordering::Relaxed);
+}
+
+/// Run after every limit change or fork-child setup: memory limits + the CPU watcher.
+pub fn start(p: &Arc<Process>) {
+    apply();
+    static WATCH: AtomicBool = AtomicBool::new(false);
+    if get(CPU as u64).is_ok_and(|r| r.rlim_cur != INF) && !WATCH.swap(true, Ordering::SeqCst) {
+        let weak = Arc::downgrade(p);
+        std::thread::spawn(move || {
+            let mut last = None;
+            // shortcut: polls every 100 ms, so SIGXCPU/SIGKILL are up to 100 ms late.
+            while let Some(p) = weak.upgrade() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let r = get(CPU as u64).unwrap();
+                if r.rlim_cur == INF {
+                    WATCH.store(false, Ordering::SeqCst);
+                    return;
+                }
+                let t = crate::rusage::cpu_secs();
+                if t >= r.rlim_max {
+                    p.raise(crate::signal::SigInfo::user(crate::signal::SIGKILL, 0));
+                } else if t >= r.rlim_cur && last != Some(t) {
+                    last = Some(t); // Linux: at the soft limit, then once per second
+                    p.raise(crate::signal::SigInfo::user(SIGXCPU, 0));
+                }
+            }
+        });
+    }
+}
+
+/// RLIMIT_FSIZE soft limit.
+pub fn fsize() -> u64 {
+    LIMITS.lock().unwrap()[FSIZE].rlim_cur
+}
+
+/// A regular file would grow to `end` bytes: Err(EFBIG) + SIGXFSZ to this thread past the limit.
+pub fn check_fsize(end: u64) -> R<()> {
+    if end > fsize() {
+        crate::signal::raise_thread(SIGXFSZ);
+        return Err(EFBIG);
+    }
+    Ok(())
+}
+
+/// fork/clone: EAGAIN when the caller's real uid already runs >= RLIMIT_NPROC tasks,
+/// unless it holds CAP_SYS_ADMIN or CAP_SYS_RESOURCE.
+pub fn check_nproc(p: &Process) -> R<()> {
+    let lim = LIMITS.lock().unwrap()[NPROC].rlim_cur;
+    let (uid, caps) = {
+        let c = p.cred.lock().unwrap();
+        (c.uid[1], c.caps.eff)
+    };
+    if lim == INF || caps & (CAP_SYS_ADMIN | CAP_SYS_RESOURCE) != 0 {
+        return Ok(());
+    }
+    let n: u64 = crate::proctab::list()
+        .iter()
+        .filter(|i| i.uid == uid)
+        .map(|i| i.threads.max(1) as u64)
+        .sum();
+    if n >= lim { Err(EAGAIN) } else { Ok(()) }
 }
 
 fn check(old: &Rlimit, new: &Rlimit, cap_eff: u64, res: usize) -> R<()> {
