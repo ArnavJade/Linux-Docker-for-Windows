@@ -163,16 +163,30 @@ impl Layer {
         };
         let _g = self.gated()?;
         let tx = db.begin_write().map_err(dberr)?;
-        let r = {
+        let (r, doomed) = {
             let mut w = Writer {
                 inodes: tx.open_table(INODES).map_err(dberr)?,
                 dirents: tx.open_table(DIRENTS).map_err(dberr)?,
                 meta: tx.open_table(META).map_err(dberr)?,
+                doomed: Vec::new(),
             };
-            f(&mut w)?
+            let r = f(&mut w)?;
+            (r, std::mem::take(&mut w.doomed))
         };
         tx.commit().map_err(dberr)?;
+        // Opened with FILE_SHARE_DELETE, so open FDs keep reading unlinked data.
+        // A kill right here leaves orphan data files (space only); inos are never reused.
+        for ino in doomed {
+            if let Some(p) = self.data_file(ino) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
         Ok(r)
+    }
+
+    /// Host file holding upper inode `ino`'s bytes (Data::Upper).
+    pub fn data_file(&self, ino: u64) -> Option<PathBuf> {
+        Some(self.upper_dir.as_ref()?.join(format!("{ino:016x}")))
     }
 }
 
@@ -233,6 +247,9 @@ pub struct Writer<'t> {
     inodes: Table<'t, u64, &'static [u8]>,
     dirents: Table<'t, (u64, &'static [u8]), u64>,
     meta: Table<'t, &'static str, u64>,
+    /// Inodes whose upper data file goes once the transaction has committed: a
+    /// kill before the commit must not leave a dirent without its data.
+    pub doomed: Vec<u64>,
 }
 
 impl Writer<'_> {

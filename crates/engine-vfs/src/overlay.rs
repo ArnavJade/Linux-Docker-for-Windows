@@ -291,10 +291,8 @@ impl Overlay {
 
     fn upper_file(&self, ino: u64) -> PathBuf {
         self.layers[0]
-            .upper_dir
-            .as_ref()
+            .data_file(ino)
             .expect("upper layer has data dir")
-            .join(format!("{ino:016x}"))
     }
 
     /// Current size (upper files are measured on disk since writes bypass the DB).
@@ -582,8 +580,7 @@ impl Overlay {
         }
         w.remove_inode(ino)?;
         if n.data == Data::Upper {
-            // Opened with FILE_SHARE_DELETE, so open FDs keep reading the unlinked data.
-            let _ = std::fs::remove_file(self.upper_file(ino));
+            w.doomed.push(ino); // deleted after the commit (Layer::write)
         }
         Ok(())
     }
