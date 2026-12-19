@@ -151,7 +151,7 @@ pub fn send(p: &Process, pid: u32, sig: u32) -> R<()> {
 
 /// `send` with a SIGCHLD job-control notice (si_code << 16 | si_status).
 pub fn send_code(p: &Process, pid: u32, sig: u32, code: u32) -> R<()> {
-    let (sec, ev) = names(&p.hostname, pid);
+    let (sec, _) = names(&p.hostname, pid);
     // SAFETY: handles and view are local to this call and closed before return.
     unsafe {
         let h = OpenFileMappingW(FILE_MAP_WRITE, 0, sec.as_ptr());
@@ -168,26 +168,41 @@ pub fn send_code(p: &Process, pid: u32, sig: u32, code: u32) -> R<()> {
             }
             if ok { Ok(()) } else { Err(ESRCH) }
         } else {
-            let v = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 4096);
-            let e = OpenEventW(EVENT_MODIFY_STATE, 0, ev.as_ptr());
-            let r = if v.Value.is_null() || e.is_null() {
-                Err(ESRCH)
-            } else {
-                let mb = &*(v.Value as *const Mailbox);
-                mb.from[sig as usize].store(p.pid, Ordering::SeqCst);
-                mb.code[sig as usize].store(code, Ordering::SeqCst);
-                mb.pending.fetch_or(signal::bit(sig), Ordering::SeqCst);
-                SetEvent(e);
-                Ok(())
-            };
-            if !v.Value.is_null() {
-                UnmapViewOfFile(v);
-            }
-            if !e.is_null() {
-                CloseHandle(e);
-            }
-            r
+            post(&p.hostname, pid, sig, p.pid, code)
         };
+        CloseHandle(h);
+        r
+    }
+}
+
+/// Posts `sig` to process `pid` of container `host` without being a guest process
+/// (the Docker API daemon: `from` = 0). Not for SIGKILL (terminate the host process).
+pub fn post(host: &[u8], pid: u32, sig: u32, from: u32, code: u32) -> R<()> {
+    let (sec, ev) = names(host, pid);
+    // SAFETY: handles and view are local to this call and closed before return.
+    unsafe {
+        let h = OpenFileMappingW(FILE_MAP_WRITE, 0, sec.as_ptr());
+        if h.is_null() {
+            return Err(ESRCH);
+        }
+        let v = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 4096);
+        let e = OpenEventW(EVENT_MODIFY_STATE, 0, ev.as_ptr());
+        let r = if v.Value.is_null() || e.is_null() {
+            Err(ESRCH)
+        } else {
+            let mb = &*(v.Value as *const Mailbox);
+            mb.from[sig as usize].store(from, Ordering::SeqCst);
+            mb.code[sig as usize].store(code, Ordering::SeqCst);
+            mb.pending.fetch_or(signal::bit(sig), Ordering::SeqCst);
+            SetEvent(e);
+            Ok(())
+        };
+        if !v.Value.is_null() {
+            UnmapViewOfFile(v);
+        }
+        if !e.is_null() {
+            CloseHandle(e);
+        }
         CloseHandle(h);
         r
     }

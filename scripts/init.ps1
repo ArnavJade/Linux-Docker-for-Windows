@@ -48,7 +48,7 @@ Invoke-Step 'build-fixtures' { powershell -NoProfile -File scripts/build-fixture
 Invoke-Step 'unit-tests' { cargo test --workspace }
 
 if ($Stage -ge 0) {
-  Invoke-Step 'build-release' { cargo build --release -p cli-runner }
+  Invoke-Step 'build-release' { cargo build --release -p cli-runner -p docker-api }
   $wl = Join-Path $root 'target/release/winlinux.exe'
   if ($Stage -ge 0) {
     foreach ($img in 'alpine:3.20', 'debian:bookworm-slim') {
@@ -172,6 +172,19 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-bind-host-check2' '^host-ok$' { if ((Get-Content (Join-Path $bm 'kid.txt')) -eq 'kid' -and (Get-Content (Join-Path $bm 'm.bin')) -eq 'XYZdef' -and -not (Test-Path (Join-Path $bm 'u.txt'))) { 'host-ok' } }
     # a --user container writes its volume (bind mounts report 0777 like Docker Desktop; C1 checks)
     Invoke-Expect 's3-bind-user' '^1000-hi-ok$' { & $wl run --user 1000 -v ('{0}:/data' -f $bm) alpine:3.20 sh -c 'echo hi > /data/uf && printf %s- $(id -u) $(cat /data/uf) && unlink /data/uf && echo ok' }
+  }
+  if ($Stage -ge 5) {
+    # S5-01: Docker Engine API daemon. Integration tests (ephemeral port, own state dir) + curl on a real port.
+    Invoke-Step 's5-dockerd-tests' { cargo test -p docker-api -- --ignored --test-threads=2 }
+    $dd = Join-Path $root 'target/release/winlinux-dockerd.exe'
+    $dp = Start-Process -FilePath $dd -ArgumentList '--host', 'tcp://127.0.0.1:23750', '--pipe', 'wl_gate', '--state-dir', (Join-Path $root '.harness/tmp/dockerd-gate') -PassThru -WindowStyle Hidden
+    try {
+      Start-Sleep -Seconds 2
+      Invoke-Expect 's5-curl-version' '"ApiVersion":"1.45"' { curl.exe -s http://127.0.0.1:23750/v1.45/version }
+      $cid = (curl.exe -s -X POST -H 'Content-Type: application/json' -d '{"Image":"alpine:3.20","Cmd":["echo","curl-hi"]}' http://127.0.0.1:23750/containers/create | ConvertFrom-Json).Id
+      Invoke-Expect 's5-curl-run' 'curl-hi' { curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/start"; curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/wait"; curl.exe -s "http://127.0.0.1:23750/containers/$cid/logs?stdout=1" | Out-String }
+      curl.exe -s -X DELETE "http://127.0.0.1:23750/containers/$cid?force=1" | Out-Null
+    } finally { Stop-Process -Id $dp.Id -Force -ErrorAction SilentlyContinue }
   }
 }
 Write-Host 'ALL GREEN'
