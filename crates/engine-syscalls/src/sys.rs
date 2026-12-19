@@ -4,6 +4,7 @@
 use crate::guest::{
     self, cstr, drain, fill, path as gpath, read_val, slice, slice_mut, write, write_val,
 };
+use crate::perm::{MAY_EXEC, MAY_WRITE};
 use crate::vfs::{
     Dev, FdEntry, FileKind, OpenFile, Target, VNode, getrandom, join, stat_to_statx, virt_stat,
 };
@@ -292,6 +293,7 @@ impl Process {
                 if node.inode.is_symlink() {
                     return Err(ELOOP);
                 }
+                self.may(&node.inode, crate::perm::open_mask(flags))?;
                 self.vfs.open_node(comps, node, flags)?
             }
             Target::OvMissing { parent, name } => {
@@ -301,6 +303,7 @@ impl Process {
                 if path.ends_with(b"/") {
                     return Err(EISDIR);
                 }
+                self.may_dir(&parent)?;
                 let m = mode & !self.umask.load(Ordering::Relaxed);
                 let node = match self.vfs.create_file(&parent, &name, m, self.owner()) {
                     // another process created it since the lookup: plain O_CREAT opens it
@@ -896,9 +899,16 @@ impl Process {
     fn set_times(&self, comps: &[Vec<u8>], times: u64) -> R<Flow> {
         let n = now();
         let mtime = if times == 0 {
+            self.may_touch(comps)?;
             Some((n.as_secs() as i64, n.subsec_nanos()))
         } else {
             let t: [Timespec; 2] = read_val(&self.mem, times)?;
+            // explicit times: owner/CAP_FOWNER; only NOW/OMIT: write access suffices
+            match (t[0].tv_nsec, t[1].tv_nsec) {
+                (UTIME_OMIT, UTIME_OMIT) => {}
+                (UTIME_NOW | UTIME_OMIT, UTIME_NOW | UTIME_OMIT) => self.may_touch(comps)?,
+                _ => drop(self.may_own(comps)?),
+            }
             match t[1].tv_nsec {
                 UTIME_OMIT => None,
                 UTIME_NOW => Some((n.as_secs() as i64, n.subsec_nanos())),
@@ -1212,12 +1222,26 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let (dirfd, pathp, mode, flags) = if nr == 21 {
                 (AT_FDCWD as u64, a[0], a[1], 0)
             } else {
-                (a[0], a[1], a[2], a[3] as u32)
+                (a[0], a[1], a[2], if nr == 439 { a[3] as u32 } else { 0 })
             };
-            let s = p.stat_at(dirfd, pathp, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))?;
-            if mode & 1 != 0 && s.st_mode & S_IFMT != S_IFDIR && s.st_mode & 0o111 == 0 {
-                return Err(EACCES);
+            if mode & !7 != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_EACCESS) != 0 {
+                return Err(EINVAL);
             }
+            let s = p.stat_at(dirfd, pathp, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))?;
+            let i = Inode {
+                mode: s.st_mode,
+                uid: s.st_uid,
+                gid: s.st_gid,
+                ..Default::default()
+            };
+            let c = p.cred.lock().unwrap();
+            // real ids unless faccessat2(AT_EACCESS)
+            let c = if flags & AT_EACCESS != 0 {
+                c.clone()
+            } else {
+                c.for_access()
+            };
+            c.may(&i, mode as u32)?;
             ok(0)
         }
         23 | 270 => {
@@ -1824,6 +1848,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         76 => {
             let comps = p.ov_comps(AT_FDCWD as u64, a[0], true, false)?;
             let node = p.vfs.ov.walk(&comps)?;
+            p.may(&node.inode, MAY_WRITE)?;
             let f = p.vfs.open_node(comps, node, O_WRONLY)?;
             truncate(&f, a[1])
         }
@@ -1844,7 +1869,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         81 => {
             let comps = match &p.fd(a[0])?.kind {
-                FileKind::Dir { comps, .. } => comps.clone(),
+                FileKind::Dir { comps, node, .. } => {
+                    if let Some(n) = node {
+                        p.may(&n.inode, MAY_EXEC)?;
+                    }
+                    comps.clone()
+                }
                 _ => return Err(ENOTDIR),
             };
             *p.cwd.lock().unwrap() = comps;
@@ -1863,7 +1893,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if !sexists {
                 return Err(ENOENT);
             }
-            let (dp, dn, _) = p.parent_of(nd, np)?;
+            p.may_delete(&sp, &sn)?;
+            let (dp, dn, dexists) = p.parent_of(nd, np)?;
+            if dexists {
+                p.may_delete(&dp, &dn)?;
+            } else {
+                p.may_dir(&dp)?;
+            }
             let (src, dst) = (
                 crate::inotify::probe(&sp, &sn),
                 crate::inotify::probe(&dp, &dn),
@@ -1885,6 +1921,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if exists {
                 return Err(EEXIST);
             }
+            p.may_dir(&parent)?;
             let mut i = Inode::dir(mode as u32 & !p.umask.load(Ordering::Relaxed));
             i.mtime = crate::vfs::now_secs();
             p.create(&parent, &name, i)?;
@@ -1901,6 +1938,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if exists {
                 return Err(EEXIST);
             }
+            p.may_dir(&parent)?;
             let kind = match mode & S_IFMT {
                 0 => S_IFREG,
                 k @ (S_IFREG | S_IFIFO | S_IFSOCK) => k,
@@ -1952,6 +1990,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if !exists {
                 return Err(ENOENT);
             }
+            p.may_delete(&parent, &name)?;
             let pre = crate::inotify::probe(&parent, &name);
             p.vfs.ov.remove(&parent, &name, dir)?;
             crate::inotify::removed(&parent, &name, pre);
@@ -1968,6 +2007,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if exists {
                 return Err(EEXIST);
             }
+            p.may_dir(&dp)?;
+            p.may_link(&src)?;
             p.vfs.ov.link(&src, &dp, &dn)?;
             crate::inotify::created(&dp, &dn, false);
             crate::inotify::attrib(&src);
@@ -1984,6 +2025,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if exists {
                 return Err(EEXIST);
             }
+            p.may_dir(&parent)?;
             let i = Inode {
                 mode: S_IFLNK | 0o777,
                 nlink: 1,
@@ -2003,9 +2045,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 91 => (p.fd_comps(a[0])?, a[1]),
                 _ => (p.ov_comps(a[0], a[1], true, false)?, a[2]),
             };
-            p.vfs.ov.set_meta(&comps, |i| {
-                i.mode = (i.mode & S_IFMT) | (mode as u32 & 0o7777)
-            })?;
+            let bits = p.chmod_bits(&comps, mode as u32)?;
+            p.vfs
+                .ov
+                .set_meta(&comps, |i| i.mode = (i.mode & S_IFMT) | bits)?;
             crate::inotify::attrib(&comps);
             ok(0)
         }
@@ -2031,7 +2074,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     )
                 }
             };
+            let kill = p.chown_check(&comps, uid, gid)?;
             p.vfs.ov.set_meta(&comps, |i| {
+                if let Some(m) = kill {
+                    i.mode = m;
+                }
                 if uid != u32::MAX {
                     i.uid = uid;
                 }
@@ -2483,6 +2530,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     return p.set_times(&comps, 0);
                 }
                 let t: [Timeval; 2] = read_val(m, tv)?;
+                p.may_own(&comps)?;
                 p.vfs.ov.set_meta(&comps, |i| {
                     (i.mtime, i.mtime_nsec) = (t[1].tv_sec, t[1].tv_usec as u32 * 1000)
                 })?;

@@ -87,6 +87,9 @@ if ($Stage -ge 0) {
     # job control: SIGSTOP/SIGCONT, wait4 WUNTRACED/WCONTINUED, SIGTERM held while stopped
     Invoke-Expect 's3-jobctl-fixture' '^jobctl OK$' { & $wl run --host-elf target/fixtures/jobctl alpine:3.20 }
     Invoke-Expect 's3-splice-fixture' '^splice OK$' { & $wl run --host-elf target/fixtures/splice alpine:3.20 }
+    # DAC permission checks (C1)
+    Invoke-Expect 's3-perm-fixture' '^perm OK$' { & $wl run --host-elf target/fixtures/perm alpine:3.20 }
+    Invoke-Expect 's3-dac-nobody' '^denied-denied-ok$' { & $wl run --user nobody alpine:3.20 sh -c 'cat /etc/shadow 2>/dev/null || printf denied-; touch /x 2>/dev/null || printf denied-; touch /tmp/y && echo ok' }
     # pidfd_open/send_signal/waitid(P_PIDFD), clone3 thread + fork + CLONE_PIDFD (B7/B8)
     Invoke-Expect 's3-pidfd-fixture' '^pidfd OK$' { & $wl run --host-elf target/fixtures/pidfd alpine:3.20 }
     Invoke-Expect 's3-python-pidfd' '^True 1 1 7$' { & $wl run python:3.12-slim python3 -c 'import os,select,time; p=os.fork(); (time.sleep(0.3), os._exit(7)) if p==0 else None; fd=os.pidfd_open(p); q=select.poll(); q.register(fd,select.POLLIN); a=q.poll(0); b=q.poll(10000); r=os.waitid(os.P_PIDFD,fd,os.WEXITED); print(a==[], len(b), r.si_code, r.si_status)' }

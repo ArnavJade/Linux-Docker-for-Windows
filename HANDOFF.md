@@ -890,6 +890,49 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   restart command exists (S5 docker start) - then sweep upper/<ino> files with
   no Data::Upper inode at mount, before any guest runs.
   Test `overlay_tests::sweep_removes_only_dead_containers`.
+* **D83** (C1, part 1) DAC permission checks, `perm.rs`: `Cred::may(inode,
+  mask)` = Linux generic_permission (exactly one of owner/group/other classes,
+  groups = egid + supplementary) + overrides: CAP_DAC_OVERRIDE (all, but exec of
+  a non-directory needs some x bit, even for root), CAP_DAC_READ_SEARCH (read
+  files, read+search dirs). Root in the default Docker cap set therefore passes
+  everything except exec of non-x files; most hooks short-circuit on the caps
+  before walking the overlay (no cost for root). Hooks (sys.rs/lib.rs, overlay
+  stays credential-agnostic, put_file exempt): open (R/W from O_ACCMODE, W for
+  O_TRUNC, none for O_PATH; virtual /proc,/dev targets unchecked), O_CREAT /
+  mkdir / mknod / symlink / link dest = W+X on the parent (after the EEXIST
+  check, Linux order), unlink / rmdir / rename source + replaced target =
+  `may_delete` (W+X + sticky: file owner, dir owner or CAP_FOWNER, else
+  EPERM), truncate (W), chmod (owner/CAP_FOWNER, drops S_ISGID when not in the
+  group and no CAP_FSETID), chown (uid change needs CAP_CHOWN; the owner may
+  chgrp to its own groups; clears S_ISUID and group-exec S_ISGID on
+  non-directories), utimes/utimensat (explicit times: owner/CAP_FOWNER EPERM;
+  NULL/UTIME_NOW: owner or write access EACCES), link source
+  (protected_hardlinks=1), chdir/fchdir (X), execve (X on the ELF and its
+  interpreter), access/faccessat (real ids; root's caps = permitted, others
+  none; faccessat2 AT_EACCESS = effective ids; invalid mode/flags EINVAL - the
+  old code read a 4th "flags" arg for faccessat(269), which has none).
+  Set-uid/set-gid exec: euid/suid (egid/sgid if group-exec) = file owner unless
+  no_new_privs; caps then follow Cred::exec (setuid-root gets the bounding set).
+  Escape hatch `WINLINUX_NO_DAC=1`. Checks: unit test perm::tests, fixture
+  `perm.rs` (as uid 1000: 20 operations + set-uid-root re-exec gives
+  (uid,euid)=(1000,0)), gate `s3-perm-fixture`, `s3-dac-nobody` (busybox as
+  nobody: /etc/shadow and / denied, /tmp ok).
+  Left (C1 part 2): search (x) permission on every traversed directory needs a
+  callback in `Overlay::resolve` (deferred while the C4 bind-mount worker edits
+  overlay.rs) - until then `cat /root/f` as non-root succeeds if f itself is
+  readable; getxattr/setxattr checks; S_ISGID directory group inheritance (C7);
+  setfsuid; file capabilities.
+* **D84** Crash-consistency bug in unlink (found by the C4 worker from a
+  crash-test failure: a dirent whose data file was missing -> NotFound):
+  `drop_link` deleted the upper data file INSIDE the redb write transaction, so
+  a kill (or a failed commit) before the commit left the committed dirent
+  without data. Now `Writer.doomed` collects the inos and `Layer::write`
+  deletes their files after `tx.commit()` (`Layer::data_file(ino)` is the one
+  place that names them). A kill after the commit leaves an orphan data file
+  (space only; inos are never reused). The crash test also had a timing flaw
+  (fixed 700 ms sleep from spawn, startup under load ate it): the writer now
+  prints "ready" after 25 files and the parent times the kill from there.
+  16/16 runs (6 under 12 CPU burners) after both fixes; before: 4/6 + 1/6 fails.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1410,8 +1453,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 7. Recommended next order (after session 7): C4 host bind mounts `-v`
    (a worker branch was in flight at the end of session 7: see §8 and
    `git branch --list "worktree-agent-*"`); D72 left items (restart_block
-   remaining time, console Ctrl-Z -> SIGTSTP); C1 permission checks +
-   capability enforcement; then the larger designs (A1 event-driven readiness
+   remaining time, console Ctrl-Z -> SIGTSTP - needs the E1 console-input
+   watcher, a foreground job usually is not reading the console); C1 part 2
+   (traversal search check, D83 "Left"); then the larger designs (A1 event-driven readiness
    - would also replace inotify's 2 ms reader polling, B2 ChildTable, D-G1/2
    placeholder views, E1/E2 ldisc + software /dev/ptmx = rest of S3-03), then
    Stage 4 (job-object limits) and S5 Docker API. Write-through durability on

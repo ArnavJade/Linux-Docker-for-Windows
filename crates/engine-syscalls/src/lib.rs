@@ -9,6 +9,7 @@ pub mod inotify;
 pub mod locks;
 pub mod net;
 pub mod netlink;
+pub mod perm;
 pub mod pidfd;
 pub mod pipe;
 pub mod procfs;
@@ -324,7 +325,10 @@ impl Process {
 
     pub fn set_cwd(&self, path: &[u8]) -> R<()> {
         match self.lookup(engine_abi::flags::AT_FDCWD, path, true)? {
-            Target::Ov { comps, node } if node.inode.is_dir() => *self.cwd.lock().unwrap() = comps,
+            Target::Ov { comps, node } if node.inode.is_dir() => {
+                self.may(&node.inode, crate::perm::MAY_EXEC)?;
+                *self.cwd.lock().unwrap() = comps
+            }
             Target::Virt {
                 path,
                 node: VNode::Dir(_),
@@ -437,20 +441,19 @@ impl Process {
         self.vfs.resolve(&base, path, follow, &|| self.proc_info())
     }
 
-    fn read_whole(&self, path: &[u8]) -> R<(Vec<u8>, Vec<u8>)> {
+    /// An executable's bytes, canonical path and inode (for set-id bits).
+    fn read_whole(&self, path: &[u8]) -> R<(Vec<u8>, Vec<u8>, engine_vfs::inode::Inode)> {
         match self.lookup(engine_abi::flags::AT_FDCWD, path, true)? {
             Target::Ov { comps, node } => {
-                if node.inode.is_dir() {
+                if !node.inode.is_reg() {
                     return Err(EACCES);
                 }
-                if !node.inode.is_reg() || node.inode.mode & 0o111 == 0 {
-                    return Err(EACCES);
-                }
+                self.may(&node.inode, crate::perm::MAY_EXEC)?;
                 let data = match self.vfs.ov.data_path(&node) {
                     Some(p) => std::fs::read(p).map_err(|e| engine_vfs::overlay::io_errno(&e))?,
                     None => Vec::new(),
                 };
-                Ok((data, join(&comps)))
+                Ok((data, join(&comps), node.inode.clone()))
             }
             Target::OvMissing { .. } => Err(ENOENT),
             Target::Virt { .. } => Err(EACCES),
@@ -468,9 +471,10 @@ impl Process {
         let mut path = path.to_vec();
         let mut data;
         let mut canon;
+        let mut ino;
         let mut depth = 0;
         loop {
-            (data, canon) = self.read_whole(&path)?;
+            (data, canon, ino) = self.read_whole(&path)?;
             if !data.starts_with(b"#!") {
                 break;
             }
@@ -540,7 +544,21 @@ impl Process {
                 }
             }
         }
-        self.cred.lock().unwrap().exec();
+        {
+            // Set-user/group-ID executables (su, sudo, passwd, ping): effective and
+            // saved ids become the file's owner/group, unless no_new_privs. `ino` is
+            // the ELF actually loaded: a #! script's own bits never count.
+            let mut c = self.cred.lock().unwrap();
+            if !c.caps.nnp {
+                if ino.mode & crate::perm::S_ISUID != 0 {
+                    (c.uid[1], c.uid[2]) = (ino.uid, ino.uid);
+                }
+                if ino.mode & (crate::perm::S_ISGID | 0o010) == crate::perm::S_ISGID | 0o010 {
+                    (c.gid[1], c.gid[2]) = (ino.gid, ino.gid);
+                }
+            }
+            c.exec();
+        }
         self.timers.clear_posix();
         *self.exe.lock().unwrap() = canon;
         *self.cmdline.lock().unwrap() = argv
