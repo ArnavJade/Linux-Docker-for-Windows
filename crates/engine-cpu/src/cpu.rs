@@ -279,6 +279,10 @@ fn g() -> &'static Globals {
             VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old);
             AddVectoredExceptionHandler(1, Some(veh));
         }
+        VEH_TRACE.store(
+            std::env::var_os("WINLINUX_VEH_TRACE").is_some(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Globals {
             tls_index: idx,
             fs_index: reserve_slot(FS_SLOT),
@@ -562,12 +566,23 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
     }
 }
 
+/// Debug aid (`WINLINUX_VEH_TRACE=1`): print every exception the VEH sees.
+static VEH_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     const CONTINUE_EXECUTION: i32 = -1;
     const CONTINUE_SEARCH: i32 = 0;
     let Some(gl) = G.get() else {
         return CONTINUE_SEARCH;
     };
+    if VEH_TRACE.load(std::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: the OS passes valid pointers.
+        let (r, c) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
+        eprintln!(
+            "[veh] code {:#x} rip {:#x} rsp {:#x} info [{:#x}, {:#x}]",
+            r.ExceptionCode, c.Rip, c.Rsp, r.ExceptionInformation[0], r.ExceptionInformation[1]
+        );
+    }
     // 0. A host copy of guest memory faulted (D-G13): make it return the error.
     // SAFETY: the OS passes valid pointers.
     let (rec0, c0) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };

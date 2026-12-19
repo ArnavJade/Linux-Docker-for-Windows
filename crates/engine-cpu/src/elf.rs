@@ -157,6 +157,12 @@ pub fn load_elf(
 }
 
 pub const STACK_SIZE: u64 = 8 << 20;
+/// Mapped below the RLIMIT_STACK-sized part: programs size their stack from the
+/// rlimit (glibc pthread_getattr_np reports `top - RLIMIT_STACK`) and may touch
+/// down that far; Linux grows the stack VMA there. A fault on the guard page
+/// with RSP there cannot even be dispatched by Windows (no room for the exception
+/// frame on the guest stack, B4), so the process would die silently.
+const STACK_SLACK: u64 = 1 << 20;
 
 fn random16() -> [u8; 16] {
     let mut b = [0u8; 16];
@@ -172,7 +178,7 @@ fn random16() -> [u8; 16] {
     b
 }
 
-/// Maps an 8 MiB stack (lowest page PROT_NONE guard) and writes argc/argv/envp/auxv.
+/// Maps an 8 MiB (+ slack) stack (lowest page PROT_NONE guard) and writes argc/argv/envp/auxv.
 /// Returns the initial RSP (16-byte aligned, pointing at argc).
 pub fn build_stack(
     mem: &GuestMemory,
@@ -184,14 +190,14 @@ pub fn build_stack(
 ) -> Result<u64, i32> {
     let base = mem.map(
         0,
-        STACK_SIZE,
+        STACK_SIZE + STACK_SLACK,
         PROT_READ | PROT_WRITE,
         false,
         false,
         "[stack]",
     )?;
     mem.protect(base, PAGE, PROT_NONE)?;
-    let mut sp = base + STACK_SIZE;
+    let mut sp = base + STACK_SIZE + STACK_SLACK;
     let mut push = |b: &[u8]| -> u64 {
         sp -= b.len() as u64 + 1;
         // SAFETY: sp stays within the freshly mapped stack (strings are bounded by E2BIG checks upstream).

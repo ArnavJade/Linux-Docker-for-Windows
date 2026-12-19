@@ -397,9 +397,20 @@ impl GuestMemory {
             close();
             return Err(e);
         }
-        m.views.insert(base, view);
         let start = base + delta;
         let end = start + page_up(len);
+        // Protect before recording: a refused prot (PROT_EXEC on a non-exec section)
+        // must not leave a VMA behind that the next fork cannot rebuild.
+        if let Err(e) = set_prot(base, start - base, PROT_NONE)
+            .and_then(|_| set_prot(start, end - start, prot))
+            .and_then(|_| set_prot(end, page_up(base + size).saturating_sub(end), PROT_NONE))
+        {
+            // SAFETY: unmapping the view we just mapped; nothing else refers to it yet.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as _ }) };
+            close();
+            return Err(e);
+        }
+        m.views.insert(base, view);
         m.vmas.insert(
             start,
             Vma {
@@ -410,9 +421,6 @@ impl GuestMemory {
                 backing: None,
             },
         );
-        set_prot(base, start - base, PROT_NONE)?;
-        set_prot(start, end - start, prot)?;
-        set_prot(end, page_up(base + size).saturating_sub(end), PROT_NONE)?;
         Ok(start)
     }
 

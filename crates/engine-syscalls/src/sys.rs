@@ -522,12 +522,9 @@ impl Process {
             }
         }
         if flags & MAP_ANONYMOUS != 0 {
-            let name = if flags & MAP_STACK != 0 {
-                "[stack]"
-            } else {
-                ""
-            };
-            return ok(self.mem.map(addr, len, prot, fixed, noreplace, name)?);
+            // MAP_STACK (thread stacks) is unnamed on Linux: only the main stack is
+            // "[stack]", and musl Ruby takes the first "[stack]" line as its own.
+            return ok(self.mem.map(addr, len, prot, fixed, noreplace, "")?);
         }
         let f = self.fd(fd as u64)?;
         if !f.readable() {

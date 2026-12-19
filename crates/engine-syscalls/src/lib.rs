@@ -353,13 +353,20 @@ impl Process {
         let mut maps = String::new();
         for (s, v) in self.mem.vmas() {
             let p = |b: u32, c: char| if v.prot & b != 0 { c } else { '-' };
+            // Linux shows no guard VMA under the stack; a second "[stack]" line made
+            // musl Ruby's get_main_stack take the guard page as the stack top.
+            let name = if v.prot == 0 && v.name == "[stack]" {
+                ""
+            } else {
+                &v.name
+            };
             maps += &format!(
                 "{s:x}-{:x} {}{}{}p 00000000 00:00 0 {}\n",
                 v.end,
                 p(1, 'r'),
                 p(2, 'w'),
                 p(4, 'x'),
-                v.name
+                name
             );
         }
         let vsize = self.mem.vmas().iter().map(|(s, v)| v.end - s).sum();

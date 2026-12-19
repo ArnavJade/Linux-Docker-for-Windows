@@ -161,6 +161,36 @@ fn mprotect_mixed_shared_private_applies_both() {
 }
 
 #[test]
+fn refused_shared_prot_leaves_no_vma() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    let m = mem();
+    // SAFETY: pagefile-backed non-exec section, handle handed to map_shared.
+    let s = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            0x1000,
+            std::ptr::null(),
+        )
+    };
+    assert!(!s.is_null());
+    let r = m.map_shared(
+        s as usize,
+        0,
+        0x1000,
+        PROT_READ | PROT_EXEC,
+        FILE_MAP_READ | FILE_MAP_WRITE,
+        "memfd:x",
+    );
+    // EACCES alone; ENOMEM when a parallel test's fixed map took the window slot
+    assert!(matches!(r, Err(EACCES | ENOMEM)), "{r:?}");
+    let stale = m.vmas().iter().any(|(_, v)| v.name == "memfd:x");
+    assert!(!stale, "no stale shared VMA for fork (BEAM)");
+}
+
+#[test]
 fn residency_and_sync() {
     let m = mem();
     let a = m

@@ -1050,6 +1050,31 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   (D46), so a signal pending in the forking thread while the child was slow to
   drain the pipe cancelled the write -> "fork: snapshot failed: errno 4" ->
   fork EAGAIN. Seen once in s3-mariadb under heavy machine load.
+* **D93** S4-01 merged (job-object limits `--memory/--cpus/--pids-limit`,
+  real cgroup v2 files from the job; see `.harness/notes/S4-01.md`). Note: the
+  warm fork spare (D91) is a live process, so it counts against `--pids-limit`.
+* **D94** `/proc/self/maps` shows exactly one `[stack]` line: the main-stack
+  guard page (PROT_NONE) prints unnamed, and MAP_STACK maps are unnamed (as on
+  Linux; only the main stack is `[stack]`). musl Ruby's `get_main_stack` scans
+  maps for the FIRST `[stack]` line and sizes the stack as `to - rlimit` from it;
+  with a thread stack (MAP_STACK, lower address) or the guard line first,
+  `reserve_stack` alloca'd RSP into unmapped memory -> Windows cannot dispatch
+  the fault (no room for the exception record, B4) -> host process dies with
+  c0000005, no VEH, no message (sweep F2). Also `STACK_SLACK` (1 MiB mapped
+  below the 8 MiB rlimit part) so code that touches down to `top - RLIMIT_STACK`
+  (glibc `pthread_getattr_np` reports exactly that) never lands on the guard.
+  Gate: `s3-maps-stack`. Debug tools added while hunting this:
+  `WINLINUX_VEH_TRACE=1` (VEH prints every exception: code/rip/rsp) and
+  `cargo build --release -p cli-runner --example faultcatch` -> a Win32-debug-API
+  runner that prints first-chance AVs and the second-chance crash with rip/rsp
+  (`faultcatch.exe <ABSOLUTE path to winlinux.exe> run ...`). Use it whenever the
+  host dies silently.
+* **D95** `GuestMemory::map_shared` protects the view before recording it: a
+  refused prot (BEAM's JIT probe maps a memfd PROT_READ|PROT_EXEC, our file
+  sections are not executable -> EACCES) used to leave the VMA and view
+  recorded, and every later fork failed rebuilding it ("fork: shared vma
+  0x300000000000: errno 13", sweep F3: elixir, rabbitmq). BEAM falls back to a
+  single RWX map, which works. Test: `mem_tests::refused_shared_prot_leaves_no_vma`.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
