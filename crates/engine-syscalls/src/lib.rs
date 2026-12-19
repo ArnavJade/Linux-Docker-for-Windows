@@ -9,6 +9,7 @@ pub mod locks;
 pub mod net;
 pub mod netlink;
 pub mod pipe;
+pub mod procfs;
 pub mod proctab;
 pub mod rlimit;
 pub mod rusage;
@@ -69,7 +70,7 @@ impl Default for Caps {
 }
 
 /// [real, effective, saved] uid and gid + supplementary groups.
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct Cred {
     pub uid: [u32; 3],
     pub gid: [u32; 3],
@@ -361,6 +362,7 @@ impl Process {
             start_ns: crate::proctab::get(self.pid).map_or(0, |i| i.start_ns),
             comm: self.comm.lock().unwrap().clone(),
             cmdline: Vec::new(),
+            cred: Some(c.clone()),
         };
         drop(c);
         ProcInfo {
@@ -369,6 +371,7 @@ impl Process {
             exe: self.exe.lock().unwrap().clone(),
             cmdline: self.cmdline.lock().unwrap().clone(),
             environ: self.environ.lock().unwrap().clone(),
+            hostname: self.hostname.clone(),
             fd_paths,
             maps,
             cwd: join(&self.cwd.lock().unwrap()),

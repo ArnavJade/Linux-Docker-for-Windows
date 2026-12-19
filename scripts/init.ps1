@@ -104,6 +104,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 'ef-rlimit' '^eperm-Max open files +4096 +4096 +files' { & $wl run alpine:3.20 sh -c 'ulimit -n 4096; ulimit -Hn 9999 2>/dev/null || echo -n eperm-; grep open.files /proc/self/limits' }
     # EF-G12/G24: getrusage (GetProcessTimes/maxrss), times(), sysinfo (same source as /proc/meminfo)
     Invoke-Expect 'ef-rusage' '^True True True$' { & $wl run python:3.12-slim python3 -c 'import resource as r,os; u=r.getrusage(r.RUSAGE_SELF); print(u.ru_maxrss>1000, os.times().elapsed>0, os.sysconf(''SC_PHYS_PAGES'')*os.sysconf(''SC_PAGE_SIZE'')>1<<28)' }
+    # EF-G15/G16/G32-36: /proc/sys table, cpuinfo from CPUID, /proc/cgroups, statm with real rss
+    Invoke-Expect 'ef-procfs' '^4096-(\d+)-\1-#sub-[1-9]\d*$' { & $wl run alpine:3.20 sh -c 'echo $(cat /proc/sys/net/core/somaxconn)-$(grep -c ^processor /proc/cpuinfo)-$(nproc)-$(head -c4 /proc/cgroups)-$(cut -d\  -f2 /proc/self/statm)' }
     Invoke-Step 'pull-nginx' { & $wl pull nginx:alpine }
     # prefork server: master + 2 workers over EPOLLET, HTTP 200, graceful quit (SIGQUIT via channel)
     Invoke-Expect 's3-nginx' '^served-2-quit-ok$' { & $wl run nginx:alpine sh -c 'sed -i s/80/18080/ /etc/nginx/conf.d/default.conf; sed -i s/auto/2/ /etc/nginx/nginx.conf; nginx 2>/dev/null; sleep 1; r=$(wget -qO- http://127.0.0.1:18080/ | grep -c Welcome); nginx -s quit 2>/dev/null; sleep 2; pgrep nginx || echo served-$r-quit-ok' }

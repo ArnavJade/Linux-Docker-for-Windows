@@ -401,6 +401,7 @@ pub struct ProcInfo {
     pub exe: Vec<u8>,
     pub cmdline: Vec<u8>,
     pub environ: Vec<u8>,
+    pub hostname: Vec<u8>,
     pub fd_paths: Vec<(i32, Vec<u8>)>,
     pub maps: String,
     pub cwd: Vec<u8>,
@@ -763,9 +764,11 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                             ("cmdline", 8),
                             ("comm", 8),
                             ("cgroup", 8),
+                            ("statm", 8),
                         ]),
                         [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
-                        [b"status"] => VNode::File(crate::proctab::status(&i).into_bytes()),
+                        [b"statm"] => VNode::File(crate::proctab::statm(&i, 0).into_bytes()),
+                        [b"status"] => VNode::File(crate::proctab::status(&i, 0).into_bytes()),
                         [b"cmdline"] => VNode::File(i.cmdline),
                         [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
                         [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
@@ -789,6 +792,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                         ("sys", 4),
                         ("loadavg", 8),
                         ("net", 4),
+                        ("cgroups", 8),
                     ]);
                     if let VNode::Dir(v) = &mut d {
                         let mut pids: Vec<u32> =
@@ -815,6 +819,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     ("cgroup", 8),
                     ("environ", 8),
                     ("limits", 8),
+                    ("statm", 8),
                 ]),
                 [b"self", b"comm"] => VNode::File([&pi.me.comm[..], b"\n"].concat()),
                 [b"self", b"exe"] => VNode::Symlink(pi.exe.clone()),
@@ -829,8 +834,10 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     VNode::File(crate::proctab::stat_line(&pi.me, pi.vsize).into_bytes())
                 }
                 [b"self", b"status"] => {
-                    let vm = format!("VmSize:\t{} kB\n", pi.vsize / 1024);
-                    VNode::File((crate::proctab::status(&pi.me) + &vm).into_bytes())
+                    VNode::File(crate::proctab::status(&pi.me, pi.vsize).into_bytes())
+                }
+                [b"self", b"statm"] => {
+                    VNode::File(crate::proctab::statm(&pi.me, pi.vsize).into_bytes())
                 }
                 [b"self", b"mounts"] | [b"mounts"] => VNode::File(PROC_MOUNTS.as_bytes().to_vec()),
                 [b"self", b"mountinfo"] => VNode::File(MOUNTINFO.as_bytes().to_vec()),
@@ -858,19 +865,26 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                             .ok_or(ENOENT)?,
                     )
                 }
-                [b"cpuinfo"] => VNode::File(cpuinfo()),
+                [b"cpuinfo"] => VNode::File(crate::procfs::cpuinfo()),
+                [b"cgroups"] => VNode::File(crate::procfs::CGROUPS.as_bytes().to_vec()),
+                [b"sys", tail @ ..] => crate::procfs::sys(tail, &pi.hostname).ok_or(ENOENT)?,
                 [b"meminfo"] => VNode::File(meminfo()),
-                [b"uptime"] => {
-                    let t = crate::timer::mono().as_secs_f64();
-                    VNode::File(format!("{t:.2} {t:.2}\n").into_bytes())
-                }
+                [b"uptime"] => VNode::File(crate::procfs::uptime()),
                 [b"version"] => {
                     VNode::File(b"Linux version 6.6.0-winlinux (winlinux) #1 SMP\n".to_vec())
                 }
                 [b"filesystems"] => VNode::File(b"nodev\tproc\nnodev\ttmpfs\n\toverlay\n".to_vec()),
-                [b"stat"] => VNode::File(proc_stat()),
-                [b"sys"] => VNode::Dir(Vec::new()),
-                [b"net"] | [b"self", b"net"] => dir(&[("dev", 8), ("route", 8), ("if_inet6", 8)]),
+                [b"stat"] => VNode::File(crate::procfs::stat()),
+                [b"net"] | [b"self", b"net"] => dir(&[
+                    ("dev", 8),
+                    ("route", 8),
+                    ("if_inet6", 8),
+                    ("tcp", 8),
+                    ("tcp6", 8),
+                    ("udp", 8),
+                    ("udp6", 8),
+                    ("unix", 8),
+                ]),
                 [b"net", b"dev"] | [b"self", b"net", b"dev"] => {
                     VNode::File(crate::netlink::proc_net_dev())
                 }
@@ -879,6 +893,9 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 }
                 [b"net", b"if_inet6"] | [b"self", b"net", b"if_inet6"] => {
                     VNode::File(crate::netlink::proc_net_if_inet6())
+                }
+                [b"net", t] | [b"self", b"net", t] => {
+                    VNode::File(crate::procfs::net(t).ok_or(ENOENT)?)
                 }
                 _ => return Err(ENOENT),
             })
@@ -969,32 +986,4 @@ fn meminfo() -> Vec<u8> {
         k(swap_free)
     )
     .into_bytes()
-}
-
-fn proc_stat() -> Vec<u8> {
-    let n = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let mut s = String::from("cpu  0 0 0 0 0 0 0 0 0 0\n");
-    for i in 0..n {
-        s += &format!("cpu{i} 0 0 0 0 0 0 0 0 0 0\n");
-    }
-    s += &format!(
-        "btime {}\nprocesses 1\nprocs_running 1\n",
-        now_secs() - 1000
-    );
-    s.into_bytes()
-}
-
-fn cpuinfo() -> Vec<u8> {
-    let n = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let mut s = String::new();
-    for i in 0..n {
-        s += &format!(
-            "processor\t: {i}\nvendor_id\t: GenuineIntel\nmodel name\t: winlinux virtual CPU\nflags\t\t: fpu sse sse2 ssse3 sse4_1 sse4_2 avx avx2 fsgsbase\n\n"
-        );
-    }
-    s.into_bytes()
 }
