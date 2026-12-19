@@ -153,6 +153,14 @@ fn run_container(
             .as_nanos()
             & 0xffff_ffff_ffff
     );
+    let owner = store
+        .claim_container(&id, keep)
+        .map_err(|e| e.to_string())?;
+    {
+        // Leftovers of killed runs (no --rm cleanup happened); off the start path.
+        let s = store.clone();
+        std::thread::spawn(move || s.sweep_containers(std::time::Duration::from_secs(60)));
+    }
     let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
     contain_children();
     let mut p = Process::new(ov, &id, strace)?;
@@ -282,6 +290,7 @@ fn run_container(
     let code = p.run(ctx).docker_code();
     engine_syscalls::tty::restore_console();
     drop(p);
+    drop(owner); // the unshared lock file would block the delete
     if !keep {
         let _ = std::fs::remove_dir_all(store.container_dir(&id));
     }

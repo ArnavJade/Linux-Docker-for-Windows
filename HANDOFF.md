@@ -873,6 +873,23 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   IN_ACCESS; mmap stores / fallocate / host-side (bind mount) changes are
   silent; CLOSE_* per process; readers poll every 2 ms; /proc,/sys watches never
   fire. Gates `s3-inotify-fixture`, `s3-inotifyd`, `s3-python-inotify`.
+* **D82** Stale container sweep. Finding: runs that die before their `--rm`
+  cleanup (killed, gate timeouts, Ctrl-C of the host process) leaked their
+  whole `containers/<id>` dir: 308 dirs / 431 MB on the dev machine. Now
+  `Store::claim_container(id, keep)` creates the dir and holds `owner.lock`
+  open unshared (share_mode 0) for the life of the top-level `run` process (the
+  kill-on-close job ends the container with it), `--keep` writes a `keep`
+  marker, and each `run` spawns a thread doing `Store::sweep_containers(60 s)`:
+  deletes dirs that are not kept, not `_`-named (`_inspect`), older than 60 s
+  and whose lock opens (no live owner). The owner lock is dropped before the
+  normal `--rm` delete (an unshared open file blocks it). 308 -> 9 dirs on the
+  first run. Note: `--keep` containers made by older binaries have no marker
+  and get swept (nothing reopens kept containers yet). This replaces the
+  "orphan upper data files" item: container upper layers are never reopened
+  (every `run` makes a fresh id), so per-file orphans only matter once a
+  restart command exists (S5 docker start) - then sweep upper/<ino> files with
+  no Data::Upper inode at mount, before any guest runs.
+  Test `overlay_tests::sweep_removes_only_dead_containers`.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1390,15 +1407,15 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 7): orphan upper data files sweep (after killed writers); write-through
-   durability on volatile-cache disks (needs hardware); D72 left
-   items (restart_block remaining time, console Ctrl-Z -> SIGTSTP); C1 permission
-   checks + capability enforcement; C3 inotify; C4 bind mounts/volumes;
-   B7 pidfd / B8 clone3 (C3/C4/B7/B8 were given to session-7 workers: check §8); then the larger designs (A1 event-driven
-   readiness, B2 ChildTable, D-G1/2 placeholder views, E1/E2 ldisc + ptmx).
-   Older list: rest of S3-03 = software /dev/ptmx (plan in §7, step 2),
-   inotify (S3-01), host bind mounts `-v` (S0-04), then Stage 4 (job-object
-   limits) and S5 Docker API.
+7. Recommended next order (after session 7): C4 host bind mounts `-v`
+   (a worker branch was in flight at the end of session 7: see §8 and
+   `git branch --list "worktree-agent-*"`); D72 left items (restart_block
+   remaining time, console Ctrl-Z -> SIGTSTP); C1 permission checks +
+   capability enforcement; then the larger designs (A1 event-driven readiness
+   - would also replace inotify's 2 ms reader polling, B2 ChildTable, D-G1/2
+   placeholder views, E1/E2 ldisc + software /dev/ptmx = rest of S3-03), then
+   Stage 4 (job-object limits) and S5 Docker API. Write-through durability on
+   volatile-cache disks needs real hardware (D64).
    Debugging a hang: `scripts/stackscan.ps1 -ProcessId <pid>` (F34) on each
    winlinux.exe of the container, plus `--strace` entry lines (F21).
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.

@@ -80,6 +80,57 @@ impl Store {
         self.root.join("containers").join(id)
     }
 
+    /// Creates container `id`'s directory and marks it in use until the returned
+    /// file is dropped (`owner.lock`, opened without sharing); `keep` also writes a
+    /// `keep` marker. Drop the lock before deleting the directory.
+    pub fn claim_container(&self, id: &str, keep: bool) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = self.container_dir(id);
+        fs::create_dir_all(&dir)?;
+        if keep {
+            File::create(dir.join("keep"))?;
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(dir.join("owner.lock"))
+    }
+
+    /// Deletes container directories left behind by runs that died before their
+    /// cleanup (killed, crashed): not kept, not `_`-named, not locked by a live run,
+    /// and older than `min_age` (a run between create_dir and lock). Returns the count.
+    pub fn sweep_containers(&self, min_age: std::time::Duration) -> usize {
+        let Ok(rd) = fs::read_dir(self.root.join("containers")) else {
+            return 0;
+        };
+        let mut n = 0;
+        for e in rd.flatten() {
+            let dir = e.path();
+            let young = e
+                .metadata()
+                .and_then(|m| m.created())
+                .map(|t| t.elapsed().map_or(true, |a| a < min_age))
+                .unwrap_or(true);
+            if young
+                || e.file_name().to_string_lossy().starts_with('_')
+                || dir.join("keep").exists()
+            {
+                continue;
+            }
+            // A live run holds owner.lock unshared: this open fails (sharing violation).
+            let lock = dir.join("owner.lock");
+            if lock.exists() && lock_held(&lock) {
+                continue;
+            }
+            if fs::remove_dir_all(&dir).is_ok() {
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// Fresh unique path in tmp/ (not created).
     pub fn tmp_path(&self, tag: &str) -> PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -140,4 +191,13 @@ pub fn sha256_bytes(b: &[u8]) -> Sha256 {
 
 pub fn exists(p: &Path) -> bool {
     p.try_exists().unwrap_or(false)
+}
+
+fn lock_held(lock: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(lock)
+        .is_err()
 }
