@@ -917,7 +917,7 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   `perm.rs` (as uid 1000: 20 operations + set-uid-root re-exec gives
   (uid,euid)=(1000,0)), gate `s3-perm-fixture`, `s3-dac-nobody` (busybox as
   nobody: /etc/shadow and / denied, /tmp ok).
-  Left: (traversal search check: done, D86); getxattr/setxattr checks; S_ISGID directory group inheritance (C7);
+  Left: (traversal search check: done, D86; S_ISGID dirs: done, D87); getxattr/setxattr checks;
   setfsuid; file capabilities.
 * **D84** Crash-consistency bug in unlink (found by the C4 worker from a
   crash-test failure: a dirent whose data file was missing -> NotFound):
@@ -966,6 +966,11 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   `..` is not checked (Linux checks it too; minor). Fixture `perm.rs` +4 checks
   (0644 file inside a 0700 root dir: read and stat EACCES; /dev/null write and
   /proc/self/status read as non-root).
+* **D87** (C7) Set-gid directories: `Overlay::create` gives a new entry the
+  parent's gid when the parent has S_ISGID, and new directories inherit
+  S_ISGID (Debian /usr/local, /var/mail are `drwxrwsr-x root staff`). Fixture
+  `perm.rs` checks both. Not done: stripping a requested S_ISGID from a new
+  group-exec file when the creator is not in the group.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1500,7 +1505,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 7. Recommended next order (after session 7): D72 left items (restart_block
    remaining time, console Ctrl-Z -> SIGTSTP - needs the E1 console-input
    watcher, a foreground job usually is not reading the console); C1 leftovers
-   (xattr checks, S_ISGID dirs = C7, setfsuid; D83); then the larger designs (A1 event-driven readiness
+   (xattr checks, setfsuid; D83); then the larger designs (A1 event-driven readiness
    - would also replace inotify's 2 ms reader polling, B2 ChildTable, D-G1/2
    placeholder views, E1/E2 ldisc + software /dev/ptmx = rest of S3-03), then
    Stage 4 (job-object limits) and S5 Docker API. Write-through durability on

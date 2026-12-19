@@ -69,6 +69,16 @@ fn main() {
     mode("/tmp/p", 0o755);
     mode("/tmp/p/noexec", 0o700);
     assert_eq!(unsafe { chown(c("/tmp/p/own").as_ptr(), 1000, 1000) }, 0);
+    // C7: set-gid directory: new entries get its group, new dirs inherit S_ISGID
+    use std::os::unix::fs::MetadataExt;
+    fs::create_dir_all("/tmp/p/sg").unwrap();
+    assert_eq!(unsafe { chown(c("/tmp/p/sg").as_ptr(), 0, 50) }, 0);
+    mode("/tmp/p/sg", 0o2775);
+    fs::write("/tmp/p/sg/f", b"x").unwrap();
+    fs::create_dir("/tmp/p/sg/d").unwrap();
+    assert_eq!(fs::metadata("/tmp/p/sg/f").unwrap().gid(), 50);
+    let d = fs::metadata("/tmp/p/sg/d").unwrap();
+    assert_eq!((d.gid(), d.mode() & 0o2000), (50, 0o2000));
     // root: reads anything, but X_OK needs some x bit
     assert_eq!(io(fs::read("/tmp/p/secret")), 0);
     assert_eq!(e(unsafe { access(c("/tmp/p/pub").as_ptr(), 1) }), EACCES);

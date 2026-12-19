@@ -572,9 +572,16 @@ impl Overlay {
             if self.lookup(&pnode, name)?.is_some() {
                 return Err(EEXIST); // also spares `mkdir -p` a copy-up of existing dirs
             }
+            // C7: a set-gid directory gives new entries its group; new dirs keep S_ISGID.
+            let mut inode = inode.clone();
+            if pnode.inode.mode & 0o2000 != 0 {
+                inode.gid = pnode.inode.gid;
+                if inode.is_dir() {
+                    inode.mode |= 0o2000;
+                }
+            }
             let up = self.ensure_upper(parent, pnode)?;
             let in_lower = self.lower_has(&up, name)?;
-            let mut inode = inode.clone();
             self.layers[0]
                 .write(|w| {
                     touch(w, up.ino, true)?; // RETRY if the parent was removed meanwhile
