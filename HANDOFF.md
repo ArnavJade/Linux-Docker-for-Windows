@@ -841,6 +841,38 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   advances only by bytes written (like sendfile). shortcut: bytes taken from a
   pipe input are dropped if a later write to the output fails. Fixture
   `splice.rs`, gate `s3-splice-fixture`.
+* **D80** (B7/B8, worker branch a3fbe58, merged bbe79fb) pidfd + clone3.
+  `FileKind::PidFd{pid,h}` (`pidfd.rs`): h = DuplicateHandle of the child-table
+  handle (zombie included) or OpenProcess(SYNCHRONIZE) on proctab's winpid;
+  readiness = WaitForSingleObject(h,0) in `events::readiness` (poll/epoll
+  POLLIN at exit); survives fork/SCM_RIGHTS via put_h/get_h (snapshot kind 13).
+  pidfd_open(434, flags 0|PIDFD_NONBLOCK, cloexec), pidfd_send_signal(424, same
+  path as kill), waitid(P_PIDFD) -> wait(Sel::Pid) (nonblocking pidfd without
+  WNOHANG -> EAGAIN, as kernel_waitid), CLONE_PIDFD (fd inserted after the
+  snapshot, so the child does not inherit it; int written to ptid for legacy
+  clone). clone3(435) decodes clone_args (size <64 EINVAL, >4096 E2BIG, nonzero
+  tail E2BIG; set_tid/cgroup/CLONE_INTO_CGROUP/CLONE_CLEAR_SIGHAND -> EINVAL;
+  stack = stack+stack_size) -> clone_thread or fork. glibc now uses clone3 for
+  threads and posix_spawn: python/debian/node gate steps exercise it.
+  shortcuts: pidfd_send_signal needs info==NULL; pidfd_getfd -> EPERM; no
+  /proc/self/fdinfo. Gates `s3-pidfd-fixture`, `s3-python-pidfd`.
+* **D81** (C3, worker branch 34a3976) inotify (`inotify.rs`): container-wide
+  ring in named section `Local\winlinux-inotify-<hostname>` (2048 records x
+  288 B; slot claimed by fetch_add, seqlock publish). Records keyed by st_ino
+  (stable across copy-up, D63): directory watches see child records keyed by
+  the parent's ino + name, self events keyed by the object's ino. Header
+  `nwatch` makes every emitter a single atomic load when nobody watches. An
+  inotify fd keeps wd -> (key,mask) + ring position and drains new records on
+  read/poll/FIONREAD; merge of identical consecutive events, 16384 queue cap and
+  lapped ring -> IN_Q_OVERFLOW. Emit points are all in engine-syscalls (create,
+  open, OpenFile::write incl. sendfile/copy_file_range, truncate, Drop ->
+  CLOSE_*, unlink/rmdir (ATTRIB + DELETE_SELF on last link), rename (shared
+  cookie, MOVE_SELF), link, chmod/chown/utimes). Fork snapshot kind 14 (renumbered
+  from 13 at merge: pidfd took 13) copies watches, not queued events. Name
+  padding is to 16 bytes like the kernel (busybox verified). shortcuts: no
+  IN_ACCESS; mmap stores / fallocate / host-side (bind mount) changes are
+  silent; CLOSE_* per process; readers poll every 2 ms; /proc,/sys watches never
+  fire. Gates `s3-inotify-fixture`, `s3-inotifyd`, `s3-python-inotify`.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1338,6 +1370,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Merged-tree Stage 3 gate at 744b478: ALL GREEN (66 steps).
 * F48 fixed (D77); upper-layer crash-recovery test added (§4 after D77).
 * F50 fixed (D78); A13 splice family (D79).
+* Batch-2 workers: pidfd/clone3 (D80) and inotify (D81) merged; snapshot file
+  kind collision (both used 13) resolved by renumbering inotify to 14.
 
 ## 9. How to continue (instructions for the next agent)
 

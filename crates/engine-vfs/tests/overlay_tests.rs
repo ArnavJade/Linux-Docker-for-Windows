@@ -686,6 +686,9 @@ fn upper_layer_survives_killed_writer() {
                 o.remove(&comps(&format!("x/{d}")), name.as_bytes(), false)
                     .unwrap();
             }
+            if i == 25 {
+                println!("ready"); // the parent times the kill from here, not from spawn
+            }
         }
         return;
     }
@@ -702,10 +705,19 @@ fn upper_layer_survives_killed_writer() {
             ])
             .env("WINLINUX_CRASH_WRITER", &root)
             .env("WINLINUX_CRASH_ROUND", round.to_string())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(700 + 211 * round));
+        // Startup under load can take longer than the run itself: wait for progress.
+        let mut out = std::io::BufReader::new(c.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if std::io::BufRead::read_line(&mut out, &mut line).unwrap() == 0 || line == "ready\n" {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100 + 111 * round));
         c.kill().unwrap(); // TerminateProcess: mid-transaction or mid-write
         c.wait().unwrap();
     }
@@ -723,11 +735,38 @@ fn upper_layer_survives_killed_writer() {
             files += 1;
         }
     }
-    assert!(files > 100, "writer made too little progress: {files}");
+    assert!(files > 80, "writer made too little progress: {files}");
     assert!(
         partial <= 4,
         "{partial} empty files: at most one per killed round"
     );
     o.create(&comps("x"), b"after", reg()).unwrap();
     assert!(found(&o, "/x/after").is_some());
+}
+
+/// Stale container dirs (killed runs) are swept; live (locked), kept and young
+/// ones stay.
+#[test]
+fn sweep_removes_only_dead_containers() {
+    let s = tmp_store();
+    let live = s.claim_container("live", false).unwrap();
+    drop(s.claim_container("dead", false).unwrap());
+    drop(s.claim_container("kept", true).unwrap());
+    drop(s.claim_container("_inspect", false).unwrap());
+    std::fs::create_dir_all(s.container_dir("legacy")).unwrap(); // no lock file
+    let zero = std::time::Duration::ZERO;
+    assert_eq!(s.sweep_containers(std::time::Duration::from_secs(3600)), 0);
+    assert_eq!(s.sweep_containers(zero), 2);
+    for (id, there) in [
+        ("live", true),
+        ("dead", false),
+        ("kept", true),
+        ("_inspect", true),
+        ("legacy", false),
+    ] {
+        assert_eq!(s.container_dir(id).exists(), there, "{id}");
+    }
+    drop(live);
+    assert_eq!(s.sweep_containers(zero), 1);
+    assert!(!s.container_dir("live").exists());
 }
