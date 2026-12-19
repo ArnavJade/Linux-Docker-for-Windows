@@ -167,6 +167,7 @@ impl Process {
             FileKind::Epoll(_)
             | FileKind::EventFd(_)
             | FileKind::TimerFd(_)
+            | FileKind::PidFd(_)
             | FileKind::SignalFd(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = 0o600;
@@ -1520,13 +1521,60 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         // vmsplice: user pages into (or out of) a pipe = writev (readv on a read end)
         278 => p.rw_vec(a[0], a[1], a[2], None, p.fd(a[0])?.writable()),
         56 => {
+            use crate::fork::CLONE_PIDFD;
             if a[0] & crate::fork::CLONE_THREAD != 0 {
+                if a[0] & CLONE_PIDFD != 0 {
+                    return Err(EINVAL);
+                }
                 return ok(clone_thread(p, ctx, a)?);
             }
-            ok(crate::fork::fork(p, ctx, a[0], a[1], a[2], a[3], a[4])?)
+            // CLONE_PIDFD: the pidfd goes to *parent_tid, which CLONE_PARENT_SETTID excludes.
+            let (ptid, pidfd) = if a[0] & CLONE_PIDFD != 0 {
+                if a[0] & crate::fork::CLONE_PARENT_SETTID != 0 {
+                    return Err(EINVAL);
+                }
+                (0, a[2])
+            } else {
+                (a[2], 0)
+            };
+            ok(crate::fork::fork(
+                p, ctx, a[0], a[1], ptid, a[3], a[4], pidfd,
+            )?)
         }
-        57 | 58 => ok(crate::fork::fork(p, ctx, 0, 0, 0, 0, 0)?),
-        435 => Err(ENOSYS), // clone3: glibc falls back to clone
+        57 | 58 => ok(crate::fork::fork(p, ctx, 0, 0, 0, 0, 0, 0)?),
+        435 => clone3(p, ctx, a),
+        434 => {
+            // pidfd_open(pid, flags): PIDFD_NONBLOCK == O_NONBLOCK
+            if a[1] & !(O_NONBLOCK as u64) != 0 || a[0] as i32 <= 0 {
+                return Err(EINVAL);
+            }
+            let pf = crate::pidfd::PidFd::open(p, a[0] as u32)?;
+            let f = OpenFile::new(FileKind::PidFd(pf), O_RDWR | (a[1] as u32 & O_NONBLOCK));
+            ok(p.fds.lock().unwrap().insert(f, true)? as u64)
+        }
+        424 => {
+            // pidfd_send_signal(pidfd, sig, info, flags)
+            // shortcut: siginfo (a[2]) must be NULL, until rt_sigqueueinfo-style payloads (B-G15).
+            if a[2] != 0 || a[3] != 0 || a[1] > 64 {
+                return Err(EINVAL);
+            }
+            let f = p.fd(a[0])?;
+            let FileKind::PidFd(pf) = &f.kind else {
+                return Err(EBADF);
+            };
+            let (pid, sig) = (pf.pid, a[1] as u32);
+            if pid == p.pid {
+                if sig != 0 {
+                    p.raise(crate::signal::SigInfo::user(sig, p.pid));
+                }
+            } else {
+                crate::sigbox::send(p, pid, sig)
+                    .or_else(|e| crate::fork::kill_child(p, pid, sig as u64).map_err(|_| e))?;
+            }
+            ok(0)
+        }
+        // shortcut: pidfd_getfd (needs a handle-level fd transfer between processes), until asked for.
+        438 => Err(EPERM),
         22 | 293 => {
             let flags = if nr == 293 { a[1] as u32 } else { 0 };
             if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT) != 0 {
@@ -1609,11 +1657,25 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 1 if id > 0 => Sel::Pid(id as u32),
                 2 if id == 0 => Sel::Pgrp(crate::proctab::my_ids(p).0),
                 2 if id > 0 => Sel::Pgrp(id as u32),
-                // shortcut: P_PIDFD (3) is EINVAL, until pidfd_open exists (B7)
+                3 => match &p.fd(a[1])?.kind {
+                    FileKind::PidFd(pf) => Sel::Pid(pf.pid),
+                    _ => return Err(EBADF),
+                },
                 _ => return Err(EINVAL),
             };
-            let (cpid, status) =
-                crate::fork::wait(p, sel, o & 1 != 0, o & 0x100_0000 != 0, o & 4 != 0, o & 0xa)?;
+            // A nonblocking pidfd never blocks: EAGAIN (Linux 5.4+) unless WNOHANG was given.
+            let pidfd_nb = a[0] == 3 && p.fd(a[1])?.nonblock();
+            let (cpid, status) = crate::fork::wait(
+                p,
+                sel,
+                o & 1 != 0 || pidfd_nb,
+                o & 0x100_0000 != 0,
+                o & 4 != 0,
+                o & 0xa,
+            )?;
+            if cpid == 0 && pidfd_nb && o & 1 == 0 {
+                return Err(EAGAIN);
+            }
             if a[2] != 0 {
                 let mut si = [0u8; 128];
                 if cpid != 0 {
@@ -2682,6 +2744,59 @@ fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
     };
     p.spawn_thread(c, tid, clear)?;
     Ok(tid)
+}
+
+/// clone3(uargs, size): decode `struct clone_args` and map it onto clone.
+fn clone3(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<Flow> {
+    use crate::fork::CLONE_PIDFD;
+    const VER0: usize = 64; // CLONE_ARGS_SIZE_VER0
+    const KNOWN: usize = 88; // VER2: + set_tid, set_tid_size, cgroup
+    let size = a[1] as usize;
+    if size < VER0 {
+        return Err(EINVAL);
+    }
+    if size > 4096 {
+        return Err(E2BIG);
+    }
+    let mut raw = vec![0u8; size];
+    raw.copy_from_slice(slice(&p.mem, a[0], size)?);
+    if raw[KNOWN.min(size)..].iter().any(|&b| b != 0) {
+        return Err(E2BIG); // unknown newer fields must be zero
+    }
+    raw.resize(KNOWN, 0);
+    let f = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+    let (flags, pidfd, ctid, ptid, exit_sig, stack, stack_size, tls) =
+        (f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7));
+    // shortcut: set_tid, CLONE_INTO_CGROUP (1<<33) and CLONE_CLEAR_SIGHAND (1<<32) are
+    // EINVAL, until a workload needs them (glibc and musl use none).
+    if flags >> 32 != 0 || f(8) != 0 || f(9) != 0 || f(10) != 0 {
+        return Err(EINVAL);
+    }
+    // exit_signal is a separate field here; it must be a signal and absent for threads.
+    if flags & 0xff != 0 || exit_sig > 64 {
+        return Err(EINVAL);
+    }
+    if (stack == 0) != (stack_size == 0) {
+        return Err(EINVAL);
+    }
+    let newsp = stack.wrapping_add(stack_size);
+    if flags & crate::fork::CLONE_THREAD != 0 {
+        if exit_sig != 0 || flags & CLONE_PIDFD != 0 {
+            return Err(EINVAL);
+        }
+        return ok(clone_thread(p, ctx, [flags, newsp, ptid, ctid, tls, 0])?);
+    }
+    // shortcut: the child's exit signal is always SIGCHLD, until a non-SIGCHLD parent notice is needed.
+    ok(crate::fork::fork(
+        p,
+        ctx,
+        flags | exit_sig,
+        newsp,
+        ptid,
+        ctid,
+        tls,
+        pidfd,
+    )?)
 }
 
 thread_local! {

@@ -76,6 +76,8 @@ pub enum FileKind {
     TimerFd(crate::timer::TimerFd),
     /// signalfd: the signal mask it reads.
     SignalFd(std::sync::atomic::AtomicU64),
+    /// pidfd: names a process (pidfd.rs).
+    PidFd(crate::pidfd::PidFd),
     /// AF_UNIX socket (software, over named pipes; see unix.rs).
     Unix(crate::unix::Unix),
     /// AF_INET/AF_INET6 socket on Winsock.
@@ -220,7 +222,7 @@ impl OpenFile {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
-            FileKind::Epoll(_) | FileKind::Socket(_) => return Err(EINVAL),
+            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) => return Err(EINVAL),
             FileKind::Dir { .. } => return Err(EISDIR),
         };
         if let (None, Some(p)) = (off, pos.as_deref_mut()) {
@@ -298,6 +300,7 @@ impl OpenFile {
             FileKind::Epoll(_)
             | FileKind::Socket(_)
             | FileKind::TimerFd(_)
+            | FileKind::PidFd(_)
             | FileKind::SignalFd(_) => return Err(EINVAL),
             FileKind::Dev(Dev::Full) => return Err(ENOSPC),
             FileKind::Dev(_) => buf.len(),

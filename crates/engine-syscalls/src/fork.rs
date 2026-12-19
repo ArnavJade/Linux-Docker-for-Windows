@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 const MAGIC: &[u8; 8] = b"WLFORK01";
+pub const CLONE_PIDFD: u64 = 0x1000;
 pub const CLONE_VM: u64 = 0x100;
 pub const CLONE_THREAD: u64 = 0x10000;
 pub const CLONE_SETTLS: u64 = 0x80000;
@@ -183,6 +184,11 @@ fn encode_file<T: Write>(
             o.u64(11)?;
             o.u64(m.load(Ordering::Relaxed))?;
         }
+        FileKind::PidFd(pf) => {
+            o.u64(13)?;
+            o.u64(pf.pid as u64)?;
+            o.u64(put_h(pf.h.0 as u64))?;
+        }
         FileKind::TimerFd(t) => {
             o.u64(12)?;
             o.u64(t.clock as u64)?;
@@ -328,6 +334,17 @@ fn decode_file<T: Read>(
             FileKind::TimerFd(crate::timer::TimerFd::new(i.u64().map_err(e)? as u32)),
             flags,
         )),
+        13 => {
+            let pid = i.u64().map_err(e)? as u32;
+            let h = get_h(i.u64().map_err(e)?);
+            Some(OpenFile::new(
+                FileKind::PidFd(crate::pidfd::PidFd {
+                    pid,
+                    h: Handle(h as _),
+                }),
+                flags,
+            ))
+        }
         99 => None,
         _ => return Err("bad file kind in snapshot".into()),
     };
@@ -374,6 +391,7 @@ pub fn fork(
     ptid: u64,
     ctid: u64,
     tls: u64,
+    pidfd: u64,
 ) -> R<u32> {
     crate::rlimit::check_nproc(p)?;
     let (r, w) = pipe::pipe()?;
@@ -425,6 +443,19 @@ pub fn fork(
     }
     // Insert before watching, so an instant exit (auto-reap) finds its entry.
     p.children.m.lock().unwrap().insert(pid, ch.clone());
+    if flags & CLONE_PIDFD != 0 {
+        // CLONE_PIDFD: a close-on-exec pidfd for the child, stored at `pidfd`.
+        let fd = crate::pidfd::PidFd::open(p, pid).and_then(|pf| {
+            p.fds
+                .lock()
+                .unwrap()
+                .insert(OpenFile::new(FileKind::PidFd(pf), O_RDWR), true)
+        });
+        if let Err(e) = fd.and_then(|fd| crate::guest::write_val(&p.mem, pidfd, &fd)) {
+            watch_child(p, ch);
+            return Err(e);
+        }
+    }
     watch_child(p, ch);
     Ok(pid)
 }
@@ -892,7 +923,7 @@ fn exit_win(e: Exit) -> ! {
 /// Windows also keeps the pid reserved while it is open (zombie semantics).
 pub struct Child {
     pub pid: u32,
-    h: Handle,
+    pub(crate) h: Handle,
     /// Windows exit code, set (under the table lock) by the watcher at exit.
     code: std::sync::OnceLock<u32>,
     /// Last known process group, for wait(-pgid) after the child's row is gone.
