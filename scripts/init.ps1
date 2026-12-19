@@ -142,6 +142,18 @@ if ($Stage -ge 0) {
     # netlink (S3-02): getifaddrs via RTM_GETLINK/GETADDR dumps
     Invoke-Expect 's3-node-ifaces' '^lo 127\.0\.0\.1$' { & $wl run node:22-alpine node -e 'const o=require(`os`).networkInterfaces();console.log(`lo`,o.lo[0].address)' }
     Invoke-Expect 's3-node-child' '^exit 4$' { & $wl run node:22-alpine node -e 'require(`child_process`).spawn(`sh`,[`-c`,`exit 4`]).on(`exit`,x=>console.log(`exit`,x))' }
+    # host bind mounts (C4, -v HOST:GUEST[:ro]): the guest reads/writes/renames/unlinks in a host dir
+    $bm = Join-Path $root '.harness/tmp/bind'
+    if (Test-Path $bm) { Remove-Item -Recurse -Force $bm }
+    New-Item -ItemType Directory -Force $bm | Out-Null
+    Set-Content -Path (Join-Path $bm 'in.txt') -Value 'host-data' -Encoding ascii -NoNewline
+    Invoke-Expect 's3-bind-rw' '^host-data-1-ok$' { & $wl run -v ('{0}:/data' -f $bm) alpine:3.20 sh -c 'read x < /data/in.txt; echo guest-data > /data/out.txt; mkdir /data/d; echo y > /data/d/f; mv /data/d/f /data/d/g; mv /data/out.txt /data/out2.txt; echo more >> /data/out2.txt; n=$(ls -la /data | grep -c out2.txt); rm /data/d/g; rmdir /data/d; test ! -e /data/d && echo $x-$n-ok' }
+    Invoke-Expect 's3-bind-host-check' '^host-ok$' { if (((Get-Content (Join-Path $bm 'out2.txt')) -join ',') -eq 'guest-data,more' -and -not (Test-Path (Join-Path $bm 'd')) -and -not (Test-Path (Join-Path $bm 'out.txt'))) { 'host-ok' } }
+    # read-only mount: every mutation is EROFS; the host file is untouched
+    Invoke-Expect 's3-bind-ro' 'touch: /ro/new: Read-only file system' { & $wl run -v ('{0}:/ro:ro' -f $bm) alpine:3.20 sh -c 'cat /ro/in.txt; touch /ro/new; echo z > /ro/in.txt; rm /ro/in.txt; mv /ro/in.txt /ro/x; true' }
+    # forked child (multiprocessing) sees the mount; mmap of a bind-mounted file; unlink of an open file; EXDEV
+    Invoke-Expect 's3-bind-fork-mmap' '^kid-XYZdef-3-exdev$' { & $wl run -v ('{0}:/data' -f $bm) python:3.12-slim python3 -c 'import multiprocessing as m,mmap,os; open(''/data/m.bin'',''wb'').write(b''abcdef''); p=m.Process(target=lambda: open(''/data/kid.txt'',''w'').write(''kid'')); p.start(); p.join(); f=open(''/data/m.bin'',''r+b''); mm=mmap.mmap(f.fileno(),0); mm[0:3]=b''XYZ''; mm.flush(); g=open(''/data/u.txt'',''w''); os.unlink(''/data/u.txt''); g.write(''abc''); g.flush(); print(open(''/data/kid.txt'').read()+''-''+mm[:6].decode()+''-''+str(os.fstat(g.fileno()).st_size)+''-''+(''exdev'' if ''ross'' in str(__import__(''subprocess'').run([''ln'',''/data/m.bin'',''/tmp/x''],capture_output=True).stderr) else ''no''))' }
+    Invoke-Expect 's3-bind-host-check2' '^host-ok$' { if ((Get-Content (Join-Path $bm 'kid.txt')) -eq 'kid' -and (Get-Content (Join-Path $bm 'm.bin')) -eq 'XYZdef' -and -not (Test-Path (Join-Path $bm 'u.txt'))) { 'host-ok' } }
   }
 }
 Write-Host 'ALL GREEN'
