@@ -222,7 +222,7 @@
     "cargo test -p engine-cpu --test cpu_tests"
    ],
    "passes": true,
-   "verified_commit": "945d852",
+   "verified_commit": "363a995",
    "notes": "async injection (D30), tgkill, fs: rewrite (D31), interruptible wait (D32), interruptible pipe reads + SA_RESTART + ignored-signal discard (D35), interruptible pipe writes + AF_UNIX reads (D45/D46), exec kills other threads (D49), SI_TKILL + SIGCHLD always raised (D50). Gaps: guest faults on guest stack (F27), kick inside fs: stubs (B-G4)"
   },
   {
