@@ -25,6 +25,7 @@ pub const CLONE_THREAD: u64 = 0x10000;
 pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
+const SA_NOCLDWAIT: u64 = 2;
 
 /// Windows exit code of a child process killed by Linux signal `sig`.
 pub const SIGNALED: u32 = 0x4000_0000;
@@ -356,26 +357,31 @@ pub fn fork(
         })?;
     drop(r);
     let pid = child.id();
+    let ch = Arc::new(Child {
+        pid,
+        h: Handle(std::os::windows::io::IntoRawHandle::into_raw_handle(child) as _),
+        code: Default::default(),
+        pgid: crate::proctab::my_ids(p).0.into(),
+    });
     let mut out = W(BufWriter::with_capacity(1 << 20, PipeW(w)));
-    let child_h = {
-        use std::os::windows::io::AsRawHandle;
-        child.as_raw_handle() as usize
-    };
+    let child_h = ch.h.0 as usize;
     if let Err(e) = write_snapshot(p, ctx, &mut out, (pid, child_h), flags, newsp, ctid, tls) {
         // The child died while reading: say how (exit code / NTSTATUS) for diagnosis.
-        let mut child = child;
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let st = child.try_wait().ok().flatten().and_then(|s| s.code());
-        eprintln!("winlinux: fork: snapshot failed: {e}; child exit {st:x?}");
-        let _ = child.kill();
+        let mut st = 0u32;
+        // SAFETY: live process handle owned by `ch`; out-pointer is a local.
+        unsafe { windows_sys::Win32::System::Threading::GetExitCodeProcess(ch.h.0, &mut st) };
+        eprintln!("winlinux: fork: snapshot failed: {e}; child exit {st:x}");
+        ch.terminate(1);
         return Err(EAGAIN);
     }
     drop(out);
     if flags & CLONE_PARENT_SETTID != 0 {
         crate::guest::write_val(&p.mem, ptid, &pid)?;
     }
-    watch_child(p, &child, pid);
-    p.children.lock().unwrap().insert(pid, child);
+    // Insert before watching, so an instant exit (auto-reap) finds its entry.
+    p.children.m.lock().unwrap().insert(pid, ch.clone());
+    watch_child(p, ch);
     Ok(pid)
 }
 
@@ -831,106 +837,138 @@ fn exit_win(e: Exit) -> ! {
     std::process::exit(e.win_code() as i32)
 }
 
-/// wait4(pid, ...): returns (pid, Linux wait status), or (0, 0) for WNOHANG with
-/// nothing ready.
-/// wait4/waitid for `pid` (<= 0: any child). `nowait` (WNOWAIT) reports the child
-/// without reaping it. Blocking waits poll in 50 ms slices and return EINTR when a
-/// signal is pending (bash `trap ... TERM; wait $child` relies on it).
-pub fn wait(p: &Process, pid: i32, nohang: bool, nowait: bool) -> R<(u32, i32)> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
-    loop {
-        let (pids, handles): (Vec<u32>, Vec<_>) = {
-            let c = p.children.lock().unwrap();
-            c.iter()
-                .filter(|(k, _)| pid <= 0 || **k == pid as u32)
-                .map(|(k, ch)| (*k, ch.as_raw_handle()))
-                .unzip()
-        };
-        if pids.is_empty() {
-            return Err(ECHILD);
-        }
-        // shortcut: at most 64 children waited on at once (WaitForMultipleObjects limit).
-        let n = pids.len().min(64);
-        // SAFETY: handles come from `p.children`. A sibling waiter (pid <= 0) may reap
-        // and close one meanwhile: the wait then fails (EINTR, caller retries) or
-        // `remove` below misses and we loop; no memory is touched through it.
-        let r = unsafe {
-            WaitForMultipleObjects(
-                n as u32,
-                handles.as_ptr() as _,
-                0,
-                if nohang { 0 } else { 50 },
-            )
-        };
-        if r as usize >= n {
-            if r != 0x102 {
-                return Err(EINTR); // WAIT_FAILED: a sibling thread reaped it meanwhile
-            }
-            if nohang {
-                return Ok((0, 0));
-            }
-            if p.signal_pending() {
-                return Err(EINTR);
-            }
-            continue;
-        }
-        let cpid = pids[r as usize];
-        let mut c = p.children.lock().unwrap();
-        let code = if nowait {
-            let Some(ch) = c.get_mut(&cpid) else { continue };
-            ch.try_wait()
-                .ok()
-                .flatten()
-                .and_then(|s| s.code())
-                .unwrap_or(0) as u32
-        } else {
-            let Some(mut ch) = c.remove(&cpid) else {
-                continue;
-            };
-            ch.wait().map(|s| s.code().unwrap_or(0) as u32).unwrap_or(0)
-        };
-        return Ok((cpid, wait_status(code)));
+/// One forked child. Its process handle closes only when the last `Arc` drops, so a
+/// waiter or watcher holding the entry can never see the handle value reused (B-G7);
+/// Windows also keeps the pid reserved while it is open (zombie semantics).
+pub struct Child {
+    pub pid: u32,
+    h: Handle,
+    /// Windows exit code, set (under the table lock) by the watcher at exit.
+    code: std::sync::OnceLock<u32>,
+    /// Last known process group, for wait(-pgid) after the child's row is gone.
+    pgid: std::sync::atomic::AtomicU32,
+}
+
+impl Child {
+    fn terminate(&self, code: u32) {
+        // SAFETY: live process handle owned by this entry.
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.h.0, code) };
     }
 }
 
-/// Raises SIGCHLD in `p` when the child exits (libuv, shells with job control).
-fn watch_child(p: &Arc<Process>, child: &std::process::Child, pid: u32) {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, INFINITE, WaitForSingleObject,
-    };
-    let mut h = std::ptr::null_mut();
-    // SAFETY: duplicating a live child handle into our own process; the watcher owns it.
-    let ok = unsafe {
-        DuplicateHandle(
-            GetCurrentProcess(),
-            child.as_raw_handle() as _,
-            GetCurrentProcess(),
-            &mut h,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    if ok == 0 {
-        return;
+/// The children of this process: exited-but-unreaped entries are zombies. Waiters
+/// sleep on `cv` (never on a child handle while holding `m`), so any number of
+/// children can be waited for at once (no 64-handle limit).
+#[derive(Default)]
+pub struct Children {
+    m: std::sync::Mutex<std::collections::BTreeMap<u32, Arc<Child>>>,
+    cv: std::sync::Condvar,
+}
+
+impl Children {
+    pub fn get(&self, pid: u32) -> Option<Arc<Child>> {
+        self.m.lock().unwrap().get(&pid).cloned()
     }
-    let h = Handle(h);
+}
+
+/// Which children a wait4/waitid call is about.
+#[derive(Clone, Copy)]
+pub enum Sel {
+    Any,
+    Pid(u32),
+    Pgrp(u32),
+}
+
+/// wait4/waitid: returns (pid, Linux wait status), or (0, 0) for WNOHANG with
+/// nothing ready. `nowait` (WNOWAIT) reports the child without reaping it;
+/// `exited` = false (waitid without WEXITED) reports nothing. Blocking waits
+/// return EINTR when a signal is pending (bash `trap ... TERM; wait $child`).
+pub fn wait(p: &Process, sel: Sel, nohang: bool, nowait: bool, exited: bool) -> R<(u32, i32)> {
+    let c = &p.children;
+    let mut m = c.m.lock().unwrap();
+    loop {
+        let mut any = false;
+        let mut done = None;
+        for ch in m.values() {
+            let hit = match sel {
+                Sel::Any => true,
+                Sel::Pid(pid) => ch.pid == pid,
+                Sel::Pgrp(g) => {
+                    if ch.code.get().is_none()
+                        && let Some(i) = crate::proctab::get(ch.pid)
+                    {
+                        ch.pgid.store(i.pgid, Ordering::Relaxed);
+                    }
+                    ch.pgid.load(Ordering::Relaxed) == g
+                }
+            };
+            any |= hit;
+            if hit
+                && exited
+                && let Some(&code) = ch.code.get()
+            {
+                done = Some((ch.pid, code));
+                break;
+            }
+        }
+        if let Some((pid, code)) = done {
+            if !nowait {
+                m.remove(&pid); // drops the handle once the watcher is done too
+            }
+            return Ok((pid, wait_status(code)));
+        }
+        if !any {
+            return Err(ECHILD);
+        }
+        if nohang {
+            return Ok((0, 0));
+        }
+        if p.signal_pending() {
+            return Err(EINTR);
+        }
+        // shortcut: signals are noticed within 50 ms (polling), until B5 wake events.
+        m =
+            c.cv.wait_timeout(m, std::time::Duration::from_millis(50))
+                .unwrap()
+                .0;
+    }
+}
+
+/// Starts the watcher of `ch`: at exit it records the status, wakes waiters, auto-reaps
+/// when SIGCHLD is SIG_IGN or SA_NOCLDWAIT, and raises SIGCHLD.
+/// shortcut: one small host thread per live child, until thread-pool waits
+/// (RegisterWaitForSingleObject) are needed for thousands of children.
+fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
     let weak = Arc::downgrade(p);
     let _ = std::thread::Builder::new()
-        .name(format!("reaper-{pid}"))
+        .name(format!("reaper-{}", ch.pid))
         .stack_size(64 << 10)
         .spawn(move || {
-            let h = h; // capture the whole (Send) Handle, not its raw field
             let mut code = 0u32;
-            // SAFETY: h is our own process handle.
+            // SAFETY: ch keeps the process handle open for the whole wait.
             unsafe {
-                WaitForSingleObject(h.0, INFINITE);
-                GetExitCodeProcess(h.0, &mut code);
+                WaitForSingleObject(ch.h.0, INFINITE);
+                GetExitCodeProcess(ch.h.0, &mut code);
             }
             let Some(p) = weak.upgrade() else { return };
+            if let Some(g) = crate::proctab::pgid_of(ch.pid) {
+                ch.pgid.store(g, Ordering::Relaxed);
+            }
+            let reap = {
+                let a = p.sig.lock().unwrap().actions[crate::signal::SIGCHLD as usize];
+                a.handler == 1 || a.flags & SA_NOCLDWAIT != 0
+            };
+            {
+                let mut m = p.children.m.lock().unwrap();
+                let _ = ch.code.set(code);
+                if reap {
+                    m.remove(&ch.pid);
+                }
+                p.children.cv.notify_all();
+            }
             let st = wait_status(code);
             let (si_code, status) = if st & 0x7f == 0 {
                 (1, (st >> 8) & 0xff)
@@ -939,11 +977,10 @@ fn watch_child(p: &Arc<Process>, child: &std::process::Child, pid: u32) {
             };
             // Always generated: `raise` drops it when ignored and unblocked, but a blocked
             // SIGCHLD must reach sigtimedwait/signalfd (tini, s6).
-            // shortcut: SIG_IGN/SA_NOCLDWAIT do not auto-reap, until the B2 ChildTable.
             p.raise(crate::signal::SigInfo {
                 signo: crate::signal::SIGCHLD as i32,
                 code: si_code,
-                pid,
+                pid: ch.pid,
                 status,
                 addr: 0,
                 value: 0,
@@ -964,19 +1001,11 @@ pub fn wait_status(code: u32) -> i32 {
 
 /// kill(2) for a child pid; ESRCH for unknown pids (we never touch foreign processes).
 pub fn kill_child(p: &Process, pid: u32, sig: u64) -> R<()> {
-    use std::os::windows::io::AsRawHandle;
-    let c = p.children.lock().unwrap();
-    let ch = c.get(&pid).ok_or(ESRCH)?;
+    let ch = p.children.get(pid).ok_or(ESRCH)?;
     if sig != 0 {
-        // Fallback for a child whose signal mailbox (sigbox.rs) is not up yet: every
-        // signal kills it.
-        // SAFETY: live child process handle.
-        unsafe {
-            windows_sys::Win32::System::Threading::TerminateProcess(
-                ch.as_raw_handle() as _,
-                SIGNALED | sig as u32,
-            )
-        };
+        // Fallback for a child whose signal mailbox (sigbox.rs) could not be created:
+        // every signal kills it.
+        ch.terminate(SIGNALED | sig as u32);
     }
     Ok(())
 }

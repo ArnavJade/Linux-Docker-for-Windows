@@ -150,7 +150,7 @@ pub struct Process {
     /// Linux pid: 1 for the container's init, else the Windows pid of this process.
     pub pid: u32,
     pub ppid: u32,
-    pub children: Mutex<std::collections::BTreeMap<u32, std::process::Child>>,
+    pub children: fork::Children,
     /// Opaque strings a forked child needs to re-mount the same rootfs (set by the CLI).
     pub mount_args: Vec<String>,
     pub futex: futex::Futexes,
@@ -244,7 +244,7 @@ impl Process {
             start: std::time::Instant::now(),
             pid: 1,
             ppid: 0,
-            children: Mutex::new(Default::default()),
+            children: Default::default(),
             mount_args: Vec::new(),
             futex: Default::default(),
             threads: AtomicUsize::new(0),

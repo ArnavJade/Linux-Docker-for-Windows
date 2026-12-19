@@ -245,6 +245,17 @@ fn raw_get(pid: u32) -> Option<Info> {
         .and_then(Slot::live)
 }
 
+/// pgid of `pid`'s row even after the process exited (rows of dead processes are
+/// freed lazily); the newest row wins if a stale one has the same pid.
+pub fn pgid_of(pid: u32) -> Option<u32> {
+    table()?
+        .slots
+        .iter()
+        .filter(|s| s.pid.load(SeqCst) == pid)
+        .max_by_key(|s| s.start_ns.load(SeqCst))
+        .map(|s| s.pgid.load(SeqCst))
+}
+
 /// getppid(): the parent, or init once the parent is gone.
 pub fn ppid(p: &Process) -> u32 {
     if p.ppid > 1 && table().is_some() && raw_get(p.ppid).is_none() {
