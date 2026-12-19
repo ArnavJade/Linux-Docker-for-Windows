@@ -1,4 +1,5 @@
 mod crash;
+mod runcfg;
 use clap::{Parser, Subcommand};
 use engine_syscalls::Process;
 use engine_vfs::overlay::{Resolved, split};
@@ -35,12 +36,25 @@ enum Cmd {
         /// Copy a host Linux executable into the container root and run it
         #[arg(long)]
         host_elf: Option<std::path::PathBuf>,
-        /// Extra environment (KEY=VALUE)
+        /// Set environment variables (KEY=VALUE, or KEY to take the host's value)
         #[arg(short, long = "env")]
         env: Vec<String>,
-        /// Working directory inside the container
+        /// Working directory inside the container (created if missing)
         #[arg(short, long)]
         workdir: Option<String>,
+        /// Username or UID (format: <name|uid>[:<group|gid>])
+        #[arg(short, long)]
+        user: Option<String>,
+        /// Overwrite the default ENTRYPOINT of the image
+        #[arg(long)]
+        entrypoint: Option<String>,
+        /// Allocate a pseudo-TTY (sets TERM=xterm). shortcut: the console is attached
+        /// whenever stdio is one; -t only changes the environment until the pty work.
+        #[arg(short, long)]
+        tty: bool,
+        /// Keep STDIN open (accepted; stdin is always connected)
+        #[arg(short, long)]
+        interactive: bool,
         /// Keep the container's writable layer after exit
         #[arg(long)]
         keep: bool,
@@ -113,6 +127,9 @@ fn run_container(
     mut cmd: Vec<String>,
     env: Vec<String>,
     workdir: Option<String>,
+    user: Option<String>,
+    entrypoint: Option<String>,
+    tty: bool,
     host_elf: Option<std::path::PathBuf>,
     strace: bool,
     keep: bool,
@@ -156,20 +173,38 @@ fn run_container(
             cmd.push(format!("/{name}"));
         }
     }
-    if cmd.is_empty() {
-        cmd = [strs(&cfg["Entrypoint"]), strs(&cfg["Cmd"])].concat();
-    } else if host_elf.is_none() {
-        cmd = [strs(&cfg["Entrypoint"]), cmd].concat();
+    if host_elf.is_none() {
+        let (ep, img_cmd) = (strs(&cfg["Entrypoint"]), strs(&cfg["Cmd"]));
+        cmd = runcfg::merge_cmd(entrypoint.as_deref(), cmd, ep, img_cmd);
     }
     if cmd.is_empty() {
-        return Err("no command given and image has no Cmd/Entrypoint".into());
+        return Err("No command specified".into());
     }
-    let mut envs = strs(&cfg["Env"]);
-    envs.push(format!("HOSTNAME={id}"));
-    if !envs.iter().any(|e| e.starts_with("HOME=")) {
-        envs.push("HOME=/root".into());
-    }
-    envs.extend(env);
+    let read = |path: &str| -> Option<String> {
+        match p.lookup(-100, path.as_bytes(), true) {
+            Ok(engine_syscalls::vfs::Target::Ov { node, .. }) => p
+                .vfs
+                .ov
+                .data_path(&node)
+                .and_then(|f| std::fs::read(f).ok())
+                .map(|b| String::from_utf8_lossy(&b).into_owned()),
+            _ => None,
+        }
+    };
+    let spec = user.unwrap_or_else(|| cfg["User"].as_str().unwrap_or("").to_string());
+    let xu = runcfg::resolve_user(
+        &spec,
+        read("/etc/passwd").as_deref(),
+        read("/etc/group").as_deref(),
+    )?;
+    let envs = runcfg::build_env(
+        &strs(&cfg["Env"]),
+        &env,
+        |k| std::env::var(k).ok(),
+        &id,
+        tty,
+        &xu.home,
+    );
     // Like Docker: generated resolv.conf / hosts / hostname (host network namespace).
     let mut dns = engine_syscalls::net::host_dns();
     if dns.is_empty() {
@@ -195,8 +230,29 @@ fn run_container(
         .or_else(|| cfg["WorkingDir"].as_str().map(String::from))
         .filter(|w| !w.is_empty())
         .unwrap_or_else(|| "/".into());
+    if !wd.starts_with('/') {
+        return Err(format!(
+            "the working directory '{wd}' is invalid, it needs to be an absolute path"
+        ));
+    }
+    // Like Docker: a missing working directory is created (root-owned, 0755).
+    if p.set_cwd(wd.as_bytes()) == Err(engine_abi::errno::ENOENT) {
+        let comps: Vec<&[u8]> = wd
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .map(str::as_bytes)
+            .collect();
+        p.ensure_dir(&comps, 0o755)
+            .map_err(|e| format!("mkdir {wd}: errno {e}"))?;
+    }
     p.set_cwd(wd.as_bytes())
         .map_err(|e| format!("workdir {wd}: errno {e}"))?;
+    {
+        let mut c = p.cred.lock().unwrap();
+        c.uid = [xu.uid; 3];
+        c.gid = [xu.gid; 3];
+        c.groups = xu.groups;
+    }
     // Like runc: a bare command name is looked up in the container's PATH.
     let mut exe = cmd[0].clone();
     if !exe.contains('/') {
@@ -292,11 +348,29 @@ fn run(cli: Cli) -> Result<(), String> {
             host_elf,
             env,
             workdir,
+            user,
+            entrypoint,
+            tty,
+            interactive: _,
             keep,
             image,
             cmd,
         } => {
-            let code = run_container(&store, &image, cmd, env, workdir, host_elf, strace, keep)?;
+            let code = run_container(
+                &store, &image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("winlinux: {e}");
+                // docker run: 127 command not found, 126 not executable, 125 setup error
+                let exec = e.starts_with("exec ");
+                if e.contains("not found in $PATH") || exec && e.ends_with(": errno 2") {
+                    127
+                } else if exec && e.ends_with(": errno 13") {
+                    126
+                } else {
+                    125
+                }
+            });
             use std::io::Write;
             let _ = std::io::stdout().flush();
             std::process::exit(code);
