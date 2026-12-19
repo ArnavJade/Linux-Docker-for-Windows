@@ -532,55 +532,53 @@ impl GuestMemory {
             return Err(ENOMEM);
         }
         m.carve(lo, hi);
-        let shared: Vec<(u64, u64)> = m
+        // Windows state first, then the VMA, one VMA at a time (D-G9): on an error the
+        // VMAs already done are changed, as with Linux's partial mprotect.
+        let todo: Vec<(u64, u64, bool)> = m
             .vmas
             .range(lo..hi)
-            .filter(|(_, v)| v.shared)
-            .map(|(&s, v)| (s, v.end))
+            .map(|(&s, v)| (s, v.end, v.shared))
             .collect();
-        if !shared.is_empty() {
-            // shortcut: a range mixing private and shared VMAs is changed VMA by VMA
-            // only for the shared ones; mixed mprotect calls are not seen in practice.
-            for &(s, e) in &shared {
+        for (s, e, shared) in todo {
+            if shared {
                 set_prot(s, e - s, prot).map_err(|_| EACCES)?;
+            } else if prot == PROT_NONE {
+                m.noaccess(s, e)?;
+            } else {
+                m.commit(s, e, prot)?;
             }
-            for (_, v) in m.vmas.range_mut(lo..hi) {
-                v.prot = prot;
-            }
-            return Ok(());
-        }
-        if prot == PROT_NONE {
-            m.chunks(lo, hi, |a, b| {
-                let mut cur = a;
-                while cur < b {
-                    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                    // SAFETY: querying our own address range into a local struct.
-                    unsafe {
-                        VirtualQuery(cur as _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>())
-                    };
-                    let end = (mbi.BaseAddress as u64 + mbi.RegionSize as u64).min(b);
-                    if mbi.State == MEM_COMMIT {
-                        let mut old = 0;
-                        // SAFETY: committed pages of our reservation.
-                        unsafe {
-                            VirtualProtect(cur as _, (end - cur) as usize, PAGE_NOACCESS, &mut old)
-                        };
-                    }
-                    cur = end;
-                }
-                Ok(())
-            })?;
-        } else {
-            m.commit(lo, hi, prot)?;
-        }
-        m.carve(lo, hi);
-        for (&s, v) in m.vmas.range_mut(lo..hi) {
+            let v = m.vmas.get_mut(&s).unwrap();
             v.prot = prot;
             if prot & PROT_EXEC != 0 && v.name == crate::cpu::STUB_VMA {
-                crate::cpu::register_stub_range(s, v.end);
+                crate::cpu::register_stub_range(s, e);
             }
         }
         Ok(())
+    }
+
+    /// Parts of [addr, addr+len) that mprotect(PROT_EXEC) must scan for syscalls
+    /// (D-G4): private pieces that are not executable yet and hold loaded code, i.e.
+    /// file or ELF-image mappings, or anonymous memory whose region starts with an ELF
+    /// header (UPX-style unpackers, read()-into-memory loaders). JIT memory, stacks,
+    /// the heap and shared views are never scanned, and executable pieces are left
+    /// alone so no thread loses X under its feet (D-G5).
+    pub fn exec_sweep_ranges(&self, addr: u64, len: u64) -> Vec<(u64, u64)> {
+        let m = self.inner.lock().unwrap();
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (s, a, b, v) in m.pieces(addr, addr.saturating_add(len)) {
+            if v.shared || v.prot & PROT_EXEC != 0 {
+                continue;
+            }
+            let file = v.backing.is_some() || v.name.starts_with('/') || v.name == "[image]";
+            if !file && !(v.name.is_empty() && m.anon_region_is_elf(s)) {
+                continue;
+            }
+            match out.last_mut() {
+                Some(r) if r.1 == a => r.1 = b,
+                _ => out.push((a, b)),
+            }
+        }
+        out
     }
 
     /// True if every byte of [addr, addr+len) is mapped with at least `prot`.
@@ -801,6 +799,43 @@ fn set_prot(at: u64, len: u64, prot: u32) -> Result<(), i32> {
 }
 
 impl Inner {
+    /// Makes the committed pages of private [lo, hi) PAGE_NOACCESS (reserved ones stay).
+    fn noaccess(&self, lo: u64, hi: u64) -> Result<(), i32> {
+        self.chunks(lo, hi, |a, b| {
+            let mut cur = a;
+            while cur < b {
+                let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                // SAFETY: querying our own address range into a local struct.
+                unsafe { VirtualQuery(cur as _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+                let end = (mbi.BaseAddress as u64 + mbi.RegionSize as u64).min(b);
+                if mbi.State == MEM_COMMIT {
+                    let mut old = 0;
+                    // SAFETY: committed pages of our reservation.
+                    unsafe {
+                        VirtualProtect(cur as _, (end - cur) as usize, PAGE_NOACCESS, &mut old)
+                    };
+                }
+                cur = end;
+            }
+            Ok(())
+        })
+    }
+
+    /// True if the run of adjacent anonymous private VMAs containing the one at `s`
+    /// starts with an ELF header (walks back at most 256 VMAs).
+    fn anon_region_is_elf(&self, s: u64) -> bool {
+        let mut start = s;
+        for _ in 0..256 {
+            match self.vmas.range(..start).next_back() {
+                Some((&p, v)) if v.end == start && !v.shared && v.name.is_empty() => start = p,
+                _ => break,
+            }
+        }
+        // SAFETY: a private VMA that is not PROT_NONE is committed and host-readable.
+        self.vmas[&start].prot != PROT_NONE
+            && unsafe { (start as *const [u8; 4]).read() } == *b"\x7fELF"
+    }
+
     /// VMAs overlapping [lo, hi) as (vma start, piece lo, piece hi, vma), clipped.
     fn pieces(&self, lo: u64, hi: u64) -> Vec<(u64, u64, u64, Vma)> {
         let first = self

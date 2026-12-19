@@ -89,3 +89,73 @@ fn dontneed_refills_private_file_pages() {
     m.discard(a, a + 4 * P, true, &mut never).unwrap();
     assert_eq!(bytes(a, 1)[0], 0xEE);
 }
+
+#[test]
+fn exec_sweep_policy() {
+    let m = mem();
+    // JIT-style anonymous memory and stacks are never scanned
+    let j = m
+        .map(0, 2 * P, PROT_READ | PROT_WRITE, false, false, "")
+        .unwrap();
+    bytes(j, 2).copy_from_slice(&[0x0F, 0x05]);
+    assert!(m.exec_sweep_ranges(j, 2 * P).is_empty());
+    let st = m
+        .map(0, P, PROT_READ | PROT_WRITE, false, false, "[stack]")
+        .unwrap();
+    assert!(m.exec_sweep_ranges(st, P).is_empty());
+    // file mappings: only the pieces that are not executable yet
+    let f = m
+        .map(0, 4 * P, PROT_READ | PROT_WRITE, false, false, "/lib/x.so")
+        .unwrap();
+    m.protect(f, P, PROT_READ | PROT_EXEC).unwrap();
+    assert_eq!(m.exec_sweep_ranges(f, 4 * P), vec![(f + P, f + 4 * P)]);
+    // anonymous region that starts with an ELF header (unpacker): scanned
+    let u = m
+        .map(0, 4 * P, PROT_READ | PROT_WRITE, false, false, "")
+        .unwrap();
+    bytes(u, 4).copy_from_slice(b"\x7fELF");
+    m.protect(u, P, PROT_READ).unwrap();
+    assert_eq!(
+        m.exec_sweep_ranges(u + 2 * P, 2 * P),
+        vec![(u + 2 * P, u + 4 * P)]
+    );
+}
+
+#[test]
+fn mprotect_mixed_shared_private_applies_both() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    let m = mem();
+    // SAFETY: pagefile-backed section, handle handed to map_shared.
+    let s = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            0x10000,
+            std::ptr::null(),
+        )
+    };
+    assert!(!s.is_null());
+    let v = m
+        .map_shared(
+            s as usize,
+            0,
+            0x10000,
+            PROT_READ | PROT_WRITE,
+            FILE_MAP_ALL_ACCESS,
+            "/dev/zero (deleted)",
+        )
+        .unwrap();
+    let p = m
+        .map(v + 0x10000, P, PROT_READ | PROT_WRITE, true, false, "")
+        .unwrap();
+    m.protect(v + 0x10000 - P, 2 * P, PROT_READ).unwrap();
+    assert_eq!(query(v + 0x10000 - P).Protect, PAGE_READONLY);
+    assert_eq!(
+        query(p).Protect,
+        PAGE_READONLY,
+        "private part applied (D-G9)"
+    );
+    assert_eq!(m.vma_at(p).unwrap().1.prot, PROT_READ);
+}

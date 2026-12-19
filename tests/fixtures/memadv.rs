@@ -3,6 +3,7 @@
 // ENOMEM), mprotect(PROT_EXEC) on data, mincore, mlock*, msync.
 // Prints "memadv OK" (exit 0).
 use std::ffi::c_char;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 const PROT_R: i32 = 1;
 const PROT_RW: i32 = 3;
@@ -96,8 +97,60 @@ fn madvise_checks() {
     unsafe { close(fd) };
 }
 
+fn mprotect_checks() {
+    // data that decodes as `syscall` is not patched by mprotect(PROT_EXEC) (D-G4)
+    let d = map(PG, PROT_RW, MAP_PRIVATE | MAP_ANON, -1);
+    for i in 0..PG {
+        // SAFETY: inside the fresh page.
+        unsafe { d.add(i).write([0x0F, 0x05][i % 2]) };
+    }
+    // SAFETY: own mapping.
+    assert_eq!(unsafe { mprotect(d, PG, PROT_RX) }, 0);
+    assert!((0..PG).all(|i| at(d, i) == [0x0F, 0x05][i % 2]), "data patched");
+
+    // a thread keeps calling code in an executable page while the range around it is
+    // made executable again and again: it must never lose X (D-G5)
+    let c = map(2 * PG, PROT_RW, MAP_PRIVATE | MAP_ANON, -1);
+    let code = [0xB8, 42, 0, 0, 0, 0xC3]; // mov eax, 42; ret
+    // SAFETY: inside the fresh mapping.
+    unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), c, code.len()) };
+    // SAFETY: own mapping.
+    assert_eq!(unsafe { mprotect(c, PG, PROT_RX) }, 0);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let addr = c as usize;
+    let t = std::thread::spawn(move || {
+        // SAFETY: the page holds the function above and stays executable.
+        let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(addr) };
+        while !STOP.load(SeqCst) {
+            assert_eq!(f(), 42);
+            CALLS.fetch_add(1, SeqCst);
+        }
+    });
+    while CALLS.load(SeqCst) == 0 {
+        std::thread::yield_now();
+    }
+    for _ in 0..2000 {
+        // SAFETY: own mapping.
+        unsafe {
+            assert_eq!(mprotect(c, 2 * PG, 7), 0); // RWX over an executing page
+            assert_eq!(mprotect(c.add(PG), PG, PROT_RW), 0);
+            assert_eq!(mprotect(c, PG, PROT_RX), 0);
+        }
+    }
+    STOP.store(true, SeqCst);
+    t.join().unwrap();
+    // unmapped part of the range: ENOMEM
+    // SAFETY: own mappings.
+    unsafe {
+        assert_eq!(munmap(c.add(PG), PG), 0);
+        assert_eq!(mprotect(c, 2 * PG, PROT_R), -1);
+    }
+    assert_eq!(errno(), 12);
+}
+
 fn main() {
     madvise_checks();
-    let _ = PROT_RX;
+    mprotect_checks();
     println!("memadv OK");
 }

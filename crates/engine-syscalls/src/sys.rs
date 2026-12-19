@@ -529,15 +529,22 @@ impl Process {
             return Err(EINVAL);
         }
         let len = page_up(len);
-        if prot & PROT_EXEC != 0 && !self.mem.check(addr, len, PROT_EXEC) {
-            // Newly executable code (JIT, loader without PROT_EXEC at mmap time): rewrite it.
-            self.mem.protect(addr, len, PROT_READ | PROT_WRITE)?;
-            self.cpu
-                .on_exec_mapping(&self.mem, addr, len)
-                .map_err(|e| {
-                    eprintln!("winlinux: rewrite at {addr:#x} failed: {e}");
-                    ENOMEM
-                })?;
+        if !self.mem.check_mapped(addr, len) {
+            return Err(ENOMEM);
+        }
+        if prot & PROT_EXEC != 0 {
+            // Newly executable loaded code (loader without PROT_EXEC at mmap time):
+            // rewrite only the pieces that hold it; JIT/stack memory and code that is
+            // already executable are left alone (D-G4/D-G5, mem.rs exec_sweep_ranges).
+            for (lo, hi) in self.mem.exec_sweep_ranges(addr, len) {
+                self.mem.protect(lo, hi - lo, PROT_READ | PROT_WRITE)?;
+                self.cpu
+                    .on_exec_mapping(&self.mem, lo, hi - lo)
+                    .map_err(|e| {
+                        eprintln!("winlinux: rewrite at {lo:#x} failed: {e}");
+                        ENOMEM
+                    })?;
+            }
         }
         self.mem.protect(addr, len, prot)?;
         ok(0)
