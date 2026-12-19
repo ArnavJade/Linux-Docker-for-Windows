@@ -444,11 +444,21 @@ pub fn join(c: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-const MOUNTS: [&[u8]; 3] = [b"dev", b"proc", b"sys"];
+const MOUNTS: [&[u8]; 2] = [b"proc", b"sys"];
+/// Synthetic entries of /dev; everything else in /dev is the container overlay's real,
+/// writable directory (Docker's tmpfs /dev).
+const DEV_NODES: [&[u8]; 12] = [
+    b"null", b"zero", b"full", b"random", b"urandom", b"tty", b"console", b"stdin", b"stdout",
+    b"stderr", b"fd", b"pts",
+];
 
 impl Vfs {
     fn is_mount(c: &[Vec<u8>]) -> bool {
-        c.len() == 1 && MOUNTS.contains(&c[0].as_slice())
+        match c {
+            [m] => MOUNTS.contains(&m.as_slice()),
+            [d, n] => d == b"dev" && DEV_NODES.contains(&n.as_slice()),
+            _ => false,
+        }
     }
 
     /// Resolves `path` relative to canonical `base` (cwd or dirfd directory).
@@ -461,26 +471,15 @@ impl Vfs {
     ) -> R<Target> {
         let mut path = path.to_vec();
         let mut base = base.to_vec();
-        // /dev/shm is a real, writable directory of the container's overlay (like
-        // Docker's tmpfs), hidden under the virtual /dev mount.
-        let mut dev_real = false;
         for _ in 0..8 {
-            let is_mount = |c: &[Vec<u8>]| Self::is_mount(c) && !(dev_real && c[0] == b"dev");
-            match self.ov.resolve(&base, &path, follow, &is_mount)? {
+            match self.ov.resolve(&base, &path, follow, &Self::is_mount)? {
                 Resolved::Found { comps, node } => return Ok(Target::Ov { comps, node }),
                 Resolved::Missing { parent, name, .. } => {
                     return Ok(Target::OvMissing { parent, name });
                 }
-                Resolved::Mount { at, rest }
-                    if at[0] == b"dev" && rest.first().is_some_and(|r| r == b"shm") =>
-                {
-                    dev_real = true;
-                    path = rest.join(&b'/');
-                    base = at;
-                }
                 Resolved::Mount { at, rest } => {
                     let full: Vec<u8> = join(&[at.clone(), rest.clone()].concat());
-                    let node = virt_lookup(&at[0], &rest, &pi())?;
+                    let node = virt_lookup(&at[0], &[&at[1..], &rest[..]].concat(), &pi())?;
                     match node {
                         // Symlinks inside virtual mounts (/proc/self/exe, /dev/stdout) restart
                         // resolution from the root when followed.
@@ -627,7 +626,10 @@ impl Vfs {
     /// Directory entries for getdents64 (".", ".." first).
     pub fn dir_entries(&self, f: &OpenFile) -> R<Vec<DirEnt>> {
         let FileKind::Dir {
-            node, virt, snap, ..
+            node,
+            virt,
+            snap,
+            comps,
         } = &f.kind
         else {
             return Err(ENOTDIR);
@@ -638,6 +640,16 @@ impl Vfs {
             if let Some(n) = node {
                 for (name, c) in self.ov.readdir(n)? {
                     v.push((name, c.st_ino(), dtype(c.inode.mode)));
+                }
+            }
+            if comps.len() == 1 && comps[0] == b"dev" {
+                // the synthetic device entries overlay the real /dev directory
+                if let VNode::Dir(list) = dev_dir() {
+                    for (k, (name, t)) in list.iter().enumerate() {
+                        if !v.iter().any(|e| e.0 == *name) {
+                            v.push((name.clone(), 0x1000 + k as u64, *t));
+                        }
+                    }
                 }
             }
             if let Some(list) = virt {
@@ -730,6 +742,23 @@ fn dir(names: &[(&str, u8)]) -> VNode {
     )
 }
 
+/// The synthetic entries of /dev (merged into the real directory by readdir).
+fn dev_dir() -> VNode {
+    dir(&[
+        ("null", 2),
+        ("zero", 2),
+        ("full", 2),
+        ("random", 2),
+        ("urandom", 2),
+        ("tty", 2),
+        ("stdin", 10),
+        ("stdout", 10),
+        ("stderr", 10),
+        ("fd", 10),
+        ("pts", 4),
+    ])
+}
+
 /// /dev, /proc, /sys contents. `rest` is the path below the mount point.
 pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
     let r: Vec<&[u8]> = rest.iter().map(|v| v.as_slice()).collect();
@@ -738,20 +767,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             // /dev/console and /dev/pts/0 exist only with a terminal, like docker run -t
             [b"console"] | [b"pts", b"0"] if !crate::procfs::has_console() => return Err(ENOENT),
             [b"pts"] if !crate::procfs::has_console() => dir(&[]),
-            [] => dir(&[
-                ("null", 2),
-                ("zero", 2),
-                ("full", 2),
-                ("random", 2),
-                ("urandom", 2),
-                ("tty", 2),
-                ("stdin", 10),
-                ("stdout", 10),
-                ("stderr", 10),
-                ("fd", 10),
-                ("shm", 4),
-                ("pts", 4),
-            ]),
+            [] => dev_dir(),
             [b"null"] => VNode::Dev(Dev::Null),
             [b"zero"] => VNode::Dev(Dev::Zero),
             [b"full"] => VNode::Dev(Dev::Full),

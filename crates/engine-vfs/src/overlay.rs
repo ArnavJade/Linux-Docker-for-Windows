@@ -229,6 +229,15 @@ impl Overlay {
                 return Err(ENOTDIR);
             }
             let last = queue.is_empty();
+            // Mount points need not exist in the overlay (virtual entries under a real dir).
+            comps.push(c.clone());
+            if is_mount(&comps) {
+                return Ok(Resolved::Mount {
+                    at: comps,
+                    rest: queue.into(),
+                });
+            }
+            comps.pop();
             let Some(n) = self.lookup(dir, &c)? else {
                 if last {
                     return Ok(Resolved::Missing {
@@ -256,12 +265,6 @@ impl Overlay {
             }
             comps.push(c);
             nodes.push(n);
-            if is_mount(&comps) {
-                return Ok(Resolved::Mount {
-                    at: comps,
-                    rest: queue.into(),
-                });
-            }
         }
         let node = nodes.pop().unwrap();
         if must_dir && !node.inode.is_dir() {
