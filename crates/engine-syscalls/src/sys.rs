@@ -2537,25 +2537,40 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
     // access it atomically as well.
     let word = unsafe { AtomicU32::from_ptr(addr as *mut u32) };
     let realtime = op & 256 != 0;
+    // Absolute timeout at a[3] on CLOCK_REALTIME or CLOCK_MONOTONIC.
+    let abs_deadline = |realtime: bool| -> R<Option<std::time::Instant>> {
+        if a[3] == 0 {
+            return Ok(None);
+        }
+        let t = read_ts(p, a[3])?;
+        let now = if realtime {
+            now()
+        } else {
+            crate::timer::mono()
+        };
+        Ok(Some(std::time::Instant::now() + t.saturating_sub(now)))
+    };
+    let cross = op & 128 == 0 && p.mem.vma_at(addr).is_some_and(|(_, v)| v.shared);
+    // Second futex word at a[4] (requeue, wake_op, requeue_pi), checked writable.
+    let word2 = || -> R<&AtomicU32> {
+        if a[4] & 3 != 0 {
+            return Err(EINVAL);
+        }
+        slice_mut(&p.mem, a[4], 4)?;
+        // SAFETY: aligned and mapped writable (checked above), accessed atomically.
+        Ok(unsafe { AtomicU32::from_ptr(a[4] as *mut u32) })
+    };
+    // PI owner check: a private futex's owner tid must be one of our threads.
+    let alive = |t: u32| p.gthreads.lock().unwrap().contains_key(&t);
+    let owner_alive: Option<&dyn Fn(u32) -> bool> = (!cross).then_some(&alive);
     match op & 0x7f {
         0 | 9 => {
             let bitset = if op & 0x7f == 9 { a[5] as u32 } else { !0 };
-            let deadline = if a[3] == 0 {
-                None
+            let deadline = if op & 0x7f == 0 && a[3] != 0 {
+                Some(std::time::Instant::now() + read_ts(p, a[3])?) // FUTEX_WAIT: relative
             } else {
-                let t = read_ts(p, a[3])?;
-                Some(if op & 0x7f == 0 {
-                    std::time::Instant::now() + t // FUTEX_WAIT: relative
-                } else {
-                    let now = if realtime {
-                        now()
-                    } else {
-                        crate::timer::mono()
-                    };
-                    std::time::Instant::now() + t.saturating_sub(now)
-                })
+                abs_deadline(realtime)?
             };
-            let cross = op & 128 == 0 && p.mem.vma_at(addr).is_some_and(|(_, v)| v.shared);
             p.futex.wait(
                 addr,
                 word,
@@ -2570,10 +2585,60 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         1 => ok(p.futex.wake(addr, val, !0)),
         10 => ok(p.futex.wake(addr, val, a[5] as u32)),
         3 | 4 => {
-            let addr2 = a[4];
-            slice_mut(&p.mem, addr2, 4)?;
+            word2()?;
             let cmp = (op & 0x7f == 4).then_some(a[5] as u32);
-            ok(p.futex.requeue(addr, word, cmp, val, addr2, a[3] as u32)?)
+            ok(p.futex.requeue(addr, word, cmp, val, a[4], a[3] as u32)?)
+        }
+        5 => ok(p
+            .futex
+            .wake_op(addr, val, a[4], word2()?, a[3] as u32, a[5] as u32)?),
+        // LOCK_PI (absolute CLOCK_REALTIME timeout), TRYLOCK_PI, LOCK_PI2 (clock per flag)
+        6 | 8 | 13 => {
+            let deadline = abs_deadline(op & 0x7f == 6 || realtime)?;
+            p.futex.lock_pi(
+                addr,
+                word,
+                deadline,
+                op & 0x7f == 8,
+                owner_alive,
+                &|| p.zapped(),
+                cross,
+            )?;
+            ok(0)
+        }
+        7 => {
+            p.futex.unlock_pi(addr, word)?;
+            ok(0)
+        }
+        // FUTEX_WAIT_REQUEUE_PI: wait on the condvar word, then take the PI mutex.
+        11 => {
+            if a[4] == addr {
+                return Err(EINVAL);
+            }
+            let w2 = word2()?;
+            let deadline = abs_deadline(realtime)?;
+            let intr = || p.signal_pending();
+            p.futex.wait(addr, word, val, deadline, !0, &intr, cross)?;
+            p.futex.lock_pi(
+                a[4],
+                w2,
+                deadline,
+                false,
+                owner_alive,
+                &|| p.zapped(),
+                cross,
+            )?;
+            ok(0)
+        }
+        // FUTEX_CMP_REQUEUE_PI: wake 1 + nr_requeue waiters; each then contends for
+        // the PI mutex in its WAIT_REQUEUE_PI (same outcome as requeueing them onto it).
+        12 => {
+            if val != 1 || a[4] == addr {
+                return Err(EINVAL);
+            }
+            word2()?;
+            let n = 1u32.saturating_add(a[3] as u32);
+            ok(p.futex.requeue(addr, word, Some(a[5] as u32), n, a[4], 0)?)
         }
         _ => Err(ENOSYS),
     }
