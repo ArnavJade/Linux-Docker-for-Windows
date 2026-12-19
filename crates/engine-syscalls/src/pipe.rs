@@ -118,18 +118,8 @@ thread_local! {
 
 /// One ReadFile/WriteFile; `ov` = the handle is overlapped (our pipes), else synchronous
 /// (host std handles, which may be files: an OVERLAPPED there would pin the offset).
-/// Returns bytes transferred or the Win32 error.
-pub(crate) fn io(
-    h: HANDLE,
-    ov: bool,
-    op: impl FnOnce(*mut u32, *mut OVERLAPPED) -> i32,
-) -> Result<u32, u32> {
-    io_intr(h, ov, false, op)
-}
-
-/// `io`, and with `intr` a pending signal cancels a blocked overlapped operation
-/// (ERROR_OPERATION_ABORTED unless it completed first). Only for reads: a cancelled
-/// write's partial count is not reliable on named pipes.
+/// Returns bytes transferred or the Win32 error. With `intr` a pending signal cancels a
+/// blocked overlapped operation (ERROR_OPERATION_ABORTED unless it completed first).
 pub(crate) fn io_intr(
     h: HANDLE,
     ov: bool,
@@ -163,7 +153,13 @@ pub(crate) fn io_intr(
             }
         }
         if GetOverlappedResult(h, &o, &mut n, 1) == 0 {
-            return Err(GetLastError());
+            let e = GetLastError();
+            // A cancelled write may already have handed bytes to the reader.
+            return if e == ERROR_OPERATION_ABORTED && n > 0 {
+                Ok(n)
+            } else {
+                Err(e)
+            };
         }
     }
     Ok(n)
@@ -187,7 +183,9 @@ fn read_any(h: HANDLE, buf: &mut [u8], nonblock: bool, ov: bool) -> Result<usize
             Some(_) => {}
         }
     }
-    let len = buf.len().min(u32::MAX as usize) as u32;
+    // A pending read lowers the writer's WriteQuotaAvailable by its size: cap it so a
+    // nonblocking writer still sees space (measured: 64 KiB read => quota 0).
+    let len = buf.len().min(if ov { 32 << 10 } else { u32::MAX as usize }) as u32;
     // SAFETY: buf is valid for len bytes until `io` returns.
     match io_intr(h, ov, true, |n, o| unsafe {
         ReadFile(h, buf.as_mut_ptr(), len, n, o)
@@ -199,9 +197,48 @@ fn read_any(h: HANDLE, buf: &mut [u8], nonblock: bool, ov: bool) -> Result<usize
     }
 }
 
-/// Write to one of our (overlapped) pipes.
+/// Blocking write to one of our (overlapped) pipes; a signal interrupts it
+/// (partial count, else EINTR).
 pub fn write(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
     write_any(h, buf, true)
+}
+
+/// O_NONBLOCK write: what fits now (PIPE_BUF-sized writes, and all with `whole` =
+/// message-mode frames, are all or nothing), else EAGAIN.
+pub fn write_nonblock(h: HANDLE, buf: &[u8], whole: bool) -> Result<usize, i32> {
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
+    let q = write_quota(h).unwrap_or(u32::MAX) as usize;
+    // q == 0 may also mean "readers are pending" (see read_any): then the write completes.
+    let len = if whole || q >= buf.len() || buf.len() <= 4096 || q == 0 {
+        buf.len()
+    } else {
+        q
+    }
+    .min(1 << 20) as u32;
+    // SAFETY: OVERLAPPED is plain data; buf outlives the operation (we wait below).
+    let mut o: OVERLAPPED = unsafe { std::mem::zeroed() };
+    o.hEvent = IO_EVENT.with(|e| *e);
+    let mut n = 0u32;
+    // SAFETY: as above; a write that does not fit pends whole and cancels with n = 0.
+    unsafe {
+        if WriteFile(h, buf.as_ptr(), len, &mut n, &mut o) == 0 {
+            match GetLastError() {
+                ERROR_IO_PENDING => {
+                    CancelIoEx(h, &o);
+                }
+                ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => return Err(EPIPE),
+                _ => return Err(EIO),
+            }
+        }
+        if GetOverlappedResult(h, &o, &mut n, 1) == 0 && n == 0 {
+            return match GetLastError() {
+                ERROR_OPERATION_ABORTED => Err(EAGAIN),
+                ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => Err(EPIPE),
+                _ => Err(EIO),
+            };
+        }
+    }
+    Ok(n as usize)
 }
 
 /// Write to a synchronous host handle (stdout/stderr).
@@ -212,13 +249,19 @@ pub fn write_std(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
 fn write_any(h: HANDLE, buf: &[u8], ov: bool) -> Result<usize, i32> {
     let mut done = 0;
     while done < buf.len() {
-        let len = (buf.len() - done).min(1 << 20) as u32;
+        let mut len = (buf.len() - done).min(1 << 20) as u32;
+        // Like Linux, first fill what is free now: a write that does not fit pends whole,
+        // and a signal would then cancel it with nothing written.
+        if let Some(q @ 1..) = ov.then(|| write_quota(h)).flatten() {
+            len = len.min(q);
+        }
         let p = buf[done..].as_ptr();
         // SAFETY: buf[done..] is valid for len bytes until `io` returns.
-        match io(h, ov, |n, o| unsafe { WriteFile(h, p, len, n, o) }) {
+        match io_intr(h, ov, ov, |n, o| unsafe { WriteFile(h, p, len, n, o) }) {
             Ok(n) => done += n as usize,
             Err(_) if done > 0 => break,
             Err(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => return Err(EPIPE),
+            Err(ERROR_OPERATION_ABORTED) => return Err(EINTR),
             Err(_) => return Err(EIO),
         }
     }
@@ -306,5 +349,55 @@ pub fn open_fifo(name: &str, write: bool, rdwr: bool, nonblock: bool) -> Result<
         Ok(_) | Err(ERROR_PIPE_CONNECTED) => Ok(h),
         Err(ERROR_OPERATION_ABORTED) => Err(EINTR),
         Err(_) => Err(EIO),
+    }
+}
+
+/// Free bytes in the reader's buffer, queried on the write end; None if the reader is
+/// gone (FILE_PIPE_CLOSING_STATE) or the query fails.
+pub fn write_quota(h: HANDLE) -> Option<u32> {
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_PIPE_LOCAL_INFORMATION, FilePipeLocalInformation, NtQueryInformationFile,
+    };
+    // SAFETY: both structs are plain data; zero is a valid initial state.
+    let mut info: FILE_PIPE_LOCAL_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut iosb: windows_sys::Win32::System::IO::IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+    // SAFETY: out-pointers are locals of the size passed.
+    let st = unsafe {
+        NtQueryInformationFile(
+            h,
+            &mut iosb,
+            (&raw mut info).cast(),
+            size_of::<FILE_PIPE_LOCAL_INFORMATION>() as u32,
+            FilePipeLocalInformation,
+        )
+    };
+    (st >= 0 && info.NamedPipeState != 4).then_some(info.WriteQuotaAvailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_nonblock_t(h: HANDLE, b: &[u8]) -> Result<usize, i32> {
+        write_nonblock(h, b, false)
+    }
+
+    #[test]
+    fn nonblocking_write_fills_then_eagain() {
+        let (r, w) = pipe().unwrap();
+        // A pending reader must not make the pipe look full.
+        let rh = r.0 as usize;
+        let t = std::thread::spawn(move || read(rh as HANDLE, &mut [0u8; 65536], false).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(write_nonblock_t(w.0, b"hi"), Ok(2));
+        assert_eq!(t.join().unwrap(), 2);
+        assert_eq!(write_nonblock_t(w.0, &[1u8; 65000]), Ok(65000));
+        assert_eq!(write_nonblock_t(w.0, &[2u8; 1000]), Err(EAGAIN)); // <= PIPE_BUF: atomic
+        assert_eq!(write_nonblock_t(w.0, &[3u8; 8000]), Ok(536)); // > PIPE_BUF: partial
+        assert_eq!(write_nonblock_t(w.0, b"x"), Err(EAGAIN));
+        assert_eq!(available(r.0), Some(65536));
+        drop(r);
+        assert_eq!(write_quota(w.0), None);
+        assert_eq!(write_nonblock_t(w.0, b"x"), Err(EPIPE));
     }
 }

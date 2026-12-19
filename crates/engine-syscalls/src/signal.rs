@@ -174,6 +174,16 @@ pub struct SigInfo {
 }
 
 impl SigInfo {
+    /// A thread-directed signal: tgkill/tkill => SI_TKILL with si_pid = our tgid (glibc's
+    /// pthread_cancel and SIGSETXID handlers check both); the kernel's own SIGPIPE is SI_USER.
+    /// shortcut: si_uid stays 0, until signals carry the sender's credentials.
+    pub fn tkill(sig: u32, pid: u32) -> SigInfo {
+        SigInfo {
+            code: if sig == 13 { 0 } else { -6 },
+            ..SigInfo::user(sig, pid)
+        }
+    }
+
     pub fn user(sig: u32, pid: u32) -> SigInfo {
         SigInfo {
             signo: sig as i32,
@@ -335,7 +345,7 @@ impl Process {
         if tp != 0 {
             let sig = tp.trailing_zeros() + 1;
             tp_clear(sig);
-            return Some(SigInfo::user(sig, self.pid));
+            return Some(SigInfo::tkill(sig, self.pid));
         }
         loop {
             let pp = self.sig_pending.load(Ordering::SeqCst) & set;
@@ -359,7 +369,7 @@ impl Process {
 
     /// A deliverable (unblocked) signal is pending for the calling thread.
     pub fn signal_pending(&self) -> bool {
-        (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask() != 0
+        (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask() != 0 || self.zapped()
     }
 
     /// Delivers at most one pending signal to the calling thread's `ctx`.
@@ -371,7 +381,7 @@ impl Process {
             let (sig, info) = if tp != 0 {
                 let sig = tp.trailing_zeros() + 1;
                 tp_clear(sig);
-                (sig, SigInfo::user(sig, self.pid))
+                (sig, SigInfo::tkill(sig, self.pid))
             } else if pp != 0 {
                 let sig = pp.trailing_zeros() + 1;
                 if self.sig_pending.fetch_and(!bit(sig), Ordering::SeqCst) & bit(sig) == 0 {

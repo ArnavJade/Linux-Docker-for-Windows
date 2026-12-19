@@ -390,6 +390,19 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// fork: runs `f` on (brk base/cur, arena base, views, VMAs) with the map frozen,
+    /// so another thread's munmap/mprotect cannot pull pages from under the copy.
+    /// `f` must not call back into this GuestMemory (the lock is not reentrant).
+    pub fn frozen<R>(
+        &self,
+        f: impl FnOnce((u64, u64), u64, Vec<(u64, View)>, Vec<(u64, Vma)>) -> R,
+    ) -> R {
+        let m = self.inner.lock().unwrap();
+        let views = m.views.iter().map(|(&b, v)| (b, *v)).collect();
+        let vmas = m.vmas.iter().map(|(&s, v)| (s, v.clone())).collect();
+        f((m.brk_base, m.brk_cur), m.arena.0, views, vmas)
+    }
+
     pub fn arena(&self) -> (u64, u64) {
         self.inner.lock().unwrap().arena
     }

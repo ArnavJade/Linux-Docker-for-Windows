@@ -33,12 +33,46 @@ use vfs::{FdTable, FileKind, OpenFile, ProcInfo, Stdio, Target, VNode, Vfs, join
 
 pub type R<T> = Result<T, i32>;
 
+/// Docker's default capability set (bit n = CAP_n).
+pub const DOCKER_CAPS: u64 = 0xa80425fb;
+/// CAP_LAST_CAP (CAP_CHECKPOINT_RESTORE) on current kernels.
+pub const CAP_LAST: u64 = 40;
+pub const CAP_SETPCAP: u64 = 1 << 8;
+
+/// Capability sets, keepcaps and no_new_privs; root starts with Docker's set.
+/// shortcut: no ambient set, no file capabilities (security.capability) on exec, and
+/// only prctl/capset/uid changes consult them, until C1 permission checks exist.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Caps {
+    pub eff: u64,
+    pub perm: u64,
+    pub inh: u64,
+    pub bnd: u64,
+    pub keep: bool,
+    pub nnp: bool,
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        let c = DOCKER_CAPS;
+        Caps {
+            eff: c,
+            perm: c,
+            inh: 0,
+            bnd: c,
+            keep: false,
+            nnp: false,
+        }
+    }
+}
+
 /// [real, effective, saved] uid and gid + supplementary groups.
 #[derive(Default, Clone)]
 pub struct Cred {
     pub uid: [u32; 3],
     pub gid: [u32; 3],
     pub groups: Vec<u32>,
+    pub caps: Caps,
 }
 
 impl Cred {
@@ -46,6 +80,7 @@ impl Cred {
     /// pick among their current real/effective/saved ids.
     pub fn set(&mut self, gid: bool, new: [u32; 3]) -> R<()> {
         let privileged = self.uid[1] == 0;
+        let old = self.uid;
         let cur = if gid { &mut self.gid } else { &mut self.uid };
         if !privileged && new.iter().any(|&v| v != u32::MAX && !cur.contains(&v)) {
             return Err(EPERM);
@@ -55,7 +90,37 @@ impl Cred {
                 *c = v;
             }
         }
+        if !gid {
+            self.uid_changed(old);
+        }
         Ok(())
+    }
+
+    /// capabilities(7) "Effect of user ID changes on capabilities".
+    fn uid_changed(&mut self, old: [u32; 3]) {
+        let c = &mut self.caps;
+        if old.contains(&0) && !self.uid.contains(&0) && !c.keep {
+            c.perm = 0;
+        }
+        if old[1] == 0 && self.uid[1] != 0 {
+            c.eff = 0;
+        } else if old[1] != 0 && self.uid[1] == 0 {
+            c.eff = c.perm;
+        }
+    }
+
+    /// execve: root gets its bounding set (+ inheritable), others lose everything
+    /// (no file caps, see Caps); keepcaps is cleared.
+    pub fn exec(&mut self) {
+        let c = &mut self.caps;
+        if self.uid[0] == 0 || self.uid[1] == 0 {
+            c.perm = c.inh | c.bnd;
+            c.eff = if self.uid[1] == 0 { c.perm } else { 0 };
+        } else {
+            c.perm = 0;
+            c.eff = 0;
+        }
+        c.keep = false;
     }
 }
 
@@ -78,6 +143,8 @@ pub struct Process {
     pub cred: Mutex<Cred>,
     pub sig: Mutex<Signals>,
     pub hostname: Vec<u8>,
+    /// prctl(PR_SET_PDEATHSIG) signal (0 = none); not inherited by fork.
+    pub pdeathsig: std::sync::atomic::AtomicU32,
     pub strace: bool,
     pub start: std::time::Instant,
     /// Linux pid: 1 for the container's init, else the Windows pid of this process.
@@ -99,6 +166,8 @@ pub struct Process {
     pub timers: timer::Timers,
     /// Live guest threads by tid (signal targeting, async injection).
     pub gthreads: Mutex<std::collections::BTreeMap<u32, signal::GThread>>,
+    /// Bumped by execve: threads of an older image must end (see `zapped`).
+    pub epoch: AtomicU32,
 }
 
 /// How the guest process ended.
@@ -170,6 +239,7 @@ impl Process {
                 actions: [KSigaction::default(); 65],
             }),
             hostname: hostname.as_bytes().to_vec(),
+            pdeathsig: Default::default(),
             strace,
             start: std::time::Instant::now(),
             pid: 1,
@@ -184,6 +254,7 @@ impl Process {
             sig_info: Mutex::new([None; 65]),
             timers: Default::default(),
             gthreads: Default::default(),
+            epoch: AtomicU32::new(0),
         })
     }
 
@@ -409,7 +480,9 @@ impl Process {
             Some(ip) => Some(self.read_whole(&ip)?.0),
             None => None,
         };
-        // Point of no return: tear down the old image.
+        // Point of no return: end the other threads (Linux de_thread), then tear
+        // down the old image they could still be running in.
+        self.zap_other_threads();
         for (s, v) in self.mem.vmas() {
             let _ = self.mem.unmap(s, v.end - s);
             self.cpu.on_code_invalidate(s, v.end - s);
@@ -439,6 +512,7 @@ impl Process {
                 }
             }
         }
+        self.cred.lock().unwrap().exec();
         self.timers.clear_posix();
         *self.exe.lock().unwrap() = canon;
         *self.cmdline.lock().unwrap() = argv
@@ -460,7 +534,36 @@ impl Process {
         Ok(ctx)
     }
 
-    /// Runs the guest until it exits; returns the container exit status.
+    /// execve's de_thread: every other thread sees a pending wakeup (blocking syscalls
+    /// return EINTR), is kicked out of guest code, and ends at its next loop turn
+    /// without running guest code or touching guest memory.
+    fn zap_other_threads(&self) {
+        let ep = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        EPOCH.set(ep);
+        let me = TID.get();
+        for _ in 0..2000 {
+            if self.threads.load(Ordering::SeqCst) <= 1 {
+                return;
+            }
+            for (t, e) in self.gthreads.lock().unwrap().iter() {
+                if *t != me {
+                    // SAFETY: entries are removed (under this lock) before their thread
+                    // exits or frees its ctx, so handle and ctx are live.
+                    unsafe { engine_cpu::cpu::interrupt(e.handle as _, e.ctx as *mut ThreadCtx) };
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // shortcut: a thread stuck in an uninterruptible host wait outlives exec (it
+        // still never re-enters guest code), until B5 per-thread wake events.
+        eprintln!("winlinux: execve: other threads did not stop within 2 s");
+    }
+
+    /// True on a thread whose image was replaced by another thread's execve.
+    pub fn zapped(&self) -> bool {
+        self.epoch.load(Ordering::SeqCst) != EPOCH.get()
+    }
+
     /// Runs the guest's main thread until the process exits; returns how it ended.
     pub fn run(self: &Arc<Self>, ctx: Box<ThreadCtx>) -> Exit {
         TID.set(self.pid);
@@ -472,8 +575,9 @@ impl Process {
         match self.thread_loop(ctx) {
             ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => e,
             ThreadEnd::Group(e) => (self.hard_exit)(e),
-            ThreadEnd::Thread(code) => {
-                // Main thread called SYS_exit: the process lives on until its last thread ends.
+            ThreadEnd::Thread(code) | ThreadEnd::Zapped(code) => {
+                // Main thread called SYS_exit (or another thread exec'd): the process
+                // lives on until its last thread ends.
                 self.thread_exit();
                 while self.threads.load(Ordering::SeqCst) > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
@@ -487,6 +591,7 @@ impl Process {
     pub fn spawn_thread(self: &Arc<Self>, ctx: Box<ThreadCtx>, tid: u32, clear_tid: u64) -> R<()> {
         let p = self.clone();
         let mask = signal::mask();
+        let epoch = EPOCH.get();
         self.threads.fetch_add(1, Ordering::SeqCst);
         std::thread::Builder::new()
             .name(format!("guest-{tid}"))
@@ -494,9 +599,10 @@ impl Process {
             .spawn(move || {
                 TID.set(tid);
                 CLEAR_TID.set(clear_tid);
+                EPOCH.set(epoch);
                 signal::init_thread(mask);
                 match p.thread_loop(ctx) {
-                    ThreadEnd::Thread(_) => p.thread_exit(),
+                    ThreadEnd::Thread(_) | ThreadEnd::Zapped(_) => p.thread_exit(),
                     ThreadEnd::Group(e) => (p.hard_exit)(e),
                 }
             })
@@ -534,8 +640,12 @@ impl Process {
                 self.0.gthreads.lock().unwrap().remove(&self.1);
             }
         }
-        let _reg = Unregister(self, tid);
+        let mut reg = Unregister(self, tid);
         loop {
+            if self.zapped() {
+                CLEAR_TID.set(0); // the old image's memory is going away
+                return ThreadEnd::Zapped(0);
+            }
             match self.cpu.run_thread(&mut ctx) {
                 CpuStopReason::Syscall { mut nr, mut args } => {
                     let flow = loop {
@@ -574,9 +684,16 @@ impl Process {
                         }
                         Flow::Killed(sig) => return ThreadEnd::Group(Exit::Signal(sig)),
                         Flow::Exec(mut new) => {
-                            if let Some(e) = self.gthreads.lock().unwrap().get_mut(&tid) {
+                            let mut g = self.gthreads.lock().unwrap();
+                            if let Some(mut e) = g.remove(&reg.1) {
                                 e.ctx = &mut *new as *mut ThreadCtx as usize;
+                                // The exec'ing thread becomes the leader (tid = pid).
+                                g.insert(self.pid, e);
                             }
+                            drop(g);
+                            reg.1 = self.pid;
+                            TID.set(self.pid);
+                            CLEAR_TID.set(0);
                             ctx = new; // the old ctx is freed after the registry moved on
                         }
                     }
@@ -631,6 +748,8 @@ impl Process {
 enum ThreadEnd {
     /// SYS_exit: only this thread ends.
     Thread(i32),
+    /// Another thread's execve replaced the image: this thread ends quietly.
+    Zapped(i32),
     /// exit_group / fatal signal: the whole process ends.
     Group(Exit),
 }
@@ -638,6 +757,7 @@ enum ThreadEnd {
 thread_local! {
     static TID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CLEAR_TID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Linux tid of the calling guest thread.

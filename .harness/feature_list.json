@@ -223,7 +223,7 @@
    ],
    "passes": true,
    "verified_commit": "945d852",
-   "notes": "async injection (D30), tgkill, fs: rewrite (D31), interruptible wait (D32), interruptible pipe reads + SA_RESTART + ignored-signal discard (D35). Gaps: pipe writes / AF_UNIX reads not interruptible, guest faults on guest stack (F27)"
+   "notes": "async injection (D30), tgkill, fs: rewrite (D31), interruptible wait (D32), interruptible pipe reads + SA_RESTART + ignored-signal discard (D35), interruptible pipe writes + AF_UNIX reads (D45/D46), exec kills other threads (D49), SI_TKILL + SIGCHLD always raised (D50). Gaps: guest faults on guest stack (F27), kick inside fs: stubs (B-G4)"
   },
   {
    "id": "S2-04",
@@ -263,7 +263,7 @@
    ],
    "passes": false,
    "verified_commit": null,
-   "notes": "pipes, poll/select, epoll (EPOLLET D34), eventfd, timerfd, signalfd, FIFOs (D36), fd inheritance across fork (D41); remaining: inotify, event-driven epoll"
+   "notes": "pipes, poll/select, epoll (EPOLLET D34), eventfd, timerfd, signalfd, FIFOs (D36), fd inheritance across fork (D41), wave-0 fixes + nonblocking pipe writes + pipe POLLOUT (D45/D46); remaining: inotify, event-driven epoll (A1)"
   },
   {
    "id": "S3-02",

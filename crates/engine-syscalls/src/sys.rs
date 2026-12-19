@@ -5,7 +5,7 @@ use crate::guest::{self, cstr, path as gpath, read_val, slice, slice_mut, write,
 use crate::vfs::{
     Dev, FdEntry, FileKind, OpenFile, Target, VNode, getrandom, join, stat_to_statx, virt_stat,
 };
-use crate::{Flow, Process, R};
+use crate::{CAP_LAST, CAP_SETPCAP, Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_abi::*;
@@ -387,9 +387,38 @@ impl Process {
         if cnt > 1024 {
             return Err(EINVAL);
         }
+        let vs: Vec<Iovec> = (0..cnt)
+            .map(|i| read_val::<Iovec>(&self.mem, iov + i * 16))
+            .collect::<R<_>>()?;
+        let sum: u64 = vs.iter().map(|v| v.iov_len).sum();
+        // One operation for the whole vector, as on Linux: a datagram writev is
+        // one datagram, a readv returns once some data arrived (not after the
+        // first iovec blocks again). shortcut: above 4 MiB it goes iovec by iovec.
+        if vs.len() > 1 && sum <= 4 << 20 {
+            let mut buf = vec![0u8; sum as usize];
+            if is_write {
+                let mut at = 0;
+                for v in &vs {
+                    let l = v.iov_len as usize;
+                    buf[at..at + l].copy_from_slice(slice(&self.mem, v.iov_base, l)?);
+                    at += l;
+                }
+                return ok(f.write(&buf, off)?);
+            }
+            let n = f.read(&mut buf, off)?;
+            let mut at = 0;
+            for v in &vs {
+                if at >= n {
+                    break;
+                }
+                let l = (v.iov_len as usize).min(n - at);
+                write(&self.mem, v.iov_base, &buf[at..at + l])?;
+                at += l;
+            }
+            return ok(n);
+        }
         let mut total = 0u64;
-        for i in 0..cnt {
-            let v: Iovec = read_val(&self.mem, iov + i * 16)?;
+        for v in vs {
             if v.iov_len == 0 {
                 continue;
             }
@@ -710,7 +739,18 @@ impl Process {
                 );
                 ok(0)
             }
-            1031 | 1032 => ok(0), // F_SETPIPE_SZ / F_GETPIPE_SZ
+            // F_SETPIPE_SZ / F_GETPIPE_SZ: our pipes have a 64 KiB buffer (Linux's
+            // default). shortcut: a larger request is reported as granted (rounded
+            // to a power-of-two page count, as Linux) but the host buffer stays 64 KiB, which only costs speed.
+            1031 => match f.kind {
+                FileKind::Pipe(_) if arg <= 1 << 20 => ok(arg.max(4096).next_power_of_two()),
+                FileKind::Pipe(_) => Err(EPERM),
+                _ => Err(EBADF),
+            },
+            1032 => match f.kind {
+                FileKind::Pipe(_) => ok(1 << 16),
+                _ => Err(EBADF),
+            },
             1033 | 1034 => ok(0), // F_ADD_SEALS / F_GET_SEALS: shortcut: seals are not enforced
             // F_SETOWN/F_GETOWN/F_SETSIG/F_GETSIG/F_SETOWN_EX/F_GETOWN_EX. shortcut: no
             // SIGIO/SIGURG delivery for O_ASYNC, so the owner is not recorded.
@@ -893,32 +933,40 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         7 | 271 => {
-            let timeout = if nr == 7 {
-                (a[2] as i32 >= 0).then(|| Duration::from_millis(a[2] as i32 as u64))
-            } else if a[2] != 0 {
-                Some(read_ts(p, a[2])?)
-            } else {
-                None
-            };
-            let nfds = a[1].min(4096);
-            let mut fds = Vec::new();
-            for i in 0..nfds {
-                let pfd: [i16; 4] = read_val(m, a[0] + i * 8)?;
-                fds.push((
-                    (pfd[0] as u16 as u32 | (pfd[1] as u16 as u32) << 16) as i32,
-                    pfd[2],
-                ));
-            }
-            let n = wait_ready(p, timeout, || {
-                let mut n = 0;
-                for (i, &(fd, ev)) in fds.iter().enumerate() {
-                    let rev = if fd < 0 { 0 } else { p.readiness(fd, ev) };
-                    write_val(m, a[0] + i as u64 * 8 + 6, &rev)?;
-                    n += (rev != 0) as u64;
+            let old = if nr == 271 { swap_mask(p, a[3])? } else { None };
+            let r = (|| -> R<Flow> {
+                let timeout = if nr == 7 {
+                    (a[2] as i32 >= 0).then(|| Duration::from_millis(a[2] as i32 as u64))
+                } else if a[2] != 0 {
+                    Some(read_ts(p, a[2])?)
+                } else {
+                    None
+                };
+                if a[1] > 1 << 20 {
+                    return Err(EINVAL); // nfds above RLIMIT_NOFILE's hard limit
                 }
-                Ok(n)
-            })?;
-            ok(n)
+                let nfds = a[1];
+                let mut fds = Vec::new();
+                for i in 0..nfds {
+                    let pfd: [i16; 4] = read_val(m, a[0] + i * 8)?;
+                    fds.push((
+                        (pfd[0] as u16 as u32 | (pfd[1] as u16 as u32) << 16) as i32,
+                        pfd[2],
+                    ));
+                }
+                let n = wait_ready(p, timeout, || {
+                    let mut n = 0;
+                    for (i, &(fd, ev)) in fds.iter().enumerate() {
+                        let rev = if fd < 0 { 0 } else { p.readiness(fd, ev) };
+                        write_val(m, a[0] + i as u64 * 8 + 6, &rev)?;
+                        n += (rev != 0) as u64;
+                    }
+                    Ok(n)
+                })?;
+                ok(n)
+            })();
+            restore_mask(old, &r);
+            r
         }
         8 => p.lseek(a[0], a[1] as i64, a[2] as u32),
         9 => p.mmap(a),
@@ -1050,71 +1098,88 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         23 | 270 => {
-            let nfds = (a[0] as usize).min(1024);
-            let words = nfds.div_ceil(64);
-            let timeout = match (a[4], nr) {
-                (0, _) => None,
-                (t, 23) => {
-                    let tv: Timeval = read_val(m, t)?;
-                    Some(Duration::from_micros(
-                        (tv.tv_sec.max(0) as u64) * 1_000_000 + tv.tv_usec.max(0) as u64,
-                    ))
-                }
-                (t, _) => Some(read_ts(p, t)?),
+            let ss = if nr == 270 && a[5] != 0 {
+                read_val::<[u64; 2]>(m, a[5])?[0]
+            } else {
+                0
             };
-            let load = |set: u64| -> R<Vec<u64>> {
-                if set == 0 {
-                    Ok(vec![])
-                } else {
-                    (0..words)
-                        .map(|w| read_val::<u64>(m, set + w as u64 * 8))
-                        .collect()
-                }
-            };
-            let (rin, win) = (load(a[1])?, load(a[2])?);
-            for fd in 0..nfds {
-                for set in [&rin, &win] {
-                    if set.get(fd / 64).is_some_and(|w| w >> (fd % 64) & 1 != 0) {
-                        p.fd(fd as u64)?;
+            let old = swap_mask(p, ss)?;
+            let r = (|| -> R<Flow> {
+                let nfds = (a[0] as usize).min(1024);
+                let words = nfds.div_ceil(64);
+                let timeout = match (a[4], nr) {
+                    (0, _) => None,
+                    (t, 23) => {
+                        let tv: Timeval = read_val(m, t)?;
+                        Some(Duration::from_micros(
+                            (tv.tv_sec.max(0) as u64) * 1_000_000 + tv.tv_usec.max(0) as u64,
+                        ))
                     }
-                }
-            }
-            let n = wait_ready(p, timeout, || {
-                let mut n = 0;
-                for (set, inp, ev) in [(a[1], &rin, 1i16), (a[2], &win, 4i16)] {
+                    (t, _) => Some(read_ts(p, t)?),
+                };
+                let load = |set: u64| -> R<Vec<u64>> {
                     if set == 0 {
-                        continue;
+                        Ok(vec![])
+                    } else {
+                        (0..words)
+                            .map(|w| read_val::<u64>(m, set + w as u64 * 8))
+                            .collect()
                     }
-                    let mut out = vec![0u64; words];
-                    for fd in 0..nfds {
-                        if inp[fd / 64] >> (fd % 64) & 1 != 0 && p.readiness(fd as i32, ev) != 0 {
-                            out[fd / 64] |= 1 << (fd % 64);
-                            n += 1;
+                };
+                let (rin, win) = (load(a[1])?, load(a[2])?);
+                for fd in 0..nfds {
+                    for set in [&rin, &win] {
+                        if set.get(fd / 64).is_some_and(|w| w >> (fd % 64) & 1 != 0) {
+                            p.fd(fd as u64)?;
                         }
                     }
+                }
+                let n = wait_ready(p, timeout, || {
+                    let mut n = 0;
+                    let mut outs = Vec::new();
+                    for (set, inp, ev) in [(a[1], &rin, 1i16), (a[2], &win, 4i16)] {
+                        if set == 0 {
+                            continue;
+                        }
+                        let mut out = vec![0u64; words];
+                        for fd in 0..nfds {
+                            if inp[fd / 64] >> (fd % 64) & 1 != 0 && p.readiness(fd as i32, ev) != 0
+                            {
+                                out[fd / 64] |= 1 << (fd % 64);
+                                n += 1;
+                            }
+                        }
+                        outs.push((set, out));
+                    }
+                    // every set is rewritten once anything is ready (an empty read
+                    // set must come back empty, not as the caller passed it)
                     if n > 0 {
-                        for (w, v) in out.iter().enumerate() {
-                            write_val(m, set + w as u64 * 8, v)?;
+                        for (set, out) in outs {
+                            for (w, v) in out.iter().enumerate() {
+                                write_val(m, set + w as u64 * 8, v)?;
+                            }
                         }
                     }
-                }
-                if n > 0 && a[3] != 0 {
-                    for w in 0..words {
-                        write_val(m, a[3] + w as u64 * 8, &0u64)?;
-                    }
-                }
-                Ok(n)
-            })?;
-            if n == 0 {
-                for set in [a[1], a[2], a[3]] {
-                    if set != 0 {
+                    if n > 0 && a[3] != 0 {
                         for w in 0..words {
-                            write_val(m, set + w as u64 * 8, &0u64)?;
+                            write_val(m, a[3] + w as u64 * 8, &0u64)?;
+                        }
+                    }
+                    Ok(n)
+                })?;
+                if n == 0 {
+                    for set in [a[1], a[2], a[3]] {
+                        if set != 0 {
+                            for w in 0..words {
+                                write_val(m, set + w as u64 * 8, &0u64)?;
+                            }
                         }
                     }
                 }
-            }
-            ok(n)
+                ok(n)
+            })();
+            restore_mask(old, &r);
+            r
         }
         24 => {
             std::thread::yield_now();
@@ -1304,10 +1369,24 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             } else {
                 None
             };
-            let n = inp.read(&mut buf, off)?;
+            // The input advances only by what was sent: a short write or EAGAIN on
+            // a nonblocking socket must not lose the unsent bytes.
+            let file_in = matches!(
+                inp.kind,
+                FileKind::Host { .. } | FileKind::Empty { .. } | FileKind::Mem { .. }
+            );
+            if !file_in {
+                return Err(EINVAL); // Linux: in_fd must be a file (not a pipe/socket)
+            }
+            let start = off.unwrap_or_else(|| *inp.pos.lock().unwrap());
+            let n = inp.read(&mut buf, Some(start))?;
+            if n == 0 {
+                return ok(0);
+            }
             let w = out.write(&buf[..n], None)?;
-            if let Some(o) = off {
-                write_val(m, a[2], &(o + w as u64))?;
+            match off {
+                Some(o) => write_val(m, a[2], &(o + w as u64))?,
+                None => *inp.pos.lock().unwrap() = start + w as u64,
             }
             ok(w)
         }
@@ -1918,7 +1997,27 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         140 => ok(20),
-        143 | 145 | 146 | 147 => ok(0),
+        143 | 145 => ok(0), // sched_getparam (priority 0) / sched_getscheduler (SCHED_OTHER)
+        // sched_get_priority_max/min: SCHED_FIFO (1) / SCHED_RR (2) span 1..=99
+        146 => ok(if matches!(a[0], 1 | 2) { 99 } else { 0 }),
+        147 => ok(if matches!(a[0], 1 | 2) { 1 } else { 0 }),
+        142 | 144 => {
+            // sched_setparam(pid, param) / sched_setscheduler(pid, policy, param):
+            // normal policies with priority 0 are allowed; real-time needs
+            // CAP_SYS_NICE, which Docker does not grant.
+            let (policy, param) = if nr == 144 { (a[1], a[2]) } else { (0, a[1]) };
+            let prio: i32 = read_val(m, param)?;
+            match policy & !0x4000_0000 {
+                // SCHED_RESET_ON_FORK masked
+                0 | 3 | 5 if prio == 0 => ok(0),
+                0 | 3 | 5 => Err(EINVAL),
+                1 | 2 => Err(EPERM),
+                _ => Err(EINVAL),
+            }
+        }
+        // mount/umount2/pivot_root/unshare/setns need CAP_SYS_ADMIN: Docker's
+        // default profile answers EPERM (callers such as unshare(1) expect that).
+        155 | 165 | 166 | 272 | 308 => Err(EPERM),
         157 => match a[0] {
             15 => {
                 let name = cstr(m, a[1], 16)?;
@@ -1932,8 +2031,50 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 write(m, a[1], &c)?;
                 ok(0)
             }
-            1 | 4 | 36 | 38 => ok(0), // PDEATHSIG, SET_DUMPABLE, CHILD_SUBREAPER, NO_NEW_PRIVS
-            3 => ok(1),               // GET_DUMPABLE
+            1 => {
+                if a[1] > 64 {
+                    return Err(EINVAL);
+                }
+                let old = p.pdeathsig.swap(a[1] as u32, Ordering::SeqCst);
+                if old == 0 && a[1] != 0 {
+                    watch_parent_death(p);
+                }
+                ok(0)
+            }
+            2 => {
+                write_val(m, a[1], &(p.pdeathsig.load(Ordering::SeqCst) as i32))?;
+                ok(0)
+            }
+            4 | 36 => ok(0), // SET_DUMPABLE, CHILD_SUBREAPER
+            3 => ok(1),      // GET_DUMPABLE
+            7 => ok(p.cred.lock().unwrap().caps.keep as u64),
+            8 if a[1] <= 1 => {
+                p.cred.lock().unwrap().caps.keep = a[1] == 1;
+                ok(0)
+            }
+            23 if a[1] <= CAP_LAST => ok((p.cred.lock().unwrap().caps.bnd >> a[1]) & 1),
+            24 if a[1] <= CAP_LAST => {
+                let k = &mut p.cred.lock().unwrap().caps;
+                if k.eff & CAP_SETPCAP == 0 {
+                    return Err(EPERM);
+                }
+                k.bnd &= !(1 << a[1]);
+                ok(0)
+            }
+            38 if a[1] == 1 => {
+                p.cred.lock().unwrap().caps.nnp = true; // one-way, kept over fork/exec
+                ok(0)
+            }
+            39 => ok(p.cred.lock().unwrap().caps.nnp as u64),
+            21 => ok(0),     // GET_SECCOMP: no filter
+            29 => ok(0),     // SET_TIMERSLACK
+            30 => ok(50000), // GET_TIMERSLACK (ns)
+            // PR_CAP_AMBIENT: shortcut: no ambient set; RAISE fails, the rest are empty.
+            47 => match a[1] {
+                1 | 3 | 4 => ok(0),
+                2 => Err(EPERM),
+                _ => Err(EINVAL),
+            },
             _ => Err(EINVAL),
         },
         158 => match a[0] {
@@ -2112,6 +2253,26 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if Arc::ptr_eq(&ep, &target) {
                 return Err(EINVAL);
             }
+            // files without a poll method (regular files, dirs, /dev/null|zero|full,
+            // stdio redirected from a disk file) cannot be watched: EPERM, which
+            // libuv & co. use to pick a fallback. (/proc files stay allowed: some,
+            // like mountinfo, are pollable.)
+            let disk_stdio = matches!(&target.kind, FileKind::Stdio(s)
+                // SAFETY: GetFileType on our own std handle.
+                if unsafe { windows_sys::Win32::Storage::FileSystem::GetFileType(crate::vfs::std_handle(*s)) }
+                    == windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK);
+            if op == 1
+                && (disk_stdio
+                    || matches!(
+                        target.kind,
+                        FileKind::Host { .. }
+                            | FileKind::Empty { .. }
+                            | FileKind::Dir { .. }
+                            | FileKind::Dev(Dev::Null | Dev::Zero | Dev::Full)
+                    ))
+            {
+                return Err(EPERM);
+            }
             let mut m = e.interest.lock().unwrap();
             match op {
                 1 | 3 => {
@@ -2142,32 +2303,37 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         232 | 281 | 441 => {
-            let (ep, evs, max) = (p.fd(a[0])?, a[1], a[2] as i32);
-            let FileKind::Epoll(e) = &ep.kind else {
-                return Err(EINVAL);
-            };
-            if max <= 0 {
-                return Err(EINVAL);
-            }
-            let timeout = if nr == 441 {
-                if a[3] == 0 {
-                    None
-                } else {
-                    Some(read_ts(p, a[3])?)
+            let old = if nr == 232 { None } else { swap_mask(p, a[4])? };
+            let r = (|| -> R<Flow> {
+                let (ep, evs, max) = (p.fd(a[0])?, a[1], a[2] as i32);
+                let FileKind::Epoll(e) = &ep.kind else {
+                    return Err(EINVAL);
+                };
+                if max <= 0 {
+                    return Err(EINVAL);
                 }
-            } else {
-                (a[3] as i32 >= 0).then(|| Duration::from_millis(a[3] as i32 as u64))
-            };
-            let mut ready = Vec::new();
-            wait_ready(p, timeout, || {
-                ready = e.collect(max as usize);
-                Ok(ready.len() as u64)
-            })?;
-            for (i, (ev, data)) in ready.iter().enumerate() {
-                let rec = [*ev, *data as u32, (*data >> 32) as u32];
-                write_val(m, evs + i as u64 * 12, &rec)?;
-            }
-            ok(ready.len())
+                let timeout = if nr == 441 {
+                    if a[3] == 0 {
+                        None
+                    } else {
+                        Some(read_ts(p, a[3])?)
+                    }
+                } else {
+                    (a[3] as i32 >= 0).then(|| Duration::from_millis(a[3] as i32 as u64))
+                };
+                let mut ready = Vec::new();
+                wait_ready(p, timeout, || {
+                    ready = e.collect(max as usize);
+                    Ok(ready.len() as u64)
+                })?;
+                for (i, (ev, data)) in ready.iter().enumerate() {
+                    let rec = [*ev, *data as u32, (*data >> 32) as u32];
+                    write_val(m, evs + i as u64 * 12, &rec)?;
+                }
+                ok(ready.len())
+            })();
+            restore_mask(old, &r);
+            r
         }
         284 | 290 => {
             let fl = if nr == 290 { a[1] as u32 } else { 0 };
@@ -2179,17 +2345,62 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let f = OpenFile::new(FileKind::EventFd(e), O_RDWR | (fl & O_NONBLOCK));
             ok(p.fds.lock().unwrap().insert(f, fl & O_CLOEXEC != 0)?)
         }
-        125 => {
-            // capget: Docker's default capability set for root.
-            const DOCKER_CAPS: u64 = 0xa80425fb;
-            write_val(m, a[0], &0x2008_0522u32)?; // _LINUX_CAPABILITY_VERSION_3
-            if a[1] != 0 {
-                let d = [DOCKER_CAPS as u32, DOCKER_CAPS as u32, 0, 0, 0, 0];
-                write_val(m, a[1], &d)?;
+        125 | 126 => {
+            // capget/capset(hdr {version, pid}, data[n] {eff, perm, inh}).
+            let n = match read_val::<u32>(m, a[0])? {
+                0x1998_0330 => 1,
+                0x2007_1026 | 0x2008_0522 => 2,
+                _ => {
+                    write_val(m, a[0], &0x2008_0522u32)?; // preferred version
+                    // libcap probes with data == NULL: success after the write-back.
+                    return if nr == 125 && a[1] == 0 {
+                        ok(0)
+                    } else {
+                        Err(EINVAL)
+                    };
+                }
+            };
+            let pid = read_val::<i32>(m, a[0] + 4)?;
+            if pid < 0 {
+                return Err(EINVAL);
             }
+            let me = pid == 0 || pid as u32 == p.pid;
+            if !me && (nr == 126 || crate::proctab::get(pid as u32).is_none()) {
+                return Err(if nr == 126 { EPERM } else { ESRCH });
+            }
+            if a[1] == 0 {
+                return ok(0);
+            }
+            let mut c = p.cred.lock().unwrap();
+            if nr == 125 {
+                // shortcut: another pid reports our own sets, until caps live in the proctab.
+                let k = c.caps;
+                for i in 0..n {
+                    let w = |v: u64| (v >> (32 * i)) as u32;
+                    write_val(m, a[1] + 12 * i, &[w(k.eff), w(k.perm), w(k.inh)])?;
+                }
+                return ok(0);
+            }
+            let mut new = [0u64; 3];
+            for i in 0..n {
+                let d = read_val::<[u32; 3]>(m, a[1] + 12 * i)?;
+                for (v, x) in new.iter_mut().zip(d) {
+                    *v |= (x as u64) << (32 * i);
+                }
+            }
+            let [eff, perm, inh] = new;
+            let k = &mut c.caps;
+            let setpcap = k.eff & CAP_SETPCAP != 0;
+            if perm & !k.perm != 0
+                || eff & !perm != 0
+                || (!setpcap && inh & !(k.inh | k.perm) != 0)
+                || inh & !(k.inh | k.bnd) != 0
+            {
+                return Err(EPERM);
+            }
+            (k.eff, k.perm, k.inh) = (eff, perm, inh);
             ok(0)
         }
-        126 => ok(0),
         285 => {
             // fallocate: mode 0 extends (sparse), KEEP_SIZE is a no-op; holes/zero-range unsupported.
             let f = p.fd(a[0])?;
@@ -2376,5 +2587,62 @@ fn xattr_node(p: &Process, variant: u64, arg: u64) -> R<engine_vfs::Node> {
         Target::Ov { node, .. } => Ok(node),
         Target::OvMissing { .. } => Err(ENOENT),
         Target::Virt { .. } => Err(ENODATA),
+    }
+}
+
+/// PR_SET_PDEATHSIG: a thread waits for the parent process to exit, then sends
+/// the signal to ourselves through our own mailbox (same path as kill()).
+/// shortcut: Linux fires when the parent *thread* that forked us exits; we
+/// watch the whole parent process (they differ only for multi-threaded parents).
+fn watch_parent_death(p: &Arc<Process>) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+    let Some(parent) = crate::proctab::get(crate::proctab::ppid(p)) else {
+        return;
+    };
+    // SAFETY: synchronize-only handle, closed by the watcher.
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent.winpid) } as usize;
+    if h == 0 {
+        return; // already gone: Linux does not signal retroactively
+    }
+    let weak = Arc::downgrade(p);
+    std::thread::spawn(move || {
+        // SAFETY: our handle, waited on then closed.
+        unsafe {
+            WaitForSingleObject(h as _, INFINITE);
+            CloseHandle(h as _);
+        }
+        if let Some(p) = weak.upgrade() {
+            let sig = p.pdeathsig.load(Ordering::SeqCst);
+            if sig != 0 {
+                let _ = crate::sigbox::send(&p, p.pid, sig);
+            }
+        }
+    });
+}
+
+/// ppoll/pselect6/epoll_pwait: installs the caller's temporary signal mask
+/// (`ptr` = guest sigset, 0 = none) for the duration of the wait.
+fn swap_mask(p: &Process, ptr: u64) -> R<Option<u64>> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let tmp: u64 = read_val(&p.mem, ptr)?;
+    let old = crate::signal::mask();
+    crate::signal::set_mask(tmp);
+    Ok(Some(old))
+}
+
+/// Undoes `swap_mask`. On EINTR the temporary mask stays in force until the
+/// handler runs, whose frame then restores the old one (like rt_sigsuspend).
+fn restore_mask(old: Option<u64>, r: &R<Flow>) {
+    if let Some(old) = old {
+        if matches!(r, Err(e) if *e == EINTR) {
+            crate::signal::set_suspend_restore(Some(old));
+        } else {
+            crate::signal::set_mask(old);
+        }
     }
 }

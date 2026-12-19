@@ -9,6 +9,7 @@ use std::sync::{Condvar, Mutex, Weak};
 pub const EPOLLIN: u32 = 0x1;
 pub const EPOLLOUT: u32 = 0x4;
 pub const EPOLLHUP: u32 = 0x10;
+pub const EPOLLERR: u32 = 0x8;
 pub const EPOLLONESHOT: u32 = 1 << 30;
 pub const EPOLLET: u32 = 1 << 31;
 
@@ -25,6 +26,9 @@ pub struct Interest {
 #[derive(Default)]
 pub struct Epoll {
     pub interest: Mutex<BTreeMap<i32, Interest>>,
+    /// Next fd to scan from: the ready list rotates like Linux's, so with
+    /// maxevents < ready count the high fds are not starved.
+    pub cursor: std::sync::atomic::AtomicI32,
 }
 
 impl Epoll {
@@ -33,9 +37,21 @@ impl Epoll {
         let mut out = Vec::new();
         let mut m = self.interest.lock().unwrap();
         m.retain(|_, i| i.file.strong_count() > 0);
-        for i in m.values_mut() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let start = self.cursor.load(Relaxed);
+        let keys: Vec<i32> = m
+            .range(start..)
+            .chain(m.range(..start))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in keys {
             if out.len() >= max {
                 break;
+            }
+            let i = m.get_mut(&k).unwrap();
+            // a fired EPOLLONESHOT interest stays silent (even HUP/ERR) until MOD
+            if i.events == EPOLLONESHOT {
+                continue;
             }
             let Some(f) = i.file.upgrade() else { continue };
             let r = readiness(&f, i.events | EPOLLHUP);
@@ -58,8 +74,9 @@ impl Epoll {
                 continue;
             }
             out.push((r, i.data));
+            self.cursor.store(k.wrapping_add(1), Relaxed);
             if i.events & EPOLLONESHOT != 0 {
-                i.events = 0; // disarmed until EPOLL_CTL_MOD
+                i.events = EPOLLONESHOT; // disarmed until EPOLL_CTL_MOD
             }
         }
         out
@@ -79,7 +96,15 @@ impl EventFd {
             if nonblock {
                 return Err(EAGAIN);
             }
-            c = self.cv.wait(c).unwrap();
+            // timed slices: a blocked reader must see signals (EINTR)
+            c = self
+                .cv
+                .wait_timeout(c, std::time::Duration::from_millis(20))
+                .unwrap()
+                .0;
+            if *c == 0 && crate::signal::interrupted() {
+                return Err(EINTR);
+            }
         }
         let v = if self.semaphore { 1 } else { *c };
         *c -= v;
@@ -108,6 +133,12 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
     };
     match &f.kind {
         FileKind::Pipe(h) if f.readable() => pipe_in(h.0),
+        // shortcut: two readers blocked at once can read as "full" (quota 0), until A1 waiters.
+        FileKind::Pipe(h) => match crate::pipe::write_quota(h.0) {
+            Some(q) if q >= 4096 => events & EPOLLOUT,
+            Some(_) => 0,
+            None => (events & EPOLLOUT) | EPOLLERR,
+        },
         FileKind::Unix(u) => u.poll(events),
         FileKind::Netlink(n) => {
             (if n.readable() { events & EPOLLIN } else { 0 }) | (events & EPOLLOUT)

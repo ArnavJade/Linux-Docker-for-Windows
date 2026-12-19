@@ -194,6 +194,28 @@ impl Sock {
             return Err(map_err(last()));
         }
         let sock = Sock::wrap(s, base, domain as u16);
+        if base == 2 {
+            // Windows reports an ICMP port-unreachable as WSAECONNRESET on the
+            // next recvfrom of an *unconnected* UDP socket; Linux never does (musl's
+            // resolver then fails when one nameserver is down). SIO_UDP_CONNRESET off.
+            const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+            let off = 0u32;
+            let mut ret = 0u32;
+            // SAFETY: valid socket; 4-byte input buffer, no output.
+            unsafe {
+                ws::WSAIoctl(
+                    s,
+                    SIO_UDP_CONNRESET,
+                    &off as *const u32 as _,
+                    4,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut ret,
+                    std::ptr::null_mut(),
+                    None,
+                )
+            };
+        }
         if domain == AF_INET6 {
             // Linux default is dual-stack (v6only=0); Windows defaults to v6only=1.
             let zero = 0i32;
@@ -307,7 +329,21 @@ impl Sock {
         from: Option<&mut Vec<u8>>,
     ) -> R<usize> {
         let nb = nonblock || flags & MSG_DONTWAIT != 0;
-        let wflags = (flags & 3) as i32 | if flags & MSG_WAITALL != 0 { 8 } else { 0 };
+        if flags & MSG_WAITALL != 0 && !nb && self.ty == 1 && flags & 2 == 0 {
+            // Winsock rejects MSG_WAITALL on our (host-nonblocking) sockets: loop
+            // until the buffer is full, EOF, or an error/signal after partial data.
+            let mut got = 0;
+            while got < buf.len() {
+                match self.recv(&mut buf[got..], flags & !MSG_WAITALL, false, None) {
+                    Ok(0) => break,
+                    Ok(n) => got += n,
+                    Err(_) if got > 0 => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(got);
+        }
+        let wflags = (flags & 3) as i32; // MSG_OOB | MSG_PEEK
         let len = buf.len().min(i32::MAX as usize) as i32;
         let mut addr = [0u8; 128];
         let mut alen = 128i32;
@@ -323,10 +359,11 @@ impl Sock {
                     &mut alen,
                 )
             };
-            match n {
-                -1 if last() == 10040 && self.ty == 2 => Ok(len as usize), // WSAEMSGSIZE: datagram truncated
-                -1 => Err(last()),
-                n => Ok(n as usize),
+            match (n, if n == -1 { last() } else { 0 }) {
+                (-1, 10040) if self.ty == 2 => Ok(len as usize), // WSAEMSGSIZE: datagram truncated
+                (-1, 10058) => Ok(0), // WSAESHUTDOWN after shutdown(SHUT_RD): Linux reads EOF
+                (-1, e) => Err(e),
+                (n, _) => Ok(n as usize),
             }
         })?;
         if let Some(f) = from {

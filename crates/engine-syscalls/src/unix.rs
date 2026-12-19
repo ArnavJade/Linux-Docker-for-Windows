@@ -309,7 +309,11 @@ fn read_msg(h: HANDLE, nonblock: bool) -> R<Option<Vec<u8>>> {
     loop {
         let (p, len) = (buf[got..].as_mut_ptr(), (buf.len() - got) as u32);
         // SAFETY: buf[got..] is valid for len bytes until `io` returns.
-        match pipe::io(h, true, |n, o| unsafe { ReadFile(h, p, len, n, o) }) {
+        // Only the first read of a message may be interrupted (later parts must
+        // complete it, or the framing would be lost).
+        match pipe::io_intr(h, true, got == 0, |n, o| unsafe {
+            ReadFile(h, p, len, n, o)
+        }) {
             Ok(n) => {
                 got += n as usize;
                 break;
@@ -334,6 +338,7 @@ fn read_msg(h: HANDLE, nonblock: bool) -> R<Option<Vec<u8>>> {
             Err(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_HANDLE_EOF) => {
                 return Ok(None);
             }
+            Err(ERROR_OPERATION_ABORTED) => return Err(EINTR),
             Err(_) => return Err(EIO),
         }
     }
@@ -342,6 +347,15 @@ fn read_msg(h: HANDLE, nonblock: bool) -> R<Option<Vec<u8>>> {
 }
 
 /// Header + from + fds + data as one pipe message.
+/// One whole frame; with `nonblock` EAGAIN instead of waiting for room.
+fn put(h: HANDLE, m: &[u8], nonblock: bool) -> R<usize> {
+    if nonblock {
+        pipe::write_nonblock(h, m, true)
+    } else {
+        pipe::write(h, m)
+    }
+}
+
 fn frame(kind: u32, cred: Cred, from: &[u8], fds: &[u8], data: &[u8]) -> Vec<u8> {
     let mut m = Vec::with_capacity(HDR + from.len() + fds.len() + data.len());
     // SAFETY: trivially safe.
@@ -612,8 +626,9 @@ impl Unix {
                 }
                 let h = st.dest.as_ref().unwrap().1.0;
                 let m = frame(KIND_DATA, me, &from, fds, data);
-                return match pipe::write(h, &m) {
+                return match put(h, &m, nonblock) {
                     Ok(_) => Ok(data.len()),
+                    Err(EAGAIN) => Err(EAGAIN),
                     Err(e) => {
                         st.dest = None; // receiver went away: reconnect next time
                         Err(if e == EPIPE { ECONNREFUSED } else { e })
@@ -632,14 +647,17 @@ impl Unix {
                 }
             }
         };
-        if self.ty != STREAM || data.is_empty() {
-            pipe::write(h.0, &frame(KIND_DATA, me, &from, fds, data))?;
+        if self.ty == STREAM && data.is_empty() {
+            return Ok(0); // Linux sends nothing (an empty frame would read as EOF)
+        }
+        if self.ty != STREAM {
+            put(h.0, &frame(KIND_DATA, me, &from, fds, data), nonblock)?;
             return Ok(data.len());
         }
         let mut done = 0;
         for (i, c) in data.chunks(MAX_MSG).enumerate() {
             let f = if i == 0 { fds } else { &[] };
-            match pipe::write(h.0, &frame(KIND_DATA, me, &from, f, c)) {
+            match put(h.0, &frame(KIND_DATA, me, &from, f, c), nonblock) {
                 Ok(_) => done += c.len(),
                 Err(_) if done > 0 => break,
                 Err(e) => return Err(e),

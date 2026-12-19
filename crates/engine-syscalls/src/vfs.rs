@@ -251,23 +251,28 @@ impl OpenFile {
         let n = match &self.kind {
             FileKind::Host { file, .. } => {
                 let mut pos = self.pos.lock().unwrap();
-                let at = match off {
-                    Some(o) => o,
-                    None if self.flags.load(Ordering::Relaxed) & O_APPEND != 0 => {
-                        file.metadata().map(|m| m.len()).unwrap_or(0)
-                    }
-                    None => *pos,
+                // Linux: pwrite on an O_APPEND fd appends too (and leaves the position alone).
+                let append = self.flags.load(Ordering::Relaxed) & O_APPEND != 0;
+                // u64::MAX = FILE_WRITE_TO_END_OF_FILE: the kernel appends atomically, so
+                // concurrent appenders (other processes too) never overwrite each other.
+                let at = if append {
+                    u64::MAX
+                } else {
+                    off.unwrap_or(*pos)
                 };
                 let n = file
                     .seek_write(buf, at)
                     .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
-                if off.is_none() {
+                if append && off.is_none() {
+                    *pos = file.metadata().map(|m| m.len()).unwrap_or(0);
+                } else if off.is_none() {
                     *pos = at + n as u64;
                 }
                 return Ok(n);
             }
             FileKind::Stdio(s) => crate::pipe::write_std(std_handle(*s), buf)?,
             FileKind::Dev(Dev::Tty) => crate::pipe::write_std(std_handle(Stdio::Err), buf)?,
+            FileKind::Pipe(h) if self.nonblock() => crate::pipe::write_nonblock(h.0, buf, false)?,
             FileKind::Pipe(h) => crate::pipe::write(h.0, buf)?,
             FileKind::Unix(u) => u.send(None, buf, &[], None, self.nonblock())?,
             FileKind::Netlink(n) => n.send(buf)?,

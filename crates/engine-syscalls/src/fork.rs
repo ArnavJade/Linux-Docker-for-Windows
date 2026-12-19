@@ -417,6 +417,10 @@ fn write_snapshot<T: Write>(
         for g in &c.groups {
             o.u64(*g as u64)?;
         }
+        let k = c.caps;
+        for v in [k.eff, k.perm, k.inh, k.bnd, k.keep as u64, k.nnp as u64] {
+            o.u64(v)?;
+        }
     }
     {
         let s = p.sig.lock().unwrap();
@@ -482,13 +486,27 @@ fn write_snapshot<T: Write>(
     } else {
         0
     })?;
-    // memory
-    let (bb, bc) = p.mem.brk_state();
+    // memory, with the map frozen against other threads' munmap/mprotect (B-G3).
+    // shortcut: threads still running guest code can tear the copy (D8), until they are
+    // suspended for the snapshot.
+    p.mem.frozen(|(bb, bc), arena, views, vmas| {
+        snapshot_memory(o, child_h, (bb, bc), arena, views, vmas)
+    })?;
+    o.0.flush()
+}
+
+fn snapshot_memory<T: Write>(
+    o: &mut W<T>,
+    child_h: usize,
+    (bb, bc): (u64, u64),
+    arena: u64,
+    views: Vec<(u64, engine_cpu::mem::View)>,
+    vmas: Vec<(u64, engine_cpu::mem::Vma)>,
+) -> std::io::Result<()> {
     o.u64(bb)?;
     o.u64(bc)?;
-    o.u64(p.mem.arena().0)?;
+    o.u64(arena)?;
     // MAP_SHARED views: the child maps the same sections at the same bases.
-    let views = p.mem.views();
     o.u64(views.len() as u64)?;
     for (base, v) in views {
         let mut h: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
@@ -510,7 +528,6 @@ fn write_snapshot<T: Write>(
             o.u64(x)?;
         }
     }
-    let vmas = p.mem.vmas();
     o.u64(vmas.len() as u64)?;
     for (start, v) in vmas {
         o.u64(start)?;
@@ -526,7 +543,7 @@ fn write_snapshot<T: Write>(
             continue;
         }
         // SAFETY: a non-PROT_NONE VMA is committed and host-readable (win_prot never
-        // produces write-only or execute-only pages); the guest is stopped.
+        // produces write-only or execute-only pages); the map is frozen by the caller.
         let mem =
             unsafe { std::slice::from_raw_parts(start as *const u8, (v.end - start) as usize) };
         let runs = nonzero_runs(mem);
@@ -536,7 +553,7 @@ fn write_snapshot<T: Write>(
             o.bytes(&mem[a..b])?;
         }
     }
-    o.0.flush()
+    Ok(())
 }
 
 /// Page-granular [start, end) runs of pages that are not all zero.
@@ -616,6 +633,19 @@ pub fn child_main(
             .map(|_| i.u64().map(|g| g as u32))
             .collect::<Result<_, _>>()
             .map_err(e)?;
+        let mut v = [0u64; 6];
+        for x in &mut v {
+            *x = i.u64().map_err(e)?;
+        }
+        let [eff, perm, inh, bnd, keep, nnp] = v;
+        c.caps = crate::Caps {
+            eff,
+            perm,
+            inh,
+            bnd,
+            keep: keep != 0,
+            nnp: nnp != 0,
+        };
     }
     {
         let mut s = p.sig.lock().unwrap();
@@ -907,16 +937,17 @@ fn watch_child(p: &Arc<Process>, child: &std::process::Child, pid: u32) {
             } else {
                 (2, st & 0x7f)
             };
-            if p.sig.lock().unwrap().actions[crate::signal::SIGCHLD as usize].handler > 1 {
-                p.raise(crate::signal::SigInfo {
-                    signo: crate::signal::SIGCHLD as i32,
-                    code: si_code,
-                    pid,
-                    status,
-                    addr: 0,
-                    value: 0,
-                });
-            }
+            // Always generated: `raise` drops it when ignored and unblocked, but a blocked
+            // SIGCHLD must reach sigtimedwait/signalfd (tini, s6).
+            // shortcut: SIG_IGN/SA_NOCLDWAIT do not auto-reap, until the B2 ChildTable.
+            p.raise(crate::signal::SigInfo {
+                signo: crate::signal::SIGCHLD as i32,
+                code: si_code,
+                pid,
+                status,
+                addr: 0,
+                value: 0,
+            });
         });
 }
 
