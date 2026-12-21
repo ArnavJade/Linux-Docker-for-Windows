@@ -284,10 +284,7 @@ pub fn pull(store: &Store, image: &str, log: &mut dyn FnMut(&str)) -> io::Result
     }
     let rec =
         json!({ "name": r.name(), "manifest_digest": mdigest, "config": config, "layers": layers });
-    fs::write(
-        store.image_record_path(&r.name()),
-        serde_json::to_vec_pretty(&rec)?,
-    )?;
+    crate::put_image(store, &rec)?;
     Ok(rec)
 }
 

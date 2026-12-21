@@ -2,7 +2,7 @@
 use crate::http::*;
 use crate::images::{self, find_image, has_label};
 use crate::state::*;
-use crate::{events, exec, extra, netvol};
+use crate::{build, events, exec, extra, netvol};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -64,6 +64,15 @@ pub fn route(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
         ("GET", ["events"]) => events::stream(d, req, conn),
         ("GET", ["images", "json"]) => images::list(d, req),
         ("POST", ["images", "create"]) => images_create(d, req, conn),
+        ("POST", ["images", "load"]) => images::load(d, req, conn),
+        ("POST", ["images", "prune"]) => images::prune(d, req),
+        ("GET", ["images", "get"]) => images::save(d, &req.all("names"), conn),
+        ("GET", ["images", rest @ .., "get"]) if !rest.is_empty() => {
+            images::save(d, &[&rest.join("/")], conn)
+        }
+        ("POST", ["build"]) => build::build(d, req, conn),
+        ("POST", ["build", "prune"]) => build::prune(d),
+        ("POST", ["commit"]) => build::commit(d, req),
         ("GET", ["images", rest @ .., "json"]) if !rest.is_empty() => {
             images::inspect(d, &rest.join("/"))
         }
@@ -364,6 +373,9 @@ fn create(d: &Arc<Daemon>, req: &Req) -> io::Result<Resp> {
         }
     }
     b.insert("_ImageName".into(), rec["name"].clone());
+    // The container keeps its image when the name moves to another one.
+    let pin = engine_vfs::pin_image(&d.store, &rec)?;
+    b.insert("_ImageRef".into(), json!(pin));
     b.entry("HostConfig").or_insert(json!({}));
     let c = match d.create(
         name,

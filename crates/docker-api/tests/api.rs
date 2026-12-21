@@ -50,9 +50,14 @@ impl Daemon {
 
     /// One request on a fresh connection; returns (status, headers text, body bytes).
     fn req(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, String, Vec<u8>) {
-        let mut s = self.conn();
         let b = body.map(|b| b.to_string()).unwrap_or_default();
-        write!(s, "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{b}", b.len()).unwrap();
+        self.send(method, path, b.as_bytes())
+    }
+
+    fn send(&self, method: &str, path: &str, b: &[u8]) -> (u16, String, Vec<u8>) {
+        let mut s = self.conn();
+        write!(s, "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", b.len()).unwrap();
+        s.write_all(b).unwrap();
         let mut raw = Vec::new();
         s.read_to_end(&mut raw).unwrap();
         split(&raw)
@@ -509,6 +514,214 @@ fn restart_policies_after_a_daemon_restart() {
     for (k, (id, want)) in ids.iter().enumerate() {
         let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
         assert_eq!(c["State"]["Status"], *want, "container {k}");
+    }
+}
+
+/// A tar of regular files.
+fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    for (name, data) in files {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        b.append_data(&mut h, name, *data).unwrap();
+    }
+    b.into_inner().unwrap()
+}
+
+/// Builds; returns the text of the output and the error or the image id.
+fn build(d: &Daemon, query: &str, files: &[(&str, &[u8])]) -> (String, Result<String, String>) {
+    let (st, _, b) = d.send("POST", &format!("/v1.45/build?{query}"), &tar_of(files));
+    assert_eq!(st, 200, "{}", String::from_utf8_lossy(&b));
+    let (mut text, mut end) = (String::new(), Err("no result".to_string()));
+    for l in String::from_utf8(b).unwrap().lines() {
+        let v: Value = serde_json::from_str(l).unwrap();
+        text += v["stream"].as_str().unwrap_or("");
+        if let Some(e) = v["error"].as_str() {
+            end = Err(e.into());
+        } else if let Some(id) = v["aux"]["ID"].as_str() {
+            end = Ok(id.into());
+        }
+    }
+    (text, end)
+}
+
+/// Runs a container of `image` to its end; returns its output.
+fn output(d: &Daemon, image: &str, cmd: &[&str]) -> String {
+    let id = d.create(json!({"Image": image, "Cmd": cmd}));
+    d.req("POST", &format!("/containers/{id}/start"), None);
+    d.req("POST", &format!("/containers/{id}/wait"), None);
+    let (_, _, b) = d.req(
+        "GET",
+        &format!("/containers/{id}/logs?stdout=1&stderr=1"),
+        None,
+    );
+    d.req("DELETE", &format!("/containers/{id}"), None);
+    let (o, e) = demux(&b);
+    o + &e
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn build_multi_stage_with_cache() {
+    let d = Daemon::start();
+    let tag = format!("wlbuild{}", std::process::id());
+    let inner = tar_of(&[("in/x", b"packed")]);
+    let file = br#"ARG BASE=alpine:3.20
+FROM $BASE AS one
+ARG WHO=nobody
+ENV GREETING="hello $WHO"
+WORKDIR /w
+COPY *.txt sub/ ./
+ADD t.tar /t/
+RUN echo "$GREETING $(cat a.txt b.txt c /t/in/x)" > out \
+    && chown 5:6 out && ln -s out L && rm /etc/motd
+FROM alpine:3.20
+COPY --from=one --chown=nobody:nogroup /w /copied
+COPY --from=one /w/L /bin/tool.sh
+RUN test ! -e /w && test -e /etc/motd
+EXPOSE 80
+USER nobody
+CMD ["sh", "-c", "id -u; cat /copied/L /bin/tool.sh; stat -c '%u:%g %N' /copied/L; ls /copied"]
+"#;
+    let files = |a: &'static [u8]| {
+        vec![
+            ("Dockerfile", &file[..]),
+            ("a.txt", a),
+            ("b.txt", b"B"),
+            ("sub/c", b"C"),
+            ("t.tar", &inner[..]),
+        ]
+    };
+    let q = format!("t={tag}:1&t={tag}:2&buildargs=%7B%22WHO%22%3A%22you%22%7D&rm=1");
+    let (text, id) = build(&d, &q, &files(b"A"));
+    let id = id.unwrap_or_else(|e| panic!("{e}\n{text}"));
+    assert!(
+        text.contains(&format!("Successfully tagged {tag}:2")),
+        "{text}"
+    );
+    let want = "65534\nhello you A\nB\nC\npacked".replace("\nB\nC\n", "BC");
+    let got = output(&d, &format!("{tag}:1"), &[]);
+    assert_eq!(
+        got,
+        format!(
+            "{want}\n{}\n65534:65533 '/copied/L' -> 'out'\nL\na.txt\nb.txt\nc\nout\n",
+            &want[6..]
+        )
+    );
+    // the same again comes from the cache and is the same image; a changed file is not
+    let (text, again) = build(&d, &q, &files(b"A"));
+    assert_eq!(again.unwrap(), id);
+    assert!(!text.contains("Running in"), "{text}");
+    let (text, other) = build(&d, &q, &files(b"Z"));
+    assert_ne!(other.unwrap(), id, "{text}");
+    let first = text.split("COPY *.txt").next().unwrap();
+    assert!(first.contains("Using cache") && text.contains("Running in"));
+    assert!(output(&d, &format!("{tag}:2"), &[]).contains("hello you ZBC"));
+    // --target
+    let (_, one) = build(&d, &format!("target=ONE&t={tag}:one"), &files(b"A"));
+    assert!(output(&d, &one.unwrap(), &["cat", "/w/out"]).starts_with("hello nobody A"));
+    // a step that fails: its code, no container left, no image
+    let bad: &[(&str, &[u8])] = &[("Dockerfile", b"FROM alpine:3.20\nRUN echo oops; exit 3\n")];
+    let (text, e) = build(&d, &format!("t={tag}:bad"), bad);
+    assert!(text.contains("oops") && e.unwrap_err().ends_with("non-zero code: 3"));
+    assert_eq!(
+        d.req("GET", &format!("/images/{tag}:bad/json"), None).0,
+        404
+    );
+    let (_, l) = d.json("GET", "/containers/json?all=1", None);
+    assert_eq!(l, json!([]));
+    for (f, why) in [
+        ("FROM alpine:3.20\nCOPY nope /", "file does not exist"),
+        ("FROM alpine:3.20\nCOPY sub /etc/passwd", "non-directory"),
+        ("FROM alpine:3.20\nNOPE x", "unknown instruction"),
+        ("FROM alpine:3.20\nRUN <<EOF\nls\nEOF", "BuildKit"),
+        ("RUN x", "no build stage"),
+    ] {
+        let (_, e) = build(&d, "", &[("Dockerfile", f.as_bytes()), ("sub/c", b"C")]);
+        let e = e.unwrap_err();
+        assert!(e.contains(why), "{f}: {e}");
+    }
+    for t in ["1", "2", "one"] {
+        assert_eq!(d.req("DELETE", &format!("/images/{tag}:{t}"), None).0, 200);
+    }
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn images_move_by_id_save_load_commit() {
+    let d = Daemon::start();
+    let tag = format!("wlmove{}", std::process::id());
+    let make = |v: &str| {
+        let f = format!("FROM alpine:3.20\nRUN echo {v} > /version\nCMD [\"sleep\", \"60\"]");
+        build(&d, &format!("t={tag}"), &[("Dockerfile", f.as_bytes())])
+            .1
+            .unwrap()
+    };
+    let version = |id: &str| {
+        let (_, x) = d.json(
+            "POST",
+            &format!("/containers/{id}/exec"),
+            Some(&json!({"Cmd": ["cat", "/version"], "AttachStdout": true})),
+        );
+        let x = x["Id"].as_str().unwrap().to_string();
+        let (_, _, b) = d.req("POST", &format!("/exec/{x}/start"), Some(&json!({})));
+        demux(&b).0
+    };
+    // the name moves to a new image under a running container
+    let old = make("one");
+    let c = d.create(json!({"Image": tag}));
+    d.req("POST", &format!("/containers/{c}/start"), None);
+    assert_eq!(version(&c), "one\n");
+    let new = make("two");
+    assert_ne!(old, new);
+    assert_eq!(version(&c), "one\n", "a running container keeps its image");
+    d.req("POST", &format!("/containers/{c}/restart?t=0"), None);
+    assert_eq!(version(&c), "one\n", "also when started again");
+    assert_eq!(output(&d, &tag, &["cat", "/version"]), "two\n");
+    // commit: what the container wrote, not what winlinux puts into every container
+    let x = json!({"Cmd": ["sh", "-c", "echo c > /new; rm /version; ln /new /new2"], "AttachStdout": true});
+    let (_, x) = d.json("POST", &format!("/containers/{c}/exec"), Some(&x));
+    let x = x["Id"].as_str().unwrap().to_string();
+    d.req("POST", &format!("/exec/{x}/start"), Some(&json!({})));
+    let q = format!("/commit?container={c}&repo={tag}&tag=c&changes=ENV%20A%3Db%0AWORKDIR%20/x");
+    assert_eq!(d.req("POST", &q, None).0, 400, "WORKDIR changes files");
+    let q = format!("/commit?container={c}&repo={tag}&tag=c&changes=ENV%20A%3Db");
+    let (st, v) = d.json("POST", &q, None);
+    assert_eq!(st, 201, "{v}");
+    let sh = "cat /new2; stat -c %h /new; echo $A; ls /version";
+    assert_eq!(
+        output(&d, &format!("{tag}:c"), &["sh", "-c", sh]),
+        "c\n2\nb\nls: /version: No such file or directory\n"
+    );
+    // the old image goes with its last container
+    assert_eq!(d.req("DELETE", &format!("/images/{old}"), None).0, 409);
+    d.req("DELETE", &format!("/containers/{c}?force=1"), None);
+    assert_eq!(d.req("DELETE", &format!("/images/{old}"), None).0, 200);
+    assert_eq!(d.req("GET", &format!("/images/{old}/json"), None).0, 404);
+    // save, delete, load
+    let (st, _, tar) = d.req(
+        "GET",
+        &format!("/images/get?names={tag}&names={tag}:c"),
+        None,
+    );
+    assert_eq!(st, 200);
+    for t in ["latest", "c"] {
+        assert_eq!(d.req("DELETE", &format!("/images/{tag}:{t}"), None).0, 200);
+    }
+    assert_eq!(d.req("GET", &format!("/images/{tag}/json"), None).0, 404);
+    let (st, _, b) = d.send("POST", "/v1.45/images/load?quiet=1", &tar);
+    let b = String::from_utf8(b).unwrap();
+    assert!(
+        st == 200 && b.contains(&format!("Loaded image: {tag}:c")),
+        "{b}"
+    );
+    assert_eq!(output(&d, &tag, &["cat", "/version"]), "two\n");
+    assert_eq!(output(&d, &format!("{tag}:c"), &["cat", "/new"]), "c\n");
+    let (st, _, _) = d.send("POST", "/v1.45/images/load", b"not a tar");
+    assert_eq!(st, 500);
+    for t in ["latest", "c"] {
+        assert_eq!(d.req("DELETE", &format!("/images/{tag}:{t}"), None).0, 200);
     }
 }
 
@@ -1307,7 +1520,8 @@ fn top_stats_pause_rename_update_archive() {
         &format!("/containers/{id}/archive?path=/tmp/up.sh"),
         None,
     );
-    assert!(st == 200 && b.windows(5).any(|w| w == b"hello"), "{st}");
+    let hello = b.windows(5).any(|w| w == b"hello");
+    assert!(st == 200 && hello, "{st} {}", String::from_utf8_lossy(&b));
 }
 
 #[test]

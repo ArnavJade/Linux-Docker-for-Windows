@@ -5,7 +5,7 @@ use crate::http::*;
 use crate::state::*;
 use engine_vfs::registry::ImageRef;
 use serde_json::{Value, json};
-use std::io;
+use std::io::{self, Write};
 
 /// Image id = the manifest digest (docker uses the config digest).
 // shortcut: the config digest is not stored in the record; ids differ from docker's.
@@ -42,6 +42,7 @@ fn tags(d: &Daemon, id: &str) -> Vec<String> {
         .iter()
         .filter(|r| rec_id(r) == id)
         .filter_map(|r| r["name"].as_str().map(String::from))
+        .filter(|n| !n.starts_with(engine_vfs::PIN))
         .collect();
     t.sort();
     t
@@ -244,11 +245,105 @@ pub fn delete(d: &Daemon, key: &str, req: &Req) -> io::Result<Resp> {
         out.push(json!({"Untagged": n}));
         d.event("image", "untag", &id, json!({"name": n}));
     }
-    if last {
+    if last && unpin(d, &id)? {
         out.push(json!({"Deleted": id}));
-        d.event("image", "delete", &id, json!({"name": id}));
     }
     Ok(Json(200, Value::Array(out)))
+}
+
+/// Deletes the untagged image `id` unless a container was made from it.
+fn unpin(d: &Daemon, id: &str) -> io::Result<bool> {
+    if d.list().iter().any(|c| c.image_id == id) {
+        return Ok(false);
+    }
+    let pin = format!("{}{id}", engine_vfs::PIN);
+    if engine_vfs::load_image(&d.store, &pin).is_ok() {
+        engine_vfs::remove_image(&d.store, &pin)?;
+    }
+    d.event("image", "delete", id, json!({"name": id}));
+    Ok(true)
+}
+
+/// `docker image prune`: untagged images, with `dangling=false` (`-a`) all unused ones.
+pub fn prune(d: &Daemon, req: &Req) -> io::Result<Resp> {
+    let f = req.filters();
+    let all = f
+        .get("dangling")
+        .is_some_and(|v| v.iter().any(|x| x == "false" || x == "0"));
+    let (mut out, mut freed) = (Vec::new(), 0);
+    // what a build leaves behind when the daemon dies during it
+    for rec in engine_vfs::image_records(&d.store)? {
+        let n = rec["name"].as_str().unwrap_or("");
+        let p = d.store.image_record_path(n);
+        let age = std::fs::metadata(&p).and_then(|m| m.modified());
+        let age = age.ok().and_then(|t| t.elapsed().ok());
+        let old = age.is_some_and(|a| a.as_secs() > 24 * 3600);
+        if n.starts_with(engine_vfs::PIN) && n.contains('.') && old {
+            let _ = engine_vfs::remove_image(&d.store, n);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    for rec in engine_vfs::image_records(&d.store)? {
+        let id = rec_id(&rec).to_string();
+        let t = tags(d, &id);
+        let used = d.list().iter().any(|c| c.image_id == id);
+        if !seen.insert(id.clone()) || used || !(all || t.is_empty()) {
+            continue;
+        }
+        freed += size(d, &rec);
+        for n in &t {
+            engine_vfs::remove_image(&d.store, n)?;
+            out.push(json!({"Untagged": n}));
+        }
+        unpin(d, &id)?;
+        out.push(json!({"Deleted": id}));
+    }
+    Ok(Json(
+        200,
+        json!({"ImagesDeleted": out, "SpaceReclaimed": freed}),
+    ))
+}
+
+/// `docker save`
+pub fn save(d: &Daemon, names: &[&str], conn: &mut Conn) -> io::Result<Resp> {
+    let mut recs: Vec<(Value, Vec<String>)> = Vec::new();
+    for n in names {
+        let Some(rec) = find_image(d, n) else {
+            return err(404, format!("No such image: {n}"));
+        };
+        // an image given by its id is saved without a name, like docker does
+        let by_name = rec["name"] == ImageRef::parse(n).name().as_str();
+        let tag = rec["name"].as_str().filter(|_| by_name).map(String::from);
+        match recs.iter_mut().find(|(r, _)| rec_id(r) == rec_id(&rec)) {
+            Some((_, t)) => t.extend(tag),
+            None => recs.push((rec, tag.into_iter().collect())),
+        }
+    }
+    stream_head(conn.as_mut(), 200, "application/x-tar")?;
+    engine_vfs::pack::save(&d.store, &recs, io::BufWriter::with_capacity(1 << 18, conn))?;
+    Ok(Done)
+}
+
+/// `docker load`
+pub fn load(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
+    let Some(f) = &req.spool else {
+        return err(400, "no image archive");
+    };
+    let recs = match engine_vfs::pack::load(&d.store, f.open()?) {
+        Ok(r) => r,
+        Err(e) => return err(500, e.to_string()),
+    };
+    stream_head(conn.as_mut(), 200, "application/json")?;
+    for r in recs {
+        let name = r["name"].as_str().unwrap_or("");
+        let s = match name.strip_prefix(engine_vfs::PIN) {
+            Some(id) => format!("Loaded image ID: {id}\n"),
+            None => format!("Loaded image: {name}\n"),
+        };
+        d.event("image", "load", rec_id(&r), json!({"name": name}));
+        writeln!(conn, "{}", json!({"stream": s}))?;
+    }
+    Ok(Done)
 }
 
 /// Shell-style `*` / `?` match (docker `reference` filter).

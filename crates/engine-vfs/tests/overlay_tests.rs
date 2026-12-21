@@ -849,3 +849,119 @@ fn volumes_are_linux_filesystems() {
     assert_eq!(names(&plain, "/data"), ["l", "own", "sub"]);
     assert_eq!(read(&plain, "/data/sub/f"), b"image");
 }
+
+#[test]
+fn layers_survive_tar_and_copy_merges_into_the_image() {
+    use engine_vfs::pack::*;
+    let d = std::env::temp_dir().join(format!("wl-pack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let store = Store::new(&d).unwrap();
+    let long = "n".repeat(150);
+    let mut b = tar::Builder::new(Vec::new());
+    let mut add = |name: &str, et: tar::EntryType, mode: u32, link: &str, data: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(et);
+        h.set_mode(mode);
+        h.set_uid(7);
+        h.set_gid(8);
+        h.set_mtime(1000);
+        h.set_size(data.len() as u64);
+        if !link.is_empty() {
+            h.as_old_mut().linkname[..link.len()].copy_from_slice(link.as_bytes());
+        }
+        b.append_data(&mut h, name, data).unwrap();
+    };
+    use tar::EntryType as E;
+    add("tmp/", E::Directory, 0o1777, "", b"");
+    add("usr/lib/", E::Directory, 0o755, "", b"");
+    add("lib", E::Symlink, 0o777, "usr/lib", b"");
+    add(&format!("usr/{long}"), E::Regular, 0o4755, "", b"data");
+    add("usr/hard", E::Link, 0o755, "usr/lib/a", b"");
+    add("usr/lib/a", E::Regular, 0o640, "", b"abc");
+    add("usr/lib/b", E::Link, 0o640, "usr/lib/a", b"");
+    add("usr/.wh.gone", E::Regular, 0o644, "", b"");
+    add("usr/lib/.wh..wh..opq", E::Regular, 0o644, "", b"");
+    let f = d.join("t.tar");
+    std::fs::write(&f, b.into_inner().unwrap()).unwrap();
+    // tar -> layer -> tar -> layer gives the same layer
+    let u = Unpacked::new(&store, std::fs::File::open(&f).unwrap()).unwrap();
+    let root = u.overlay().root().unwrap();
+    let empty = open_layers(&store, &[]).unwrap();
+    let all = |p: &str| -> Vec<Vec<u8>> { engine_vfs::overlay::split(p.as_bytes()).collect() };
+    let base = copy_layer(
+        &store,
+        &empty,
+        &[],
+        &[(u.overlay(), root, vec![])],
+        Perm::default(),
+    )
+    .unwrap();
+    let tar1 = d.join("1.tar");
+    let l = engine_vfs::layer::Layer::open_ro(&store.layer_db_path(&base[7..])).unwrap();
+    export_layer(&store, &l, std::fs::File::create(&tar1).unwrap()).unwrap();
+    let bytes = std::fs::read(&tar1).unwrap();
+    assert_eq!(
+        base[7..],
+        engine_vfs::store::hex(&engine_vfs::store::sha256_bytes(&bytes))
+    );
+    let db = d.join("2.redb");
+    engine_vfs::layer::extract_tar(&store, &bytes[..], &db).unwrap();
+    let mut again = Vec::new();
+    export_layer(
+        &store,
+        &engine_vfs::layer::Layer::open_ro(&db).unwrap(),
+        &mut again,
+    )
+    .unwrap();
+    assert!(again == bytes, "tar round trip");
+    let image = open_layers(&store, std::slice::from_ref(&base)).unwrap();
+    let n = image.walk(&all(&format!("usr/{long}"))).unwrap();
+    assert_eq!(
+        (n.inode.mode & 0o7777, n.inode.uid, n.inode.size),
+        (0o4755, 0, 4)
+    );
+    // COPY into it: existing directories keep their mode, files get the new owner
+    let src = image.walk(&all("usr/lib")).unwrap();
+    let perm = Perm {
+        uid: 5,
+        gid: 6,
+        mode: None,
+    };
+    let l2 = copy_layer(
+        &store,
+        &image,
+        &[all("made/up")],
+        &[(&image, src, all("tmp"))],
+        perm,
+    )
+    .unwrap();
+    let top = open_layers(&store, &[base.clone(), l2]).unwrap();
+    let get = |p: &str| {
+        let i = top.walk(&all(p)).unwrap().inode;
+        (i.mode & 0o7777, i.uid, i.gid)
+    };
+    assert_eq!(get("tmp"), (0o1777, 0, 0));
+    assert_eq!(get("tmp/a"), (0o640, 5, 6));
+    assert_eq!(get("made/up"), (0o755, 5, 6));
+    let n = image.walk(&all("usr/lib/a")).unwrap();
+    let e = copy_layer(&store, &image, &[], &[(&image, n, all("tmp"))], perm);
+    assert!(e.unwrap_err().to_string().contains("over directory"));
+    // a name moved to another image leaves the old image reachable by its id
+    let rec = |id: &str| serde_json::json!({"name": "x:1", "manifest_digest": id, "config": {"os": "linux", "architecture": "amd64"}, "layers": [base]});
+    engine_vfs::put_image(&store, &rec("sha256:aa")).unwrap();
+    engine_vfs::put_image(&store, &rec("sha256:bb")).unwrap();
+    assert_eq!(
+        engine_vfs::load_image(&store, "<none>@sha256:aa").unwrap()["manifest_digest"],
+        "sha256:aa"
+    );
+    assert_eq!(engine_vfs::list_images(&store).unwrap(), ["x:1"]);
+    // save -> load
+    let mut ar = Vec::new();
+    save(&store, &[(rec("sha256:bb"), vec!["y:2".into()])], &mut ar).unwrap();
+    std::fs::write(&f, &ar).unwrap();
+    let got = load(&store, std::fs::File::open(&f).unwrap()).unwrap();
+    assert_eq!(got[0]["name"], "y:2");
+    assert_eq!(got[0]["layers"], serde_json::json!([base]));
+    drop((u, empty, image, top, l));
+    let _ = std::fs::remove_dir_all(&d);
+}

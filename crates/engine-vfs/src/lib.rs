@@ -5,6 +5,7 @@ pub mod hostfs;
 pub mod inode;
 pub mod layer;
 pub mod overlay;
+pub mod pack;
 pub mod registry;
 pub mod store;
 
@@ -19,29 +20,84 @@ use std::io;
 pub fn load_image(store: &Store, image: &str) -> io::Result<Value> {
     let name = registry::ImageRef::parse(image).name();
     let p = store.image_record_path(&name);
-    let b = std::fs::read(&p)
+    let b = patient(|| std::fs::read(&p))
         .map_err(|e| io::Error::new(e.kind(), format!("image {name} not pulled ({e})")))?;
     serde_json::from_slice(&b).map_err(io::Error::other)
 }
 
+/// Repeats a file operation that Windows refuses while another process replaces or
+/// deletes the same file.
+fn patient<T>(f: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    for _ in 0..100 {
+        match f() {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            r => return r,
+        }
+    }
+    f()
+}
+
+/// Name prefix of records that keep an image by its id alone: untagged images, and
+/// images that containers use.
+pub const PIN: &str = "<none>@";
+
+/// Writes the record `rec` under its name. An image that loses its last name this way
+/// stays as an untagged one: containers may be running on its layers.
+pub fn put_image(store: &Store, rec: &Value) -> io::Result<()> {
+    let name = rec["name"].as_str().unwrap_or("");
+    if let Ok(old) = load_image(store, name)
+        && old["manifest_digest"] != rec["manifest_digest"]
+    {
+        pin_image(store, &old)?;
+    }
+    write_record(store, rec)
+}
+
+/// Makes the by-id record of the image `rec`; returns its name.
+pub fn pin_image(store: &Store, rec: &Value) -> io::Result<String> {
+    let name = format!("{PIN}{}", rec["manifest_digest"].as_str().unwrap_or(""));
+    if !store.image_record_path(&name).exists() {
+        let mut r = rec.clone();
+        r["name"] = Value::String(name.clone());
+        write_record(store, &r)?;
+    }
+    Ok(name)
+}
+
+/// Replaces the file in one step: every fork of a container reads its record.
+fn write_record(store: &Store, rec: &Value) -> io::Result<()> {
+    let tmp = store.tmp_path("rec");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(rec)?)?;
+    let to = store.image_record_path(rec["name"].as_str().unwrap_or(""));
+    patient(|| std::fs::rename(&tmp, &to)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// Names of all pulled images.
 pub fn list_images(store: &Store) -> io::Result<Vec<String>> {
-    let mut out = Vec::new();
-    for e in std::fs::read_dir(store.root.join("images"))? {
-        let v: Value =
-            serde_json::from_slice(&std::fs::read(e?.path())?).map_err(io::Error::other)?;
-        out.push(v["name"].as_str().unwrap_or("?").to_string());
-    }
+    let mut out: Vec<String> = image_records(store)?
+        .iter()
+        .map(|v| v["name"].as_str().unwrap_or("?").to_string())
+        .filter(|n| !n.starts_with(PIN))
+        .collect();
     out.sort();
     Ok(out)
 }
 
 /// All image records (one per name/tag; tags of one image share `manifest_digest`).
+/// One that goes away meanwhile is left out; one that cannot be read is an error, because
+/// layers no record names get deleted.
 pub fn image_records(store: &Store) -> io::Result<Vec<Value>> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(store.root.join("images"))? {
-        if let Ok(v) = serde_json::from_slice::<Value>(&std::fs::read(e?.path())?) {
-            out.push(v);
+        let p = e?.path();
+        match patient(|| std::fs::read(&p)) {
+            Ok(b) => out.push(serde_json::from_slice(&b).map_err(io::Error::other)?),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(out)
@@ -52,10 +108,7 @@ pub fn tag_image(store: &Store, rec: &Value, new: &str) -> io::Result<String> {
     let name = registry::ImageRef::parse(new).name();
     let mut r = rec.clone();
     r["name"] = Value::String(name.clone());
-    std::fs::write(
-        store.image_record_path(&name),
-        serde_json::to_vec_pretty(&r)?,
-    )?;
+    put_image(store, &r)?;
     Ok(name)
 }
 

@@ -1,6 +1,8 @@
 //! winlinux-dockerd: Docker Engine API (TCP + named pipe) on top of `winlinux run`.
 mod api;
+mod build;
 mod dns;
+mod dockerfile;
 mod events;
 mod exec;
 mod extra;

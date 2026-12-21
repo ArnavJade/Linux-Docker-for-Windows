@@ -119,10 +119,37 @@ pub struct Req {
     pub method: String,
     pub path: String,
     pub query: HashMap<String, String>,
+    /// The query as sent, for repeated parameters.
+    pub pairs: Vec<(String, String)>,
     pub headers: HashMap<String, String>,
     pub body: Vec<u8>,
+    /// Image archives and build contexts go to a file instead of `body`.
+    pub spool: Option<Spool>,
     /// Bytes the client sent after this request (first stdin bytes of a hijack).
     pub pre: Vec<u8>,
+}
+
+/// A temporary file with a request body, deleted on drop.
+pub struct Spool(std::path::PathBuf);
+
+impl Spool {
+    fn create() -> io::Result<(Spool, std::fs::File)> {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("winlinux-dockerd-{}-{n}.body", std::process::id());
+        let p = std::env::temp_dir().join(name);
+        let f = std::fs::File::create(&p)?;
+        Ok((Spool(p), f))
+    }
+    pub fn open(&self) -> io::Result<std::fs::File> {
+        std::fs::File::open(&self.0)
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 impl Req {
@@ -131,6 +158,8 @@ impl Req {
             method: String::new(),
             path: String::new(),
             query: HashMap::new(),
+            pairs: Vec::new(),
+            spool: None,
             headers: HashMap::new(),
             body: Vec::new(),
             pre: Vec::new(),
@@ -138,6 +167,11 @@ impl Req {
     }
     pub fn header(&self, k: &str) -> &str {
         self.headers.get(k).map_or("", |s| s.as_str())
+    }
+    /// Every value of a query parameter that may be repeated.
+    pub fn all(&self, k: &str) -> Vec<&str> {
+        let of_k = self.pairs.iter().filter(|(n, _)| n == k);
+        of_k.map(|(_, v)| v.as_str()).collect()
     }
     pub fn flag(&self, k: &str) -> bool {
         matches!(self.query.get(k).map(|s| s.as_str()), Some("1" | "true"))
@@ -236,7 +270,7 @@ pub fn read_req(conn: &mut dyn Duplex, buf: &mut Vec<u8>) -> io::Result<Option<R
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
     let (path, qs) = target.split_once('?').unwrap_or((target, ""));
-    let query = qs
+    let pairs: Vec<(String, String)> = qs
         .split('&')
         .filter(|p| !p.is_empty())
         .map(|p| {
@@ -244,7 +278,19 @@ pub fn read_req(conn: &mut dyn Duplex, buf: &mut Vec<u8>) -> io::Result<Option<R
             (pct_decode(k, true), pct_decode(v, true))
         })
         .collect();
+    let query = pairs.iter().cloned().collect();
     let mut body = Vec::new();
+    let mut spool = None;
+    if method == "POST" && (path.ends_with("/images/load") || path.ends_with("/build")) {
+        spool = Some(Spool::create()?);
+    }
+    let mut take = |b: &[u8]| match &mut spool {
+        Some((_, f)) => f.write_all(b),
+        None => {
+            body.extend_from_slice(b);
+            Ok(())
+        }
+    };
     if headers
         .get("transfer-encoding")
         .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
@@ -273,30 +319,32 @@ pub fn read_req(conn: &mut dyn Duplex, buf: &mut Vec<u8>) -> io::Result<Option<R
                     return Err(bad("truncated chunked body"));
                 }
             }
-            body.extend_from_slice(&buf[..n]);
+            take(&buf[..n])?;
             buf.drain(..n + 2);
             if n == 0 {
                 break;
             }
         }
     } else if let Some(n) = headers.get("content-length") {
-        let n: usize = n.parse().map_err(|_| bad("bad content-length"))?;
-        if n > 64 << 20 {
-            return Err(bad("body too large"));
-        }
-        while buf.len() < n {
-            if fill(conn, buf)? == 0 {
+        let mut n: usize = n.parse().map_err(|_| bad("bad content-length"))?;
+        while n > 0 {
+            if buf.is_empty() && fill(conn, buf)? == 0 {
                 return Err(bad("truncated body"));
             }
+            let k = n.min(buf.len());
+            take(&buf[..k])?;
+            buf.drain(..k);
+            n -= k;
         }
-        body = buf.drain(..n).collect();
     }
     Ok(Some(Req {
         method: method.to_string(),
         path: pct_decode(path, false),
         query,
+        pairs,
         headers,
         body,
+        spool: spool.map(|(s, _)| s),
         pre: Vec::new(),
     }))
 }
