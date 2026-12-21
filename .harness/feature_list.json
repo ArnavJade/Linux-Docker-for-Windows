@@ -243,9 +243,9 @@
    "verify_commands": [
     "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
    ],
-   "passes": false,
-   "verified_commit": null,
-   "notes": "timers done (D29); real /proc/meminfo, mountinfo, cgroup v2 files (D37); cgroup limits read max until Stage 4 job objects -> passes stays false Session 7: rlimits FSIZE/AS/DATA/NPROC/CPU enforced (D76); cgroup limits still pending Stage 4."
+   "passes": true,
+   "verified_commit": "0c19729",
+   "notes": "timers (D29), /proc/meminfo, mountinfo (D37), rlimits (D76), cgroup v2 files with real limits (D93)"
   },
   {
    "id": "S3-01",
@@ -303,9 +303,9 @@
    "verify_commands": [
     "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
    ],
-   "passes": false,
-   "verified_commit": null,
-   "notes": "AF_UNIX done (081d62c, HANDOFF D26); console tty done (D27); /dev/ptmx software pty TODO -> passes stays false"
+   "passes": true,
+   "verified_commit": "0c19729",
+   "notes": "AF_UNIX (D26), console tty (D27), software /dev/ptmx + /dev/pts (D90), -t over pipes (D101). ConPTY itself is not needed."
   },
   {
    "id": "S3-04",
@@ -340,9 +340,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 4"
    ],
-   "verify_commands": [],
-   "passes": false,
-   "verified_commit": null
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 4"
+   ],
+   "passes": true,
+   "verified_commit": "0c19729",
+   "notes": "job objects: --memory/--cpus/--pids-limit, cgroup v2 files (D93)"
   },
   {
    "id": "S4-02",
@@ -391,9 +394,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 5"
    ],
-   "verify_commands": [],
-   "passes": false,
-   "verified_commit": null
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
+   ],
+   "passes": true,
+   "verified_commit": "0c19729",
+   "notes": "docs/S5-docker-api.md"
   },
   {
    "id": "S5-02",
@@ -408,9 +414,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 5"
    ],
-   "verify_commands": [],
-   "passes": false,
-   "verified_commit": null
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
+   ],
+   "passes": true,
+   "verified_commit": "0c19729",
+   "notes": "exec, attach, tty, resize with the real docker CLI; docs/S5-docker-api.md"
   },
   {
    "id": "S5-03",
@@ -425,9 +434,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 5"
    ],
-   "verify_commands": [],
-   "passes": false,
-   "verified_commit": null
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
+   ],
+   "passes": true,
+   "verified_commit": "0c19729",
+   "notes": "-p proxy (D102), bind mounts (D85), compose DNS (D107). Gaps: networks are not isolated from each other, tmpfs/anonymous volumes"
   },
   {
    "id": "S5-04",

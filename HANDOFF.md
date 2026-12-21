@@ -35,12 +35,12 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S3-04 fork/execve/wait4 | DONE (no broker; §4 D16) | `engine-syscalls/src/fork.rs`, `pipe.rs`; process table + groups/sessions + /proc/<pid> (`proctab.rs`, D37); `init.ps1 -Stage 3` |
 | S2-02 threads + futex | DONE | `lib.rs` spawn_thread/thread_loop, `futex.rs`; fixture `threads.rs` |
 | S2-03 signals | DONE (gaps in §7) | `signal.rs`: delivery on syscall return/fault, rt_sigreturn, masks, sigaltstack, SIGCHLD, EINTR; job control SIGSTOP/SIGCONT + wait4 WUNTRACED/WCONTINUED (D72); cross-process kill() (`sigbox.rs`, D28); async injection into threads spinning in guest code + thread-directed tgkill (D30); fs: rewrite (D31); interruptible wait (D32); interruptible pipe reads + SA_RESTART + ignored-signal discard (D35) |
-| S2-04 clocks/timers | DONE (limits pending S4) | `timer.rs` (D29): alarm/setitimer/getitimer, timer_create/settime/gettime/getoverrun/delete, clock_nanosleep, system-wide CLOCK_MONOTONIC; mountinfo (cgroup2, devpts, sysfs, shm), cgroup v2 files, real /proc/meminfo (D37). cgroup limits read `max` until Stage 4 job objects |
+| S2-04 clocks/timers | DONE | `timer.rs` (D29): alarm/setitimer/getitimer, timer_create/settime/gettime/getoverrun/delete, clock_nanosleep, system-wide CLOCK_MONOTONIC; mountinfo (cgroup2, devpts, sysfs, shm), cgroup v2 files, real /proc/meminfo (D37). cgroup limits: S4-01 |
 | S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd, timerfd, signalfd (polling readiness), mkfifo FIFOs (D36); inotify TODO |
-| S3-02 sockets | DONE | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22); synthesized NETLINK_ROUTE + SIOCGIF* (`netlink.rs`, D38); cross-process accept lock (D39) |
+| S3-02 sockets | DONE | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), bridge (D102), port registry (D105), DNS files (D22); synthesized NETLINK_ROUTE + SIOCGIF* (`netlink.rs`, D38); cross-process accept lock (D39) |
 | S3-03 AF_UNIX + PTY | DONE (session 8) | `unix.rs` (D26), `tty.rs` (D27), software /dev/ptmx + /dev/pts (`pty.rs`, D90): python pty, tmux, script, stty |
 | S4-01 resource limits | DONE (session 8) | job objects: `--memory/--cpus/--pids-limit`, real cgroup v2 files (D93, `.harness/notes/S4-01.md`) |
-| S5-01 Docker Engine API | PARTIAL (session 8) | `winlinux-dockerd.exe` (D96): images, containers, logs, attach; no exec, no image delete, not tried with a real docker CLI |
+| S5-01..03 Docker Engine API | DONE (session 9; gaps listed in the doc) | `winlinux-dockerd.exe`; details and limits: `docs/S5-docker-api.md` (`.harness/notes/S5-docker-api.md` is outdated). Real docker CLI + compose: exec, tty, cp, volumes, events, networks with DNS, `-p` (D96, D107) |
 | seccomp | DONE (session 8) | `seccomp.rs` (D99): strict + cBPF filters |
 | S2-01 full VMA + shared memory | DONE (d7afde4, 757a962) | MAP_SHARED via section views (anon, files, /dev/shm), fork-shared; memfd_create; /proc/self/maps; SysV shm (`sysvshm.rs`, D40); gaps in §4 D24 |
 | S2-01 .. S6-03 (rest) | TODO | see `.harness/feature_list.json` + design doc §5 |
@@ -121,7 +121,7 @@ Verified real-world results so far:
 
 ## 2a. Work in progress
 
-**Session 8** (see §8): everything is committed. Nothing is in progress.
+**Session 9** (see §8): everything is committed. Nothing is in progress.
 
 **Session 7** (see §8): F44 fixed (D70), fs: scratch slot saved in signal
 frames (D71), job control (D72), EFAULT-safe host copies (D73); three Sonnet
@@ -1179,6 +1179,25 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   prep phase (`init.ps1`; `-Serial` for the old behaviour, `-Shard prep|1|2|3`
   for one part). Bind-mount, limit and dockerd steps stay in order in shard 1.
   `scripts/sweep.sh [-j N] [NAME...]` is the tracked image sweep (40 images).
+* **D105** Port registry (`ports.rs`): a listening/bound container socket registers
+  its guest port in a named section `Local\winlinux-port-{tcp|udp}-{ip}-{port}`
+  whose value is the real Windows port. When a host service already holds the
+  port on 0.0.0.0 (Postgres on 5432, 445, 135...), the socket gets a free port
+  and the guest never notices (getsockname, /proc/net, accept, connect, `-p`
+  translate). A TCP connect to an unregistered container port is ECONNREFUSED:
+  before, a container's 127.0.0.1:5432 reached the *host's* Postgres.
+* **D106** MAP_SHARED beyond EOF (bolt/etcd/influxdb, LMDB): `map_view` reserves
+  the whole length (`NtMapViewOfSection` + MEM_RESERVE, writable files only);
+  a fault past the end calls `NtExtendSection` when the file has grown, else
+  SIGBUS. Fixture `shm`. This was sweep item F7.
+* **D107** dockerd networking: `Daemon::join_networks`, `dns.rs`; see
+  `docs/S5-docker-api.md`. `--network container:ID` in the CLI reads that
+  container's run.json and joins its address without claiming it.
+* **D108** setuid/setgid/setgroups need CAP_SETUID/CAP_SETGID in the effective
+  set, not euid 0 (setpriv in the redis and couchdb entrypoints sets the uid
+  first and keeps capabilities), prctl GET/SET_SECUREBITS (only KEEP_CAPS).
+  Also new: fchmodat2, symlinks in the middle of /proc and /dev paths
+  (`/dev/fd/63`: bash `<(...)`), chmod through `/proc/self/fd/N`.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1503,14 +1522,40 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * **F58** The real docker CLI needs no Windows download: the `docker:cli` image
   (Linux docker + compose + buildx) runs inside winlinux with
   `-e DOCKER_HOST=tcp://127.0.0.1:PORT` on the host network.
+* **F59** (data corruption, fixed) A fork snapshot carried the parent's shared
+  file offsets as values and the child wrote them back, rewinding an offset that
+  another process had advanced meanwhile. dpkg-deb then read bytes twice:
+  "zstd error: Data corruption detected" on ubuntu. `Pos::restore` is a no-op
+  for shared offsets now.
+* **F60** argv/envp strings must be contiguous and ascending on the initial
+  stack: libuv's process.title code (node, mongosh) computes the size from the
+  pointers. This was the mongo crash F2b.
+* **F61** `winlinux run IMAGE nats-server -m 8222` parsed `-m` as our memory
+  limit; options after the image/container now belong to the command.
+* **F62** Commit limit: this machine has 25 GB of commit for everything. Several
+  heavy images at once (elastic, wordpress, mongo) end in Windows error 1450.
+  Run them with `sweep.sh -j 2` or alone before suspecting the engine.
+* **F63** msys `timeout` kills the whole process tree: "fork: snapshot failed ...
+  child exit 8f" after a timeout is that, not a bug. The release exe cannot be
+  rebuilt while a winlinux/dockerd process of the same worktree runs.
+* **F65** A killed `winlinux-dockerd` left its containers running: the next daemon
+  called them exited while they still held the published ports. Test:
+  `containers_die_with_the_daemon`.
+* **F66** Gate-script traps: PowerShell 5.1 drops inner double quotes in native
+  arguments; ash installs SIGCHLD without SA_RESTART, so a child that exits while
+  ash blocks in a FIFO open gives EINTR (correct, Linux does it too, but our
+  slower process exit makes it likely): `wait` for the child first.
+* **F64** compose `depends_on` does not wait for readiness: a client that connects
+  at once gets ECONNREFUSED (as on Linux).
 
 ## 7. Open issues / TODO list (not yet tickets)
 
-* Host bind mounts (`-v host:guest[:ro]`) not implemented yet (design S0-04
-  step 5). Plan: a mount backend plugged into `Overlay::resolve`'s `is_mount`
-  hook, using `\\?\` paths, FILE_SHARE_DELETE, FileRenameInfoEx POSIX flags.
-* redb `MultiWriter` is configured for the upper layer but multi-process use
-  is untested (needed in Stage 3 fork()).
+* dockerd: build/save/load/swarm, tmpfs mounts, anonymous image volumes, seeding
+  volumes from the image: see "Shortcuts" in `docs/S5-docker-api.md`.
+* apt/dpkg installs are slow: an exec costs about 100 ms, much of it re-sweeping
+  the same binaries. A rewrite cache keyed by layer blob is the next perf step.
+* Cosmetic: `io_setup (206)` ENOSYS (nginx, mysql) and `rseq (334)` warnings;
+  `stty size` on a pty that was never resized fails (Linux prints `0 0`).
 * Registry: no credential support, no retry/resume of downloads.
 * Upper inode mtime/size are not updated on write (size measured on disk).
 * Linear-sweep rewriting can mis-decode data embedded in text (rare with
@@ -1523,18 +1568,6 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Shared-memory gaps: see D24 (MAP_SHARED|MAP_FIXED, shrinking a mapped file,
   shared mremap growth). Cross-process futex wake latency is up to 2 ms
   (polling); a named-event-per-word scheme would remove it if postgres needs it.
-* **PTY plan (rest of S3-03)**. Today /dev/tty and console stdio are faked:
-  TCGETS returns fixed termios, TCSETS does nothing, so raw mode never
-  reaches the console. Order:
-  1. Console tty: DONE (D27).
-  2. /dev/ptmx + /dev/pts/N in software (tmux, script, sshd, expect): an
-     N_TTY line discipline (canonical edit, echo, ISIG, OPOST/ONLCR, VMIN)
-     between a master and a slave. Cross-process state (termios, winsize,
-     pgrp) needs a shared section + named pipes, like D26.
-  3. ConPTY (CreatePseudoConsole) is only needed if a *Windows* console
-     program must be hosted; Linux guests already speak VT. The design doc's
-     ConPTY bridge reduces to step 1 for the local console, and to step 2's
-     line discipline for the S5 Docker API `-t` streams.
 * (done, D36) mkfifo. (done, D37) process groups/sessions.
 * **Known gaps that WILL bite (session 3 list — check here first when a real
   program misbehaves):**
@@ -1550,7 +1583,6 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
     fd identity across fork D74, writable /dev D75, rlimits D76 are done.
   - (fixed in session 4, D35) pipe-read EINTR and SA_RESTART. Still open:
     blocking pipe *writes* (pipe full) and AF_UNIX reads are not interrupted.
-  - `pidfd_open`/`pidfd_send_signal` are ENOSYS (Go and systemd fall back).
   - kick gives up after 50 x 1 ms Retry passes (D30); the signal then waits
     for the next syscall return.
   - ITIMER_VIRTUAL/PROF count wall time, not CPU time; SIGEV_THREAD_ID is
@@ -1558,7 +1590,6 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   - epoll/eventfd/timerfd/signalfd are inherited as copies, not shared (D41).
   - (fixed, D42) file offsets shared across fork. Dir (getdents) positions
     are still per process.
-  - fcntl/flock advisory locks are no-ops (sqlite/postgres multi-process safety).
   - SIGIO/F_SETOWN are not delivered (FIOASYNC accepted silently).
   - fs: stub overhead ~2.8x on fs:-heavy loops (D31).
   - F31 root cause (redb MultiWriter commit hang across processes) is not
@@ -1570,11 +1601,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
     other threads that mutate memory copies a torn view (POSIX only promises
     the forking thread's state, so this is legal but can surprise).
   - epoll readiness is still polled (1–10 ms backoff), not event-driven.
-  - no /dev/ptmx, no inotify, no host bind mounts (`-v`). mkfifo, process
-    groups and netlink: done in session 4 (D36, D37, D38).
   - Cosmetic: extra blank line after ^C at an interactive prompt (§2).
-* Stdin is read via Rust std (blocking); console raw mode / termios are faked
-  (TCSETS succeeds without effect) until ConPTY work (S3-03).
 
 ## 8. Session log (append-only)
 
@@ -1733,9 +1760,27 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   `s5-dockerd-tests` failed only because it ran a stale `target/debug/winlinux.exe`
   (F57).
 
+### Session 9 (2026-12-20/21)
+* Fixed what session 8 left: the stale-binary gate failure (F57), mongo (F60),
+  influxdb (D106), haproxy chroot (D103), corrupted dpkg reads (F59).
+* New: `winlinux exec` (D100), `-t` over pipes (D101), bridge networks and `-p`
+  (D102), port registry (D105), dockerd networking and DNS (D107), capability
+  checks for uid/gid changes (D108), sharded gate (D104).
+* One Sonnet worker (worktree `agent-a0ca45fca2398f72a`, merged): dockerd exec,
+  tty, images, events, networks, volumes, cp, top, stats, restart policies,
+  healthchecks. Checked with the real docker CLI 29.10 and compose 5.8.
+* Image sweep (`scripts/sweep.sh`, 40 images; minio dropped because Docker Hub
+  answers 401 for it): every image has passed in
+  this session, but not in one run on the final build: most passed before the
+  dockerd merge, couchdb and ubuntu (apt install + HTTPS) after it. Rerun it all.
+* Gate `-Stage 5` at 0c19729: ALL GREEN, 113 steps. Three red runs before it:
+  `publish` unit test (used unregistered ports), two daemons giving out the same
+  address (now reserved, D107), containers outliving a killed daemon and holding
+  their ports (now a kill-on-close job, F65), and two gate-script faults (F66).
+
 ## 9. How to continue (instructions for the next agent)
 
-0. Check §2a for uncommitted work in progress (none at the end of session 8).
+0. Check §2a for uncommitted work in progress (none at the end of session 9).
 1. `git log --oneline -n 10`, read §2 status + §7 open issues + latest §8 entry.
 2. Run `powershell -NoProfile -File scripts/init.ps1` (fmt, clippy, fixtures,
    unit tests). It must print `ALL GREEN`. Fix regressions first.
@@ -1750,18 +1795,16 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 8): re-run the image sweep
-   (`.harness/sweep/b*.sh` show how; images are cached) to confirm D94-D99 and
-   triage mongo (F2b) and influxdb (F7); `winlinux exec` + dockerd exec
-   (needs the running container's upper layer to accept a second process:
-   today `upper.redb` is opened exclusively); dockerd `-t` on a D90 pty; chroot
-   (per-process root prefix in path resolution, also pivot_root-less
-   sandboxes); try the dockerd with a real docker CLI (needs the user's OK to
-   download docker.exe). Older items: restart_block remaining time, console
-   Ctrl-Z -> SIGTSTP, A1 event-driven readiness, B2 ChildTable, D-G1/2
-   placeholder views. Write-through durability needs real hardware (D64).
-   Fork cost: D91 spare done; next is a rewrite cache for exec (the same
-   binaries are re-swept on every exec).
+7. Recommended next order (after session 9): exec speed (rewrite cache keyed by
+   layer blob; about 100 ms per exec today, which dominates apt, dpkg and shell
+   scripts); dockerd gaps (tmpfs and anonymous volumes, volume seeding, `docker
+   build`/`load`, restart policies after a daemon restart); S4-02 sandbox: today
+   a guest runs with the user's own Windows rights, so do NOT run untrusted
+   images; A1 event-driven readiness; isolation between bridge networks.
+   Older items: restart_block remaining time, console Ctrl-Z -> SIGTSTP, B2
+   ChildTable, D-G1/2 placeholder views. Durability needs real hardware (D64).
+   Regression check for real programs: `bash scripts/sweep.sh [-j N] [NAME...]`
+   (logs `.harness/logs/sweep-NAME.log`; mind F62).
    Debugging a hang: `scripts/stackscan.ps1 -ProcessId <pid>` (F34) on each
    winlinux.exe of the container, plus `--strace` entry lines (F21).
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.
