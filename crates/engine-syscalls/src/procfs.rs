@@ -91,10 +91,18 @@ fn uuid(b: [u8; 16]) -> String {
 
 /// Read-only sysctl values of a stock Docker host (kernel 6.x defaults).
 /// shortcut: writes fail (files are 0444); `sysctl -w` needs a writable table.
+/// `--hostname`, for this process and everything it forks.
+pub const UTS_ENV: &str = "WINLINUX_HOSTNAME";
+
+/// The hostname the guest sees: `--hostname`, else the container id `id`.
+pub fn uts_name(id: &[u8]) -> Vec<u8> {
+    std::env::var(UTS_ENV).map_or_else(|_| id.to_vec(), String::into_bytes)
+}
+
 fn sysctl(key: &str, hostname: &[u8]) -> Option<String> {
     Some(
         match key {
-            "kernel/hostname" => String::from_utf8_lossy(hostname).into_owned(),
+            "kernel/hostname" => String::from_utf8_lossy(&uts_name(hostname)).into_owned(),
             "kernel/domainname" => "(none)".into(),
             "kernel/ostype" => "Linux".into(),
             "kernel/osrelease" => OSRELEASE.into(),
@@ -281,11 +289,6 @@ pub fn net(name: &[u8]) -> Option<Vec<u8>> {
     let t = host_table(tcp, if v6 { 23 } else { 2 });
     let u32at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap());
     let port = |dw: u32| (dw as u16).swap_bytes();
-    let addr6 = |o: usize| {
-        (0..4)
-            .map(|k| format!("{:08X}", u32at(o + 4 * k)))
-            .collect::<String>()
-    };
     // Windows MIB_TCP_STATE (1..=12) -> Linux TCP_* state
     const ST: [u8; 13] = [7, 7, 0x0a, 2, 3, 1, 4, 5, 8, 0x0b, 9, 6, 7];
     let rowlen = match (tcp, v6) {
@@ -313,6 +316,48 @@ pub fn net(name: &[u8]) -> Option<Vec<u8>> {
         if o + rowlen > t.len() {
             break;
         }
+        let own_peer = tcp
+            && crate::bridge::net().is_some_and(|n| {
+                let b = n.host_ip().octets();
+                t[o + if v6 { 36 } else { 12 }..][..4] == b
+            });
+        // the row's addresses as the guest knows them (bridge.rs)
+        let mut row = t[o..o + rowlen].to_vec();
+        let mut published = false;
+        for (at, remote) in match (tcp, v6) {
+            (true, false) => vec![(4, false), (12, true)],
+            (true, true) => vec![(0, false), (24, true)],
+            (false, _) => vec![(0, false)],
+        } {
+            let mut a = vec![if v6 { 23 } else { 2 }; 1];
+            a.resize(if v6 { 8 } else { 4 }, 0);
+            let len = if v6 { 16 } else { 4 };
+            a.extend(&row[at..at + len]);
+            let off = a.len() - len;
+            if !remote && tcp && crate::bridge::net().is_some() {
+                // guests never hold a wildcard TCP listener here: that is the `-p` proxy
+                published |= a[off..].iter().all(|&b| b == 0);
+            }
+            a = if remote && crate::bridge::ip_of(&a).is_some_and(|i| !i.is_unspecified()) {
+                crate::bridge::peer(a)
+            } else if remote {
+                a
+            } else {
+                crate::bridge::local(a, own_peer)
+            };
+            row[at..at + len].copy_from_slice(&a[off..off + len]);
+        }
+        if published {
+            continue;
+        }
+        let t = &row[..];
+        let o = 0;
+        let u32at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap());
+        let addr6 = |o: usize| {
+            (0..4)
+                .map(|k| format!("{:08X}", u32at(o + 4 * k)))
+                .collect::<String>()
+        };
         // (local, local port, remote, remote port, state, pid)
         let (la, lp, ra, rp, st, pid) = match (tcp, v6) {
             (true, false) => (

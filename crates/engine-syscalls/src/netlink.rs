@@ -109,6 +109,22 @@ pub fn ifaces() -> Vec<Iface> {
         ],
         gw4: None,
     }];
+    if let Some(n) = crate::bridge::net() {
+        if !n.none {
+            let [a, b, c, d] = n.ip.octets();
+            out.push(Iface {
+                index: 2,
+                name: "eth0".into(),
+                flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP,
+                mtu: 1500,
+                mac: vec![2, 0x42, a, b, c, d], // Docker's scheme
+                loopback: false,
+                addrs: vec![(IpAddr::V4(n.ip), 16)],
+                gw4: Some(n.gateway()),
+            });
+        }
+        return out;
+    }
     let mut cur = if buf.is_empty() {
         std::ptr::null()
     } else {

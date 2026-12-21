@@ -1135,6 +1135,50 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   `Seccomp: 0`. Fixes archlinux pacman (download sandbox: `pacman -Sy` and
   `-S which` work; sweep F5). Gate: `s3-seccomp-fixture`; unit tests in
   `seccomp::tests`.
+* **D100** `winlinux exec [-t] [-e] [-w] [-u] CID CMD` (session 9). A new host
+  process mounts the same overlay (the upper layer already takes several
+  processes, so the S5 note "exec needs a request channel" was wrong), joins
+  the container's job, and registers itself as pid = Windows pid, ppid 0, its
+  own session. Everything else is shared by name (proctab, sigbox, ptys, all
+  keyed by the container id). `run` writes `containers/<cid>/run.json`
+  (mount_args, net, hostname, configured env, workdir, user) for it. The job is
+  now named `Local\winlinux-job-<cid>`: opening it is also the "is it running"
+  test; exec closes its handle at once so kill-on-close still follows init.
+  `launch()` in cli-runner/main.rs is the shared tail of run and exec.
+* **D101** `-t` without a console (`relay.rs`): fds 0-2 are a D90 pty that the
+  process leads, and the host process relays between the pty master and its own
+  stdin/stdout. Used by `run -t` with piped stdio (dockerd) and always by
+  `exec -t` (also on a console: raw VT mode, so it never touches the console
+  state init may own; `WINLINUX_RELAY` tells forked children to leave the
+  console alone). `relay::drain` runs before every exit, so no output is lost.
+  `pty::resize(cid, relay winpid, rows, cols)` and `proctab::peek(cid)` work
+  from outside the container (docker resize / top). stdin EOF does not close
+  the terminal (as docker). NOT verified by hand: `exec -t` on a real console.
+* **D102** Bridge networking (`bridge.rs`): a container address 172.B.C.D
+  (B = 17..=31) IS the Windows loopback address 127.B.C.D; net.rs translates
+  every sockaddr at the guest boundary (table in the module header). Containers
+  can listen on the same port, reach each other by address, see each other's
+  (and their own) addresses in accept/getpeername//proc/net/tcp/netlink, and
+  nothing is exposed on the LAN. The gateway 172.B.0.1 is the Windows host.
+  `127.0.0.11:53` maps to 127.(B+128).C.D:53: a DNS server for the container
+  can be served there per container (dockerd). `-p` is a proxy in the run
+  process (`cli-runner/publish.rs`, TCP on v4+v6, UDP with per-client sockets).
+  CLI: `--network host|bridge|none --ip -p --add-host --dns --hostname`;
+  `winlinux run` defaults to host networking, `-p`/`--ip` imply bridge. The
+  address is claimed by a named mutex `Local\winlinux-ip-<ip>`; automatic ones
+  come from 172.30.0.0/24. nginx's `listen [::]:80 ipv6only=on` is parked on a
+  free ::1 port. Shortcuts: no isolation between networks; a server on the
+  container's 127.0.0.1 is reachable from other containers; UDP servers on a
+  fixed port cannot send outside; a self-connection always looks like 127.0.0.1.
+* **D103** chroot(2): `Process::root`, passed to `Overlay::resolve_as`: absolute
+  paths and symlinks start there, `..` stops there; getcwd strips it
+  ("(unreachable)/..." outside). Inherited by fork. /proc, /dev, /sys are not
+  visible inside (they are mounts of the real root), as on Linux. Fixture
+  `chroot`. Remembered by path (shortcut: a renamed root detaches).
+* **D104** The gate runs its container steps in 3 parallel shards after one
+  prep phase (`init.ps1`; `-Serial` for the old behaviour, `-Shard prep|1|2|3`
+  for one part). Bind-mount, limit and dockerd steps stay in order in shard 1.
+  `scripts/sweep.sh [-j N] [NAME...]` is the tracked image sweep (40 images).
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1451,6 +1495,14 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   image). The cargo-built `target/*/release/winlinux.exe` were not touched. If
   forks suddenly fail with access denied or the exe vanishes, suspect the EDR;
   run from the cargo output dir and do not copy the exe around.
+
+* **F57** `cargo test -p docker-api` does not build `winlinux.exe` (another
+  package's binary): the tests picked up a two-day-old `target/debug` one and
+  failed with clap's exit code 2. The gate now sets `WINLINUX_EXE` to the
+  release build; set it when running these tests by hand.
+* **F58** The real docker CLI needs no Windows download: the `docker:cli` image
+  (Linux docker + compose + buildx) runs inside winlinux with
+  `-e DOCKER_HOST=tcp://127.0.0.1:PORT` on the host network.
 
 ## 7. Open issues / TODO list (not yet tickets)
 

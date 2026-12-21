@@ -1865,9 +1865,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 machine: [0; 65],
                 domainname: [0; 65],
             };
+            let node = crate::procfs::uts_name(&p.hostname);
             for (dst, src) in [
                 (&mut u.sysname, &b"Linux"[..]),
-                (&mut u.nodename, &p.hostname[..p.hostname.len().min(64)]),
+                (&mut u.nodename, &node[..node.len().min(64)]),
                 (&mut u.release, b"6.6.0-winlinux"),
                 (&mut u.version, b"#1 SMP PREEMPT_DYNAMIC winlinux"),
                 (&mut u.machine, b"x86_64"),

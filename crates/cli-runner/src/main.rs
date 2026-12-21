@@ -1,4 +1,5 @@
 mod crash;
+mod publish;
 mod runcfg;
 use clap::{Parser, Subcommand};
 use engine_syscalls::Process;
@@ -72,6 +73,24 @@ enum Cmd {
         /// Max number of processes (<= 0 = unlimited)
         #[arg(long, allow_negative_numbers = true)]
         pids_limit: Option<i64>,
+        /// Network: host (default), bridge (default with -p or --ip) or none
+        #[arg(long, visible_alias = "net")]
+        network: Option<String>,
+        /// Container address on the bridge (172.17-31.x.x; default: a free one)
+        #[arg(long)]
+        ip: Option<std::net::Ipv4Addr>,
+        /// Publish a container port: [HOSTIP:][HOSTPORT:]PORT[/tcp|udp]
+        #[arg(short, long, value_parser = publish::parse)]
+        publish: Vec<Vec<publish::Port>>,
+        /// Extra /etc/hosts entry NAME:IP (IP `host-gateway` = the Windows host)
+        #[arg(long)]
+        add_host: Vec<String>,
+        /// DNS server (default: the host's)
+        #[arg(long)]
+        dns: Vec<String>,
+        /// Container host name (default: its id)
+        #[arg(long)]
+        hostname: Option<String>,
         /// Internal (winlinux-dockerd): force the container id / hostname
         #[arg(long, hide = true)]
         cid: Option<String>,
@@ -167,6 +186,72 @@ fn add_volumes(p: &mut Process, vols: &[String]) -> Result<(), String> {
         p.vfs.ov.add_mount(m);
     }
     Ok(())
+}
+
+/// The network options of `run`.
+struct Network {
+    mode: Option<String>,
+    ip: Option<std::net::Ipv4Addr>,
+    publish: Vec<publish::Port>,
+    add_host: Vec<String>,
+    dns: Vec<String>,
+    hostname: Option<String>,
+}
+
+impl Network {
+    /// Joins this process to the network and publishes the ports. Returns the value
+    /// `winlinux exec` configures itself with (None = host network).
+    fn join(&self) -> Result<Option<String>, String> {
+        use engine_syscalls::bridge;
+        let default = if self.publish.is_empty() && self.ip.is_none() {
+            "host"
+        } else {
+            "bridge"
+        };
+        let none = match self.mode.as_deref().unwrap_or(default) {
+            "host" => return Ok(None), // -p has no effect, as in docker
+            "bridge" => "",
+            "none" => "none:",
+            m => return Err(format!("network {m} not found")),
+        };
+        let ip = match self.ip {
+            Some(ip) if bridge::claim(ip) => ip,
+            Some(ip) => return Err(format!("address {ip} is already in use")),
+            None => bridge::allocate().ok_or("no free container address")?,
+        };
+        let v = format!("{none}{ip}");
+        bridge::configure(&v)?;
+        let to = bridge::net().ok_or("network setup failed")?.host_ip();
+        publish::start(&self.publish, to)?;
+        Ok(Some(v))
+    }
+
+    /// /etc/hosts, as Docker writes it.
+    fn hosts(&self, host: &str) -> Result<String, String> {
+        let net = engine_syscalls::bridge::net();
+        let mut s = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n".to_string();
+        for h in &self.add_host {
+            let (name, ip) = h
+                .split_once([':', '='])
+                .ok_or_else(|| format!("bad format for add-host: {h}"))?;
+            let ip = match (ip, net) {
+                ("host-gateway", Some(n)) => n.gateway().to_string(),
+                ("host-gateway", None) => "127.0.0.1".into(),
+                _ => ip.to_string(),
+            };
+            s += &format!("{ip}\t{name}\n");
+        }
+        s += &match net {
+            Some(n) => format!("{}\t{host}\n", n.ip),
+            None => format!("127.0.1.1\t{host}\n"),
+        };
+        Ok(s)
+    }
+}
+
+fn set_hostname(name: &str) {
+    // SAFETY: SetEnvironmentVariableW is thread-safe; nothing here reads the C environment.
+    unsafe { std::env::set_var(engine_syscalls::procfs::UTS_ENV, name) };
 }
 
 #[derive(Clone, Copy, Default)]
@@ -311,7 +396,8 @@ fn launch(
     tty: bool,
     init: bool,
 ) -> Result<(Process, Box<engine_syscalls::ThreadCtx>), String> {
-    let id = String::from_utf8_lossy(&p.hostname).into_owned();
+    let host = engine_syscalls::procfs::uts_name(&p.hostname);
+    let host = String::from_utf8_lossy(&host);
     let read = |path: &str| -> Option<String> {
         match p.lookup(-100, path.as_bytes(), true) {
             Ok(engine_syscalls::vfs::Target::Ov { node, .. }) => p
@@ -332,7 +418,7 @@ fn launch(
         &strs(&spec["env"]),
         env,
         |k| std::env::var(k).ok(),
-        &id,
+        &host,
         tty,
         &xu.home,
     );
@@ -417,6 +503,10 @@ fn exec_container(
             spec[k] = v.into();
         }
     }
+    if let Some(n) = spec["net"].as_str() {
+        engine_syscalls::bridge::configure(n)?;
+    }
+    set_hostname(spec["hostname"].as_str().unwrap_or(cid));
     let args = strs(&spec["mount_args"]);
     let mut p = Process::new(mount_from_args(&args)?, cid, strace)?;
     p.mount_args = args;
@@ -452,6 +542,7 @@ fn run_container(
     volumes: Vec<String>,
     limits: Limits,
     cid: Option<String>,
+    nw: Network,
 ) -> Result<i32, String> {
     let rec = load_image(store, image).map_err(|e| e.to_string())?;
     let cfg = &rec["config"]["config"];
@@ -475,6 +566,9 @@ fn run_container(
     }
     let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
     contain_children(&id, limits);
+    let net = nw.join()?;
+    let host = nw.hostname.clone().unwrap_or_else(|| id.clone());
+    set_hostname(&host);
     let mut p = Process::new(ov, &id, strace)?;
     p.mount_args = vec![
         store.root.to_string_lossy().into_owned(),
@@ -503,18 +597,19 @@ fn run_container(
         return Err("No command specified".into());
     }
     // Like Docker: generated resolv.conf / hosts / hostname (host network namespace).
-    let mut dns = engine_syscalls::net::host_dns();
+    let mut dns = nw.dns.clone();
+    if dns.is_empty() {
+        dns = engine_syscalls::net::host_dns();
+    }
     if dns.is_empty() {
         dns = vec!["8.8.8.8".into(), "8.8.4.4".into()]; // Docker's fallback
     }
     let resolv: String = dns.iter().map(|d| format!("nameserver {d}\n")).collect();
-    let hosts = format!(
-        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.1.1\t{id}\n"
-    );
+    let hosts = nw.hosts(&host)?;
     for (path, data) in [
         ("/etc/resolv.conf", resolv),
         ("/etc/hosts", hosts),
-        ("/etc/hostname", format!("{id}\n")),
+        ("/etc/hostname", format!("{host}\n")),
     ] {
         if let Err(e) = p.put_file(path.as_bytes(), data.as_bytes()) {
             eprintln!("winlinux: warning: cannot write {path}: errno {e}");
@@ -525,6 +620,8 @@ fn run_container(
     }
     let spec = json!({
         "mount_args": p.mount_args,
+        "net": net,
+        "hostname": host,
         "env": runcfg::env_base(&strs(&cfg["Env"]), &env, |k| std::env::var(k).ok()),
         "workdir": workdir
             .or_else(|| cfg["WorkingDir"].as_str().map(String::from))
@@ -614,6 +711,12 @@ fn run(cli: Cli) -> Result<(), String> {
             memory,
             cpus,
             pids_limit,
+            network,
+            ip,
+            publish,
+            add_host,
+            dns,
+            hostname,
             cid,
             image,
             cmd,
@@ -625,9 +728,17 @@ fn run(cli: Cli) -> Result<(), String> {
                     .filter(|&p| p > 0)
                     .map(|p| p.min(u32::MAX as i64) as u32),
             };
+            let nw = Network {
+                mode: network,
+                ip,
+                publish: publish.concat(),
+                add_host,
+                dns,
+                hostname,
+            };
             let code = run_container(
                 &store, &image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
-                volume, limits, cid,
+                volume, limits, cid, nw,
             )
             .unwrap_or_else(fail_code);
             use std::io::Write;

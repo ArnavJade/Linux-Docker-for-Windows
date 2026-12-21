@@ -189,6 +189,26 @@ if ($Stage -ge 0) {
     Invoke-Step 'pull-nginx' { & $wl pull nginx:alpine }
     # prefork server: master + 2 workers over EPOLLET, HTTP 200, graceful quit (SIGQUIT via channel)
     Invoke-Expect 's3-nginx' '^served-2-quit-ok$' { & $wl run nginx:alpine sh -c 'sed -i s/80/18080/ /etc/nginx/conf.d/default.conf; sed -i s/auto/2/ /etc/nginx/nginx.conf; nginx 2>/dev/null; sleep 1; r=$(wget -qO- http://127.0.0.1:18080/ | grep -c Welcome); nginx -s quit 2>/dev/null; sleep 2; pgrep nginx || echo served-$r-quit-ok' }
+    # bridge network (bridge.rs): two servers on :80, -p from Windows, container -> container, exec -t
+    Invoke-Expect 's3-net-bridge-fixture' '^net OK$' { & $wl run --network bridge --host-elf target/fixtures/net alpine:3.20 }
+    Invoke-Expect 's3-net-none' '^0-1$' { & $wl run --network none alpine:3.20 sh -c 'wget -T3 -qO- http://1.1.1.1 2>/dev/null; echo $(ip addr | grep -c eth0)-$?' }
+    Invoke-Expect 's3-bridge-exec' '^ok-200-200-nginx-web2-172.29.0.2-/dev/pts/1-7$' {
+      $ps = @(foreach ($i in 2, 3) {
+          Start-Process -FilePath $wl -ArgumentList @('run', '-p', "2908$($i):80", '--ip', "172.29.0.$i", '--hostname', "web$i", '--cid', "9a7e0000000$i", 'nginx:alpine') -PassThru -WindowStyle Hidden
+        })
+      try {
+        $codes = foreach ($i in 2, 3) {
+          $c = '000'
+          for ($n = 0; $n -lt 50 -and $c -ne '200'; $n++) { Start-Sleep -Milliseconds 200; $c = curl.exe -s -o NUL -w '%{http_code}' "http://127.0.0.1:2908$i/" }
+          $c
+        }
+        $title = & $wl exec 9a7e00000002 sh -c 'wget -qO- http://172.29.0.3/ | grep -o nginx | head -1'
+        $id = & $wl exec 9a7e00000002 sh -c 'echo $(hostname)-$(hostname -i)'
+        $tty = '' | & $wl exec -t 9a7e00000002 sh -c 'tty; exit 7'
+        "ok-$($codes -join '-')-$title-$id-$((-join $tty).Trim())-$LASTEXITCODE"
+      } finally { $ps | Stop-Process -Force }
+      $global:LASTEXITCODE = 0
+    }
     Invoke-Step 'pull-redis' { & $wl pull redis:7-alpine }
     # fork snapshot (BGSAVE) of a 20k-key dataset, then reload it in a new server
     Invoke-Expect 's3-redis-bgsave' '^20000$' { & $wl run redis:7-alpine sh -c 'cd /data; redis-server --port 16379 --daemonize yes --enable-debug-command yes >/dev/null; sleep 0.5; redis-cli -p 16379 DEBUG POPULATE 20000 >/dev/null; redis-cli -p 16379 BGSAVE >/dev/null; sleep 1.5; redis-cli -p 16379 SHUTDOWN NOSAVE; sleep 0.5; redis-server --port 16379 --daemonize yes >/dev/null; sleep 1; redis-cli -p 16379 DBSIZE; redis-cli -p 16379 SHUTDOWN NOSAVE' }
@@ -269,8 +289,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     $dd = Join-Path $root 'target/release/winlinux-dockerd.exe'
     $dp = Start-Process -FilePath $dd -ArgumentList '--host', 'tcp://127.0.0.1:23750', '--pipe', 'wl_gate', '--state-dir', (Join-Path $root '.harness/tmp/dockerd-gate') -PassThru -WindowStyle Hidden
     try {
-      Start-Sleep -Seconds 2
-      Invoke-Expect 's5-curl-version' '"ApiVersion":"1.45"' { curl.exe -s http://127.0.0.1:23750/v1.45/version }
+      Invoke-Expect 's5-curl-version' '"ApiVersion":"1.45"' { curl.exe -s --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:23750/v1.45/version }
       # PS 5.1 strips embedded double quotes from native args: send the JSON from a file
       $body = Join-Path $root '.harness/tmp/s5-create.json'
       Set-Content -Path $body -Encoding ascii -Value '{"Image":"alpine:3.20","Cmd":["echo","curl-hi"]}'

@@ -1,9 +1,11 @@
 //! Linux sockets on Winsock (S3-02). AF_INET/AF_INET6 sockets are real Winsock
 //! sockets on the host network stack (like `docker run --network host`): a guest
-//! listening on :80 listens on the host's :80. The Windows socket is always
+//! listening on :80 listens on the host's :80, unless bridge.rs gives the container
+//! an address of its own. The Windows socket is always
 //! non-blocking; Linux blocking semantics (and SO_RCVTIMEO/SO_SNDTIMEO, EINTR) are
 //! emulated with WSAPoll so a blocked thread still notices signals.
 //! AF_UNIX sockets are in unix.rs; `call` routes them to `unix_call`.
+use crate::bridge::{ip_of, port_of, with_port};
 use crate::guest::{copy, fill, read_val, slice, slice_mut, write, write_val};
 use crate::vfs::{FileKind, OpenFile};
 use crate::{Flow, Process, R};
@@ -58,6 +60,9 @@ pub struct Sock {
     /// Named mutex serializing accept() on this listening address across the
     /// container's processes (created on first accept), see `accept_lock`.
     acc: std::sync::OnceLock<usize>,
+    /// Bridge network: the address the guest passed to bind (getsockname).
+    /// shortcut: not passed on to forked children, which see the container's address.
+    bound: std::sync::Mutex<Option<Vec<u8>>>,
 }
 
 impl Drop for Sock {
@@ -243,6 +248,7 @@ impl Sock {
             family,
             rcvtimeo_ms: AtomicU64::new(0),
             acc: std::sync::OnceLock::new(),
+            bound: Default::default(),
             sndtimeo_ms: AtomicU64::new(0),
         }
     }
@@ -367,7 +373,9 @@ impl Sock {
             }
         })?;
         if let Some(f) = from {
-            *f = from_win(addr[..(alen.max(0) as usize).min(128)].to_vec());
+            *f = from_win(crate::bridge::peer(
+                addr[..(alen.max(0) as usize).min(128)].to_vec(),
+            ));
         }
         Ok(n)
     }
@@ -394,7 +402,45 @@ impl Sock {
         n as u64
     }
 
+    /// getsockname / getpeername in guest terms.
     fn name(&self, peer: bool) -> R<Vec<u8>> {
+        let raw = self.raw_name(peer)?;
+        let Some(n) = crate::bridge::net() else {
+            return Ok(from_win(raw));
+        };
+        if peer {
+            return Ok(from_win(crate::bridge::peer(raw)));
+        }
+        let to = self.raw_name(true).ok().and_then(|a| ip_of(&a));
+        if let Some(b) = self.bound.lock().unwrap().clone()
+            && (to.is_none() || ip_of(&b).is_some_and(|i| !i.is_unspecified()))
+        {
+            let p = port_of(&b);
+            return Ok(with_port(b, if p == 0 { port_of(&raw) } else { p }));
+        }
+        Ok(from_win(crate::bridge::local(raw, to == Some(n.host_ip()))))
+    }
+
+    /// Bridge network: an unnamed socket talking to another container, or
+    /// listening, gets the container's own address first (fails harmlessly if bound).
+    fn bind_own(&self) {
+        let Some(n) = crate::bridge::net() else {
+            return;
+        };
+        let any = if self.family as u64 == AF_INET {
+            vec![0; 16]
+        } else {
+            vec![0; 28]
+        };
+        let fam = if any.len() == 16 { 2 } else { WIN_AF_INET6 };
+        let mut a = any;
+        a[..2].copy_from_slice(&fam.to_le_bytes());
+        let a = crate::bridge::with_ip(a, n.host_ip());
+        // SAFETY: valid socket and sockaddr buffer.
+        unsafe { ws::bind(self.s, a.as_ptr() as _, a.len() as i32) };
+    }
+
+    fn raw_name(&self, peer: bool) -> R<Vec<u8>> {
         let mut a = [0u8; 128];
         let mut l = 128i32;
         // SAFETY: valid buffer.
@@ -408,7 +454,7 @@ impl Sock {
         if r != 0 {
             return Err(map_err(last()));
         }
-        Ok(from_win(a[..l as usize].to_vec()))
+        Ok(a[..l as usize].to_vec())
     }
 
     /// A listening socket shared by several processes (prefork servers: nginx,
@@ -420,7 +466,9 @@ impl Sock {
     fn accept_lock(&self) -> usize {
         use windows_sys::Win32::System::Threading::CreateMutexW;
         *self.acc.get_or_init(|| {
-            let Ok(a) = self.name(false) else { return 0 };
+            let Ok(a) = self.raw_name(false) else {
+                return 0;
+            };
             let h = a.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
                 (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
             });
@@ -591,6 +639,11 @@ fn is_loopback(a: &[u8]) -> bool {
     }
 }
 
+/// A destination sockaddr from guest memory, in Windows terms.
+fn read_dest(p: &Process, a: u64, len: u64) -> R<Vec<u8>> {
+    crate::bridge::dest(read_addr(p, a, len)?)
+}
+
 fn read_addr(p: &Process, a: u64, len: u64) -> R<Vec<u8>> {
     if len > 128 {
         return Err(EINVAL);
@@ -657,7 +710,7 @@ fn sendmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
     match &f.kind {
         FileKind::Socket(s) => {
             let to = if name != 0 && namelen != 0 {
-                Some(read_addr(p, name, namelen as u64)?)
+                Some(read_dest(p, name, namelen as u64)?)
             } else {
                 None
             };
@@ -767,7 +820,10 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         42 => {
             let f = p.fd(a[0])?;
             let s = sock_of(&f)?;
-            let addr = read_addr(p, a[1], a[2])?;
+            let addr = read_dest(p, a[1], a[2])?;
+            if is_loopback(&addr) {
+                s.bind_own(); // the peer sees which container calls
+            }
             if s.ty == 1 && is_loopback(&addr) {
                 // Linux fails a connect to a closed local port at once; Windows retries
                 // the SYN for ~2 s. Loopback cannot lose packets, so skip the retries.
@@ -841,7 +897,8 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 }
             })?;
             let ns = Sock::wrap(ns, s.ty, s.family);
-            put_addr(p, a[1], a[2], &from_win(addr[..alen as usize].to_vec()))?;
+            let from = crate::bridge::peer(addr[..alen as usize].to_vec());
+            put_addr(p, a[1], a[2], &from_win(from))?;
             let nf = OpenFile::new(FileKind::Socket(ns), O_RDWR | (flags & O_NONBLOCK));
             ok(p.fds.lock().unwrap().insert(nf, flags & O_CLOEXEC != 0)?)
         }
@@ -851,7 +908,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             match &f.kind {
                 FileKind::Socket(s) => {
                     let to = if a[4] != 0 && a[5] != 0 {
-                        Some(read_addr(p, a[4], a[5])?)
+                        Some(read_dest(p, a[4], a[5])?)
                     } else {
                         None
                     };
@@ -913,16 +970,31 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         49 => {
             let f = p.fd(a[0])?;
             let s = sock_of(&f)?;
-            let addr = read_addr(p, a[1], a[2])?;
+            let asked = read_addr(p, a[1], a[2])?;
+            let mut addr = crate::bridge::bind(asked.clone(), s.ty == 2)?;
+            if crate::bridge::net().is_some()
+                && s.family as u64 == AF_INET6
+                && s.getopt(41, 26)? == [1, 0, 0, 0]
+            {
+                // `listen [::]:80 ipv6only=on` next to an IPv4 listener (nginx): the
+                // bridge has no IPv6, so nobody connects; park it on a free ::1 port.
+                addr = vec![0; 28];
+                addr[..2].copy_from_slice(&WIN_AF_INET6.to_le_bytes());
+                addr[23] = 1;
+            }
             // SAFETY: valid socket and sockaddr buffer.
             if unsafe { ws::bind(s.s, addr.as_ptr() as _, addr.len() as i32) } != 0 {
                 return Err(map_err(last()));
             }
+            *s.bound.lock().unwrap() = Some(from_win(asked));
             ok(0)
         }
         50 => {
             let f = p.fd(a[0])?;
             let s = sock_of(&f)?;
+            if s.bound.lock().unwrap().is_none() {
+                s.bind_own();
+            }
             // SAFETY: valid socket.
             if unsafe { ws::listen(s.s, (a[1] as i32).clamp(1, 4096)) } != 0 {
                 return Err(map_err(last()));

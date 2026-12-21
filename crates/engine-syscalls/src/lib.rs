@@ -1,5 +1,6 @@
 //! Linux syscall personality on top of engine-cpu (execution) and engine-vfs (rootfs).
 //! One `Process` = one container init process (fork/threads arrive in S3).
+pub mod bridge;
 pub mod cgroup;
 pub mod events;
 pub mod fork;
