@@ -153,6 +153,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "engine-abi",
+ "engine-cpu",
  "engine-syscalls",
  "engine-vfs",
  "serde_json",
@@ -311,6 +312,7 @@ dependencies = [
  "engine-abi",
  "goblin",
  "iced-x86",
+ "sha2",
  "windows-sys 0.61.2",
 ]
 

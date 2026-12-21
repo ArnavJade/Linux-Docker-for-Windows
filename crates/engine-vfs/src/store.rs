@@ -4,6 +4,7 @@
 //!   layers/<hex>.redb          immutable per-layer POSIX metadata (keyed by layer digest)
 //!   images/<name>.json         image record (manifest digest, config, layer list)
 //!   containers/<id>/           upper.redb + upper/<ino_hex> writable layer
+//!   plans/                     engine-cpu's syscall patch plans, by code hash
 //!   tmp/                       staging for downloads / blob writes
 use crate::inode::Sha256;
 use sha2::{Digest, Sha256 as Hasher};
@@ -47,7 +48,14 @@ impl Store {
 
     pub fn new(root: impl Into<PathBuf>) -> io::Result<Store> {
         let root = root.into();
-        for d in ["blobs/sha256", "layers", "images", "containers", "tmp"] {
+        for d in [
+            "blobs/sha256",
+            "layers",
+            "images",
+            "containers",
+            "tmp",
+            "plans",
+        ] {
             fs::create_dir_all(root.join(d))?;
         }
         Ok(Store { root })

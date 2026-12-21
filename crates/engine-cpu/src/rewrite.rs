@@ -240,37 +240,17 @@ pub fn rewrite_region_with(
     if !code.windows(2).any(|w| w == [0x0F, 0x05]) && !code.contains(&0x64) {
         return Ok(st);
     }
-    let ins: Vec<Instruction> = Decoder::with_ip(64, code, start, DecoderOptions::NONE)
-        .into_iter()
-        .collect();
-    let mut targets = extra_targets.clone();
-    for i in &ins {
-        if matches!(
-            i.flow_control(),
-            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch | FlowControl::Call
-        ) {
-            let t = i.near_branch_target();
-            if t != 0 {
-                targets.insert(t);
-            }
-        }
+    if len > u32::MAX as u64 {
+        return Err(format!("code region of {len:#x} bytes"));
     }
-    let sites: Vec<usize> = ins
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| i.code() == Code::Syscall || is_fs_site(i))
-        .map(|(k, _)| k)
-        .collect();
-    st.syscalls = sites
-        .iter()
-        .filter(|&&k| ins[k].code() == Code::Syscall)
-        .count();
-    st.fs_sites = sites.len() - st.syscalls;
-    if sites.is_empty() {
+    let plan = crate::plan::plan(code, start, extra_targets);
+    st.syscalls = plan.syscalls as usize;
+    st.fs_sites = plan.fs_sites as usize;
+    if plan.patches.is_empty() {
         return Ok(st); // 0F 05 / 64 bytes only inside other instructions / data
     }
     let entry = cpu::syscall_entry_stub();
-    let stub_len = (sites.len() * STUB_MAX) as u64;
+    let stub_len = (plan.patches.len() * STUB_MAX) as u64;
     let stub_base = mem
         .map_near(
             start,
@@ -283,51 +263,36 @@ pub fn rewrite_region_with(
     let mut stub_ip = stub_base;
     let mut ud2 = Vec::new();
     let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut covered_until = 0u64; // windows must not overlap
-    for &idx in &sites {
-        if ins[idx].ip() < covered_until {
-            // inside the previous window: its stub already handles this site
-            if ins[idx].code() == Code::Syscall {
-                st.jmp_patched += 1;
-            } else {
-                st.fs_patched += 1;
-            }
+    for &(off, wlen) in &plan.patches {
+        let site = start + off as u64;
+        if wlen == 0 {
+            ud2.push(site);
             continue;
         }
-        let is_sys = ins[idx].code() == Code::Syscall;
-        let planned =
-            plan_window(&ins, idx, &targets).filter(|&(lo, _)| ins[lo].ip() >= covered_until);
-        let stub = planned
-            .and_then(|(lo, hi)| build_stub(&ins, lo, hi, stub_ip, entry).map(|b| (lo, hi, b)));
-        match stub {
-            Some((lo, hi, bytes))
-                if (stub_ip as i64 - (ins[lo].ip() as i64 + 5)).unsigned_abs() < (1 << 31) =>
-            {
-                let site = ins[lo].ip();
-                let wlen = (ins[hi].next_ip() - site) as usize;
-                let mut p = vec![0xE9];
-                p.extend_from_slice(&((stub_ip as i64 - (site as i64 + 5)) as i32).to_le_bytes());
-                p.resize(wlen, 0xCC);
-                // SAFETY: stub memory was mapped RW above with room for STUB_MAX per site.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), stub_ip as *mut u8, bytes.len())
-                };
-                stub_ip += bytes.len().next_multiple_of(16) as u64;
-                patches.push((site, p));
-                covered_until = ins[hi].next_ip();
-                if is_sys {
-                    st.jmp_patched += 1;
-                } else {
-                    st.fs_patched += 1;
-                }
-            }
-            _ if is_sys => {
-                ud2.push(ins[idx].ip());
-                st.ud2_patched += 1;
-            }
-            _ => {} // fs: site left as is: the VEH repairs FS if it faults
-        }
+        let (at, wlen) = (off as usize, wlen as usize);
+        let window = &code[at..at + wlen];
+        let ins: Vec<Instruction> = Decoder::with_ip(64, window, site, DecoderOptions::NONE)
+            .into_iter()
+            .collect();
+        let sys = |i: &&Instruction| i.code() == Code::Syscall;
+        let stub = build_stub(&ins, 0, ins.len() - 1, stub_ip, entry)
+            .filter(|_| (stub_ip as i64 - (site as i64 + 5)).unsigned_abs() < (1 << 31));
+        let Some(bytes) = stub else {
+            // out of reach from here; fs: sites stay as they are (VEH repair)
+            ud2.extend(ins.iter().filter(sys).map(|i| i.ip()));
+            continue;
+        };
+        let mut p = vec![0xE9];
+        p.extend_from_slice(&((stub_ip as i64 - (site as i64 + 5)) as i32).to_le_bytes());
+        p.resize(wlen, 0xCC);
+        // SAFETY: stub memory was mapped RW above with room for STUB_MAX per patch.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), stub_ip as *mut u8, bytes.len()) };
+        stub_ip += bytes.len().next_multiple_of(16) as u64;
+        patches.push((site, p));
+        st.jmp_patched += ins.iter().filter(sys).count();
+        st.fs_patched += ins.iter().filter(|i| is_fs_site(i)).count();
     }
+    st.ud2_patched = ud2.len();
     for (site, p) in patches {
         // SAFETY: site lies in the caller's writable code range.
         unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), site as *mut u8, p.len()) };

@@ -9,6 +9,7 @@ license.workspace = true
 engine-abi.workspace = true
 goblin = { version = "0.10", default-features = false, features = ["std", "elf64", "elf32", "endian_fd"] }
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info", "intel"] }
+sha2 = "0.11"
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Memory",

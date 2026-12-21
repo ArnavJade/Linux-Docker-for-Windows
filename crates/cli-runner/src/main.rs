@@ -654,6 +654,9 @@ fn run_container(
 
 fn run(cli: Cli) -> Result<(), String> {
     let store = Store::open_default().map_err(|e| e.to_string())?;
+    if std::env::var_os("WINLINUX_NO_PLAN_CACHE").is_none() {
+        let _ = engine_cpu::plan::CACHE_DIR.set(store.root.join("plans"));
+    }
     match cli.cmd {
         Cmd::Pull { image } => {
             let rec = engine_vfs::registry::pull(&store, &image, &mut |m| eprintln!("{m}"))

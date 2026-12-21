@@ -4,6 +4,7 @@ pub mod backend;
 pub mod cpu;
 pub mod elf;
 pub mod mem;
+pub mod plan;
 pub mod rewrite;
 
 pub use backend::{CpuBackend, CpuStopReason, GuestRegs, NativeRewriterBackend};
