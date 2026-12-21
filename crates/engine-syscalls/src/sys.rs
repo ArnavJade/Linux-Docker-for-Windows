@@ -1104,6 +1104,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(drain(m, a[1], n, f.direct_io(true), |b| f.write(b, None))?)
         }
         2 => p.openat(AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32),
+        // creat(path, mode) = open(path, O_CREAT | O_WRONLY | O_TRUNC, mode)
+        85 => p.openat(
+            AT_FDCWD as u64,
+            a[0],
+            O_CREAT | O_WRONLY | O_TRUNC,
+            a[1] as u32,
+        ),
         3 => ok(p.fds.lock().unwrap().close(a[0] as i32).map(|_| 0)?),
         4 | 6 => {
             let s = p.stat_at(
