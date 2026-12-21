@@ -122,6 +122,8 @@ struct Shared {
     /// Complete canonical lines (delim/eof slots) in `inq`.
     lines: u32,
     canon_len: u32,
+    /// Windows pid of the host process relaying this pty (relay.rs); 0 = none.
+    relay: u32,
     canon: [u8; CANON],
     inq: Ring,
     outq: Ring,
@@ -188,6 +190,20 @@ pub fn exists(host: &[u8], n: u32) -> bool {
 /// Numbers of the existing ptys (for /dev/pts listings).
 pub fn list(host: &[u8]) -> Vec<u32> {
     (1..=MAX).filter(|&n| exists(host, n)).collect()
+}
+
+/// Resizes the pty that host process `relay` relays (docker resize); false if it
+/// has none (yet).
+pub fn resize(host: &[u8], relay: u32, rows: u16, cols: u16) -> bool {
+    for n in list(host) {
+        if let Ok(t) = Pty::attach(host, n, true, false)
+            && t.lock().relay == relay
+        {
+            t.resize(rows, cols);
+            return true;
+        }
+    }
+    false
 }
 
 /// The pty whose controlling session is `sid` (for /dev/tty).
@@ -323,6 +339,42 @@ impl Pty {
                 mtx,
                 token,
             })
+        }
+    }
+
+    /// Makes this new master the terminal of the session that `sid` is about to lead,
+    /// relayed by this host process.
+    pub fn lead(&self, sid: u32) {
+        let mut s = self.lock();
+        s.locked = 0;
+        (s.sid, s.fg) = (sid, sid);
+        s.relay = std::process::id();
+    }
+
+    /// Sets the window size; true if it changed.
+    fn set_size(&self, ws: Winsize) -> bool {
+        let mut s = self.lock();
+        let key = |w: &Winsize| (w.ws_row, w.ws_col, w.ws_xpixel, w.ws_ypixel);
+        let changed = key(&s.ws) != key(&ws);
+        s.ws = ws;
+        changed
+    }
+
+    /// Window size change seen by the relaying host process: SIGWINCH if it changed.
+    pub fn resize(&self, ws_row: u16, ws_col: u16) {
+        let ws = Winsize {
+            ws_row,
+            ws_col,
+            ..Default::default()
+        };
+        if self.set_size(ws) {
+            let fg = self.lock().fg;
+            // `peek`: the caller may be outside the container (winlinux-dockerd)
+            for i in crate::proctab::peek(&self.host) {
+                if i.pgid == fg {
+                    let _ = crate::sigbox::post(&self.host, std::process::id(), i.pid, 28, 0);
+                }
+            }
         }
     }
 
@@ -763,13 +815,8 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
             TIOCGWINSZ => write_val(m, arg, &t.lock().ws)?,
             TIOCSWINSZ => {
                 let ws: Winsize = read_val(m, arg)?;
-                let mut s = t.lock();
-                let changed = (s.ws.ws_row, s.ws.ws_col, s.ws.ws_xpixel, s.ws.ws_ypixel)
-                    != (ws.ws_row, ws.ws_col, ws.ws_xpixel, ws.ws_ypixel);
-                s.ws = ws;
-                let fg = s.fg;
-                drop(s);
-                if changed {
+                if t.set_size(ws) {
+                    let fg = t.lock().fg;
                     signal_pgrp(&t.host, fg, 28); // SIGWINCH
                 }
             }

@@ -1911,7 +1911,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         77 => truncate(&*p.fd(a[0])?, a[1]),
         79 => {
-            let mut cwd = join(&p.cwd.lock().unwrap());
+            let cwd = p.cwd.lock().unwrap().clone();
+            let root = p.root.lock().unwrap();
+            let mut cwd = match cwd.strip_prefix(root.as_slice()) {
+                Some(rest) => join(rest),
+                None => [b"(unreachable)", &join(&cwd)[..]].concat(), // cwd outside the chroot
+            };
             cwd.push(0);
             if cwd.len() as u64 > a[1] {
                 return Err(ERANGE);
@@ -1922,6 +1927,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         80 => {
             let path = p.path_arg(a[0])?;
             p.set_cwd(&path)?;
+            ok(0)
+        }
+        161 => {
+            let path = p.path_arg(a[0])?;
+            p.set_root(&path)?;
             ok(0)
         }
         81 => {

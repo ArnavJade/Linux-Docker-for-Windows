@@ -16,6 +16,7 @@ pub mod pipe;
 pub mod procfs;
 pub mod proctab;
 pub mod pty;
+pub mod relay;
 pub mod rlimit;
 pub mod rusage;
 pub mod seccomp;
@@ -32,8 +33,9 @@ pub mod vfs;
 
 use engine_abi::KSigaction;
 use engine_abi::errno::*;
+pub use engine_cpu::ThreadCtx;
 use engine_cpu::elf::{brk_base_after, build_stack, load_elf};
-use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend, ThreadCtx};
+use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend};
 use engine_vfs::Overlay;
 use engine_vfs::overlay::Comps;
 use std::sync::Arc;
@@ -144,6 +146,8 @@ pub struct Process {
     pub vfs: Vfs,
     pub fds: Mutex<FdTable>,
     pub cwd: Mutex<Comps>,
+    /// chroot(2) directory (canonical; empty = the container's root).
+    pub root: Mutex<Comps>,
     pub exe: Mutex<Vec<u8>>,
     pub cmdline: Mutex<Vec<u8>>,
     pub comm: Mutex<Vec<u8>>,
@@ -244,6 +248,7 @@ impl Process {
             vfs: Vfs { ov },
             fds: Mutex::new(fds),
             cwd: Mutex::new(Vec::new()),
+            root: Mutex::new(Vec::new()),
             exe: Mutex::new(Vec::new()),
             cmdline: Mutex::new(Vec::new()),
             comm: Mutex::new(Vec::new()),
@@ -340,6 +345,23 @@ impl Process {
             _ => return Err(ENOTDIR),
         }
         Ok(())
+    }
+
+    /// chroot(2). shortcut: the root is remembered by path, so renaming the
+    /// directory afterwards detaches it, until nodes can be pinned.
+    pub fn set_root(&self, path: &[u8]) -> R<()> {
+        match self.lookup(engine_abi::flags::AT_FDCWD, path, true)? {
+            Target::Ov { comps, node } if node.inode.is_dir() => {
+                self.may(&node.inode, crate::perm::MAY_EXEC)?;
+                if !self.cred.lock().unwrap().cap(crate::perm::CAP_SYS_CHROOT) {
+                    return Err(EPERM);
+                }
+                *self.root.lock().unwrap() = comps;
+                Ok(())
+            }
+            Target::OvMissing { .. } => Err(ENOENT),
+            _ => Err(ENOTDIR),
+        }
     }
 
     pub fn proc_info(&self) -> ProcInfo {
@@ -456,12 +478,13 @@ impl Process {
             let g = self.cred.lock().unwrap();
             (!g.cap(crate::perm::CAP_DAC_OVERRIDE)).then(|| g.clone())
         };
-        let Some(c) = c else {
-            return self.vfs.resolve(&base, path, follow, &|| self.proc_info());
+        let search = |i: &engine_vfs::inode::Inode| match &c {
+            Some(c) => c.may(i, crate::perm::MAY_EXEC),
+            None => Ok(()),
         };
-        let search = |i: &engine_vfs::inode::Inode| c.may(i, crate::perm::MAY_EXEC);
+        let root = self.root.lock().unwrap().clone();
         self.vfs
-            .resolve_as(&base, path, follow, &|| self.proc_info(), &search)
+            .resolve_as(&root, &base, path, follow, &|| self.proc_info(), &search)
     }
 
     /// An executable's bytes, canonical path and inode (for set-id bits).
@@ -906,6 +929,7 @@ pub fn set_clear_tid(addr: u64) {
 }
 
 fn exit_docker(e: Exit) -> ! {
+    crate::relay::drain();
     crate::tty::restore_console();
     std::process::exit(e.docker_code())
 }

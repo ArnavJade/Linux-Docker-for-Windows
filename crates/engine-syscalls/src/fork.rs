@@ -567,10 +567,12 @@ fn write_snapshot<T: Write>(
     o.u64(p.strace as u64)?;
     o.bytes(&p.hostname)?;
     o.u64(p.pid as u64)?;
-    let cwd = p.cwd.lock().unwrap().clone();
-    o.u64(cwd.len() as u64)?;
-    for c in &cwd {
-        o.bytes(c)?;
+    for dir in [&p.cwd, &p.root] {
+        let comps = dir.lock().unwrap().clone();
+        o.u64(comps.len() as u64)?;
+        for c in &comps {
+            o.bytes(c)?;
+        }
     }
     o.bytes(&p.exe.lock().unwrap())?;
     o.bytes(&p.cmdline.lock().unwrap())?;
@@ -785,12 +787,12 @@ pub fn child_main(
     p.mount_args = args;
     p.ppid = i.u64().map_err(e)? as u32;
     p.pid = std::process::id();
-    let n = i.u64().map_err(e)?;
-    let mut cwd = Vec::new();
-    for _ in 0..n {
-        cwd.push(i.bytes().map_err(e)?);
+    for dir in [&p.cwd, &p.root] {
+        for _ in 0..i.u64().map_err(e)? {
+            let c = i.bytes().map_err(e)?;
+            dir.lock().unwrap().push(c);
+        }
     }
-    *p.cwd.lock().unwrap() = cwd;
     *p.exe.lock().unwrap() = i.bytes().map_err(e)?;
     *p.cmdline.lock().unwrap() = i.bytes().map_err(e)?;
     *p.comm.lock().unwrap() = i.bytes().map_err(e)?;

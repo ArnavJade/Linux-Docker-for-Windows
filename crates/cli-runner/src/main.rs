@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 use engine_syscalls::Process;
 use engine_vfs::overlay::{Resolved, split};
 use engine_vfs::{Store, load_image, mount_container};
+use serde_json::{Value, json};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -49,8 +50,8 @@ enum Cmd {
         /// Overwrite the default ENTRYPOINT of the image
         #[arg(long)]
         entrypoint: Option<String>,
-        /// Allocate a pseudo-TTY (sets TERM=xterm). shortcut: the console is attached
-        /// whenever stdio is one; -t only changes the environment until the pty work.
+        /// Allocate a pseudo-TTY (sets TERM=xterm). A console on stdio is always the
+        /// container's terminal; otherwise -t gives it a software pty.
         #[arg(short, long)]
         tty: bool,
         /// Keep STDIN open (accepted; stdin is always connected)
@@ -76,6 +77,31 @@ enum Cmd {
         cid: Option<String>,
         image: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
+    /// Run a command in a running container (like `docker exec`)
+    Exec {
+        /// Trace syscalls to stderr
+        #[arg(long)]
+        strace: bool,
+        /// Set environment variables (KEY=VALUE, or KEY to take the host's value)
+        #[arg(short, long = "env")]
+        env: Vec<String>,
+        /// Working directory inside the container
+        #[arg(short, long)]
+        workdir: Option<String>,
+        /// Username or UID (format: <name|uid>[:<group|gid>])
+        #[arg(short, long)]
+        user: Option<String>,
+        /// Allocate a pseudo-TTY
+        #[arg(short, long)]
+        tty: bool,
+        /// Keep STDIN open (accepted; stdin is always connected)
+        #[arg(short, long)]
+        interactive: bool,
+        /// Container id (its hostname)
+        container: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
     /// Internal: continue a forked guest process from the snapshot on inherited HANDLE
@@ -175,16 +201,43 @@ fn parse_cpus(s: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("invalid --cpus: {s}"))
 }
 
+fn job_name(id: &str) -> Vec<u16> {
+    format!("Local\\winlinux-job-{id}")
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
+/// Puts this process in the job of the running container `id` (its limits, and it
+/// dies with the container's init); false if the container does not run.
+fn join_job(id: &str) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::*;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    const JOB_OBJECT_ASSIGN_PROCESS: u32 = 1; // not in windows-sys
+    // SAFETY: opens, uses and closes a named job; closing it again keeps init's
+    // handle the last one, so kill-on-close still follows init.
+    unsafe {
+        let job = OpenJobObjectW(JOB_OBJECT_ASSIGN_PROCESS, 0, job_name(id).as_ptr());
+        if job.is_null() {
+            return false;
+        }
+        let ok = AssignProcessToJobObject(job, GetCurrentProcess()) != 0;
+        CloseHandle(job);
+        ok
+    }
+}
+
 /// Puts this process (and so every forked child) in a kill-on-close job: when the
 /// container's init exits, the rest of the container dies with it (docker semantics).
 /// The job also carries the `--memory/--cpus/--pids-limit` limits.
-fn contain_children(lim: Limits) {
+fn contain_children(id: &str, lim: Limits) {
     use windows_sys::Win32::System::JobObjects::*;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // SAFETY: plain Win32 calls on a job we create; the handle is deliberately leaked
     // so the job lives exactly as long as this process.
     unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let job = CreateJobObjectW(std::ptr::null(), job_name(id).as_ptr());
         if job.is_null() {
             return;
         }
@@ -240,81 +293,25 @@ fn mode_str(mode: u32) -> String {
     s
 }
 
-/// `docker run`: returns the container's exit status.
-fn run_container(
-    store: &Store,
-    image: &str,
-    mut cmd: Vec<String>,
-    env: Vec<String>,
-    workdir: Option<String>,
-    user: Option<String>,
-    entrypoint: Option<String>,
+/// The strings of a JSON array.
+fn strs(v: &Value) -> Vec<String> {
+    let a = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    a.iter()
+        .filter_map(|s| s.as_str().map(String::from))
+        .collect()
+}
+
+/// Prepares `p` to run `cmd` with the container config `spec` (run.json) plus the
+/// `-e` values `env`: user, environment, working directory, PATH lookup, exec.
+fn launch(
+    p: Process,
+    spec: &Value,
+    env: &[String],
+    cmd: &[String],
     tty: bool,
-    host_elf: Option<std::path::PathBuf>,
-    strace: bool,
-    keep: bool,
-    volumes: Vec<String>,
-    limits: Limits,
-    cid: Option<String>,
-) -> Result<i32, String> {
-    let rec = load_image(store, image).map_err(|e| e.to_string())?;
-    let cfg = &rec["config"]["config"];
-    let strs = |v: &serde_json::Value| -> Vec<String> {
-        v.as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let id = cid.unwrap_or_else(|| {
-        format!(
-            "{:012x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-                & 0xffff_ffff_ffff
-        )
-    });
-    let owner = store
-        .claim_container(&id, keep)
-        .map_err(|e| e.to_string())?;
-    {
-        // Leftovers of killed runs (no --rm cleanup happened); off the start path.
-        let s = store.clone();
-        std::thread::spawn(move || s.sweep_containers(std::time::Duration::from_secs(60)));
-    }
-    let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
-    contain_children(limits);
-    let mut p = Process::new(ov, &id, strace)?;
-    p.mount_args = vec![
-        store.root.to_string_lossy().into_owned(),
-        image.to_string(),
-        id.clone(),
-    ];
-    p.mount_args.extend(volumes.iter().cloned());
-    add_volumes(&mut p, &volumes)?;
-    if let Some(h) = &host_elf {
-        let data = std::fs::read(h).map_err(|e| format!("{}: {e}", h.display()))?;
-        let name = h.file_name().unwrap().to_string_lossy().into_owned();
-        let node = p
-            .vfs
-            .create_file(&[], name.as_bytes(), 0o755, (0, 0))
-            .map_err(|e| format!("copy {name}: errno {e}"))?;
-        std::fs::write(p.vfs.ov.data_path(&node).unwrap(), data).map_err(|e| e.to_string())?;
-        if cmd.is_empty() {
-            cmd.push(format!("/{name}"));
-        }
-    }
-    if host_elf.is_none() {
-        let (ep, img_cmd) = (strs(&cfg["Entrypoint"]), strs(&cfg["Cmd"]));
-        cmd = runcfg::merge_cmd(entrypoint.as_deref(), cmd, ep, img_cmd);
-    }
-    if cmd.is_empty() {
-        return Err("No command specified".into());
-    }
+    init: bool,
+) -> Result<(Process, Box<engine_syscalls::ThreadCtx>), String> {
+    let id = String::from_utf8_lossy(&p.hostname).into_owned();
     let read = |path: &str| -> Option<String> {
         match p.lookup(-100, path.as_bytes(), true) {
             Ok(engine_syscalls::vfs::Target::Ov { node, .. }) => p
@@ -326,52 +323,30 @@ fn run_container(
             _ => None,
         }
     };
-    let spec = user.unwrap_or_else(|| cfg["User"].as_str().unwrap_or("").to_string());
     let xu = runcfg::resolve_user(
-        &spec,
+        spec["user"].as_str().unwrap_or(""),
         read("/etc/passwd").as_deref(),
         read("/etc/group").as_deref(),
     )?;
     let envs = runcfg::build_env(
-        &strs(&cfg["Env"]),
-        &env,
+        &strs(&spec["env"]),
+        env,
         |k| std::env::var(k).ok(),
         &id,
         tty,
         &xu.home,
     );
-    // Like Docker: generated resolv.conf / hosts / hostname (host network namespace).
-    let mut dns = engine_syscalls::net::host_dns();
-    if dns.is_empty() {
-        dns = vec!["8.8.8.8".into(), "8.8.4.4".into()]; // Docker's fallback
-    }
-    let resolv: String = dns.iter().map(|d| format!("nameserver {d}\n")).collect();
-    let hosts = format!(
-        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.1.1\t{id}\n"
-    );
-    for (path, data) in [
-        ("/etc/resolv.conf", resolv),
-        ("/etc/hosts", hosts),
-        ("/etc/hostname", format!("{id}\n")),
-    ] {
-        if let Err(e) = p.put_file(path.as_bytes(), data.as_bytes()) {
-            eprintln!("winlinux: warning: cannot write {path}: errno {e}");
-        }
-    }
-    if let Err(e) = p.ensure_dir(&[b"dev", b"shm"], 0o1777) {
-        eprintln!("winlinux: warning: cannot create /dev/shm: errno {e}");
-    }
-    let wd = workdir
-        .or_else(|| cfg["WorkingDir"].as_str().map(String::from))
+    let wd = spec["workdir"]
+        .as_str()
         .filter(|w| !w.is_empty())
-        .unwrap_or_else(|| "/".into());
+        .unwrap_or("/");
     if !wd.starts_with('/') {
         return Err(format!(
             "the working directory '{wd}' is invalid, it needs to be an absolute path"
         ));
     }
     // Like Docker: a missing working directory is created (root-owned, 0755).
-    if p.set_cwd(wd.as_bytes()) == Err(engine_abi::errno::ENOENT) {
+    if init && p.set_cwd(wd.as_bytes()) == Err(engine_abi::errno::ENOENT) {
         let comps: Vec<&[u8]> = wd
             .split('/')
             .filter(|c| !c.is_empty())
@@ -407,16 +382,162 @@ fn run_container(
             })
             .ok_or_else(|| format!("{exe}: executable file not found in $PATH"))?;
     }
+    if tty && (!init || !engine_syscalls::tty::on_console()) {
+        engine_syscalls::relay::start(&p)
+            .map_err(|e| format!("cannot allocate a pty: errno {e}"))?;
+    }
     let argv = cmd.iter().map(|a| a.as_bytes().to_vec()).collect();
     let envp = envs.iter().map(|e| e.as_bytes().to_vec()).collect();
     let ctx = p
         .exec(exe.as_bytes(), argv, envp)
         .map_err(|e| format!("exec {exe}: errno {e}"))?;
-    let p = std::sync::Arc::new(p);
+    Ok((p, ctx))
+}
+
+/// `docker exec`: runs a command in the running container `cid`.
+fn exec_container(
+    store: &Store,
+    cid: &str,
+    cmd: &[String],
+    env: &[String],
+    workdir: Option<String>,
+    user: Option<String>,
+    tty: bool,
+    strace: bool,
+) -> Result<i32, String> {
+    if !cid.bytes().all(|b| b.is_ascii_alphanumeric()) || !join_job(cid) {
+        return Err(format!("container {cid} is not running"));
+    }
+    let f = store.container_dir(cid).join("run.json");
+    let mut spec: Value =
+        serde_json::from_slice(&std::fs::read(&f).map_err(|e| format!("{}: {e}", f.display()))?)
+            .map_err(|e| format!("{}: {e}", f.display()))?;
+    for (k, v) in [("workdir", workdir), ("user", user)] {
+        if let Some(v) = v {
+            spec[k] = v.into();
+        }
+    }
+    let args = strs(&spec["mount_args"]);
+    let mut p = Process::new(mount_from_args(&args)?, cid, strace)?;
+    p.mount_args = args;
+    p.pid = std::process::id();
     engine_syscalls::tty::save_console();
+    let (p, ctx) = launch(p, &spec, env, cmd, tty, false)
+        .inspect_err(|_| engine_syscalls::tty::restore_console())?;
+    Ok(finish(p, ctx))
+}
+
+/// Runs the prepared process to its end; the docker-style exit status.
+fn finish(p: Process, ctx: Box<engine_syscalls::ThreadCtx>) -> i32 {
+    let p = std::sync::Arc::new(p);
     let code = p.run(ctx).docker_code();
+    engine_syscalls::relay::drain();
     engine_syscalls::tty::restore_console();
-    drop(p);
+    code
+}
+
+/// `docker run`: returns the container's exit status.
+fn run_container(
+    store: &Store,
+    image: &str,
+    mut cmd: Vec<String>,
+    env: Vec<String>,
+    workdir: Option<String>,
+    user: Option<String>,
+    entrypoint: Option<String>,
+    tty: bool,
+    host_elf: Option<std::path::PathBuf>,
+    strace: bool,
+    keep: bool,
+    volumes: Vec<String>,
+    limits: Limits,
+    cid: Option<String>,
+) -> Result<i32, String> {
+    let rec = load_image(store, image).map_err(|e| e.to_string())?;
+    let cfg = &rec["config"]["config"];
+    let id = cid.unwrap_or_else(|| {
+        format!(
+            "{:012x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+                & 0xffff_ffff_ffff
+        )
+    });
+    let owner = store
+        .claim_container(&id, keep)
+        .map_err(|e| e.to_string())?;
+    {
+        // Leftovers of killed runs (no --rm cleanup happened); off the start path.
+        let s = store.clone();
+        std::thread::spawn(move || s.sweep_containers(std::time::Duration::from_secs(60)));
+    }
+    let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
+    contain_children(&id, limits);
+    let mut p = Process::new(ov, &id, strace)?;
+    p.mount_args = vec![
+        store.root.to_string_lossy().into_owned(),
+        image.to_string(),
+        id.clone(),
+    ];
+    p.mount_args.extend(volumes.iter().cloned());
+    add_volumes(&mut p, &volumes)?;
+    if let Some(h) = &host_elf {
+        let data = std::fs::read(h).map_err(|e| format!("{}: {e}", h.display()))?;
+        let name = h.file_name().unwrap().to_string_lossy().into_owned();
+        let node = p
+            .vfs
+            .create_file(&[], name.as_bytes(), 0o755, (0, 0))
+            .map_err(|e| format!("copy {name}: errno {e}"))?;
+        std::fs::write(p.vfs.ov.data_path(&node).unwrap(), data).map_err(|e| e.to_string())?;
+        if cmd.is_empty() {
+            cmd.push(format!("/{name}"));
+        }
+    }
+    if host_elf.is_none() {
+        let (ep, img_cmd) = (strs(&cfg["Entrypoint"]), strs(&cfg["Cmd"]));
+        cmd = runcfg::merge_cmd(entrypoint.as_deref(), cmd, ep, img_cmd);
+    }
+    if cmd.is_empty() {
+        return Err("No command specified".into());
+    }
+    // Like Docker: generated resolv.conf / hosts / hostname (host network namespace).
+    let mut dns = engine_syscalls::net::host_dns();
+    if dns.is_empty() {
+        dns = vec!["8.8.8.8".into(), "8.8.4.4".into()]; // Docker's fallback
+    }
+    let resolv: String = dns.iter().map(|d| format!("nameserver {d}\n")).collect();
+    let hosts = format!(
+        "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.1.1\t{id}\n"
+    );
+    for (path, data) in [
+        ("/etc/resolv.conf", resolv),
+        ("/etc/hosts", hosts),
+        ("/etc/hostname", format!("{id}\n")),
+    ] {
+        if let Err(e) = p.put_file(path.as_bytes(), data.as_bytes()) {
+            eprintln!("winlinux: warning: cannot write {path}: errno {e}");
+        }
+    }
+    if let Err(e) = p.ensure_dir(&[b"dev", b"shm"], 0o1777) {
+        eprintln!("winlinux: warning: cannot create /dev/shm: errno {e}");
+    }
+    let spec = json!({
+        "mount_args": p.mount_args,
+        "env": runcfg::env_base(&strs(&cfg["Env"]), &env, |k| std::env::var(k).ok()),
+        "workdir": workdir
+            .or_else(|| cfg["WorkingDir"].as_str().map(String::from))
+            .unwrap_or_default(),
+        "user": user.unwrap_or_else(|| cfg["User"].as_str().unwrap_or("").to_string()),
+    });
+    // `winlinux exec` joins the container from this
+    std::fs::write(store.container_dir(&id).join("run.json"), spec.to_string())
+        .map_err(|e| e.to_string())?;
+    engine_syscalls::tty::save_console();
+    let (p, ctx) = launch(p, &spec, &[], &cmd, tty, true)
+        .inspect_err(|_| engine_syscalls::tty::restore_console())?;
+    let code = finish(p, ctx);
     drop(owner); // the unshared lock file would block the delete
     if !keep {
         let _ = std::fs::remove_dir_all(store.container_dir(&id));
@@ -508,24 +629,41 @@ fn run(cli: Cli) -> Result<(), String> {
                 &store, &image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
                 volume, limits, cid,
             )
-            .unwrap_or_else(|e| {
-                eprintln!("winlinux: {e}");
-                // docker run: 127 command not found, 126 not executable, 125 setup error
-                let exec = e.starts_with("exec ");
-                if e.contains("not found in $PATH") || exec && e.ends_with(": errno 2") {
-                    127
-                } else if exec && e.ends_with(": errno 13") {
-                    126
-                } else {
-                    125
-                }
-            });
+            .unwrap_or_else(fail_code);
             use std::io::Write;
             let _ = std::io::stdout().flush();
             std::process::exit(code);
         }
+        Cmd::Exec {
+            strace,
+            env,
+            workdir,
+            user,
+            tty,
+            interactive: _,
+            container,
+            cmd,
+        } => {
+            let code = exec_container(&store, &container, &cmd, &env, workdir, user, tty, strace)
+                .unwrap_or_else(fail_code);
+            std::process::exit(code);
+        }
     }
     Ok(())
+}
+
+/// Reports a failed `run`/`exec` and returns docker's exit status for it: 127 command
+/// not found, 126 not executable, 125 setup error.
+fn fail_code(e: String) -> i32 {
+    eprintln!("winlinux: {e}");
+    let exec = e.starts_with("exec ");
+    if e.contains("not found in $PATH") || exec && e.ends_with(": errno 2") {
+        127
+    } else if exec && e.ends_with(": errno 13") {
+        126
+    } else {
+        125
+    }
 }
 
 fn main() -> ExitCode {

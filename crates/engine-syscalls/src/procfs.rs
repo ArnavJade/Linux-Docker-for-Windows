@@ -6,19 +6,6 @@ use core::arch::x86_64::{__cpuid, __cpuid_count};
 
 pub const OSRELEASE: &str = "6.6.0-winlinux";
 
-/// True when this container has a real console (Linux: a controlling tty exists).
-pub fn has_console() -> bool {
-    use windows_sys::Win32::System::Console::*;
-    // SAFETY: trivially safe queries.
-    let (i, o) = unsafe {
-        (
-            GetStdHandle(STD_INPUT_HANDLE),
-            GetStdHandle(STD_OUTPUT_HANDLE),
-        )
-    };
-    crate::tty::is_console(i) || crate::tty::is_console(o)
-}
-
 /// Per-CPU [idle, kernel (incl. idle), user, dpc, interrupt] in 100 ns units.
 fn cpu_times() -> Vec<[i64; 5]> {
     use windows_sys::Wdk::System::SystemInformation::*;

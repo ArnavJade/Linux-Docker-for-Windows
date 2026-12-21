@@ -5,9 +5,12 @@
   -Setup     only prepare toolchain shims (.tools/dlltool.exe, .cargo/config.toml)
   -Quick     setup + fmt check + clippy + unit tests + fixtures + fixture smoke runs
   -Stage N   setup + the full exit gate for stage N (needs network for image pulls)
+  Stage gates run builds and pulls first, then the container steps in $Shards parallel
+  processes (-Serial: one after another). Dependent and timing-sensitive steps (bind
+  mounts, limits, dockerd) stay together, in order, in shard 1.
   Verbose output goes to .harness/logs/; only summaries are printed.
 #>
-param([switch]$Setup, [switch]$Quick, [int]$Stage = -1)
+param([switch]$Setup, [switch]$Quick, [int]$Stage = -1, [switch]$Serial, [string]$Shard = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -19,7 +22,41 @@ New-Item -ItemType Directory -Force .harness/logs | Out-Null
 rustup show active-toolchain | Out-Null
 if ($Setup) { Write-Host 'setup ok'; exit 0 }
 
+$Shards = 3
+if ($Stage -ge 1 -and -not $Serial -and -not $Shard) {
+  $self = "-NoProfile -File `"$PSCommandPath`" -Stage $Stage -Shard"
+  $bad = 0
+  foreach ($group in @('prep'), @(1..$Shards)) {
+    $ps = @(foreach ($g in $group) {
+        $p = Start-Process powershell -ArgumentList "$self $g" -PassThru -NoNewWindow -RedirectStandardOutput ".harness/logs/shard-$g.txt"
+        $null = $p.Handle # keeps ExitCode readable
+        $p
+      })
+    $ps | Wait-Process
+    foreach ($g in $group) { Get-Content ".harness/logs/shard-$g.txt" | Write-Host }
+    $bad = @($ps | Where-Object { $_.ExitCode -ne 0 }).Count
+    if ($bad) { exit 1 }
+  }
+  Write-Host 'ALL GREEN'
+  exit 0
+}
+$script:stepNo = 0
+# Does this process skip step $name? (never without -Shard)
+function Test-Skip($name) {
+  if (-not $Shard) { return $false }
+  $prep = $name -match '^(fmt|clippy|build-.*|unit-tests|pull-.*)$'
+  if ($Shard -eq 'prep') { return -not $prep }
+  if ($prep) { return $true }
+  if ($name -match '^(s3-bind|s4-|s5-)') { return $Shard -ne '1' }
+  return (($script:stepNo++) % $Shards) + 1 -ne [int]$Shard
+}
+
 function Invoke-Step($name, [scriptblock]$cmd) {
+  if (Test-Skip $name) { return }
+  Invoke-Always $name $cmd
+}
+
+function Invoke-Always($name, [scriptblock]$cmd) {
   $log = ".harness/logs/$name.log"
   $ErrorActionPreference = 'Continue' # PS 5.1 turns native stderr into errors; judge by exit code
   $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -35,7 +72,8 @@ function Invoke-Step($name, [scriptblock]$cmd) {
 
 # Step whose log must also contain $pattern (regex) -- for real-image behaviour checks.
 function Invoke-Expect($name, $pattern, [scriptblock]$cmd) {
-  Invoke-Step $name $cmd
+  if (Test-Skip $name) { return }
+  Invoke-Always $name $cmd
   if (-not (Select-String -Path ".harness/logs/$name.log" -Pattern $pattern -Quiet)) {
     Write-Host "FAIL $name -- output lacks /$pattern/ (see .harness/logs/$name.log)"
     exit 1
@@ -100,6 +138,8 @@ if ($Stage -ge 0) {
     Invoke-Step 'pull-jdk' { & $wl pull eclipse-temurin:21-jdk-alpine }
     Invoke-Expect 's3-java' '^sum=3142690 child=child rc=0 ' { & $wl run -v ('{0}:/src:ro' -f (Join-Path $root 'tests/java')) eclipse-temurin:21-jdk-alpine java /src/H.java }
     # DAC permission checks (C1)
+    # chroot(2): absolute paths, .. and symlinks stay inside; inherited by fork
+    Invoke-Expect 's3-chroot-fixture' '^chroot OK$' { & $wl run --host-elf target/fixtures/chroot alpine:3.20 }
     Invoke-Expect 's3-perm-fixture' '^perm OK$' { & $wl run --host-elf target/fixtures/perm alpine:3.20 }
     Invoke-Expect 's3-dac-nobody' '^denied-denied-ok$' { & $wl run --user nobody alpine:3.20 sh -c 'cat /etc/shadow 2>/dev/null || printf denied-; touch /x 2>/dev/null || printf denied-; touch /tmp/y && echo ok' }
     # pidfd_open/send_signal/waitid(P_PIDFD), clone3 thread + fork + CLONE_PIDFD (B7/B8)
@@ -179,9 +219,11 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     Invoke-Expect 's3-node-child' '^exit 4$' { & $wl run node:22-alpine node -e 'require(`child_process`).spawn(`sh`,[`-c`,`exit 4`]).on(`exit`,x=>console.log(`exit`,x))' }
     # host bind mounts (C4, -v HOST:GUEST[:ro]): the guest reads/writes/renames/unlinks in a host dir
     $bm = Join-Path $root '.harness/tmp/bind'
-    if (Test-Path $bm) { Remove-Item -Recurse -Force $bm }
-    New-Item -ItemType Directory -Force $bm | Out-Null
-    Set-Content -Path (Join-Path $bm 'in.txt') -Value 'host-data' -Encoding ascii -NoNewline
+    if (-not (Test-Skip 's3-bind')) {
+      if (Test-Path $bm) { Remove-Item -Recurse -Force $bm }
+      New-Item -ItemType Directory -Force $bm | Out-Null
+      Set-Content -Path (Join-Path $bm 'in.txt') -Value 'host-data' -Encoding ascii -NoNewline
+    }
     Invoke-Expect 's3-bind-rw' '^host-data-1-ok$' { & $wl run -v ('{0}:/data' -f $bm) alpine:3.20 sh -c 'read x < /data/in.txt; echo guest-data > /data/out.txt; mkdir /data/d; echo y > /data/d/f; mv /data/d/f /data/d/g; mv /data/out.txt /data/out2.txt; echo more >> /data/out2.txt; n=$(ls -la /data | grep -c out2.txt); rm /data/d/g; rmdir /data/d; test ! -e /data/d && echo $x-$n-ok' }
     Invoke-Expect 's3-bind-host-check' '^host-ok$' { if (((Get-Content (Join-Path $bm 'out2.txt')) -join ',') -eq 'guest-data,more' -and -not (Test-Path (Join-Path $bm 'd')) -and -not (Test-Path (Join-Path $bm 'out.txt'))) { 'host-ok' } }
     # read-only mount: every mutation is EROFS; the host file is untouched
@@ -219,8 +261,10 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       if ($left -gt 0) { Get-Process -Id $kids -ErrorAction SilentlyContinue | Stop-Process -Force }
     }
   }
-  if ($Stage -ge 5) {
+  if ($Stage -ge 5 -and -not (Test-Skip 's5-')) {
     # S5-01: Docker Engine API daemon. Integration tests (ephemeral port, own state dir) + curl on a real port.
+    # cargo does not rebuild target/debug/winlinux.exe for this package's tests: use the gate's build
+    $env:WINLINUX_EXE = $wl
     Invoke-Step 's5-dockerd-tests' { cargo test -p docker-api -- --ignored --test-threads=2 }
     $dd = Join-Path $root 'target/release/winlinux-dockerd.exe'
     $dp = Start-Process -FilePath $dd -ArgumentList '--host', 'tcp://127.0.0.1:23750', '--pipe', 'wl_gate', '--state-dir', (Join-Path $root '.harness/tmp/dockerd-gate') -PassThru -WindowStyle Hidden
@@ -236,4 +280,4 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     } finally { Stop-Process -Id $dp.Id -Force -ErrorAction SilentlyContinue }
   }
 }
-Write-Host 'ALL GREEN'
+Write-Host $(if ($Shard) { "shard $Shard ok" } else { 'ALL GREEN' })

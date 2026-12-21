@@ -257,14 +257,17 @@ impl Overlay {
         follow_last: bool,
         is_mount: &dyn Fn(&[Vec<u8>]) -> bool,
     ) -> Res<Resolved> {
-        self.resolve_as(cwd, path, follow_last, is_mount, &|_| Ok(()))
+        self.resolve_as(&[], cwd, path, follow_last, is_mount, &|_| Ok(()))
     }
 
     /// `resolve` that calls `search(dir)` before looking a name up in each directory
     /// it walks (the caller's search-permission check). The `cwd` prefix of a
     /// relative path is not re-checked: Linux starts the walk at the cwd.
+    /// `root` (canonical) is the caller's chroot: absolute paths and symlinks start
+    /// there and `..` stops there.
     pub fn resolve_as(
         &self,
+        root: &[Vec<u8>],
         cwd: &[Vec<u8>],
         path: &[u8],
         follow_last: bool,
@@ -279,12 +282,10 @@ impl Overlay {
         let mut comps: Comps = Vec::new();
         let mut nodes = vec![self.root()?];
         let mut queue: VecDeque<Vec<u8>> = split(path).collect();
-        let mut trusted = 0; // leading cwd components still in the queue
-        if path[0] != b'/' {
-            let rel = std::mem::take(&mut queue);
-            queue.extend(cwd.iter().cloned());
-            queue.extend(rel);
-            trusted = cwd.len();
+        let start = if path[0] == b'/' { root } else { cwd };
+        let mut trusted = start.len(); // leading root/cwd components still in the queue
+        for c in start.iter().rev() {
+            queue.push_front(c.clone());
         }
         let mut hops = 0;
         while let Some(c) = queue.pop_front() {
@@ -294,7 +295,7 @@ impl Overlay {
                 continue;
             }
             if c == b".." {
-                if !comps.is_empty() {
+                if !comps.is_empty() && comps != root {
                     comps.pop();
                     nodes.pop();
                 }
@@ -344,6 +345,12 @@ impl Overlay {
                 }
                 for t in split(&target).collect::<Vec<_>>().into_iter().rev() {
                     queue.push_front(t);
+                }
+                if target.first() == Some(&b'/') {
+                    trusted = root.len();
+                    for c in root.iter().rev() {
+                        queue.push_front(c.clone());
+                    }
                 }
                 continue;
             }

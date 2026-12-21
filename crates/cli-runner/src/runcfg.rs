@@ -42,6 +42,29 @@ pub fn replace_or_append(env: &mut Vec<String>, over: &[String]) {
     }
 }
 
+/// The configured environment (moby `Config.Env`): `-e` values, then image values the
+/// user did not set.
+pub fn env_base(
+    image_env: &[String],
+    user_env: &[String],
+    host: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut conf: Vec<String> = user_env
+        .iter()
+        .map(|e| match (e.contains('='), host(e)) {
+            (false, Some(v)) => format!("{e}={v}"),
+            _ => e.clone(),
+        })
+        .collect();
+    let user = conf.len();
+    for i in image_env {
+        if !conf[..user].iter().any(|u| key(u) == key(i)) {
+            conf.push(i.clone());
+        }
+    }
+    conf
+}
+
 /// The container's environment. `user_env` are the `-e` values in order; `-e KEY`
 /// takes the host's value (or, if unset, removes KEY like the docker CLI/daemon do).
 pub fn build_env(
@@ -52,21 +75,7 @@ pub fn build_env(
     tty: bool,
     home: &str,
 ) -> Vec<String> {
-    let user: Vec<String> = user_env
-        .iter()
-        .map(|e| match (e.contains('='), host(e)) {
-            (false, Some(v)) => format!("{e}={v}"),
-            _ => e.clone(),
-        })
-        .collect();
-    // daemon merge(): user env first, then image values the user did not set
-    let mut conf = user.clone();
-    conf.extend(
-        image_env
-            .iter()
-            .filter(|i| !user.iter().any(|u| key(u) == key(i)))
-            .cloned(),
-    );
+    let conf = env_base(image_env, user_env, host);
     let mut env = vec![DEFAULT_PATH.to_string(), format!("HOSTNAME={hostname}")];
     if tty {
         env.push("TERM=xterm".into());

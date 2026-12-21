@@ -23,6 +23,9 @@ const ICRNL: u32 = 0o400;
 const OPOST: u32 = 0o1;
 const ONLCR: u32 = 0o4;
 
+/// Set for this process and its forked children once relay.rs owns the console.
+pub const RELAY_ENV: &str = "WINLINUX_RELAY";
+
 /// The shared termios (address of the mapped section), set by `attach`.
 static TERM: OnceLock<usize> = OnceLock::new();
 static PROC: Mutex<Option<Weak<Process>>> = Mutex::new(None);
@@ -54,10 +57,16 @@ pub fn is_console(h: HANDLE) -> bool {
     unsafe { GetConsoleMode(h, &mut m) != 0 }
 }
 
+/// Is stdin or stdout a real console (tty.rs then is the container's terminal)?
+/// Never when relay.rs serves the terminal (this process or the exec it descends from).
+pub fn on_console() -> bool {
+    std::env::var_os(RELAY_ENV).is_none() && (is_console(std_in()) || is_console(std_out()))
+}
+
 /// Called when a process starts running: maps the container's tty state and
 /// hooks Ctrl-C and resizes. No-op when neither stdin nor stdout is a console.
 pub fn attach(p: &std::sync::Arc<Process>) {
-    if !is_console(std_in()) && !is_console(std_out()) {
+    if !on_console() {
         return;
     }
     *PROC.lock().unwrap() = Some(std::sync::Arc::downgrade(p));
@@ -259,6 +268,20 @@ static SAVED: Mutex<Option<ConsoleGuard>> = Mutex::new(None);
 /// Remembers the console state to restore at exit (the CLI, before running).
 pub fn save_console() {
     *SAVED.lock().unwrap() = Some(console_guard());
+}
+
+/// Switches a real console to raw VT mode for relay.rs; false without a console.
+pub fn raw_console() -> bool {
+    if !is_console(std_in()) || !is_console(std_out()) {
+        return false;
+    }
+    // SAFETY: console settings of this process.
+    unsafe {
+        SetConsoleCP(65001);
+        SetConsoleOutputCP(65001);
+    }
+    apply(&Termios::default());
+    true
 }
 
 /// Restores what `save_console` remembered (no-op in other processes).

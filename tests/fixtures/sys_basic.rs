@@ -26,6 +26,19 @@ fn main() {
     f.set_len(5).unwrap();
     assert_eq!(fs::metadata("a.txt").unwrap().len(), 5);
 
+    // creat(2): truncates, write-only
+    unsafe extern "C" {
+        fn syscall(n: i64, ...) -> i64;
+    }
+    fs::write("c.txt", "old").unwrap();
+    let fd = unsafe { syscall(85, c"c.txt".as_ptr(), 0o600) };
+    assert!(fd >= 0);
+    assert_eq!(unsafe { syscall(1, fd, c"new!".as_ptr(), 4u64) }, 4);
+    assert_eq!(unsafe { syscall(0, fd, c"".as_ptr(), 0u64) }, -1);
+    unsafe { syscall(3, fd) };
+    assert_eq!(fs::read_to_string("c.txt").unwrap(), "new!");
+    fs::remove_file("c.txt").unwrap();
+
     // metadata: chmod, symlink, hardlink, rename, unlink
     fs::set_permissions("a.txt", fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(fs::metadata("a.txt").unwrap().mode() & 0o7777, 0o600);

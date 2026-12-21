@@ -133,16 +133,41 @@ impl Slot {
     }
 }
 
+fn section_name(host: &[u8]) -> Vec<u16> {
+    format!("Local\\winlinux-procs-{}", String::from_utf8_lossy(host))
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
+/// The live rows of container `host`, for a process outside it (`docker top`,
+/// `docker resize`). Empty when the container does not run.
+pub fn peek(host: &[u8]) -> Vec<Info> {
+    let name = section_name(host);
+    // SAFETY: a view of the whole named section, unmapped before return; all fields
+    // are atomics (see `register`).
+    unsafe {
+        let h = OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, name.as_ptr());
+        if h.is_null() {
+            return Vec::new();
+        }
+        let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, SLOTS * size_of::<Slot>());
+        let mut out = Vec::new();
+        if !v.Value.is_null() {
+            let slots = std::slice::from_raw_parts(v.Value as *const Slot, SLOTS);
+            out.extend(slots.iter().filter_map(Slot::live));
+            UnmapViewOfFile(v);
+        }
+        CloseHandle(h);
+        out.sort_by_key(|i| i.pid);
+        out
+    }
+}
+
 /// Opens (or creates) the table and claims this process's slot. Once per OS process.
 pub fn register(p: &Process) {
     let t = TABLE.get_or_init(|| {
-        let name: Vec<u16> = format!(
-            "Local\\winlinux-procs-{}",
-            String::from_utf8_lossy(&p.hostname)
-        )
-        .encode_utf16()
-        .chain([0])
-        .collect();
+        let name = section_name(&p.hostname);
         let size = SLOTS * size_of::<Slot>();
         // SAFETY: pagefile-backed named section, mapped for the life of the process;
         // all fields are atomics, so concurrent access from other processes is fine.
@@ -362,7 +387,7 @@ pub fn stat_line(i: &Info, vsize: u64) -> String {
     let start = i.start_ns / 10_000_000;
     let (rss, vsize) = mem(i, vsize);
     // tty_nr /dev/pts/0 (136,0) and its foreground group only with a real console
-    let (tty, tpgid) = if crate::procfs::has_console() {
+    let (tty, tpgid) = if crate::tty::on_console() {
         (34816, i.pgid as i64)
     } else {
         (0, -1)

@@ -526,12 +526,14 @@ impl Vfs {
         follow: bool,
         pi: &dyn Fn() -> ProcInfo,
     ) -> R<Target> {
-        self.resolve_as(base, path, follow, pi, &|_| Ok(()))
+        self.resolve_as(&[], base, path, follow, pi, &|_| Ok(()))
     }
 
-    /// `resolve` with a search-permission check on every overlay directory walked.
+    /// `resolve` below the chroot `root`, with a search-permission check on every
+    /// overlay directory walked.
     pub fn resolve_as(
         &self,
+        root: &[Vec<u8>],
         base: &[Vec<u8>],
         path: &[u8],
         follow: bool,
@@ -540,10 +542,11 @@ impl Vfs {
     ) -> R<Target> {
         let mut path = path.to_vec();
         let mut base = base.to_vec();
+        let mut root = root;
         for _ in 0..8 {
             match self
                 .ov
-                .resolve_as(&base, &path, follow, &Self::is_mount, search)?
+                .resolve_as(root, &base, &path, follow, &Self::is_mount, search)?
             {
                 Resolved::Found { comps, node } => return Ok(Target::Ov { comps, node }),
                 Resolved::Missing { parent, name, .. } => {
@@ -558,6 +561,7 @@ impl Vfs {
                         VNode::Symlink(t) if follow => {
                             path = t;
                             base = Vec::new();
+                            root = &[]; // these targets are container-wide paths
                         }
                         n => {
                             return Ok(Target::Virt {
@@ -707,7 +711,7 @@ impl Vfs {
             }
             VNode::File(data) => OpenFile::new(FileKind::Mem { data, path }, flags),
             // no controlling terminal (no console): Linux open("/dev/tty") = ENXIO
-            VNode::Dev(Dev::Tty) if !crate::procfs::has_console() => return Err(ENXIO),
+            VNode::Dev(Dev::Tty) if !crate::tty::on_console() => return Err(ENXIO),
             VNode::Dev(d) => OpenFile::new(FileKind::Dev(d), flags),
             VNode::Symlink(_) | VNode::FdLink(..) => return Err(ELOOP),
             // ptys need the container name: Process::open_virt opens them
@@ -864,7 +868,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
     match mount {
         b"dev" => Ok(match r.as_slice() {
             // /dev/console and /dev/pts/0 exist only with a terminal, like docker run -t
-            [b"console"] | [b"pts", b"0"] if !crate::procfs::has_console() => return Err(ENOENT),
+            [b"console"] | [b"pts", b"0"] if !crate::tty::on_console() => return Err(ENOENT),
             [] => dev_dir(),
             [b"ptmx"] | [b"pts", b"ptmx"] => VNode::Ptmx,
             [b"null"] => VNode::Dev(Dev::Null),
@@ -879,7 +883,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             // the console tty (/proc/self/fd/N of console stdio points here, for
             // ttyname) and the software ptys
             [b"pts"] => VNode::Dir(
-                (crate::procfs::has_console().then_some(0))
+                (crate::tty::on_console().then_some(0))
                     .into_iter()
                     .chain(crate::pty::list(&pi.hostname))
                     .map(|n| (n.to_string().into_bytes(), 2))
