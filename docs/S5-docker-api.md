@@ -90,6 +90,17 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - tmpfs (`--tmpfs`, `Mounts` type tmpfs): the same kind of filesystem in `containers/<cid>/tmpfs/<n>`, made
   anew at every start.
 - HostConfig.Memory / NanoCpus (or CpuQuota/CpuPeriod) / PidsLimit -> `--memory/--cpus/--pids-limit`.
+- Build (`build.rs`, `dockerfile.rs`): the classic builder API, so clients need `DOCKER_BUILDKIT=0` (also for
+  `docker compose build`). All instructions, multi-stage, `--target`, build args, ONBUILD, `ADD` of tar files. The
+  context is unpacked into a throw-away layer; `COPY` makes a layer directly from it or from another stage
+  (`engine_vfs::pack::copy_layer`); `RUN` is an ordinary container whose writable layer is committed
+  (`pack::commit_container`). Cache: `<store>/buildcache/<key>` -> layer and date; the key chains the step
+  before, the instruction, the build args and a hash of the copied files. `builder prune` empties it.
+- save/load/commit (`pack.rs`): `docker save` layout (manifest.json + blobs), plain, gzip or zstd on load. Layers are
+  packed anew, so a saved image has another id than the registry's; loading it moves the name to that id.
+- Images are pinned: a container refers to its image by the record `<none>@<id>`, never by a tag, because every
+  fork re-opens the image and a rebuild or pull may move the tag meanwhile. An image that loses its last tag
+  stays as an untagged one; `image prune` deletes those no container uses.
 - docker cp: GET/PUT/HEAD `archive` run the image's `tar`/`stat` in the container (`winlinux exec` when
   running, a one-shot `winlinux run` on the container's own writable layer and mounts when stopped).
 - stats: CPU time / working set summed over the container's host processes (`proctab::peek` ->
@@ -101,7 +112,11 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   its host part. The gateway is always 172.B.0.1.
 - A port is free for a moment between the daemon's test bind and the container's proxy binding it.
 - pause = SIGSTOP/SIGCONT to every guest process except pid 1 (init ignores both).
-- Image id is the manifest digest (docker uses the config digest). Blobs of deleted layers stay on disk.
+- No BuildKit: `RUN --mount` other than cache/tmpfs, here-documents, `ADD` of URLs, git or xz/bzip2 archives,
+  `COPY --exclude/--parents` are errors; `[a-z]` wildcards do not match. Cache and tmpfs mounts are ignored: their
+  files end up in the layer.
+- `docker load` needs docker's manifest.json (no plain OCI layouts). `export`/`import` are missing.
+- Image id is the manifest digest for pulled images, the config digest (as in docker) for built ones. Blobs of deleted layers stay on disk.
   Untagging a tag a container was created from is refused (409), stricter than docker.
 - tmpfs is on disk and `size=` is ignored. `:nocopy` and volume `driver_opts` are ignored.
 - Volume contents are not readable as files on Windows; use `docker cp`.
@@ -109,8 +124,8 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - docker cp needs `tar` and `stat` in the image (busybox/GNU). Archive bodies are held in memory (<= 64 MiB).
 - Whole json log read into memory on replay; log chunks are raw read chunks; non-UTF-8 output is lossy.
 - Chunked request bodies are decoded; `Expect: 100-continue` is not handled.
-- Loopback / default pipe ACL: any local process can drive the daemon. No auth. No build/save/load/export,
-  no swarm/plugins/secrets.
+- Loopback / default pipe ACL: any local process can drive the daemon. No auth. No swarm,
+  plugins or secrets.
 - Daemon and containers must share a Windows session (`Local\` named objects).
 
 ## Findings

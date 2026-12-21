@@ -23,6 +23,7 @@ perl|60|^parent$|perl:5||perl -e 'my $p=fork; if(!$p){print "child\n";exit 0} wa
 dotnet|60|Microsoft.NETCore.App|mcr.microsoft.com/dotnet/runtime:8.0||dotnet --info
 elixir|90|^3-hi$|elixir:1.17-alpine||elixir -e '{o,0}=System.cmd("echo",["hi"]); IO.puts "#{1+2}-#{String.trim(o)}"'
 pip|150|^2\.|python:3.12-slim||pip install -q --no-cache-dir requests && python -c 'import requests;print(requests.__version__)'
+debian|200|^figlet-ok|debian:12-slim||apt-get update -qq && apt-get install -yqq figlet >/dev/null && figlet x >/dev/null && echo figlet-ok
 ubuntu|350|^HTTP/|ubuntu:24.04||apt-get update -qq && apt-get install -yqq curl >/dev/null && curl -sI https://example.com | head -3
 fedora|250|bin/which|fedora:41||dnf -yq install which && which which
 arch|250|bin/which|archlinux||pacman -Sy --noconfirm which && which which

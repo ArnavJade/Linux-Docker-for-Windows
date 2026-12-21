@@ -340,6 +340,31 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
         $until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 1
         Dk events --since $since --until $until --filter event=start --format '{{.Type}} {{.Action}} {{.Actor.Attributes.name}}'
       }
+      $bd = Join-Path $root '.harness/tmp/s5-build'
+      New-Item -ItemType Directory -Force (Join-Path $bd 'sub') | Out-Null
+      Set-Content -Path (Join-Path $bd 'sub/a.txt') -Encoding ascii -Value 'ctx'
+      Set-Content -Path (Join-Path $bd 'Dockerfile') -Encoding ascii -Value @'
+FROM alpine:3.20 AS one
+ARG WHO
+WORKDIR /w
+COPY sub .
+RUN adduser -D app && echo "$WHO-$(cat a.txt)" > out && chown app out
+FROM alpine:3.20
+COPY --from=one --chown=nobody /w/out /out
+USER nobody
+CMD ["sh", "-c", "echo $(cat /out)-$(stat -c %U /out)-$(id -un)"]
+'@
+      # classic build, run, save, remove, load, run again
+      Invoke-Expect 's5-cli-build-save-load' '(?s)^me-ctx-nobody-nobody$.*^me-ctx-nobody-nobody$' {
+        function Db { & $wl run -v "${bd}:/work" -w /work -e DOCKER_BUILDKIT=0 -e DOCKER_HOST=tcp://127.0.0.1:23750 docker:cli docker @args }
+        Db build -t gatebuild --build-arg WHO=me . | Out-Null
+        Db run --rm gatebuild
+        Db save -o /work/image.tar gatebuild
+        Db rmi gatebuild | Out-Null
+        Db load -i /work/image.tar | Out-Null
+        Db run --rm gatebuild
+        Db rmi gatebuild | Out-Null
+      }
       $cd = Join-Path $root '.harness/tmp/s5-compose'
       New-Item -ItemType Directory -Force $cd | Out-Null
       Set-Content -Path (Join-Path $cd 'compose.yaml') -Encoding ascii -Value @'

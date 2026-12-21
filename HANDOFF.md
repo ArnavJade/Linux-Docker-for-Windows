@@ -1206,6 +1206,15 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   `WINLINUX_NO_PLAN_CACHE=1` disables. Medians off/on: node 1.16/0.46 s, python
   ssl 0.63/0.50, perl 0.15/0.11, 15 commands in sh 0.78/0.58, 10 dpkg in bash
   1.02/0.67. Left for node: about 220 ms (hash, symbols, copying the ELF).
+* **D110** Volumes, anonymous volumes and tmpfs are small Linux filesystems (a `Vol`
+  in `overlay.rs`: the same redb + files as a container's upper layer, mounted at a
+  path), because databases chown, chmod and symlink their data directory, which a
+  Windows folder cannot do. New volumes are seeded from the image. Host folders
+  (`-v C:\x:/y`) keep the old limits: postgres on one fails in `initdb`.
+* **D111** `docker build` = the classic builder API inside the daemon, not BuildKit
+  (that needs gRPC over h2c plus the session protocol). load/save/commit too. How:
+  `docs/S5-docker-api.md`. Containers pin their image by id.
+* **D112** Restart policies are applied when the daemon starts.
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1553,13 +1562,27 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   arguments; ash installs SIGCHLD without SA_RESTART, so a child that exits while
   ash blocks in a FIFO open gives EINTR (correct, Linux does it too, but our
   slower process exit makes it likely): `wait` for the child first.
+* **F67** The rewriter corrupted Debian 12's libgcrypt (`apt-get update` died with a
+  single-step exception). A table inside .text leaves the linear sweep one byte out
+  of step; `48` of `sub rsp, 0x48` was read as a REX prefix of the `mov rax,
+  fs:[0x28]` behind it, and the patch started on that byte. `plan::sweep` now drops
+  a REX prefix that stands before another prefix (no compiler emits that) and goes
+  on at the next byte. Fault messages give the offset in the file since then.
+* **F68** Windows refuses to read a file that is being replaced or deleted: image
+  records are read with retries (`patient` in engine-vfs) and written by rename.
+  Before, one record that went away made every image lookup fail.
+* **F69** `run.json` of the previous run made an `exec` right after a restart join a
+  dead process: it is deleted before each start.
 * **F64** compose `depends_on` does not wait for readiness: a client that connects
   at once gets ECONNREFUSED (as on Linux).
 
 ## 7. Open issues / TODO list (not yet tickets)
 
-* dockerd: build/save/load/swarm, tmpfs mounts, anonymous image volumes, seeding
-  volumes from the image: see "Shortcuts" in `docs/S5-docker-api.md`.
+* dockerd: BuildKit features, export/import, swarm: see "Shortcuts" in
+  `docs/S5-docker-api.md`.
+* Disk use only grows: blobs of deleted layers, build contexts and old plans are
+  never collected. A collector must scan image layers, container layers AND volumes
+  (all three refer to blobs) before it deletes anything.
 * apt/dpkg installs are still slow: process start and fork, not the rewriter (D109).
 * Cosmetic: `io_setup (206)` ENOSYS (nginx, mysql) and `rseq (334)` warnings;
   `stty size` on a pty that was never resized fails (Linux prints `0 0`).
@@ -1802,10 +1825,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 9): dockerd gaps (tmpfs and anonymous volumes, volume seeding, `docker
-   build`/`load`, restart policies after a daemon restart); S4-02 sandbox: today
+7. Recommended next order (after session 9): S4-02 sandbox: today
    a guest runs with the user's own Windows rights, so do NOT run untrusted
-   images; A1 event-driven readiness; isolation between bridge networks.
+   images; blob garbage collection (§7); A1 event-driven readiness; isolation between bridge networks.
    Older items: restart_block remaining time, console Ctrl-Z -> SIGTSTP, B2
    ChildTable, D-G1/2 placeholder views. Durability needs real hardware (D64).
    Regression check for real programs: `bash scripts/sweep.sh [-j N] [NAME...]`
