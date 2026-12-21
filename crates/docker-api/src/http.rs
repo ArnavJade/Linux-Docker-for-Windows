@@ -126,11 +126,46 @@ pub struct Req {
 }
 
 impl Req {
+    pub fn empty() -> Req {
+        Req {
+            method: String::new(),
+            path: String::new(),
+            query: HashMap::new(),
+            headers: HashMap::new(),
+            body: Vec::new(),
+            pre: Vec::new(),
+        }
+    }
     pub fn header(&self, k: &str) -> &str {
         self.headers.get(k).map_or("", |s| s.as_str())
     }
     pub fn flag(&self, k: &str) -> bool {
         matches!(self.query.get(k).map(|s| s.as_str()), Some("1" | "true"))
+    }
+    /// The `filters` query parameter: `{"k":["v"]}` or the legacy `{"k":{"v":true}}`.
+    pub fn filters(&self) -> HashMap<String, Vec<String>> {
+        let v: Value = self
+            .query
+            .get("filters")
+            .and_then(|f| serde_json::from_str(f).ok())
+            .unwrap_or(Value::Null);
+        let mut out = HashMap::new();
+        for (k, x) in v.as_object().into_iter().flatten() {
+            let vals = match x {
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(|s| s.as_str().map(String::from))
+                    .collect(),
+                Value::Object(o) => o
+                    .iter()
+                    .filter(|(_, b)| **b == true)
+                    .map(|(s, _)| s.clone())
+                    .collect(),
+                _ => Vec::new(),
+            };
+            out.insert(k.clone(), vals);
+        }
+        out
     }
 }
 
@@ -270,9 +305,11 @@ fn reason(s: u16) -> &'static str {
     match s {
         200 => "OK",
         201 => "Created",
+        101 => "UPGRADED",
         204 => "No Content",
         304 => "Not Modified",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         500 => "Internal Server Error",
@@ -305,6 +342,27 @@ pub fn respond(
     )
     .into_bytes();
     if !is_head && status != 204 && status != 304 {
+        out.extend_from_slice(body);
+    }
+    c.write_all(&out)
+}
+
+/// `respond` with extra header lines (each ending in CRLF).
+pub fn respond_with(
+    c: &mut dyn Write,
+    status: u16,
+    ctype: &str,
+    extra: &str,
+    body: &[u8],
+    is_head: bool,
+) -> io::Result<()> {
+    let mut out = head(
+        status,
+        ctype,
+        &format!("{extra}Content-Length: {}\r\n", body.len()),
+    )
+    .into_bytes();
+    if !is_head {
         out.extend_from_slice(body);
     }
     c.write_all(&out)

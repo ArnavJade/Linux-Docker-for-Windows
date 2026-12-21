@@ -18,6 +18,7 @@ unsafe extern "C" {
     fn truncate(p: *const i8, l: i64) -> i32;
     fn link(a: *const i8, b: *const i8) -> i32;
     fn chdir(p: *const i8) -> i32;
+    fn syscall(n: i64, ...) -> i64;
     fn execv(p: *const i8, argv: *const *const i8) -> i32;
 }
 
@@ -86,6 +87,25 @@ fn main() {
     let me = fs::read_link("/proc/self/exe").unwrap();
     fs::copy(&me, "/tmp/suid").unwrap();
     mode("/tmp/suid", 0o4755);
+
+    // setpriv (redis, couchdb images): uid first, kept capabilities raised again, then gid
+    unsafe {
+        let pid = syscall(57);
+        if pid == 0 {
+            assert_eq!(syscall(157, 27 /* PR_GET_SECUREBITS */, 0, 0, 0, 0), 0);
+            assert_eq!(syscall(157, 8 /* PR_SET_KEEPCAPS */, 1, 0, 0, 0), 0);
+            let (hdr, mut caps) = ([0x2008_0522u32, 0], [0u32; 6]);
+            assert_eq!(syscall(125, &hdr, &mut caps), 0);
+            assert_eq!(syscall(117, 999, 999, 999), 0);
+            assert_eq!(syscall(119, 999, 999, 999), -1, "effective set must be empty now");
+            assert_eq!(syscall(126, &hdr, &caps), 0);
+            assert_eq!(syscall(119, 999, 999, 999), 0);
+            assert_eq!(syscall(116, 0, 0), 0);
+            std::process::exit(0);
+        }
+        let mut st = 1i32;
+        assert_eq!((syscall(61, pid, &mut st, 0, 0), st), (pid, 0));
+    }
 
     // --- drop to uid/gid 1000 ---
     unsafe {

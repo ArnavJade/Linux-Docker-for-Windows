@@ -36,6 +36,59 @@ pub fn list_images(store: &Store) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
+/// All image records (one per name/tag; tags of one image share `manifest_digest`).
+pub fn image_records(store: &Store) -> io::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(store.root.join("images"))? {
+        if let Ok(v) = serde_json::from_slice::<Value>(&std::fs::read(e?.path())?) {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+/// Adds the name `new` for the image `rec` (docker tag): a copy of its record.
+pub fn tag_image(store: &Store, rec: &Value, new: &str) -> io::Result<String> {
+    let name = registry::ImageRef::parse(new).name();
+    let mut r = rec.clone();
+    r["name"] = Value::String(name.clone());
+    std::fs::write(
+        store.image_record_path(&name),
+        serde_json::to_vec_pretty(&r)?,
+    )?;
+    Ok(name)
+}
+
+/// Deletes the record `name` and the layer DBs no remaining record uses. Layer blobs
+/// are content-addressed and shared with other layers, so they stay on disk.
+// shortcut: file blobs of the deleted layers are leaked, collect them with a GC pass that
+// scans every remaining layer DB when disk usage matters.
+pub fn remove_image(store: &Store, name: &str) -> io::Result<()> {
+    let rec = load_image(store, name)?;
+    let n = registry::ImageRef::parse(name).name();
+    std::fs::remove_file(store.image_record_path(&n))?;
+    let used: std::collections::HashSet<String> = image_records(store)?
+        .iter()
+        .flat_map(|r| r["layers"].as_array().cloned().unwrap_or_default())
+        .filter_map(|l| l.as_str().map(String::from))
+        .collect();
+    for l in rec["layers"].as_array().into_iter().flatten() {
+        let Some(l) = l.as_str().filter(|l| !used.contains(*l)) else {
+            continue;
+        };
+        let _ = std::fs::remove_file(store.layer_db_path(l.strip_prefix("sha256:").unwrap_or(l)));
+    }
+    Ok(())
+}
+
+/// Uncompressed size of image layer `digest`.
+pub fn layer_size(store: &Store, digest: &str) -> u64 {
+    let h = digest.strip_prefix("sha256:").unwrap_or(digest);
+    Layer::open_ro(&store.layer_db_path(h))
+        .and_then(|l| l.total_size())
+        .unwrap_or(0)
+}
+
 /// Mounts an image's layers under the writable upper layer of container `id`
 /// (created on first use, reused afterwards).
 pub fn mount_container(store: &Store, image: &Value, id: &str) -> io::Result<Overlay> {

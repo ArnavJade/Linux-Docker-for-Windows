@@ -1,0 +1,113 @@
+# S5: winlinux-dockerd — Docker Engine API daemon
+
+`crates/docker-api` -> `winlinux-dockerd.exe`. Hand-written HTTP/1.1 on std threads (one thread
+per connection), `serde_json` only; no tokio/hyper. Each container is one
+`winlinux.exe run --keep --cid <12 hex> ...` child with piped stdio; each exec is one
+`winlinux.exe exec ...` child.
+
+## Run it
+```
+target\release\winlinux-dockerd.exe                       # tcp://127.0.0.1:2375 + \\.\pipe\winlinux_engine
+winlinux-dockerd.exe --host tcp://127.0.0.1:PORT --pipe NAME|"" --state-dir DIR
+```
+`--pipe ""` disables the pipe. `WINLINUX_EXE` overrides the `winlinux.exe` next to the daemon.
+First stdout line: `listening tcp://ADDR` (tests use port 0). State lives in `--state-dir`
+(default `%LOCALAPPDATA%\winlinux\dockerd`): `containers/<id64>/{config.json,<id>-json.log}` and
+`networks.json`; named volumes in `<store>/volumes/<name>/{meta.json,_data}`. A run that was live
+when the previous daemon died becomes `exited (255)`.
+
+## Verified with the real docker CLI (docker:cli 29.x, API 1.45) — no docker.exe on this machine
+The Linux CLI runs inside winlinux; containers share the host network so `127.0.0.1` reaches the daemon:
+```
+winlinux pull docker:cli
+winlinux run -e DOCKER_HOST=tcp://127.0.0.1:PORT docker:cli docker ps
+winlinux run -t ... docker run -it ...     # -t = guest pty for the CLI container (piped stdio)
+winlinux run -v D:\dir:/work -w /work -e DOCKER_HOST=... docker:cli docker compose up -d
+```
+Use a private `WINLINUX_ROOT` for the daemon when you test `rmi`/`prune`: the default store is
+shared with every other worktree. The gate (`scripts/init.ps1 -Stage 5`, steps `s5-cli-*`) runs
+version, run, exec (+exit code), ps filters, top, cp, volume/network, events and compose up/exec/down.
+
+PASS (manually, real CLI): version, info, pull, images, run (fg, -d, -i piped stdin, --rm, --name, -e,
+-w, -u, -v bind/volume, -l, -p bookkeeping, -t with -it), ps [-a] [--filter name/label/network/status],
+logs [-f] [--tail], exec [-i] [-t] [-e] [-w] with exit codes, attach, stop/start/restart/kill/wait/pause/
+unpause, inspect [-f], top, stats [--no-stream], rename, cp (both directions, running and stopped),
+rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/ls/rm, events
+(live and --since/--until/--filter), system df, health checks, --restart, --memory/--cpus/--pids-limit,
+`docker compose up -d / ps / logs / exec / down -v` and `up --abort-on-container-exit`.
+
+## Endpoints (optional `/vN.NN` prefix everywhere)
+| Group | Endpoints |
+|---|---|
+| system | `_ping`, `version`, `info`, `events` (history ring of 2000, since/until/filters type, event, container, image, label, network, volume), `system/df` |
+| images | `json` (+filters reference/label/dangling/before/since, one entry per image with all tags), `create` (pull), `{name}/json`, `{name}/history`, `{name}/tag`, DELETE (untag; 409 when a container uses it; removes record + layer DBs no other image uses). Lookup by tag, `sha256:` id or short id |
+| containers | `create` (name validation, image labels/StopSignal/Healthcheck merged), `json` (+filters label, name, id, status, ancestor, network, exited, health, volume, before, since; limit), `prune`, `{id}/json|start|stop|restart|kill|wait|logs|attach|resize|pause|unpause|rename|update|top|stats|archive|exec`, DELETE |
+| exec | `containers/{id}/exec`, `exec/{id}/start` (101 hijack, plain 200 stream, Detach; tty raw / non-tty framed), `exec/{id}/json`, `exec/{id}/resize` |
+| networks | `networks` (+filters), `create`, `{id}` (name, id or prefix), DELETE, `connect`, `disconnect`, `prune`; default bridge/host/none |
+| volumes | `volumes` (+filters), `create`, `{name}`, DELETE (409 in use), `prune` (anonymous only unless `all=true`) |
+
+## Design decisions
+- Container id = 64 hex (sha256 of time/pid/counter); the guest hostname and store dir are its first
+  12 hex (hidden flag `winlinux run --cid`). `run` is always `--keep` + `--entrypoint ""` + the merged argv.
+- TTY: `Tty` containers/execs run with `winlinux run|exec -t` over pipes: the stdout pipe carries the raw
+  terminal bytes (no framing), stdin is the raw input. A tty container keeps its stdin pipe open even
+  without `OpenStdin` (EOF would hang up the pty). Resize = `engine_syscalls::pty::resize(cid12, relay
+  winpid, rows, cols)`, retried for 5 s because the pty appears a moment after start; `ConsoleSize` and the
+  last `resize` are applied at start.
+- exec waits (<= 10 s) for the container's `run.json` before spawning, so `exec` right after `start` works.
+- Output: two pump threads per run write the json-file log and broadcast to subscribers under one mutex.
+  Streaming responses are close-delimited; all others have Content-Length and keep-alive.
+- Named pipe: overlapped server handle (a synchronous one serialises ReadFile against WriteFile and would
+  deadlock attach).
+- Signals: `engine_syscalls::sigbox::post`; SIGKILL = TerminateProcess(137) of the `winlinux run` process.
+  `stop` = StopSignal (query, config, SIGTERM) then SIGKILL after t (query, StopTimeout, 10 s); it sets
+  `manual_stop` so restart policies do not fire. Linux pid-1 rules apply (init without handler ignores TERM).
+- Restart policy: no / on-failure[:n] / always / unless-stopped, docker's 100 ms doubling back-off, in the
+  run's waiter thread. `update` can change the policy.
+- Healthcheck (`Healthcheck` from create or image): probe = `winlinux exec` per interval; `State.Health`
+  with starting/healthy/unhealthy, last 5 log entries, `health_status` events, `(healthy)` in `ps`.
+- Networks are bookkeeping: per-container endpoint (IP, MAC, aliases, gateway) in `State.nets`
+  (persisted), IPAM 172.17.0.0/16 for bridge, 172.18+.0.0/16 for user networks (lowest free host
+  address). **The engine-side bridge plugs in at `Daemon::network_run_args` (netvol.rs): it returns the extra
+  `winlinux run` flags for the container's networks; today it is empty and containers use the host network.**
+- Volumes: `Binds` and `Mounts` -> `-v <host>:<guest>[:ro]`; a source that is a volume name
+  (`[a-zA-Z0-9][a-zA-Z0-9_.-]+`, not a drive letter) maps to `<store>/volumes/<name>/_data`; empty-source
+  volume mounts become a stable anonymous volume per (container, target).
+- HostConfig.Memory / NanoCpus (or CpuQuota/CpuPeriod) / PidsLimit -> `--memory/--cpus/--pids-limit`.
+- docker cp: GET/PUT/HEAD `archive` run the image's `tar`/`stat` in the container (`winlinux exec` when
+  running, a one-shot `winlinux run` on the container's own writable layer and mounts when stopped).
+- stats: CPU time / working set summed over the container's host processes (`proctab::peek` ->
+  GetProcessTimes/GetProcessMemoryInfo); system CPU from GetSystemTimes; network/blkio are zeros.
+
+## Shortcuts (`shortcut:` limits)
+- Containers use the host network: `-p HOST:CONT` is bookkeeping (inspect/ps/port show it) but does not
+  remap ports; container-to-container DNS by service name does not resolve in the guest.
+- pause = SIGSTOP/SIGCONT to every guest process except pid 1 (init ignores both).
+- Image id is the manifest digest (docker uses the config digest). Blobs of deleted layers stay on disk.
+  Untagging a tag a container was created from is refused (409), stricter than docker.
+- Anonymous volumes of the image `Volumes` and tmpfs mounts are not mounted. Volume contents are not seeded
+  from the image on first mount.
+- `top` has fixed `ps -ef` columns (ps_args ignored); stats one-shot sleeps 250 ms between two samples.
+- docker cp needs `tar` and `stat` in the image (busybox/GNU). Archive bodies are held in memory (<= 64 MiB).
+- Whole json log read into memory on replay; log chunks are raw read chunks; non-UTF-8 output is lossy.
+- Chunked request bodies are decoded; `Expect: 100-continue` is not handled.
+- Loopback / default pipe ACL: any local process can drive the daemon. No auth. No build/save/load/export,
+  no swarm/plugins/secrets.
+- Daemon and containers must share a Windows session (`Local\` named objects).
+- Restart policies are not re-applied when the daemon itself restarts (containers become `exited (255)`).
+
+## Findings
+- `docker run` needs: create (404 -> pull -> retry), attach (hijack) **before** start, wait before start.
+- The CLI sends `EndpointsConfig: {"default": ...}` and `NetworkMode: "default"`: both mean `bridge`.
+- Error codes matter: a 404 from create makes the CLI try to pull, so every non-image error in `create`
+  must not be 404 (it was `network default not found`).
+- moby flushes 200 headers before blocking in `/wait`; the Go client relies on it.
+- compose needs network/volume create+inspect with labels and `filters=label`, `GET /containers/json` with
+  label filters, image inspect by tag and the events stream; all in place.
+
+## Engine issues seen (not fixed here; outside this crate)
+- `chmod` via `/proc/self/fd/N` of an `O_PATH` fd on a `-v` host mount fails with EPERM (the docker CLI's
+  `cp` into a bind-mounted directory prints `chmod X: via /proc/self/fd/9: operation not permitted`, the file
+  is still written). Repro: `winlinux run -v D:\dir:/w -w /w docker:cli sh -c 'echo > /w/a; docker cp ...'` or
+  a C/Go `openat(O_PATH)` + `fchmodat("/proc/self/fd/N")`.
+- `stty size` on a fresh pty (never resized) fails with "stty: standard input"; Linux prints `0 0`.

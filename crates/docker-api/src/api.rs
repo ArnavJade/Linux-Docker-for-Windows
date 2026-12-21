@@ -1,7 +1,8 @@
 //! Docker Engine API routes (v1.24 .. v1.45 shapes).
 use crate::http::*;
+use crate::images::{self, find_image, has_label};
 use crate::state::*;
-use engine_vfs::load_image;
+use crate::{events, exec, extra, netvol};
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -17,12 +18,12 @@ pub enum Resp {
 }
 use Resp::*;
 
-type Conn = Box<dyn Duplex>;
+pub type Conn = Box<dyn Duplex>;
 
 const API: &str = "1.45";
 const KERNEL: &str = "6.6.0-winlinux";
 
-fn err(code: u16, m: impl Into<String>) -> io::Result<Resp> {
+pub fn err(code: u16, m: impl Into<String>) -> io::Result<Resp> {
     Ok(Json(code, json!({"message": m.into()})))
 }
 
@@ -59,19 +60,37 @@ pub fn route(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
         }
         ("GET", ["version"]) => Ok(Json(200, version())),
         ("GET", ["info"]) => Ok(Json(200, info(d))),
-        ("GET", ["events"]) => {
-            // shortcut: no events are generated; held open until the client leaves.
-            stream_head(conn.as_mut(), 200, "application/json")?;
-            let mut b = [0u8; 256];
-            while matches!(conn.read(&mut b), Ok(1..)) {}
-            Ok(Done)
-        }
-        ("GET", ["images", "json"]) => images_list(d),
+        ("GET", ["system", "df"]) => Ok(Json(200, df(d))),
+        ("GET", ["events"]) => events::stream(d, req, conn),
+        ("GET", ["images", "json"]) => images::list(d, req),
         ("POST", ["images", "create"]) => images_create(d, req, conn),
         ("GET", ["images", rest @ .., "json"]) if !rest.is_empty() => {
-            image_inspect(d, &rest.join("/"))
+            images::inspect(d, &rest.join("/"))
         }
-        ("DELETE", ["images", ..]) => err(501, "image removal is not implemented yet"),
+        ("GET", ["images", rest @ .., "history"]) if !rest.is_empty() => {
+            images::history(d, &rest.join("/"))
+        }
+        ("POST", ["images", rest @ .., "tag"]) if !rest.is_empty() => {
+            images::tag(d, &rest.join("/"), req)
+        }
+        ("DELETE", ["images", rest @ ..]) if !rest.is_empty() => {
+            images::delete(d, &rest.join("/"), req)
+        }
+        ("GET", ["networks"]) => netvol::net_list(d, req),
+        ("POST", ["networks", "create"]) => netvol::net_create(d, req),
+        ("POST", ["networks", "prune"]) => netvol::net_prune(d),
+        ("GET", ["networks", id]) => netvol::net_inspect(d, id, req),
+        ("DELETE", ["networks", id]) => netvol::net_delete(d, id),
+        ("POST", ["networks", id, "connect"]) => netvol::net_attach(d, id, true, req),
+        ("POST", ["networks", id, "disconnect"]) => netvol::net_attach(d, id, false, req),
+        ("GET", ["volumes"]) => netvol::vol_list(d, req),
+        ("POST", ["volumes", "create"]) => netvol::vol_create(d, req),
+        ("POST", ["volumes", "prune"]) => netvol::vol_prune(d, req),
+        ("GET", ["volumes", n]) => netvol::vol_inspect(d, n),
+        ("DELETE", ["volumes", n]) => netvol::vol_delete(d, n, req.flag("force")),
+        ("POST", ["exec", id, "start"]) => exec::start(d, id, req, conn),
+        ("POST", ["exec", id, "resize"]) => exec::resize(d, id, req),
+        ("GET", ["exec", id, "json"]) => exec::inspect(d, id),
         ("POST", ["containers", "create"]) => create(d, req),
         ("GET", ["containers", "json"]) => containers_list(d, req),
         ("POST", ["containers", "prune"]) => {
@@ -86,9 +105,6 @@ pub fn route(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
                 200,
                 json!({"ContainersDeleted": gone, "SpaceReclaimed": 0}),
             ))
-        }
-        (_, ["exec", ..]) | ("POST", ["containers", _, "exec"]) => {
-            err(501, "exec is not implemented yet")
         }
         (_, ["containers", id, rest @ ..]) => {
             let c = match d.find(id) {
@@ -114,7 +130,7 @@ fn version() -> Value {
             "Os": "linux", "Arch": "amd64", "KernelVersion": KERNEL}}]})
 }
 
-fn mem_total() -> u64 {
+pub fn mem_total() -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: MEMORYSTATUSEX is plain data with dwLength set as the API requires.
     unsafe {
@@ -130,25 +146,77 @@ fn mem_total() -> u64 {
 
 fn info(d: &Daemon) -> Value {
     let cs = d.list();
-    let running = cs
-        .iter()
-        .filter(|c| lock(&c.st).status == "running")
-        .count();
-    let images = engine_vfs::list_images(&d.store).map_or(0, |v| v.len());
-    json!({"ID": "winlinux", "Containers": cs.len(), "ContainersRunning": running, "ContainersPaused": 0,
+    let count = |f: &dyn Fn(&St) -> bool| cs.iter().filter(|c| f(&lock(&c.st))).count();
+    let (running, paused) = (
+        count(&|s| s.status == "running"),
+        count(&|s| s.status == "running" && s.paused),
+    );
+    let images = engine_vfs::image_records(&d.store).map_or(0, |v| v.len());
+    json!({"ID": "winlinux", "Containers": cs.len(), "ContainersRunning": running - paused, "ContainersPaused": paused,
         "ContainersStopped": cs.len() - running, "Images": images, "Driver": "winlinux-overlay",
         "DriverStatus": [], "DockerRootDir": d.store.root.to_string_lossy(), "LoggingDriver": "json-file",
-        "CgroupDriver": "cgroupfs", "CgroupVersion": "2", "Plugins": {"Volume": ["local"], "Network": ["host"], "Authorization": null, "Log": ["json-file"]},
-        "MemoryLimit": false, "SwapLimit": false, "KernelVersion": KERNEL, "OperatingSystem": "winlinux",
+        "CgroupDriver": "cgroupfs", "CgroupVersion": "2", "Plugins": {"Volume": ["local"], "Network": ["bridge", "host", "null"], "Authorization": null, "Log": ["json-file"]},
+        "MemoryLimit": true, "SwapLimit": false, "KernelVersion": KERNEL, "OperatingSystem": "winlinux",
         "OSType": "linux", "Architecture": "x86_64", "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()),
         "MemTotal": mem_total(), "Name": std::env::var("COMPUTERNAME").unwrap_or_else(|_| "winlinux".into()),
         "ServerVersion": "0.1.0", "SecurityOptions": [], "Swarm": {"LocalNodeState": "inactive"}, "Labels": [],
+        "DefaultRuntime": "runc", "Runtimes": {"runc": {"path": "runc"}}, "SystemTime": now(),
         "ExperimentalBuild": false, "IndexServerAddress": "https://index.docker.io/v1/"})
+}
+
+/// `docker system df`.
+fn df(d: &Daemon) -> Value {
+    let recs = engine_vfs::image_records(&d.store).unwrap_or_default();
+    let mut seen = Vec::new();
+    let mut imgs = Vec::new();
+    for r in &recs {
+        if seen.contains(&r["manifest_digest"]) {
+            continue;
+        }
+        seen.push(r["manifest_digest"].clone());
+        let tags: Vec<String> = recs
+            .iter()
+            .filter(|o| o["manifest_digest"] == r["manifest_digest"])
+            .filter_map(|o| o["name"].as_str().map(String::from))
+            .collect();
+        let mut v = images::summary(d, r, &tags);
+        v["Containers"] = json!(
+            d.list()
+                .iter()
+                .filter(|c| c.image_id == images::rec_id(r))
+                .count()
+        );
+        imgs.push(v);
+    }
+    let total: u64 = imgs.iter().filter_map(|i| i["Size"].as_u64()).sum();
+    let cs: Vec<Value> = d
+        .list()
+        .iter()
+        .map(|c| container_summary(d, c, &lock(&c.st)))
+        .collect();
+    let vols: Vec<Value> = netvol::vol_list(d, &Req::empty())
+        .ok()
+        .and_then(|r| {
+            if let Json(_, v) = r {
+                Some(v["Volumes"].clone())
+            } else {
+                None
+            }
+        })
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mut v| {
+            v["UsageData"] = json!({"Size": 0, "RefCount": 0});
+            v
+        })
+        .collect();
+    json!({"LayersSize": total, "Images": imgs, "Containers": cs, "Volumes": vols, "BuildCache": []})
 }
 
 // ---------------------------------------------------------------- images
 
-fn unix(t: &str) -> i64 {
+pub fn unix(t: &str) -> i64 {
     // "2026-04-16T23:53:26.8Z" -> unix seconds (days-from-civil inverse).
     let n = |a: usize, b: usize| t.get(a..b).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
     let (y, mo, da) = (n(0, 4) - i64::from(n(5, 7) <= 2), n(5, 7), n(8, 10));
@@ -157,37 +225,6 @@ fn unix(t: &str) -> i64 {
     let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + da - 1;
     let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
     days * 86400 + n(11, 13) * 3600 + n(14, 16) * 60 + n(17, 19)
-}
-
-fn image_summary(rec: &Value) -> Value {
-    let created = rec["config"]["created"].as_str().unwrap_or("");
-    json!({"Id": rec["manifest_digest"], "ParentId": "", "RepoTags": [rec["name"]], "RepoDigests": [],
-        "Created": unix(created), "Size": 0, "SharedSize": -1, "VirtualSize": 0, "Labels": null, "Containers": -1})
-}
-
-fn images_list(d: &Daemon) -> io::Result<Resp> {
-    let names = engine_vfs::list_images(&d.store).map_err(io::Error::other)?;
-    let v: Vec<Value> = names
-        .iter()
-        .filter_map(|n| load_image(&d.store, n).ok())
-        .map(|r| image_summary(&r))
-        .collect();
-    Ok(Json(200, Value::Array(v)))
-}
-
-fn image_inspect(d: &Daemon, name: &str) -> io::Result<Resp> {
-    let Ok(rec) = load_image(&d.store, name) else {
-        return err(404, format!("No such image: {name}"));
-    };
-    let cfg = &rec["config"];
-    Ok(Json(
-        200,
-        json!({"Id": rec["manifest_digest"], "RepoTags": [rec["name"]], "RepoDigests": [], "Parent": "", "Comment": "",
-            "Created": cfg["created"], "Container": "", "DockerVersion": "", "Author": "", "Config": cfg["config"],
-            "Architecture": cfg["architecture"], "Os": cfg["os"], "Size": 0, "VirtualSize": 0,
-            "GraphDriver": {"Name": "winlinux-overlay", "Data": null},
-            "RootFS": {"Type": "layers", "Layers": cfg["rootfs"]["diff_ids"]}, "Metadata": {}}),
-    ))
 }
 
 fn images_create(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
@@ -217,6 +254,8 @@ fn images_create(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
     }
     match r {
         Ok(rec) => {
+            let name = rec["name"].as_str().unwrap_or(&image).to_string();
+            d.event("image", "pull", &name, json!({"name": name}));
             line(
                 json!({"status": format!("Digest: {}", rec["manifest_digest"].as_str().unwrap_or(""))}),
             )?;
@@ -241,15 +280,37 @@ fn create(d: &Arc<Daemon>, req: &Req) -> io::Result<Resp> {
     if image.is_empty() {
         return err(400, "Config.Image must be specified");
     }
-    let Ok(rec) = load_image(&d.store, &image) else {
+    let name = req
+        .query
+        .get("name")
+        .map(|s| s.as_str())
+        .filter(|n| !n.is_empty());
+    if let Some(n) = name
+        .map(|n| n.trim_start_matches('/'))
+        .filter(|n| !extra::valid_name(n))
+    {
+        return err(
+            400,
+            format!("Invalid container name ({n}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"),
+        );
+    }
+    let Some(rec) = find_image(d, &image) else {
         return err(404, format!("No such image: {image}"));
     };
     let icfg = &rec["config"]["config"];
     let src = b.clone();
     let given = |k: &str| src.get(k).filter(|v| !v.is_null()).cloned();
     // Docker: an Entrypoint override without a Cmd drops the image's Cmd.
-    let ep_given = given("Entrypoint").map(|v| strs(&v));
-    let cmd_given = given("Cmd").map(|v| strs(&v)).filter(|c| !c.is_empty());
+    let ep_given = given("Entrypoint").map(|v| match v {
+        Value::String(s) => vec![s],
+        v => strs(&v),
+    });
+    let cmd_given = given("Cmd")
+        .map(|v| match v {
+            Value::String(s) => vec![s],
+            v => strs(&v),
+        })
+        .filter(|c| !c.is_empty());
     let mut ep = ep_given
         .clone()
         .unwrap_or_else(|| strs(&icfg["Entrypoint"]));
@@ -277,6 +338,15 @@ fn create(d: &Arc<Daemon>, req: &Req) -> io::Result<Resp> {
             .filter(|v| v.as_str() != Some(""))
             .unwrap_or_else(|| icfg[k].clone())
     };
+    let merge = |k: &str| {
+        let mut m = icfg[k].as_object().cloned().unwrap_or_default();
+        m.extend(
+            given(k)
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default(),
+        );
+        Value::Object(m)
+    };
     b.insert("Entrypoint".into(), json!(ep));
     b.insert("Cmd".into(), json!(cmd));
     b.insert("Env".into(), json!(env));
@@ -285,10 +355,17 @@ fn create(d: &Arc<Daemon>, req: &Req) -> io::Result<Resp> {
         json!(pick("WorkingDir").as_str().unwrap_or("")),
     );
     b.insert("User".into(), json!(pick("User").as_str().unwrap_or("")));
-    b.entry("Labels").or_insert(json!({}));
+    b.insert("Labels".into(), merge("Labels"));
+    b.insert("ExposedPorts".into(), merge("ExposedPorts"));
+    for k in ["StopSignal", "Healthcheck"] {
+        if given(k).is_none() && !icfg[k].is_null() {
+            b.insert(k.into(), icfg[k].clone());
+        }
+    }
+    b.insert("_ImageName".into(), rec["name"].clone());
     b.entry("HostConfig").or_insert(json!({}));
     let c = match d.create(
-        req.query.get("name").map(|s| s.as_str()),
+        name,
         &image,
         rec["manifest_digest"].as_str().unwrap_or(""),
         Value::Object(b),
@@ -296,37 +373,190 @@ fn create(d: &Arc<Daemon>, req: &Req) -> io::Result<Resp> {
         Ok(c) => c,
         Err((s, m)) => return err(s, m),
     };
+    // Named volumes are created now (like docker) and the networks joined.
+    let r = d
+        .mount_specs(&c.cfg, &c.id, true)
+        .map(|_| ())
+        .map_err(|e| (400, e))
+        .and_then(|_| d.join_create_networks(&c));
+    if let Err((s, m)) = r {
+        d.remove(&c);
+        return err(s, m);
+    }
+    d.cevent(&c, "create", json!({}));
     Ok(Json(201, json!({"Id": c.id, "Warnings": []})))
 }
 
-fn status_line(st: &St) -> String {
-    match st.status {
-        "running" => format!("Up {}", st.started),
-        "created" => "Created".into(),
-        _ => format!("Exited ({}) {}", st.code, st.finished),
+/// Seconds as docker's "Up 5 minutes" style duration.
+fn human(secs: i64) -> String {
+    let (m, h, dd) = (secs / 60, secs / 3600, secs / 86400);
+    match secs {
+        i64::MIN..=0 => "Less than a second".into(),
+        1..=59 => format!("{secs} seconds"),
+        60..=119 => "About a minute".into(),
+        _ if m < 60 => format!("{m} minutes"),
+        _ if h < 2 => "About an hour".into(),
+        _ if h < 48 => format!("{h} hours"),
+        _ if dd < 14 => format!("{dd} days"),
+        _ if dd < 60 => format!("{} weeks", dd / 7),
+        _ if dd < 730 => format!("{} months", dd / 30),
+        _ => format!("{} years", dd / 365),
     }
 }
 
+fn now_unix() -> i64 {
+    unix(&now())
+}
+
+fn status_line(st: &St) -> String {
+    let health = match st.health["Status"].as_str() {
+        Some("starting") => " (health: starting)",
+        Some("healthy") => " (healthy)",
+        Some("unhealthy") => " (unhealthy)",
+        _ => "",
+    };
+    match st.state_name() {
+        "running" => format!("Up {}{health}", human(now_unix() - unix(&st.started))),
+        "paused" => format!("Up {} (Paused)", human(now_unix() - unix(&st.started))),
+        "created" => "Created".into(),
+        "restarting" => format!(
+            "Restarting ({}) {} ago",
+            st.code,
+            human(now_unix() - unix(&st.finished))
+        ),
+        _ => format!(
+            "Exited ({}) {} ago",
+            st.code,
+            human(now_unix() - unix(&st.finished))
+        ),
+    }
+}
+
+/// (inspect `Ports` map, `ps` port list) from ExposedPorts and the running container's
+/// published ports.
+fn ports(cfg: &Value, bound: &Value) -> (Value, Value) {
+    let mut map = serde_json::Map::new();
+    let mut list = Vec::new();
+    for k in cfg["ExposedPorts"]
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.keys())
+    {
+        map.entry(k.clone()).or_insert(Value::Null);
+    }
+    for (k, v) in bound.as_object().into_iter().flatten() {
+        map.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &map {
+        let (p, t) = k.split_once('/').unwrap_or((k, "tcp"));
+        let private: u64 = p.parse().unwrap_or(0);
+        match v.as_array().filter(|a| !a.is_empty()) {
+            Some(a) => list.extend(a.iter().map(|x| {
+                json!({"IP": x["HostIp"].as_str().unwrap_or("0.0.0.0"), "PrivatePort": private,
+                    "PublicPort": x["HostPort"].as_str().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0), "Type": t})
+            })),
+            None => list.push(json!({"PrivatePort": private, "Type": t})),
+        }
+    }
+    (Value::Object(map), Value::Array(list))
+}
+
+fn container_summary(d: &Daemon, c: &Container, st: &St) -> Value {
+    let argv = [strs(&c.cfg["Entrypoint"]), strs(&c.cfg["Cmd"])].concat();
+    let mode = c.cfg["HostConfig"]["NetworkMode"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .unwrap_or("default");
+    let mounts: Vec<Value> = d
+        .mount_specs(&c.cfg, &c.id, false)
+        .unwrap_or_default()
+        .iter()
+        .map(|m| m.json())
+        .collect();
+    json!({"Id": c.id, "Names": [format!("/{}", c.name())], "Image": c.image, "ImageID": c.image_id,
+        "Command": argv.join(" "), "Created": unix(&c.created), "Ports": ports(&c.cfg, &st.ports).1, "Labels": c.cfg["Labels"],
+        "State": st.state_name(), "Status": status_line(st), "HostConfig": {"NetworkMode": mode},
+        "NetworkSettings": {"Networks": st.nets}, "Mounts": mounts, "SizeRw": 0, "SizeRootFs": 0})
+}
+
+fn container_matches(
+    d: &Daemon,
+    c: &Container,
+    st: &St,
+    f: &std::collections::HashMap<String, Vec<String>>,
+) -> bool {
+    let name = c.name();
+    let anc = |v: &str| {
+        let n = engine_vfs::registry::ImageRef::parse(v).name();
+        c.image_id
+            .strip_prefix("sha256:")
+            .is_some_and(|h| h.starts_with(v.strip_prefix("sha256:").unwrap_or(v)))
+            || [c.cfg["_ImageName"].as_str().unwrap_or(""), &c.image]
+                .iter()
+                .any(|i| *i == v || engine_vfs::registry::ImageRef::parse(i).name() == n)
+    };
+    let rel = |v: &str| d.find(v).ok().map(|o| o.created.clone());
+    f.iter().all(|(k, vs)| {
+        let any = |g: &dyn Fn(&str) -> bool| vs.iter().any(|v| g(v));
+        match k.as_str() {
+            "label" => vs.iter().all(|l| has_label(&c.cfg["Labels"], l)),
+            "name" => any(&|v| {
+                name.contains(
+                    v.trim_start_matches('/')
+                        .trim_start_matches('^')
+                        .trim_end_matches('$'),
+                )
+            }),
+            "id" => any(&|v| c.id.starts_with(v)),
+            "status" => any(&|v| st.state_name() == v),
+            "ancestor" => any(&anc),
+            "network" => any(&|v| {
+                st.nets.as_object().is_some_and(|o| {
+                    o.iter().any(|(n, e)| {
+                        n == v || e["NetworkID"].as_str().is_some_and(|i| i.starts_with(v))
+                    })
+                })
+            }),
+            "exited" => st.status == "exited" && any(&|v| v.parse::<i64>().ok() == Some(st.code)),
+            "health" => any(&|v| st.health["Status"].as_str().unwrap_or("none") == v),
+            "volume" => any(&|v| {
+                d.mount_specs(&c.cfg, &c.id, false)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|m| m.name == v || m.target == v || m.source == v)
+            }),
+            "before" => any(&|v| rel(v).is_some_and(|t| c.created < t)),
+            "since" => any(&|v| rel(v).is_some_and(|t| c.created > t)),
+            "publish" | "expose" => true,
+            _ => true,
+        }
+    })
+}
+
 fn containers_list(d: &Daemon, req: &Req) -> io::Result<Resp> {
-    let all = req.flag("all");
+    let f = req.filters();
+    let limit = req
+        .query
+        .get("limit")
+        .and_then(|l| l.parse::<usize>().ok())
+        .filter(|l| *l > 0);
+    let all = req.flag("all") || limit.is_some() || f.contains_key("status");
     let v: Vec<Value> = d
         .list()
         .iter()
         .filter_map(|c| {
             let st = lock(&c.st);
-            (all || st.status == "running").then(|| {
-                let argv = [strs(&c.cfg["Entrypoint"]), strs(&c.cfg["Cmd"])].concat();
-                json!({"Id": c.id, "Names": [format!("/{}", c.name)], "Image": c.image, "ImageID": c.image_id,
-                    "Command": argv.join(" "), "Created": unix(&c.created), "Ports": [], "Labels": c.cfg["Labels"],
-                    "State": st.status, "Status": status_line(&st), "HostConfig": {"NetworkMode": "host"},
-                    "NetworkSettings": {"Networks": {}}, "Mounts": []})
-            })
+            (all || st.status == "running")
+                .then_some(&*st)
+                .filter(|st| container_matches(d, c, st, &f))
+                .map(|st| container_summary(d, c, st))
         })
+        .take(limit.unwrap_or(usize::MAX))
         .collect();
     Ok(Json(200, Value::Array(v)))
 }
 
-fn inspect(c: &Container) -> Value {
+fn inspect(d: &Daemon, c: &Container) -> Value {
     let st = lock(&c.st);
     let argv = [strs(&c.cfg["Entrypoint"]), strs(&c.cfg["Cmd"])].concat();
     let mut cfg = c.cfg.clone();
@@ -334,20 +564,52 @@ fn inspect(c: &Container) -> Value {
         .as_object_mut()
         .and_then(|o| o.remove("HostConfig"))
         .unwrap_or(Value::Null);
+    if let Some(o) = cfg.as_object_mut() {
+        o.retain(|k, _| !k.starts_with('_') && k != "NetworkingConfig");
+    }
     let mut hc = if hc.is_object() { hc } else { json!({}) };
-    hc["NetworkMode"] = json!("host");
+    if hc["NetworkMode"].as_str().is_none_or(str::is_empty) {
+        hc["NetworkMode"] = json!("default");
+    }
     hc["AutoRemove"] = json!(hc["AutoRemove"].as_bool().unwrap_or(false));
-    cfg["Hostname"] = json!(c.cid());
+    hc["RestartPolicy"] = st.policy.clone();
+    hc["LogConfig"] = json!({"Type": "json-file", "Config": {}});
+    if cfg["Hostname"].as_str().is_none_or(str::is_empty) {
+        cfg["Hostname"] = json!(c.cid());
+    }
     cfg["Image"] = json!(c.image);
+    let first = st.nets["bridge"]
+        .as_object()
+        .map(|_| &st.nets["bridge"])
+        .or_else(|| st.nets.as_object().and_then(|o| o.values().next()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mounts: Vec<Value> = d
+        .mount_specs(&c.cfg, &c.id, false)
+        .unwrap_or_default()
+        .iter()
+        .map(|m| m.json())
+        .collect();
+    let execs: Vec<String> = lock(&d.execs)
+        .values()
+        .filter(|e| e.cid == c.id)
+        .map(|e| e.id.clone())
+        .collect();
+    let mut state = json!({"Status": st.state_name(), "Running": st.status == "running", "Paused": st.paused,
+        "Restarting": st.restarting, "OOMKilled": false, "Dead": false, "Pid": st.pid, "ExitCode": st.code, "Error": "",
+        "StartedAt": st.started, "FinishedAt": st.finished});
+    if !st.health.is_null() {
+        state["Health"] = st.health.clone();
+    }
     json!({"Id": c.id, "Created": c.created, "Path": argv.first(), "Args": argv.get(1..).unwrap_or(&[]),
-        "State": {"Status": st.status, "Running": st.status == "running", "Paused": false, "Restarting": false,
-            "OOMKilled": false, "Dead": false, "Pid": st.pid, "ExitCode": st.code, "Error": "",
-            "StartedAt": st.started, "FinishedAt": st.finished},
-        "Image": c.image_id, "ResolvConfPath": "", "HostnamePath": "", "HostsPath": "",
-        "LogPath": c.dir.join(format!("{}-json.log", c.id)).to_string_lossy(), "Name": format!("/{}", c.name),
-        "RestartCount": 0, "Driver": "winlinux-overlay", "Platform": "linux", "MountLabel": "", "ProcessLabel": "",
-        "AppArmorProfile": "", "ExecIDs": null, "HostConfig": hc, "Config": cfg, "Mounts": [],
-        "NetworkSettings": {"Bridge": "", "Ports": {}, "Networks": {}, "IPAddress": "", "MacAddress": ""}})
+        "State": state, "Image": c.image_id, "ResolvConfPath": "", "HostnamePath": "", "HostsPath": "",
+        "LogPath": c.dir.join(format!("{}-json.log", c.id)).to_string_lossy(), "Name": format!("/{}", c.name()),
+        "RestartCount": st.restarts, "Driver": "winlinux-overlay", "Platform": "linux", "MountLabel": "", "ProcessLabel": "",
+        "AppArmorProfile": "", "ExecIDs": if execs.is_empty() { Value::Null } else { json!(execs) },
+        "HostConfig": hc, "Config": cfg, "Mounts": mounts,
+        "NetworkSettings": {"Bridge": "", "SandboxID": "", "Ports": ports(&c.cfg, &st.ports).0, "Networks": st.nets,
+            "IPAddress": first["IPAddress"].as_str().unwrap_or(""), "Gateway": first["Gateway"].as_str().unwrap_or(""),
+            "IPPrefixLen": first["IPPrefixLen"].as_u64().unwrap_or(0), "MacAddress": first["MacAddress"].as_str().unwrap_or("")}})
 }
 
 fn container_op(
@@ -360,7 +622,7 @@ fn container_op(
 ) -> io::Result<Resp> {
     let not_running = || err(409, format!("Container {} is not running", c.id));
     match (m, rest) {
-        ("GET", ["json"]) => Ok(Json(200, inspect(c))),
+        ("GET", ["json"]) => Ok(Json(200, inspect(d, c))),
         ("POST", ["start"]) => match c.start(d) {
             Ok(true) => Ok(Empty(204)),
             Ok(false) => Ok(Empty(304)),
@@ -385,22 +647,54 @@ fn container_op(
                 return err(400, "invalid signal");
             };
             match c.signal(sig) {
-                Ok(()) => Ok(Empty(204)),
+                Ok(()) => {
+                    d.cevent(c, "kill", json!({"signal": sig.to_string()}));
+                    Ok(Empty(204))
+                }
                 Err(e) if e == "not running" => not_running(),
                 Err(e) => err(500, e),
             }
         }
-        ("POST", ["stop"]) => Ok(stop(c, req)),
+        ("POST", ["stop"]) => Ok(stop(d, c, req)),
         ("POST", ["restart"]) => {
             if lock(&c.st).status == "running" {
-                stop(c, req);
+                stop(d, c, req);
             }
             match c.start(d) {
-                Ok(_) => Ok(Empty(204)),
+                Ok(_) => {
+                    d.cevent(c, "restart", json!({}));
+                    Ok(Empty(204))
+                }
                 Err(e) => err(500, e),
             }
         }
-        ("POST", ["resize"]) => Ok(Empty(200)), // shortcut: no pty yet, nothing to resize
+        ("POST", ["resize"]) => {
+            let n = |k: &str| req.query.get(k).and_then(|v| v.parse::<u16>().ok());
+            let (Some(rows), Some(cols)) = (n("h"), n("w")) else {
+                return err(400, "invalid resize dimensions");
+            };
+            if lock(&c.st).status != "running" {
+                return err(
+                    409,
+                    format!(
+                        "cannot resize a stopped container: Container {} is not running",
+                        c.id
+                    ),
+                );
+            }
+            if c.tty() {
+                c.resize(rows, cols);
+            }
+            Ok(Empty(200))
+        }
+        ("POST", ["exec"]) => exec::create(d, c, req),
+        ("POST", ["pause"]) => extra::pause(d, c, true),
+        ("POST", ["unpause"]) => extra::pause(d, c, false),
+        ("POST", ["rename"]) => extra::rename(d, c, req),
+        ("POST", ["update"]) => extra::update(c, req),
+        ("GET", ["top"]) => extra::top(c),
+        ("GET", ["stats"]) => extra::stats(c, req, conn),
+        ("GET" | "PUT" | "HEAD", ["archive"]) => extra::archive(d, c, req, conn),
         ("DELETE", []) => {
             if lock(&c.st).status == "running" {
                 if !req.flag("force") {
@@ -412,6 +706,7 @@ fn container_op(
                         ),
                     );
                 }
+                lock(&c.st).manual_stop = true;
                 let _ = c.signal(9);
                 c.wait_stopped(Duration::from_secs(30));
             }
@@ -424,7 +719,7 @@ fn container_op(
     }
 }
 
-fn stop(c: &Container, req: &Req) -> Resp {
+fn stop(d: &Daemon, c: &Container, req: &Req) -> Resp {
     if lock(&c.st).status != "running" {
         return Empty(304);
     }
@@ -432,23 +727,28 @@ fn stop(c: &Container, req: &Req) -> Resp {
         .query
         .get("t")
         .and_then(|t| t.parse::<u64>().ok())
+        .or_else(|| c.cfg["StopTimeout"].as_u64())
         .unwrap_or(10);
     let sig = req
         .query
         .get("signal")
         .and_then(|s| parse_signal(s))
+        .or_else(|| c.cfg["StopSignal"].as_str().and_then(parse_signal))
         .unwrap_or(15);
-    // shortcut: the configured StopSignal is not read from the image; SIGTERM unless given.
-    let _ = c.signal(sig);
+    lock(&c.st).manual_stop = true;
+    if c.signal(sig).is_ok() {
+        d.cevent(c, "kill", json!({"signal": sig.to_string()}));
+    }
     if !c.wait_stopped(Duration::from_secs(t)) {
         let _ = c.signal(9);
         c.wait_stopped(Duration::from_secs(30));
     }
+    d.cevent(c, "stop", json!({}));
     Empty(204)
 }
 
 /// Docker's multiplexed stream frame (raw bytes for a tty).
-fn frame(tty: bool, stream: u8, data: &[u8]) -> Vec<u8> {
+pub fn frame(tty: bool, stream: u8, data: &[u8]) -> Vec<u8> {
     if tty {
         return data.to_vec();
     }

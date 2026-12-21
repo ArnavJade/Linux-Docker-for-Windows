@@ -200,7 +200,7 @@ struct Network {
 impl Network {
     /// Joins this process to the network and publishes the ports. Returns the value
     /// `winlinux exec` configures itself with (None = host network).
-    fn join(&self) -> Result<Option<String>, String> {
+    fn join(&self, store: &Store) -> Result<Option<String>, String> {
         use engine_syscalls::bridge;
         let default = if self.publish.is_empty() && self.ip.is_none() {
             "host"
@@ -211,7 +211,18 @@ impl Network {
             "host" => return Ok(None), // -p has no effect, as in docker
             "bridge" => "",
             "none" => "none:",
-            m => return Err(format!("network {m} not found")),
+            m => {
+                // `container:ID`: the address and ports of a running container
+                let Some(id) = m.strip_prefix("container:") else {
+                    return Err(format!("network {m} not found"));
+                };
+                let f = store.container_dir(id).join("run.json");
+                let spec = std::fs::read(&f).map_err(|_| format!("No such container: {id}"))?;
+                let spec: Value = serde_json::from_slice(&spec).map_err(|e| e.to_string())?;
+                let net = spec["net"].as_str().map(String::from);
+                net.as_deref().map(bridge::configure).transpose()?;
+                return Ok(net);
+            }
         };
         let ip = match self.ip {
             Some(ip) if bridge::claim(ip) => ip,
@@ -565,7 +576,7 @@ fn run_container(
     }
     let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
     contain_children(&id, limits);
-    let net = nw.join()?;
+    let net = nw.join(store)?;
     let host = nw.hostname.clone().unwrap_or_else(|| id.clone());
     set_hostname(&host);
     let mut p = Process::new(ov, &id, strace)?;

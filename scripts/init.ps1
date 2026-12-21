@@ -281,6 +281,8 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       if ($left -gt 0) { Get-Process -Id $kids -ErrorAction SilentlyContinue | Stop-Process -Force }
     }
   }
+  # the real docker CLI (Linux, runs inside winlinux) drives the daemon below
+  if ($Stage -ge 5) { Invoke-Step 'pull-docker-cli' { & $wl pull docker:cli } }
   if ($Stage -ge 5 -and -not (Test-Skip 's5-')) {
     # S5-01: Docker Engine API daemon. Integration tests (ephemeral port, own state dir) + curl on a real port.
     # cargo does not rebuild target/debug/winlinux.exe for this package's tests: use the gate's build
@@ -296,6 +298,62 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       $cid = (curl.exe -s -X POST -H 'Content-Type: application/json' --data-binary "@$body" http://127.0.0.1:23750/containers/create | ConvertFrom-Json).Id
       Invoke-Expect 's5-curl-run' 'curl-hi' { curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/start"; curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/wait"; curl.exe -s "http://127.0.0.1:23750/containers/$cid/logs?stdout=1" | Out-String }
       curl.exe -s -X DELETE "http://127.0.0.1:23750/containers/$cid?force=1" | Out-Null
+      # Real docker CLI (docker:cli image) against the daemon: run/exec/cp/volume/network/events and compose
+      function Dk { & $wl run -e DOCKER_HOST=tcp://127.0.0.1:23750 docker:cli docker @args }
+      Invoke-Expect 's5-cli-version' '^linux$' { Dk version --format '{{.Server.Os}}' }
+      Invoke-Expect 's5-cli-run' '^cli-hi$' { Dk run --rm alpine:3.20 echo cli-hi }
+      Invoke-Expect 's5-cli-exec' '^cli-exec$' {
+        Dk run -d --name gate1 -l gate=1 alpine:3.20 sleep 60
+        Dk exec gate1 echo cli-exec
+      }
+      Invoke-Expect 's5-cli-exec-exitcode' '^exit-3$' {
+        Dk exec gate1 sh -c 'exit 3'; $c = $LASTEXITCODE; $global:LASTEXITCODE = 0; "exit-$c"
+      }
+      Invoke-Expect 's5-cli-ps-top-cp' '^gate1 Up' {
+        Dk ps --filter label=gate=1 --format '{{.Names}} {{.Status}}'
+        Dk top gate1
+        Dk cp gate1:/etc/hostname - | Out-Null
+        Dk rm -f gate1
+      }
+      Invoke-Expect 's5-cli-volume-network' '^persisted$' {
+        Dk network create gatenet; Dk volume create gatevol
+        Dk run --rm -v gatevol:/d --network gatenet alpine:3.20 sh -c 'echo persisted > /d/f'
+        Dk run --rm -v gatevol:/d alpine:3.20 cat /d/f
+        Dk network ls --filter name=gatenet --format '{{.Name}}'; Dk volume ls -q
+        Dk network rm gatenet; Dk volume rm gatevol
+      }
+      Invoke-Expect 's5-cli-events' 'container start gate2' {
+        $since = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 1
+        Dk run --rm --name gate2 alpine:3.20 true
+        $until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 1
+        Dk events --since $since --until $until --filter event=start --format '{{.Type}} {{.Action}} {{.Actor.Attributes.name}}'
+      }
+      $cd = Join-Path $root '.harness/tmp/s5-compose'
+      New-Item -ItemType Directory -Force $cd | Out-Null
+      Set-Content -Path (Join-Path $cd 'compose.yaml') -Encoding ascii -Value @'
+name: s5c
+services:
+  web:
+    image: nginx:alpine
+    ports: ["28095:80"]
+    networks: {default: {aliases: [site]}}
+  db:
+    image: alpine:3.20
+    command: sh -c 'echo db-up; sleep 120'
+    volumes: ["data:/data"]
+volumes: {data: {}}
+'@
+      function Dc { & $wl run -v "${cd}:/work" -w /work -e DOCKER_HOST=tcp://127.0.0.1:23750 docker:cli docker compose @args }
+      Invoke-Expect 's5-cli-compose-up' 'db-up' { Dc up -d; Dc ps --format '{{.Service}} {{.State}}'; Dc logs db }
+      # service name + alias via the embedded DNS, the published port, a port already taken
+      Invoke-Expect 's5-cli-compose-net' '^net-1-1-1-1$' {
+        $r = Dc exec db sh -c 'sleep 1; for h in web site; do wget -qO- http://$h/ | grep -c "<title>Welcome"; done'
+        $p = @(curl.exe -s --retry 10 --retry-connrefused http://127.0.0.1:28095/ | Select-String '<title>Welcome').Count
+        $t = @(Dk run --rm -p 28095:80 alpine:3.20 true 2>&1 | Select-String 'already allocated').Count
+        $global:LASTEXITCODE = 0
+        "net-$($r -join '-')-$p-$t"
+      }
+      Invoke-Expect 's5-cli-compose-exec-down' '^compose-exec$' { Dc exec web echo compose-exec; Dc down -v }
     } finally { Stop-Process -Id $dp.Id -Force -ErrorAction SilentlyContinue }
   }
 }

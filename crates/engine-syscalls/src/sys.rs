@@ -2243,7 +2243,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             // setuid/setgid: privileged sets all three, otherwise only the effective id
             let mut c = p.cred.lock().unwrap();
             let v = a[0] as u32;
-            let new = if c.uid[1] == 0 {
+            let new = if c.may_set(nr == 106) {
                 [v; 3]
             } else {
                 [u32::MAX, v, u32::MAX]
@@ -2275,7 +2275,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         116 => {
             let mut c = p.cred.lock().unwrap();
-            if c.uid[1] != 0 {
+            if !c.may_set(true) {
                 return Err(EPERM);
             }
             if a[0] > 65536 {
@@ -2471,6 +2471,16 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 2 => seccomp_filter(p, 0, a[2]),
                 _ => Err(EINVAL),
             },
+            // GET/SET_SECUREBITS (libcap-ng needs it). shortcut: only SECBIT_KEEP_CAPS exists.
+            27 => ok((p.cred.lock().unwrap().caps.keep as u64) << 4),
+            28 => {
+                let k = &mut p.cred.lock().unwrap().caps;
+                if k.eff & CAP_SETPCAP == 0 || a[1] & !0x10 != 0 {
+                    return Err(EPERM);
+                }
+                k.keep = a[1] != 0;
+                ok(0)
+            }
             29 => ok(0),     // SET_TIMERSLACK
             30 => ok(50000), // GET_TIMERSLACK (ns)
             // PR_CAP_AMBIENT: shortcut: no ambient set; RAISE fails, the rest are empty.

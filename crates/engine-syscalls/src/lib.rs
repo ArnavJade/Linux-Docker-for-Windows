@@ -90,10 +90,15 @@ pub struct Cred {
 }
 
 impl Cred {
+    /// CAP_SETGID / CAP_SETUID.
+    pub fn may_set(&self, gid: bool) -> bool {
+        self.caps.eff & (if gid { 1 << 6 } else { 1 << 7 }) != 0
+    }
+
     /// setres[ug]id semantics: u32::MAX = unchanged; unprivileged callers may only
     /// pick among their current real/effective/saved ids.
     pub fn set(&mut self, gid: bool, new: [u32; 3]) -> R<()> {
-        let privileged = self.uid[1] == 0;
+        let privileged = self.may_set(gid);
         let old = self.uid;
         let cur = if gid { &mut self.gid } else { &mut self.uid };
         if !privileged && new.iter().any(|&v| v != u32::MAX && !cur.contains(&v)) {

@@ -703,7 +703,7 @@ fn is_loopback(a: &[u8]) -> bool {
 
 /// A destination sockaddr from guest memory, in Windows terms.
 fn read_dest(p: &Process, s: &Sock, a: u64, len: u64) -> R<Vec<u8>> {
-    crate::bridge::dest(read_addr(p, a, len)?, s.ty == 2)
+    crate::bridge::dest(read_addr(p, a, len)?, s.ty != 1)
 }
 
 fn read_addr(p: &Process, a: u64, len: u64) -> R<Vec<u8>> {
