@@ -30,7 +30,20 @@ pub fn serve(
     upstream: Vec<String>,
     lookup: impl Fn(&str) -> Option<Vec<Ipv4Addr>> + Send + 'static,
 ) -> io::Result<Dns> {
-    start(UdpSocket::bind((at, 53))?, upstream, lookup)
+    start(bind((at, 53).into())?, upstream, lookup)
+}
+
+/// The server of the container's previous run (docker restart) lets go of the address
+/// only after its receive timeout.
+fn bind(at: SocketAddr) -> io::Result<UdpSocket> {
+    let mut tries = 0;
+    loop {
+        match UdpSocket::bind(at) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && tries < 30 => tries += 1,
+            r => return r,
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn start(
@@ -134,6 +147,14 @@ fn answer(q: &[u8], ty: u16, ips: &[Ipv4Addr]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_run_gets_the_address_of_the_old_one() {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = s.local_addr().unwrap();
+        drop(start(s, vec![], |_| None).unwrap());
+        assert_eq!(bind(at).unwrap().local_addr().unwrap(), at);
+    }
 
     fn query(name: &str, ty: u16) -> Vec<u8> {
         let mut q = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];

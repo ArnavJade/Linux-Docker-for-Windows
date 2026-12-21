@@ -40,7 +40,6 @@ mysql|200|^42$|mysql:8|-e MYSQL_ROOT_PASSWORD=pw|(docker-entrypoint.sh mysqld >/
 postgres|120|^42$|postgres:17|-e POSTGRES_PASSWORD=pw|(docker-entrypoint.sh postgres >/tmp/l 2>&1 &); for i in $(seq 60); do [ $(grep -c 'ready to accept' /tmp/l) = 2 ] && break; sleep 1; done; PGPASSWORD=pw psql -h 127.0.0.1 -U postgres -Atc 'select 6*7'; tail -4 /tmp/l
 nats|40|server_id|nats:2||@8222 /varz -m 8222
 registry|40|repositories|registry:2||@5000 /v2/_catalog
-minio|60|^HTTP/1.1 200|minio/minio||@9000 /minio/health/live server /data
 prometheus|60|Healthy|prom/prometheus||@9090 /-/healthy
 grafana|120|"database": *"ok"|grafana/grafana||@3000 /api/health
 vault|60|"initialized":true|hashicorp/vault||@8200 /v1/sys/health

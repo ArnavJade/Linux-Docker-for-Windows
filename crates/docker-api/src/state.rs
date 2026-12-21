@@ -315,6 +315,7 @@ impl Container {
     }
 
     fn try_start(self: &Arc<Self>, d: &Arc<Daemon>) -> Result<bool, String> {
+        let used = d.addresses(self); // before our own lock: it takes the others'
         let mut st = lock(&self.st);
         if st.status == "running" {
             return Ok(false);
@@ -322,7 +323,7 @@ impl Container {
         let cfg = &self.cfg;
         let mut cmd = Command::new(&d.exe);
         cmd.args(self.run_args(d, self.tty())?);
-        let net = d.join_networks(self, &st.nets)?;
+        let net = d.join_networks(self, &mut st.nets, &used)?;
         cmd.args(net.args);
         let argv = [strs(&cfg["Entrypoint"]), strs(&cfg["Cmd"])].concat();
         // The merged argv is complete: neutralise winlinux's own image-entrypoint merge.
@@ -389,12 +390,12 @@ impl Container {
         .collect();
         let (c, d2) = (self.clone(), d.clone());
         std::thread::spawn(move || {
-            let _dns = net.dns; // served while the container runs
             let code = child
                 .wait()
                 .ok()
                 .and_then(|s| s.code())
                 .map_or(255, i64::from);
+            drop((net.dns, net.claim)); // held while it ran; free before a restart
             for p in pumps {
                 let _ = p.join();
             }

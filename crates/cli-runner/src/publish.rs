@@ -213,8 +213,14 @@ mod tests {
     #[test]
     fn udp_and_tcp_reach_the_target() {
         use std::io::{Read, Write};
-        let echo = TcpListener::bind("127.0.0.1:0").unwrap();
-        let to = echo.local_addr().unwrap();
+        // container port 80, served by another Windows port
+        let guest = |udp, a: SocketAddr| {
+            let ip = std::net::Ipv4Addr::new(127, 31, 255, 249);
+            let reg = engine_syscalls::ports::register(udp, ip, 80, a.port());
+            (reg, SocketAddr::from((ip, 80)))
+        };
+        let echo = TcpListener::bind("127.31.255.249:0").unwrap();
+        let (_tcp, to) = guest(false, echo.local_addr().unwrap());
         let front = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = front.local_addr().unwrap();
         std::thread::spawn(move || tcp(front, to));
@@ -231,8 +237,8 @@ mod tests {
         c.read_to_string(&mut s).unwrap();
         assert_eq!(s, "HELLO");
 
-        let echo = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let to = echo.local_addr().unwrap();
+        let echo = UdpSocket::bind("127.31.255.249:0").unwrap();
+        let (_udp, to) = guest(true, echo.local_addr().unwrap());
         let front = UdpSocket::bind("127.0.0.1:0").unwrap();
         let at = front.local_addr().unwrap();
         std::thread::spawn(move || udp(front, to));

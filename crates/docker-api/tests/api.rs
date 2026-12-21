@@ -412,6 +412,28 @@ fn autoremove_follow_logs_and_entrypoint() {
 
 #[test]
 #[ignore = "needs alpine:3.20"]
+fn two_daemons_do_not_share_an_address() {
+    let ds = [Daemon::start(), Daemon::start()];
+    let ip = |d: &Daemon| {
+        let id = d.create(json!({"Image": IMG, "Cmd": ["sleep", "30"]}));
+        let r = d.req("POST", &format!("/containers/{id}/start"), None);
+        assert_eq!(r.0, 204);
+        let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+        let ip = c["NetworkSettings"]["Networks"]["bridge"]["IPAddress"].clone();
+        (id, ip.as_str().unwrap().to_string())
+    };
+    let [a, b] = [ip(&ds[0]), ip(&ds[1])];
+    assert_ne!(a.1, b.1);
+    for (d, (id, _)) in ds.iter().zip([a, b]) {
+        std::thread::sleep(Duration::from_millis(500));
+        let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+        assert_eq!(c["State"]["Running"], true);
+        d.req("DELETE", &format!("/containers/{id}?force=1"), None);
+    }
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
 fn pull_present_image_streams_json() {
     let d = Daemon::start();
     let (st, head, b) = d.req("POST", "/images/create?fromImage=alpine&tag=3.20", None);
@@ -877,7 +899,7 @@ fn networks_and_volumes() {
     let (_, ci) = d.json("GET", &format!("/containers/{c}/json"), None);
     assert_eq!(
         ci["NetworkSettings"]["Networks"]["bridge"]["IPAddress"],
-        "172.17.0.2"
+        "172.18.0.2", // one address per container
     );
     assert_eq!(
         d.req(

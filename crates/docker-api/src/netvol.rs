@@ -87,6 +87,16 @@ pub struct Joined {
     pub args: Vec<String>,
     pub ports: Value,
     pub dns: Option<crate::dns::Dns>,
+    /// Keeps the address from other daemons and `winlinux run --ip`.
+    pub claim: Option<engine_syscalls::bridge::Claim>,
+}
+
+fn mac(ip: &str) -> String {
+    let o: Vec<u8> = ip.split('.').filter_map(|x| x.parse().ok()).collect();
+    match o[..] {
+        [a, b, c, d] => format!("02:42:{a:02x}:{b:02x}:{c:02x}:{d:02x}"),
+        _ => String::new(),
+    }
 }
 
 /// The container's address: the same on all its networks.
@@ -151,12 +161,7 @@ impl Daemon {
         let n = &mut ns.list[i];
         let name = n["Name"].as_str().unwrap_or("").to_string();
         // Lowest free host address of the subnet (addresses are reused after removal).
-        let used: Vec<String> = self
-            .list()
-            .iter()
-            .filter(|o| o.id != c.id)
-            .filter_map(|o| address(&lock(&o.st).nets))
-            .collect();
+        let used = self.addresses(c);
         let mut st = lock(&c.st);
         if st.nets[&name].is_object() {
             return Err((
@@ -191,19 +196,16 @@ impl Daemon {
             }
             None => (String::new(), 0),
         };
-        let mac = if ip.is_empty() {
-            String::new()
-        } else {
-            let o: Vec<u32> = ip.split('.').filter_map(|x| x.parse().ok()).collect();
-            format!("02:42:{:02x}:{:02x}:{:02x}:{:02x}", o[0], o[1], o[2], o[3])
-        };
+        let mac = mac(&ip);
+        let fixed = want.as_str().filter(|w| !w.is_empty());
+        let ipam = fixed.map(|w| json!({ "IPv4Address": w }));
         let mut al = aliases;
         if name != "bridge" && name != "host" && name != "none" {
             al.extend([c.cid().to_string(), c.name()]);
         }
         al.sort();
         al.dedup();
-        st.nets[&name] = json!({"IPAMConfig": null, "Links": null, "Aliases": al, "MacAddress": mac,
+        st.nets[&name] = json!({"IPAMConfig": ipam, "Links": null, "Aliases": al, "MacAddress": mac,
             "DriverOpts": null, "NetworkID": n["Id"], "EndpointID": hex(&sha256_bytes(format!("{}{name}", c.id).as_bytes())),
             "Gateway": n["Gateway"], "IPAddress": ip, "IPPrefixLen": prefix, "IPv6Gateway": "",
             "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0, "DNSNames": al});
@@ -284,14 +286,60 @@ impl Daemon {
         Ok(())
     }
 
+    /// Addresses of all containers but `c`.
+    pub fn addresses(&self, c: &Container) -> Vec<String> {
+        let all = self.list();
+        let others = all.iter().filter(|o| o.id != c.id);
+        others.filter_map(|o| address(&lock(&o.st).nets)).collect()
+    }
+
+    /// Reserves the container's address; if somebody else on this machine runs with it,
+    /// the endpoints move to a free one (docker assigns addresses at start as well).
+    fn take_address(
+        nets: &mut Value,
+        used: &[String],
+    ) -> Result<Option<(String, engine_syscalls::bridge::Claim)>, String> {
+        let Some(ip) = address(nets) else {
+            return Ok(None);
+        };
+        let reserve = |ip: &str| engine_syscalls::bridge::reserve(ip.parse().ok()?);
+        if let Some(c) = reserve(&ip) {
+            return Ok(Some((ip, c)));
+        }
+        let eps = nets.as_object_mut().ok_or("no networks")?;
+        if eps.values().any(|e| e["IPAMConfig"].is_object()) {
+            return Err(format!("Address already in use: {ip}"));
+        }
+        let len = eps.values().find(|e| e["IPAddress"] == *ip);
+        let len = len.and_then(|e| e["IPPrefixLen"].as_u64()).unwrap_or(16);
+        let (base, p) = parse_cidr(&format!("{ip}/{len}")).ok_or("invalid address")?;
+        let base = base & !(u32::MAX >> p);
+        let (new, claim) = (2..(u32::MAX >> p))
+            .map(|h| ip_str(base + h))
+            .filter(|i| !used.contains(i))
+            .find_map(|i| reserve(&i).map(|c| (i, c)))
+            .ok_or("no free address in the network")?;
+        for e in eps.values_mut().filter(|e| e["IPAddress"] == *ip) {
+            e["MacAddress"] = mac(&new).into();
+            e["IPAddress"] = new.clone().into();
+        }
+        Ok(Some((new, claim)))
+    }
+
     /// Wires a starting container into its networks: `winlinux run` arguments, published
     /// ports and its DNS server. `nets` are its endpoints (the caller holds its lock).
-    pub fn join_networks(self: &Arc<Self>, c: &Container, nets: &Value) -> Result<Joined, String> {
+    pub fn join_networks(
+        self: &Arc<Self>,
+        c: &Container,
+        nets: &mut Value,
+        used: &[String],
+    ) -> Result<Joined, String> {
         let hc = &c.cfg["HostConfig"];
         let mut j = Joined {
             args: Vec::new(),
             ports: Value::Null,
             dns: None,
+            claim: None,
         };
         let mut arg = |k: &str, v: &str| j.args.extend([k.to_string(), v.to_string()]);
         if let Some(h) = c.cfg["Hostname"].as_str().filter(|h| !h.is_empty()) {
@@ -309,13 +357,14 @@ impl Daemon {
             arg("--network", &format!("container:{}", o.cid()));
             return Ok(j);
         }
-        let Some(ip) = address(nets) else {
+        let Some((ip, claim)) = Self::take_address(nets, used)? else {
             arg("--network", if mode == "host" { "host" } else { "none" });
             dns.iter().for_each(|d| arg("--dns", d));
             return Ok(j);
         };
         arg("--network", "bridge");
         arg("--ip", &ip);
+        j.claim = Some(claim);
         // user-defined networks have name resolution, the default bridge has none
         if nets
             .as_object()

@@ -58,26 +58,42 @@ pub fn configure(v: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Reserves `ip` for the life of this process; false if a live container has it.
-pub fn claim(ip: Ipv4Addr) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
-    let name: Vec<u16> = format!("Local\\winlinux-ip-{ip}")
+/// A machine-wide (logon session) name owned while this lives.
+pub struct Claim(usize);
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        // SAFETY: a mutex handle owned by this value.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _) };
+    }
+}
+
+fn own(kind: &str, ip: Ipv4Addr) -> Option<Claim> {
+    use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    let name: Vec<u16> = format!("Local\\winlinux-{kind}-{ip}")
         .encode_utf16()
         .chain([0])
         .collect();
-    // SAFETY: creates a named mutex; the handle is leaked on purpose (freed at exit).
-    unsafe {
+    // SAFETY: creates a named mutex; GetLastError directly after it.
+    let (h, exists) = unsafe {
         let h =
             windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, name.as_ptr());
-        if h.is_null() {
-            return false;
-        }
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            CloseHandle(h);
-            return false;
-        }
-    }
-    true
+        (h, GetLastError() == ERROR_ALREADY_EXISTS)
+    };
+    let c = (!h.is_null()).then(|| Claim(h as usize))?;
+    (!exists).then_some(c)
+}
+
+/// Reserves `ip` for the life of this process; false if a live container has it.
+pub fn claim(ip: Ipv4Addr) -> bool {
+    own("ip", ip).map(std::mem::forget).is_some()
+}
+
+/// A daemon's hold on the address of a container it is about to run: None if a live
+/// container or another daemon has it. The container itself still `claim`s it.
+pub fn reserve(ip: Ipv4Addr) -> Option<Claim> {
+    let r = own("ip-reserved", ip)?;
+    own("ip", ip).map(|_| r)
 }
 
 /// A free address for a container started without winlinux-dockerd's address management.
@@ -267,6 +283,16 @@ fn bind_in(n: &Net, a: Vec<u8>, udp: bool) -> R<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_has_one_owner() {
+        let ip = Ipv4Addr::new(172, 31, 255, 248);
+        let r = reserve(ip).unwrap();
+        assert!(reserve(ip).is_none());
+        assert!(claim(ip)); // the reserved container itself
+        drop(r);
+        assert!(reserve(ip).is_none() && !claim(ip));
+    }
 
     fn v4(ip: [u8; 4], port: u16) -> Vec<u8> {
         let mut a = vec![2, 0];

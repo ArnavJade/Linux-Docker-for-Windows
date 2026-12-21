@@ -17,7 +17,7 @@ First stdout line: `listening tcp://ADDR` (tests use port 0). State lives in `--
 when the previous daemon died becomes `exited (255)`.
 
 ## Verified with the real docker CLI (docker:cli 29.x, API 1.45) — no docker.exe on this machine
-The Linux CLI runs inside winlinux; containers share the host network so `127.0.0.1` reaches the daemon:
+The Linux CLI runs inside winlinux; plain `winlinux run` uses the host network, so `127.0.0.1` reaches the daemon:
 ```
 winlinux pull docker:cli
 winlinux run -e DOCKER_HOST=tcp://127.0.0.1:PORT docker:cli docker ps
@@ -29,7 +29,7 @@ shared with every other worktree. The gate (`scripts/init.ps1 -Stage 5`, steps `
 version, run, exec (+exit code), ps filters, top, cp, volume/network, events and compose up/exec/down.
 
 PASS (manually, real CLI): version, info, pull, images, run (fg, -d, -i piped stdin, --rm, --name, -e,
--w, -u, -v bind/volume, -l, -p bookkeeping, -t with -it), ps [-a] [--filter name/label/network/status],
+-w, -u, -v bind/volume, -l, -p, --network, --hostname, --add-host, -t with -it), ps [-a] [--filter name/label/network/status],
 logs [-f] [--tail], exec [-i] [-t] [-e] [-w] with exit codes, attach, stop/start/restart/kill/wait/pause/
 unpause, inspect [-f], top, stats [--no-stream], rename, cp (both directions, running and stopped),
 rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/ls/rm, events
@@ -66,10 +66,19 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   run's waiter thread. `update` can change the policy.
 - Healthcheck (`Healthcheck` from create or image): probe = `winlinux exec` per interval; `State.Health`
   with starting/healthy/unhealthy, last 5 log entries, `health_status` events, `(healthy)` in `ps`.
-- Networks are bookkeeping: per-container endpoint (IP, MAC, aliases, gateway) in `State.nets`
-  (persisted), IPAM 172.17.0.0/16 for bridge, 172.18+.0.0/16 for user networks (lowest free host
-  address). **The engine-side bridge plugs in at `Daemon::network_run_args` (netvol.rs): it returns the extra
-  `winlinux run` flags for the container's networks; today it is empty and containers use the host network.**
+- Networks: per-container endpoint (IP, MAC, aliases, gateway) in `State.nets` (persisted), IPAM
+  172.17.0.0/16 for bridge, 172.18-31.0.0/16 (not 172.30) for user networks, lowest free host address.
+  `Daemon::join_networks` (netvol.rs) turns the endpoints into `winlinux run` flags at every start:
+  `--network bridge --ip`, `-p`, `--add-host`, `--dns`, `--hostname`; `host`, `none` and `container:X` too.
+  The caller holds the container's `st` lock, so it gets the endpoints as an argument.
+- Addresses are reserved at start (`bridge::reserve`, a named mutex): when another daemon or a
+  `winlinux run --ip` has the address, the endpoints move to a free one; a fixed address is an error.
+- Published ports: the daemon picks ephemeral host ports and test-binds every port before the start, so a
+  taken port is docker's "port is already allocated" error. The live ones are in `State.ports`.
+- DNS: a container on a user-defined network gets `nameserver 127.0.0.11`, served by the daemon (`dns.rs`)
+  on 127.(B+128).C.D:53 while the container runs: name, alias, short id and NAME.NETWORK of running
+  containers on a shared network; everything else goes to `HostConfig.Dns` or the host's DNS servers.
+- A failed start counts as a run with exit code 128, so that waiting clients finish; `--rm` removes it.
 - Volumes: `Binds` and `Mounts` -> `-v <host>:<guest>[:ro]`; a source that is a volume name
   (`[a-zA-Z0-9][a-zA-Z0-9_.-]+`, not a drive letter) maps to `<store>/volumes/<name>/_data`; empty-source
   volume mounts become a stable anonymous volume per (container, target).
@@ -80,8 +89,10 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   GetProcessTimes/GetProcessMemoryInfo); system CPU from GetSystemTimes; network/blkio are zeros.
 
 ## Shortcuts (`shortcut:` limits)
-- Containers use the host network: `-p HOST:CONT` is bookkeeping (inspect/ps/port show it) but does not
-  remap ports; container-to-container DNS by service name does not resolve in the guest.
+- A container has one address, repeated on all its networks. Networks are not isolated from each other.
+- A subnet outside 172.17-31.x.x (compose `ipam`) is replaced by an automatic one; a fixed IPv4 address keeps
+  its host part. The gateway is always 172.B.0.1.
+- A port is free for a moment between the daemon's test bind and the container's proxy binding it.
 - pause = SIGSTOP/SIGCONT to every guest process except pid 1 (init ignores both).
 - Image id is the manifest digest (docker uses the config digest). Blobs of deleted layers stay on disk.
   Untagging a tag a container was created from is refused (409), stricter than docker.
@@ -106,8 +117,4 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   label filters, image inspect by tag and the events stream; all in place.
 
 ## Engine issues seen (not fixed here; outside this crate)
-- `chmod` via `/proc/self/fd/N` of an `O_PATH` fd on a `-v` host mount fails with EPERM (the docker CLI's
-  `cp` into a bind-mounted directory prints `chmod X: via /proc/self/fd/9: operation not permitted`, the file
-  is still written). Repro: `winlinux run -v D:\dir:/w -w /w docker:cli sh -c 'echo > /w/a; docker cp ...'` or
-  a C/Go `openat(O_PATH)` + `fchmodat("/proc/self/fd/N")`.
 - `stty size` on a fresh pty (never resized) fails with "stty: standard input"; Linux prints `0 0`.
