@@ -261,15 +261,17 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       if ($left -gt 0) { Get-Process -Id $kids -ErrorAction SilentlyContinue | Stop-Process -Force }
     }
   }
+  # the real docker CLI (Linux, runs inside winlinux) drives the daemon below
+  if ($Stage -ge 5) { Invoke-Step 'pull-docker-cli' { & $wl pull docker:cli } }
   if ($Stage -ge 5 -and -not (Test-Skip 's5-')) {
     # S5-01: Docker Engine API daemon. Integration tests (ephemeral port, own state dir) + curl on a real port.
     # cargo does not rebuild target/debug/winlinux.exe for this package's tests: use the gate's build
     $env:WINLINUX_EXE = $wl
     Invoke-Step 's5-dockerd-tests' { cargo test -p docker-api -- --ignored --test-threads=2 }
     $dd = Join-Path $root 'target/release/winlinux-dockerd.exe'
-    $dp = Start-Process -FilePath $dd -ArgumentList '--host', 'tcp://127.0.0.1:23750', '--pipe', 'wl_gate', '--state-dir', (Join-Path $root '.harness/tmp/dockerd-gate') -PassThru -WindowStyle Hidden
+    $dp = Start-Process -FilePath $dd -ArgumentList '--host', 'tcp://127.0.0.1:23750', '--pipe', 'wl_gate', '--state-dir', ('"{0}"' -f (Join-Path $root '.harness/tmp/dockerd-gate')) -PassThru -WindowStyle Hidden
     try {
-      Start-Sleep -Seconds 2
+      for ($i = 0; $i -lt 100 -and (curl.exe -s -m 1 http://127.0.0.1:23750/_ping) -ne 'OK'; $i++) { Start-Sleep -Milliseconds 200 }
       Invoke-Expect 's5-curl-version' '"ApiVersion":"1.45"' { curl.exe -s http://127.0.0.1:23750/v1.45/version }
       # PS 5.1 strips embedded double quotes from native args: send the JSON from a file
       $body = Join-Path $root '.harness/tmp/s5-create.json'
@@ -277,6 +279,42 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       $cid = (curl.exe -s -X POST -H 'Content-Type: application/json' --data-binary "@$body" http://127.0.0.1:23750/containers/create | ConvertFrom-Json).Id
       Invoke-Expect 's5-curl-run' 'curl-hi' { curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/start"; curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/wait"; curl.exe -s "http://127.0.0.1:23750/containers/$cid/logs?stdout=1" | Out-String }
       curl.exe -s -X DELETE "http://127.0.0.1:23750/containers/$cid?force=1" | Out-Null
+      # Real docker CLI (docker:cli image) against the daemon: run/exec/cp/volume/network/events and compose
+      function Dk { & $wl run -e DOCKER_HOST=tcp://127.0.0.1:23750 docker:cli docker @args }
+      Invoke-Expect 's5-cli-version' '^linux$' { Dk version --format '{{.Server.Os}}' }
+      Invoke-Expect 's5-cli-run' '^cli-hi$' { Dk run --rm alpine:3.20 echo cli-hi }
+      Invoke-Expect 's5-cli-exec' '^cli-exec$' {
+        Dk run -d --name gate1 -l gate=1 alpine:3.20 sleep 60
+        Dk exec gate1 echo cli-exec
+      }
+      Invoke-Expect 's5-cli-exec-exitcode' '^exit-3$' {
+        Dk exec gate1 sh -c 'exit 3'; $c = $LASTEXITCODE; $global:LASTEXITCODE = 0; "exit-$c"
+      }
+      Invoke-Expect 's5-cli-ps-top-cp' '^gate1 Up' {
+        Dk ps --filter label=gate=1 --format '{{.Names}} {{.Status}}'
+        Dk top gate1
+        Dk cp gate1:/etc/hostname - | Out-Null
+        Dk rm -f gate1
+      }
+      Invoke-Expect 's5-cli-volume-network' '^persisted$' {
+        Dk network create gatenet; Dk volume create gatevol
+        Dk run --rm -v gatevol:/d --network gatenet alpine:3.20 sh -c 'echo persisted > /d/f'
+        Dk run --rm -v gatevol:/d alpine:3.20 cat /d/f
+        Dk network ls --filter name=gatenet --format '{{.Name}}'; Dk volume ls -q
+        Dk network rm gatenet; Dk volume rm gatevol
+      }
+      Invoke-Expect 's5-cli-events' 'container start gate2' {
+        $since = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 1
+        Dk run --rm --name gate2 alpine:3.20 true
+        $until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 1
+        Dk events --since $since --until $until --filter event=start --format '{{.Type}} {{.Action}} {{.Actor.Attributes.name}}'
+      }
+      $cd = Join-Path $root '.harness/tmp/s5-compose'
+      New-Item -ItemType Directory -Force $cd | Out-Null
+      Set-Content -Path (Join-Path $cd 'compose.yaml') -Encoding ascii -Value "name: s5c`nservices:`n  web:`n    image: alpine:3.20`n    command: sh -c 'echo web-up; sleep 120'`n  db:`n    image: alpine:3.20`n    command: sh -c 'sleep 120'`n    volumes: ['dbdata:/data']`nvolumes:`n  dbdata:`n"
+      function Dc { & $wl run -v "${cd}:/work" -w /work -e DOCKER_HOST=tcp://127.0.0.1:23750 docker:cli docker compose @args }
+      Invoke-Expect 's5-cli-compose-up' 'web-up' { Dc up -d; Dc ps --format '{{.Service}} {{.State}}'; Dc logs web }
+      Invoke-Expect 's5-cli-compose-exec-down' '^compose-exec$' { Dc exec web echo compose-exec; Dc down -v }
     } finally { Stop-Process -Id $dp.Id -Force -ErrorAction SilentlyContinue }
   }
 }

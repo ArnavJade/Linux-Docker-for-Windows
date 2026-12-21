@@ -448,7 +448,15 @@ fn ports(cfg: &Value) -> (Value, Value) {
         .into_iter()
         .flatten()
     {
-        let b: Vec<Value> = v.as_array().into_iter().flatten().map(|x| json!({"HostIp": x["HostIp"].as_str().unwrap_or(""), "HostPort": x["HostPort"].as_str().unwrap_or("")})).collect();
+        let b: Vec<Value> = v
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|x| {
+                json!({"HostIp": x["HostIp"].as_str().filter(|i| !i.is_empty()).unwrap_or("0.0.0.0"),
+                    "HostPort": x["HostPort"].as_str().unwrap_or("")})
+            })
+            .collect();
         map.insert(k.clone(), json!(b));
     }
     for (k, v) in &map {
@@ -456,7 +464,7 @@ fn ports(cfg: &Value) -> (Value, Value) {
         let private: u64 = p.parse().unwrap_or(0);
         match v.as_array().filter(|a| !a.is_empty()) {
             Some(a) => list.extend(a.iter().map(|x| {
-                json!({"IP": x["HostIp"].as_str().filter(|i| !i.is_empty()).unwrap_or("0.0.0.0"), "PrivatePort": private,
+                json!({"IP": x["HostIp"].as_str().unwrap_or("0.0.0.0"), "PrivatePort": private,
                     "PublicPort": x["HostPort"].as_str().and_then(|p| p.parse::<u64>().ok()).unwrap_or(0), "Type": t})
             })),
             None => list.push(json!({"PrivatePort": private, "Type": t})),

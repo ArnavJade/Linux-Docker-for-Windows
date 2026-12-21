@@ -268,3 +268,24 @@ pub fn has_label(labels: &Value, f: &str) -> bool {
         None => !labels[f].is_null(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn globs_and_labels() {
+        assert!(glob("wl*/x:?", "wltest/x:1") && !glob("a*", "ba") && glob("*", ""));
+        let l = json!({"a": "b"});
+        assert!(
+            has_label(&l, "a")
+                && has_label(&l, "a=b")
+                && !has_label(&l, "a=c")
+                && !has_label(&l, "z")
+        );
+        assert_eq!(repo_digest("alpine:3.20", "sha256:1"), "alpine@sha256:1");
+        assert_eq!(
+            repo_digest("localhost:5000/x:2", "sha256:1"),
+            "localhost:5000/x@sha256:1"
+        );
+    }
+}

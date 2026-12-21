@@ -702,3 +702,17 @@ pub fn vol_prune(d: &Daemon, req: &Req) -> io::Result<Resp> {
         json!({"VolumesDeleted": gone, "SpaceReclaimed": 0}),
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cidr() {
+        let a = parse_cidr("172.18.0.0/16").unwrap();
+        assert_eq!(ip_str(a.0 + 2), "172.18.0.2");
+        assert!(overlap(a, parse_cidr("172.18.5.0/24").unwrap()));
+        assert!(!overlap(a, parse_cidr("172.19.0.0/16").unwrap()));
+        assert!(parse_cidr("172.18.0.0/31").is_none() && parse_cidr("x/16").is_none());
+        assert!(valid_vol_name("a_b-1.x") && !valid_vol_name("a/b") && !valid_vol_name("_a"));
+    }
+}
