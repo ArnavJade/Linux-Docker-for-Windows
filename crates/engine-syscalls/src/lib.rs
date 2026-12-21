@@ -900,7 +900,11 @@ impl Process {
                     let vma = |a: u64| {
                         self.mem
                             .vma_at(a)
-                            .map(|(s, v)| format!("{} +{:#x}", v.name, a - s))
+                            .map(|(s, v)| {
+                                // offset in the file, so that it can be looked up there
+                                let off = v.backing.as_ref().map_or(0, |b| b.offset);
+                                format!("{} +{:#x}", v.name, a - s + off)
+                            })
                             .unwrap_or_else(|| "unmapped".into())
                     };
                     eprintln!(

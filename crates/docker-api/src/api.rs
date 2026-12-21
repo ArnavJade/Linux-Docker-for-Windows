@@ -118,6 +118,13 @@ pub fn route(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
         (_, ["containers", id, rest @ ..]) => {
             let c = match d.find(id) {
                 Ok(c) => c,
+                // buildx asks for this one before it pulls BuildKit and starts it
+                Err(Find::None) if id.starts_with("buildx_buildkit_") => {
+                    return err(
+                        400,
+                        "winlinux builds with docker's classic builder only: set DOCKER_BUILDKIT=0",
+                    );
+                }
                 Err(Find::None) => return no_container(id),
                 Err(Find::Ambiguous) => {
                     return err(

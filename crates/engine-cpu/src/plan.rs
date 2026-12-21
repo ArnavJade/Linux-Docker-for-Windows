@@ -39,10 +39,28 @@ pub fn plan(code: &[u8], start: u64, targets: &HashSet<u64>) -> Plan {
     })
 }
 
+/// Decodes `code` from its start. Data between functions can leave the sweep out of step
+/// with the real instructions. It shows when a REX prefix stands before another prefix,
+/// where it has no effect and no compiler puts one: that byte belongs to the instruction
+/// before (`sub rsp, 0x48; mov rax, fs:[0x28]` in libgcrypt). A patch must not start there.
+fn sweep(code: &[u8], start: u64) -> Vec<Instruction> {
+    let prefix = |b: u8| matches!(b, 0x26 | 0x2E | 0x36 | 0x3E | 0x40..=0x4F | 0x64..=0x67 | 0xF0 | 0xF2 | 0xF3);
+    let mut d = Decoder::with_ip(64, code, start, DecoderOptions::NONE);
+    let mut ins = Vec::with_capacity(code.len() / 4);
+    while d.can_decode() {
+        let at = d.position();
+        if code[at] & 0xF0 == 0x40 && code.get(at + 1).is_some_and(|b| prefix(*b)) {
+            d.set_position(at + 1).expect("inside the code");
+            d.set_ip(start + at as u64 + 1);
+            continue;
+        }
+        ins.push(d.decode());
+    }
+    ins
+}
+
 fn analyse(code: &[u8], start: u64, extra_targets: &HashSet<u64>) -> Plan {
-    let ins: Vec<Instruction> = Decoder::with_ip(64, code, start, DecoderOptions::NONE)
-        .into_iter()
-        .collect();
+    let ins = sweep(code, start);
     let mut targets = extra_targets.clone();
     for i in &ins {
         if matches!(
@@ -176,6 +194,13 @@ mod tests {
             key(&code, base, &targets),
             key(&code, base, &HashSet::new())
         );
+
+        // a table, then `sub rsp, 0x48; mov rax, fs:[0x28]`: the sweep is out of step here
+        let mut code = vec![1, 2, 3, 8, 9, 0x0A, 0x0B];
+        code.extend([0x48, 0x83, 0xEC, 0x48]);
+        code.extend([0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0, 0xC3]);
+        let p = analyse(&code, base, &HashSet::new());
+        assert_eq!(p.patches, [(11, 9)], "the 0x48 before is not part of it");
 
         let f = std::env::temp_dir().join(format!("wl-plan-{}", std::process::id()));
         store(&f, &p);
