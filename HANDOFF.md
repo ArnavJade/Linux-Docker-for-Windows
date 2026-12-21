@@ -121,16 +121,8 @@ Verified real-world results so far:
 
 ## 2a. Work in progress
 
-**Session 9** (see §8): everything is committed on branch `s9`. main is at c30b67b
-(volumes, restart policies; gate green, 114 steps). NOT yet merged: 23e7be8..8dd2c12
-(docker build/load/save/commit, image pinning, rewriter fix F67). Their unit and
-daemon tests passed (19/19, six runs before F67), but the full gate and the sweep on
-8dd2c12 were still running when the session ended. Next steps:
-1. `.harness/logs/gate.log` must end in `ALL GREEN` (else rerun `init.ps1 -Stage 5`);
-   `.harness/logs/sweep-all.log` must show 41 PASS (F67 changes the rewriter, so the
-   sweep matters).
-2. Then `git merge --ff-only s9` in the main checkout; set S5-* `verified_commit` in
-   `.harness/feature_list.json` and add the gate/sweep result to §8.
+**Session 9** (see §8): everything is committed and merged into main. Nothing is
+in progress.
 
 **Session 7** (see §8): F44 fixed (D70), fs: scratch slot saved in signal
 frames (D71), job control (D72), EFAULT-safe host copies (D73); three Sonnet
@@ -1816,6 +1808,10 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   `publish` unit test (used unregistered ports), two daemons giving out the same
   address (now reserved, D107), containers outliving a killed daemon and holding
   their ports (now a kill-on-close job, F65), and two gate-script faults (F66).
+* Then the dockerd gaps: volumes/tmpfs (D110), build/load/save/commit (D111), restart
+  policies after a daemon start (D112), and the rewriter fix F67. Gate `-Stage 5` at
+  5b8efed: ALL GREEN, 115 steps. Sweep with that code (8dd2c12, same crates): 41 of
+  41 images pass, now with `apt-get install` on Debian 12.
 
 ## 9. How to continue (instructions for the next agent)
 

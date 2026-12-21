@@ -398,7 +398,7 @@
     "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
    ],
    "passes": true,
-   "verified_commit": "0c19729",
+   "verified_commit": "5b8efed",
    "notes": "docs/S5-docker-api.md"
   },
   {
@@ -418,7 +418,7 @@
     "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
    ],
    "passes": true,
-   "verified_commit": "0c19729",
+   "verified_commit": "5b8efed",
    "notes": "exec, attach, tty, resize with the real docker CLI; docs/S5-docker-api.md"
   },
   {
@@ -438,8 +438,8 @@
     "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
    ],
    "passes": true,
-   "verified_commit": "0c19729",
-   "notes": "-p proxy (D102), bind mounts (D85), compose DNS (D107). Gaps: networks are not isolated from each other, tmpfs/anonymous volumes"
+   "verified_commit": "5b8efed",
+   "notes": "-p proxy (D102), bind mounts (D85), compose DNS (D107). Volumes and tmpfs (D110). Gap: networks are not isolated from each other"
   },
   {
    "id": "S5-04",
