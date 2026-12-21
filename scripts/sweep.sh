@@ -57,7 +57,8 @@ T
 one() {
   IFS='|' read -r n to pat img opts cmd <<<"$1"
   log=$L/sweep-$n.log
-  timeout 900 $W pull "$img" >$L/sweep-$n.pull.log 2>&1 || { echo "PULL-FAIL $n"; return; }
+  # an image on disk is used as it is: every pull counts against Docker Hub's rate limit
+  $W images | tr -d '\r' | grep -q "\(^\|/\)$img\$" || timeout 900 $W pull "$img" >$L/sweep-$n.pull.log 2>&1 || { echo "PULL-FAIL $n"; return; }
   s=$(date +%s)
   export WINLINUX_WARN=1
   if [[ $cmd == @* ]]; then

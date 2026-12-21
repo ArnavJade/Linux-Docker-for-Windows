@@ -1198,6 +1198,14 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   first and keeps capabilities), prctl GET/SET_SECUREBITS (only KEEP_CAPS).
   Also new: fchmodat2, symlinks in the middle of /proc and /dev paths
   (`/dev/fd/63`: bash `<(...)`), chmod through `/proc/self/fd/N`.
+* **D109** Syscall patch plans are cached (`engine-cpu/src/plan.rs`): finding the
+  patch sites decodes all code (0.8 s for node), applying a plan touches only the
+  sites. `<store>/plans/<sha256>`; the key covers the code bytes, the symbols and
+  the source of plan.rs/rewrite.rs, so entries never go stale; checksummed; only
+  for code >= 64 KB. Cached and fresh plans go through the same apply code.
+  `WINLINUX_NO_PLAN_CACHE=1` disables. Medians off/on: node 1.16/0.46 s, python
+  ssl 0.63/0.50, perl 0.15/0.11, 15 commands in sh 0.78/0.58, 10 dpkg in bash
+  1.02/0.67. Left for node: about 220 ms (hash, symbols, copying the ELF).
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1552,8 +1560,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 
 * dockerd: build/save/load/swarm, tmpfs mounts, anonymous image volumes, seeding
   volumes from the image: see "Shortcuts" in `docs/S5-docker-api.md`.
-* apt/dpkg installs are slow: an exec costs about 100 ms, much of it re-sweeping
-  the same binaries. A rewrite cache keyed by layer blob is the next perf step.
+* apt/dpkg installs are still slow: process start and fork, not the rewriter (D109).
 * Cosmetic: `io_setup (206)` ENOSYS (nginx, mysql) and `rseq (334)` warnings;
   `stty size` on a pty that was never resized fails (Linux prints `0 0`).
 * Registry: no credential support, no retry/resume of downloads.
@@ -1770,9 +1777,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   tty, images, events, networks, volumes, cp, top, stats, restart policies,
   healthchecks. Checked with the real docker CLI 29.10 and compose 5.8.
 * Image sweep (`scripts/sweep.sh`, 40 images; minio dropped because Docker Hub
-  answers 401 for it): every image has passed in
-  this session, but not in one run on the final build: most passed before the
-  dockerd merge, couchdb and ubuntu (apt install + HTTPS) after it. Rerun it all.
+  answers 401 for it): all 40 pass on the build with the
+  plan cache (5ed5365). Four of them needed a second start of the script: Docker
+  Hub answered 429 to `pull`, so the script now uses images that are on disk.
 * Gate `-Stage 5` at 0c19729: ALL GREEN, 113 steps. Three red runs before it:
   `publish` unit test (used unregistered ports), two daemons giving out the same
   address (now reserved, D107), containers outliving a killed daemon and holding
@@ -1795,9 +1802,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 9): exec speed (rewrite cache keyed by
-   layer blob; about 100 ms per exec today, which dominates apt, dpkg and shell
-   scripts); dockerd gaps (tmpfs and anonymous volumes, volume seeding, `docker
+7. Recommended next order (after session 9): dockerd gaps (tmpfs and anonymous volumes, volume seeding, `docker
    build`/`load`, restart policies after a daemon restart); S4-02 sandbox: today
    a guest runs with the user's own Windows rights, so do NOT run untrusted
    images; A1 event-driven readiness; isolation between bridge networks.
