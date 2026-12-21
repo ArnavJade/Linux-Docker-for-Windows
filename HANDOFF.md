@@ -121,7 +121,16 @@ Verified real-world results so far:
 
 ## 2a. Work in progress
 
-**Session 9** (see §8): everything is committed. Nothing is in progress.
+**Session 9** (see §8): everything is committed on branch `s9`. main is at c30b67b
+(volumes, restart policies; gate green, 114 steps). NOT yet merged: 23e7be8..8dd2c12
+(docker build/load/save/commit, image pinning, rewriter fix F67). Their unit and
+daemon tests passed (19/19, six runs before F67), but the full gate and the sweep on
+8dd2c12 were still running when the session ended. Next steps:
+1. `.harness/logs/gate.log` must end in `ALL GREEN` (else rerun `init.ps1 -Stage 5`);
+   `.harness/logs/sweep-all.log` must show 41 PASS (F67 changes the rewriter, so the
+   sweep matters).
+2. Then `git merge --ff-only s9` in the main checkout; set S5-* `verified_commit` in
+   `.harness/feature_list.json` and add the gate/sweep result to §8.
 
 **Session 7** (see §8): F44 fixed (D70), fs: scratch slot saved in signal
 frames (D71), job control (D72), EFAULT-safe host copies (D73); three Sonnet
