@@ -16,11 +16,14 @@ struct Daemon {
 impl Daemon {
     fn start() -> Daemon {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let dir = std::env::temp_dir().join(format!(
+        Self::start_in(std::env::temp_dir().join(format!(
             "wl-dockerd-test-{}-{}",
             std::process::id(),
             N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        ));
+        )))
+    }
+
+    fn start_in(dir: std::path::PathBuf) -> Daemon {
         let mut child = Command::new(env!("CARGO_BIN_EXE_winlinux-dockerd"))
             .args(["--host", "tcp://127.0.0.1:0", "--pipe", "", "--state-dir"])
             .arg(&dir)
@@ -472,6 +475,41 @@ fn volumes_keep_linux_metadata_and_tmpfs_is_fresh() {
         );
     }
     assert_eq!(d.req("DELETE", &format!("/volumes/{vol}"), None).0, 204);
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn restart_policies_after_a_daemon_restart() {
+    let mut d = Daemon::start();
+    let mk = |policy: &str, stop: bool| {
+        let id = d.create(json!({"Image": IMG, "Cmd": ["sleep", "60"], "HostConfig": {"RestartPolicy": {"Name": policy}}}));
+        d.req("POST", &format!("/containers/{id}/start"), None);
+        if stop {
+            d.req("POST", &format!("/containers/{id}/stop?t=0"), None);
+        }
+        id
+    };
+    let ids = [
+        (mk("no", false), "exited"),
+        (mk("unless-stopped", false), "running"),
+        (mk("unless-stopped", true), "exited"),
+        (mk("always", true), "running"),
+        (mk("on-failure", false), "running"),
+        (
+            d.create(json!({"Image": IMG, "HostConfig": {"RestartPolicy": {"Name": "always"}}})),
+            "created", // never started
+        ),
+    ];
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    let dir = d.dir.clone();
+    std::mem::forget(d); // keeps the state directory
+    let d = Daemon::start_in(dir);
+    std::thread::sleep(Duration::from_secs(3));
+    for (k, (id, want)) in ids.iter().enumerate() {
+        let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+        assert_eq!(c["State"]["Status"], *want, "container {k}");
+    }
 }
 
 #[test]

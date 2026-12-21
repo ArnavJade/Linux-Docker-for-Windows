@@ -79,10 +79,16 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   on 127.(B+128).C.D:53 while the container runs: name, alias, short id and NAME.NETWORK of running
   containers on a shared network; everything else goes to `HostConfig.Dns` or the host's DNS servers.
 - The daemon runs in a kill-on-close job: containers stop with it, even if it is killed (no live-restore).
+- After a daemon start, `always`, `unless-stopped` and `on-failure` containers are started again (docker's rules).
 - A failed start counts as a run with exit code 128, so that waiting clients finish; `--rm` removes it.
-- Volumes: `Binds` and `Mounts` -> `-v <host>:<guest>[:ro]`; a source that is a volume name
-  (`[a-zA-Z0-9][a-zA-Z0-9_.-]+`, not a drive letter) maps to `<store>/volumes/<name>/_data`; empty-source
-  volume mounts become a stable anonymous volume per (container, target).
+- Volumes: `Binds`, `Mounts` and the image's `Volumes` -> `-v <host>:<guest>[:ro]`; a source that is a volume
+  name maps to `<store>/volumes/<name>/_data`. That directory is a small Linux filesystem (`upper.redb` +
+  `upper/`, `engine_vfs::create_volume`, `Overlay::add_volume`): owners, modes, symlinks, sockets and
+  case-sensitive names work, which host binds (`-v C:\\dir:/x`) do not offer. A new volume is seeded with the
+  image's files at its mount point at the first start. Volumes from older versions that hold files stay plain
+  directories. Anonymous volumes are named sha256(container id + target); `rm -v` and `--rm` delete them.
+- tmpfs (`--tmpfs`, `Mounts` type tmpfs): the same kind of filesystem in `containers/<cid>/tmpfs/<n>`, made
+  anew at every start.
 - HostConfig.Memory / NanoCpus (or CpuQuota/CpuPeriod) / PidsLimit -> `--memory/--cpus/--pids-limit`.
 - docker cp: GET/PUT/HEAD `archive` run the image's `tar`/`stat` in the container (`winlinux exec` when
   running, a one-shot `winlinux run` on the container's own writable layer and mounts when stopped).
@@ -97,8 +103,8 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - pause = SIGSTOP/SIGCONT to every guest process except pid 1 (init ignores both).
 - Image id is the manifest digest (docker uses the config digest). Blobs of deleted layers stay on disk.
   Untagging a tag a container was created from is refused (409), stricter than docker.
-- Anonymous volumes of the image `Volumes` and tmpfs mounts are not mounted. Volume contents are not seeded
-  from the image on first mount.
+- tmpfs is on disk and `size=` is ignored. `:nocopy` and volume `driver_opts` are ignored.
+- Volume contents are not readable as files on Windows; use `docker cp`.
 - `top` has fixed `ps -ef` columns (ps_args ignored); stats one-shot sleeps 250 ms between two samples.
 - docker cp needs `tar` and `stat` in the image (busybox/GNU). Archive bodies are held in memory (<= 64 MiB).
 - Whole json log read into memory on replay; log chunks are raw read chunks; non-UTF-8 output is lossy.
@@ -106,7 +112,6 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - Loopback / default pipe ACL: any local process can drive the daemon. No auth. No build/save/load/export,
   no swarm/plugins/secrets.
 - Daemon and containers must share a Windows session (`Local\` named objects).
-- Restart policies are not re-applied when the daemon itself restarts (containers become `exited (255)`).
 
 ## Findings
 - `docker run` needs: create (404 -> pull -> retry), attach (hijack) **before** start, wait before start.

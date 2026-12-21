@@ -610,14 +610,18 @@ impl Daemon {
                 _ => "exited",
             };
             let mut st = St::new(status);
-            st.code = if sv["status"] == "running" {
+            let died = sv["status"] == "running";
+            st.code = if died {
                 255
             } else {
                 sv["code"].as_i64().unwrap_or(0)
             };
             st.started = sv["started"].as_str().unwrap_or(ZERO_TIME).to_string();
             st.finished = sv["finished"].as_str().unwrap_or(ZERO_TIME).to_string();
-            st.runs = sv["runs"].as_u64().unwrap_or(0);
+            if died {
+                st.finished = now();
+            }
+            st.runs = sv["runs"].as_u64().unwrap_or(0) + died as u64;
             st.restarts = sv["restarts"].as_u64().unwrap_or(0);
             st.manual_stop = sv["manual_stop"].as_bool().unwrap_or(false);
             if sv["nets"].is_object() {
@@ -641,6 +645,30 @@ impl Daemon {
             }
         }
         Ok(d)
+    }
+
+    /// Restart policies after a daemon start, oldest container first: `always` also
+    /// brings back containers stopped by hand, the others do not.
+    pub fn start_by_policy(self: &Arc<Self>) {
+        for c in self.list().iter().rev() {
+            let due = {
+                let st = lock(&c.st);
+                let max = st.policy["MaximumRetryCount"].as_u64().unwrap_or(0);
+                st.status == "exited"
+                    && st.runs > 0
+                    && match st.policy["Name"].as_str() {
+                        Some("always") => true,
+                        Some("unless-stopped") => !st.manual_stop,
+                        Some("on-failure") => {
+                            !st.manual_stop && st.code != 0 && (max == 0 || st.restarts < max)
+                        }
+                        _ => false,
+                    }
+            };
+            if due && let Err(e) = c.start(self) {
+                eprintln!("winlinux-dockerd: cannot restart {}: {e}", c.name());
+            }
+        }
     }
 
     pub fn list(&self) -> Vec<Arc<Container>> {

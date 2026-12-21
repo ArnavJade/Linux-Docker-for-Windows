@@ -323,6 +323,17 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
         Dk network ls --filter name=gatenet --format '{{.Name}}'; Dk volume ls -q
         Dk network rm gatenet; Dk volume rm gatevol
       }
+      # initdb chowns and chmods its data directory; the rows outlive the container
+      Invoke-Expect 's5-cli-volume-postgres' '^sum-5050$' {
+        Dk rm -f gatepg 2>$null; Dk volume rm -f gatepg 2>$null
+        $up = 'for i in $(seq 60); do pg_isready -qh 127.0.0.1 -U postgres && break; sleep 0.5; done;'
+        foreach ($sql in 'create table t as select generate_series(1,100) n', 'select $$sum-$$||sum(n) from t') {
+          Dk run -d --name gatepg -e POSTGRES_PASSWORD=x -v gatepg:/var/lib/postgresql/data postgres:16-alpine | Out-Null
+          Dk exec gatepg sh -c "$up psql -U postgres -Atc '$sql'"
+          Dk stop gatepg | Out-Null; Dk rm gatepg | Out-Null
+        }
+        Dk volume rm gatepg | Out-Null
+      }
       Invoke-Expect 's5-cli-events' 'container start gate2' {
         $since = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - 1
         Dk run --rm --name gate2 alpine:3.20 true

@@ -186,6 +186,8 @@ fn main() {
             l.local_addr().map_err(|e| e.to_string())?
         );
         let _ = std::io::stdout().flush();
+        let policy = d.clone();
+        std::thread::spawn(move || policy.start_by_policy());
         for s in l.incoming().flatten() {
             let d = d.clone();
             std::thread::spawn(move || serve(d, Box::new(s)));
