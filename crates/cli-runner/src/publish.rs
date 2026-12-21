@@ -63,6 +63,14 @@ pub fn parse(spec: &str) -> Result<Vec<Port>, String> {
         .collect())
 }
 
+/// Windows address of the container port `to`; None = nobody has bound it.
+fn target(udp: bool, to: SocketAddr) -> Option<SocketAddr> {
+    let IpAddr::V4(ip) = to.ip() else {
+        return None;
+    };
+    engine_syscalls::ports::real(udp, ip, to.port()).map(|p| (ip, p).into())
+}
+
 /// Opens the host side of `ports` and forwards to `to` in background threads.
 pub fn start(ports: &[Port], to: Ipv4Addr) -> Result<(), String> {
     for p in ports {
@@ -104,6 +112,7 @@ fn tcp(l: TcpListener, to: SocketAddr) {
         };
         // shortcut: two threads per connection, until thousands are open at once
         std::thread::spawn(move || -> io::Result<()> {
+            let to = target(false, to).ok_or(io::ErrorKind::ConnectionRefused)?;
             let s = TcpStream::connect(to)?;
             let _ = (c.set_nodelay(true), s.set_nodelay(true));
             let (mut c2, mut s2) = (c.try_clone()?, s.try_clone()?);
@@ -136,6 +145,9 @@ fn udp(l: UdpSocket, to: SocketAddr) {
             None => {
                 let Ok(s) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) else {
                     continue;
+                };
+                let Some(to) = target(true, to) else {
+                    continue; // dropped, like a datagram to a closed port
                 };
                 let _ = s.connect(to);
                 let _ = s.set_read_timeout(Some(Duration::from_secs(90)));

@@ -94,9 +94,9 @@ enum Cmd {
         /// Internal (winlinux-dockerd): force the container id / hostname
         #[arg(long, hide = true)]
         cid: Option<String>,
-        image: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        cmd: Vec<String>,
+        /// The image, then the command: everything after the image belongs to it
+        #[arg(trailing_var_arg = true, required = true, value_names = ["IMAGE", "COMMAND"])]
+        image: Vec<String>,
     },
     /// Run a command in a running container (like `docker exec`)
     Exec {
@@ -118,10 +118,9 @@ enum Cmd {
         /// Keep STDIN open (accepted; stdin is always connected)
         #[arg(short, long)]
         interactive: bool,
-        /// Container id (its hostname)
-        container: String,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
-        cmd: Vec<String>,
+        /// The container id (its hostname), then the command
+        #[arg(trailing_var_arg = true, num_args = 2.., required = true, value_names = ["CONTAINER", "COMMAND"])]
+        container: Vec<String>,
     },
     /// Internal: continue a forked guest process from the snapshot on inherited HANDLE
     #[command(name = "__fork", hide = true)]
@@ -719,8 +718,11 @@ fn run(cli: Cli) -> Result<(), String> {
             hostname,
             cid,
             image,
-            cmd,
         } => {
+            let (image, cmd) = (&image[0], image[1..].to_vec());
+            if memory.is_some_and(|m| m < 6 << 20) {
+                return Err("minimum memory limit allowed is 6MB".into());
+            }
             let limits = Limits {
                 memory,
                 cpus,
@@ -737,7 +739,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 hostname,
             };
             let code = run_container(
-                &store, &image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
+                &store, image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
                 volume, limits, cid, nw,
             )
             .unwrap_or_else(fail_code);
@@ -753,9 +755,9 @@ fn run(cli: Cli) -> Result<(), String> {
             tty,
             interactive: _,
             container,
-            cmd,
         } => {
-            let code = exec_container(&store, &container, &cmd, &env, workdir, user, tty, strace)
+            let (container, cmd) = (&container[0], &container[1..]);
+            let code = exec_container(&store, container, cmd, &env, workdir, user, tty, strace)
                 .unwrap_or_else(fail_code);
             std::process::exit(code);
         }

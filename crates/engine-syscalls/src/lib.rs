@@ -14,6 +14,7 @@ pub mod netlink;
 pub mod perm;
 pub mod pidfd;
 pub mod pipe;
+pub mod ports;
 pub mod procfs;
 pub mod proctab;
 pub mod pty;

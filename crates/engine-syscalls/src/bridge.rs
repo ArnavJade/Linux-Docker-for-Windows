@@ -184,9 +184,34 @@ pub fn with_port(mut a: Vec<u8>, port: u16) -> Vec<u8> {
 }
 
 /// Destination sockaddr (connect, sendto) -> Windows side.
-pub fn dest(a: Vec<u8>) -> R<Vec<u8>> {
+pub fn dest(a: Vec<u8>, udp: bool) -> R<Vec<u8>> {
     let Some(n) = net() else { return Ok(a) };
-    dest_in(n, a)
+    let a = dest_in(n, a)?;
+    let Some(ip) = ip_of(&a).filter(|&ip| is_container(ip)) else {
+        return Ok(a);
+    };
+    match crate::ports::real(udp, ip, port_of(&a)) {
+        Some(real) => Ok(with_port(a, real)),
+        None if udp => Ok(a), // an unnamed socket's port: not registered
+        None => Err(ECONNREFUSED),
+    }
+}
+
+/// 127.B.C.D of some container.
+fn is_container(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 127 && POOLS.contains(&o[1])
+}
+
+/// `a` (Windows side) with its Windows port replaced by the container's.
+fn guest_port(a: Vec<u8>, udp: bool) -> Vec<u8> {
+    match ip_of(&a) {
+        Some(ip) if is_container(ip) => {
+            let p = crate::ports::guest(udp, ip, port_of(&a));
+            with_port(a, p)
+        }
+        _ => a,
+    }
 }
 
 fn dest_in(n: &Net, a: Vec<u8>) -> R<Vec<u8>> {
@@ -199,22 +224,19 @@ fn dest_in(n: &Net, a: Vec<u8>) -> R<Vec<u8>> {
 }
 
 /// Peer sockaddr (accept, recvfrom, getpeername) -> guest side.
-pub fn peer(a: Vec<u8>) -> Vec<u8> {
+pub fn peer(a: Vec<u8>, udp: bool) -> Vec<u8> {
     match (net(), ip_of(&a)) {
-        (Some(n), Some(ip)) => with_ip(a, n.peer(ip)),
+        (Some(n), Some(ip)) => with_ip(guest_port(a, udp), n.peer(ip)),
         _ => a,
     }
 }
 
 /// Local sockaddr (getsockname without a remembered bind address) -> guest side.
 /// `own_peer`: the socket is connected to this same container.
-pub fn local(a: Vec<u8>, own_peer: bool) -> Vec<u8> {
+pub fn local(a: Vec<u8>, own_peer: bool, udp: bool) -> Vec<u8> {
     match (net(), ip_of(&a)) {
-        (Some(_), Some(_)) if own_peer => with_ip(a, Ipv4Addr::LOCALHOST),
-        (Some(n), Some(ip)) => {
-            let ip = n.local(ip);
-            with_ip(a, ip)
-        }
+        (Some(_), Some(_)) if own_peer => with_ip(guest_port(a, udp), Ipv4Addr::LOCALHOST),
+        (Some(n), Some(ip)) => with_ip(guest_port(a, udp), n.local(ip)),
         _ => a,
     }
 }

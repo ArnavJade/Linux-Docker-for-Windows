@@ -48,7 +48,7 @@ deno|60|^deno-3$|denoland/deno:alpine||deno eval 'console.log("deno-"+(1+2))'
 bun|60|^bun-3$|oven/bun:alpine||bun -e 'console.log("bun-"+(1+2))'
 nodeapp|200|^node-ok$|node:22-slim||cd /tmp && npm init -y >/dev/null && npm i --silent express >/dev/null 2>&1; node -e 'const a=require("express")();a.get("/",(q,r)=>r.send("node-ok\n"));const s=a.listen(3000,async()=>{console.log(await (await fetch("http://127.0.0.1:3000/")).text());s.close()})'
 tomcat|120|Apache Tomcat|tomcat:10||@8080 /
-couchdb|120|Welcome|couchdb:3|-e COUCHDB_USER=a -e COUCHDB_PASSWORD=b|@5984 /
+couchdb|120|Welcome|couchdb:3|-e COUCHDB_USER=admin -e COUCHDB_PASSWORD=b|@5984 /
 julia|120|^jl-3$|julia:1||julia -e 'println("jl-",1+2)'
 elastic|200|cluster_name|elasticsearch:8.15.0|-e discovery.type=single-node -e xpack.security.enabled=false -e ES_JAVA_OPTS=-Xmx512m|@9200 /
 wordpress|90|<title>WordPress|wordpress:php8.3-apache||@80 /wp-admin/setup-config.php

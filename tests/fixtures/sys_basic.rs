@@ -92,6 +92,25 @@ fn main() {
     assert!(i.elapsed().as_millis() >= 15);
 
     fs::remove_dir_all(d).unwrap();
+    // chmod through an O_PATH descriptor (glibc's fchmodat fallback) and fchmodat2
+    fs::write("/tmp/cm", "").unwrap();
+    symlink("/tmp/cm", "/tmp/cl").unwrap();
+    let mode = || fs::metadata("/tmp/cm").unwrap().mode() & 0o777;
+    unsafe {
+        let fd = syscall(2, c"/tmp/cm".as_ptr(), 0o10000000 /* O_PATH */);
+        let p = std::ffi::CString::new(format!("/proc/self/fd/{fd}")).unwrap();
+        assert_eq!((syscall(90, p.as_ptr(), 0o640), mode()), (0, 0o640));
+        assert_eq!((syscall(452, -100, c"/tmp/cm".as_ptr(), 0o600, 0x100), mode()), (0, 0o600));
+        assert_eq!(syscall(452, -100, c"/tmp/cl".as_ptr(), 0o644, 0x100), -1);
+    }
+
+    // a symlink inside a virtual mount, in the middle of a path (bash's <(...))
+    let f = std::fs::File::open("/etc/passwd").unwrap();
+    let p = format!("/dev/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&f));
+    assert!(std::fs::read(&p).unwrap().starts_with(b"root:"), "{p}");
+    std::env::set_current_dir("/").unwrap();
+    assert!(std::fs::metadata("/proc/self/cwd/etc/passwd").is_ok());
+
     println!("sys_basic OK");
     std::process::exit(7);
 }

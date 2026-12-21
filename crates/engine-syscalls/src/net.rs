@@ -23,7 +23,9 @@ const MSG_DONTWAIT: u32 = 0x40;
 const MSG_TRUNC: u32 = 0x20;
 const MSG_PEEK: u32 = 2;
 const MSG_WAITALL: u32 = 0x100;
+const WSAEACCES: i32 = 10013;
 const WSAEWOULDBLOCK: i32 = 10035;
+const WSAEADDRINUSE: i32 = 10048;
 const POLLRD: i16 = 0x100; // POLLRDNORM
 const POLLWR: i16 = 0x10; // POLLWRNORM
 
@@ -63,6 +65,8 @@ pub struct Sock {
     /// Bridge network: the address the guest passed to bind (getsockname).
     /// shortcut: not passed on to forked children, which see the container's address.
     bound: std::sync::Mutex<Option<Vec<u8>>>,
+    /// Bridge network: the registration of the bound port (ports.rs).
+    port: std::sync::Mutex<Option<crate::ports::Reg>>,
 }
 
 impl Drop for Sock {
@@ -249,6 +253,7 @@ impl Sock {
             rcvtimeo_ms: AtomicU64::new(0),
             acc: std::sync::OnceLock::new(),
             bound: Default::default(),
+            port: Default::default(),
             sndtimeo_ms: AtomicU64::new(0),
         }
     }
@@ -375,6 +380,7 @@ impl Sock {
         if let Some(f) = from {
             *f = from_win(crate::bridge::peer(
                 addr[..(alen.max(0) as usize).min(128)].to_vec(),
+                self.ty == 2,
             ));
         }
         Ok(n)
@@ -409,7 +415,7 @@ impl Sock {
             return Ok(from_win(raw));
         };
         if peer {
-            return Ok(from_win(crate::bridge::peer(raw)));
+            return Ok(from_win(crate::bridge::peer(raw, self.ty == 2)));
         }
         let to = self.raw_name(true).ok().and_then(|a| ip_of(&a));
         if let Some(b) = self.bound.lock().unwrap().clone()
@@ -418,7 +424,63 @@ impl Sock {
             let p = port_of(&b);
             return Ok(with_port(b, if p == 0 { port_of(&raw) } else { p }));
         }
-        Ok(from_win(crate::bridge::local(raw, to == Some(n.host_ip()))))
+        let own = to == Some(n.host_ip());
+        Ok(from_win(crate::bridge::local(raw, own, self.ty == 2)))
+    }
+
+    /// Bridge network: binds to `a` on the container's own address and registers the
+    /// port. A port Windows refuses (a host service has it) is served by a free one.
+    fn bind_port(&self, a: Vec<u8>) -> R<()> {
+        let bind = |a: &[u8]| {
+            // SAFETY: valid socket and sockaddr buffer.
+            match unsafe { ws::bind(self.s, a.as_ptr() as _, a.len() as i32) } {
+                0 => Ok(()),
+                _ => Err(last()),
+            }
+        };
+        let own = crate::bridge::net().map(|n| n.host_ip());
+        let Some(ip) = ip_of(&a).filter(|&ip| Some(ip) == own) else {
+            return bind(&a).map_err(map_err);
+        };
+        let (udp, asked) = (self.ty == 2, port_of(&a));
+        match crate::ports::real(udp, ip, asked) {
+            // bound by another socket: Windows decides (EADDRINUSE)
+            Some(real) if asked != 0 => bind(&with_port(a, real)).map_err(map_err)?,
+            _ => match bind(&a) {
+                Err(WSAEACCES | WSAEADDRINUSE) if asked != 0 => {
+                    bind(&with_port(a, 0)).map_err(map_err)?
+                }
+                r => r.map_err(map_err)?,
+            },
+        }
+        self.register_port(asked);
+        Ok(())
+    }
+
+    /// Registers the bound port, known to the guest as `guest` (0 = the same).
+    fn register_port(&self, guest: u16) {
+        if crate::bridge::net().is_none() {
+            return;
+        }
+        let Ok(raw) = self.raw_name(false) else {
+            return;
+        };
+        if let (Some(ip), real @ 1..) = (ip_of(&raw), port_of(&raw)) {
+            let guest = if guest == 0 { real } else { guest };
+            *self.port.lock().unwrap() =
+                Some(crate::ports::register(self.ty == 2, ip, guest, real));
+        }
+    }
+
+    /// The registered port for a fork snapshot (0 = none), and its other half.
+    pub fn guest_port(&self) -> u16 {
+        self.port.lock().unwrap().as_ref().map_or(0, |r| r.guest)
+    }
+    pub fn with_guest_port(self, guest: u16) -> Sock {
+        if guest != 0 {
+            self.register_port(guest);
+        }
+        self
     }
 
     /// Bridge network: an unnamed socket talking to another container, or
@@ -640,8 +702,8 @@ fn is_loopback(a: &[u8]) -> bool {
 }
 
 /// A destination sockaddr from guest memory, in Windows terms.
-fn read_dest(p: &Process, a: u64, len: u64) -> R<Vec<u8>> {
-    crate::bridge::dest(read_addr(p, a, len)?)
+fn read_dest(p: &Process, s: &Sock, a: u64, len: u64) -> R<Vec<u8>> {
+    crate::bridge::dest(read_addr(p, a, len)?, s.ty == 2)
 }
 
 fn read_addr(p: &Process, a: u64, len: u64) -> R<Vec<u8>> {
@@ -710,7 +772,7 @@ fn sendmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
     match &f.kind {
         FileKind::Socket(s) => {
             let to = if name != 0 && namelen != 0 {
-                Some(read_dest(p, name, namelen as u64)?)
+                Some(read_dest(p, s, name, namelen as u64)?)
             } else {
                 None
             };
@@ -820,7 +882,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         42 => {
             let f = p.fd(a[0])?;
             let s = sock_of(&f)?;
-            let addr = read_dest(p, a[1], a[2])?;
+            let addr = read_dest(p, s, a[1], a[2])?;
             if is_loopback(&addr) {
                 s.bind_own(); // the peer sees which container calls
             }
@@ -897,7 +959,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 }
             })?;
             let ns = Sock::wrap(ns, s.ty, s.family);
-            let from = crate::bridge::peer(addr[..alen as usize].to_vec());
+            let from = crate::bridge::peer(addr[..alen as usize].to_vec(), false);
             put_addr(p, a[1], a[2], &from_win(from))?;
             let nf = OpenFile::new(FileKind::Socket(ns), O_RDWR | (flags & O_NONBLOCK));
             ok(p.fds.lock().unwrap().insert(nf, flags & O_CLOEXEC != 0)?)
@@ -908,7 +970,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             match &f.kind {
                 FileKind::Socket(s) => {
                     let to = if a[4] != 0 && a[5] != 0 {
-                        Some(read_dest(p, a[4], a[5])?)
+                        Some(read_dest(p, s, a[4], a[5])?)
                     } else {
                         None
                     };
@@ -982,10 +1044,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 addr[..2].copy_from_slice(&WIN_AF_INET6.to_le_bytes());
                 addr[23] = 1;
             }
-            // SAFETY: valid socket and sockaddr buffer.
-            if unsafe { ws::bind(s.s, addr.as_ptr() as _, addr.len() as i32) } != 0 {
-                return Err(map_err(last()));
-            }
+            s.bind_port(addr)?;
             *s.bound.lock().unwrap() = Some(from_win(asked));
             ok(0)
         }
@@ -998,6 +1057,9 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             // SAFETY: valid socket.
             if unsafe { ws::listen(s.s, (a[1] as i32).clamp(1, 4096)) } != 0 {
                 return Err(map_err(last()));
+            }
+            if s.guest_port() == 0 {
+                s.register_port(0);
             }
             ok(0)
         }

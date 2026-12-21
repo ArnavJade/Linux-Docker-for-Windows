@@ -554,8 +554,24 @@ impl Vfs {
                 }
                 Resolved::Mount { at, rest } => {
                     let full: Vec<u8> = join(&[at.clone(), rest.clone()].concat());
-                    let node = virt_lookup(&at[0], &[&at[1..], &rest[..]].concat(), &pi())?;
-                    match node {
+                    let inner = [&at[1..], &rest[..]].concat();
+                    let info = pi();
+                    let node = virt_lookup(&at[0], &inner, &info);
+                    // A symlink on the way (/dev/fd/63, /proc/self/cwd/x) is followed first.
+                    if node.is_err()
+                        && let Some((k, t)) = (1..inner.len()).find_map(|k| {
+                            match virt_lookup(&at[0], &inner[..k], &info) {
+                                Ok(VNode::Symlink(t)) => Some((k, t)),
+                                _ => None,
+                            }
+                        })
+                    {
+                        path = [&t, &b"/"[..], &inner[k..].join(&b'/')].concat();
+                        base = Vec::new();
+                        root = &[];
+                        continue;
+                    }
+                    match node? {
                         // Symlinks inside virtual mounts (/proc/self/exe, /dev/stdout) restart
                         // resolution from the root when followed.
                         VNode::Symlink(t) if follow => {

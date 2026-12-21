@@ -334,17 +334,21 @@ pub fn net(name: &[u8]) -> Option<Vec<u8>> {
             let len = if v6 { 16 } else { 4 };
             a.extend(&row[at..at + len]);
             let off = a.len() - len;
+            // the port follows the address (after the scope id for IPv6)
+            let pat = at + if v6 { 20 } else { 4 };
+            a[2..4].copy_from_slice(&row[pat..pat + 2]);
             if !remote && tcp && crate::bridge::net().is_some() {
                 // guests never hold a wildcard TCP listener here: that is the `-p` proxy
                 published |= a[off..].iter().all(|&b| b == 0);
             }
             a = if remote && crate::bridge::ip_of(&a).is_some_and(|i| !i.is_unspecified()) {
-                crate::bridge::peer(a)
+                crate::bridge::peer(a, !tcp)
             } else if remote {
                 a
             } else {
-                crate::bridge::local(a, own_peer)
+                crate::bridge::local(a, own_peer, !tcp)
             };
+            row[pat..pat + 2].copy_from_slice(&a[2..4]);
             row[at..at + len].copy_from_slice(&a[off..off + len]);
         }
         if published {

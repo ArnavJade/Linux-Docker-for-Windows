@@ -258,6 +258,11 @@ impl Process {
         match self.lookup(dirfd as i32, &path, follow)? {
             Target::Ov { comps, .. } => Ok(comps),
             Target::OvMissing { .. } => Err(ENOENT),
+            // /proc/self/fd/N: glibc's fchmodat/fchownat on an O_PATH descriptor
+            Target::Virt {
+                node: VNode::FdLink(fd, _),
+                ..
+            } if follow => self.fd_comps(fd as u64),
             Target::Virt { .. } => Err(EPERM),
         }
     }
@@ -2119,11 +2124,22 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         89 => p.readlinkat(AT_FDCWD as u64, a[0], a[1], a[2]),
         267 => p.readlinkat(a[0], a[1], a[2], a[3]),
-        90 | 91 | 268 => {
+        90 | 91 | 268 | 452 => {
+            let fl = if nr == 452 { a[3] as u32 } else { 0 };
+            if fl & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                return Err(EINVAL);
+            }
             let (comps, mode) = match nr {
                 90 => (p.ov_comps(AT_FDCWD as u64, a[0], true, false)?, a[1]),
                 91 => (p.fd_comps(a[0])?, a[1]),
-                _ => (p.ov_comps(a[0], a[1], true, false)?, a[2]),
+                _ => {
+                    let follow = fl & AT_SYMLINK_NOFOLLOW == 0;
+                    let empty = fl & AT_EMPTY_PATH != 0;
+                    if !follow && p.stat_at(a[0], a[1], fl)?.st_mode & S_IFMT == S_IFLNK {
+                        return Err(EOPNOTSUPP); // symlinks have no mode of their own
+                    }
+                    (p.ov_comps(a[0], a[1], follow, empty)?, a[2])
+                }
             };
             let bits = p.chmod_bits(&comps, mode as u32)?;
             p.vfs
@@ -3158,7 +3174,7 @@ fn xattr_node(p: &Process, variant: u64, arg: u64) -> R<engine_vfs::Node> {
     match p.lookup(AT_FDCWD, &path, variant == 0)? {
         Target::Ov { node, .. } => Ok(node),
         Target::OvMissing { .. } => Err(ENOENT),
-        Target::Virt { .. } => Err(ENODATA),
+        Target::Virt { .. } => Err(EOPNOTSUPP),
     }
 }
 
