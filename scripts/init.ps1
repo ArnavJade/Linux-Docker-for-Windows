@@ -156,7 +156,8 @@ if ($Stage -ge 0) {
     # mkfifo: reader-first, writer-first (blocks until a reader), O_RDWR open
     # fork children share the parent's file offset (fpos.rs)
     Invoke-Expect 's3-shared-offset' '^abcd$' { & $wl run alpine:3.20 sh -c 'exec 4>/tmp/f; echo a >&4; sh -c ''echo b >&4''; (echo c >&4); echo d >&4; tr -d ''\n'' </tmp/f; echo' }
-    Invoke-Expect 's3-fifo' '^got-line-ok$' { & $wl run alpine:3.20 sh -c 'mkfifo /tmp/f && test -p /tmp/f && echo hello > /tmp/f & sleep 0.2; read y < /tmp/f; echo line > /tmp/f & read x < /tmp/f; exec 3<>/tmp/f; echo got-$x-ok' }
+    # `wait`: ash has no SA_RESTART on SIGCHLD, so an exiting writer would EINTR the next FIFO open (Linux too)
+    Invoke-Expect 's3-fifo' '^got-line-ok$' { & $wl run alpine:3.20 sh -c 'mkfifo /tmp/f && test -p /tmp/f && echo hello > /tmp/f & until test -p /tmp/f; do sleep 0.05; done; read y < /tmp/f; wait; echo line > /tmp/f & read x < /tmp/f; exec 3<>/tmp/f; echo got-$x-ok' }
     # proctab: pgrep sees the child, kill 0 reaches the group, init ignores its own SIGTERM
     Invoke-Expect 's3-pgroup-kill0' '^alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 30 & pgrep sleep >/dev/null && kill 0; wait $!; echo alive-$?' }
     Invoke-Expect 's3-ip-addr' 'inet 127\.0\.0\.1/8 scope host lo' { & $wl run alpine:3.20 ip addr show lo }
@@ -347,7 +348,7 @@ volumes: {data: {}}
       Invoke-Expect 's5-cli-compose-up' 'db-up' { Dc up -d; Dc ps --format '{{.Service}} {{.State}}'; Dc logs db }
       # service name + alias via the embedded DNS, the published port, a port already taken
       Invoke-Expect 's5-cli-compose-net' '^net-1-1-1-1$' {
-        $r = Dc exec db sh -c 'sleep 1; for h in web site; do wget -qO- http://$h/ | grep -c "<title>Welcome"; done'
+        $r = Dc exec db sh -c 'sleep 1; for h in web site; do wget -qO- http://$h/ | grep -c .title.Welcome; done'
         $p = @(curl.exe -s --retry 10 --retry-connrefused http://127.0.0.1:28095/ | Select-String '<title>Welcome').Count
         $t = @(Dk run --rm -p 28095:80 alpine:3.20 true 2>&1 | Select-String 'already allocated').Count
         $global:LASTEXITCODE = 0
