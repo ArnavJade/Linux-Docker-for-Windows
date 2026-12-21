@@ -20,14 +20,60 @@ pub const ZERO_TIME: &str = "0001-01-01T00:00:00Z";
 
 pub struct St {
     pub status: &'static str,
+    pub paused: bool,
+    /// Waiting out the restart back-off.
+    pub restarting: bool,
+    /// `docker stop` was used since the last start (no restart policy then).
+    pub manual_stop: bool,
     pub pid: u32,
     pub code: i64,
     pub started: String,
     pub finished: String,
     /// Number of completed runs (`wait next-exit` waits for it to grow).
     pub runs: u64,
+    pub restarts: u64,
     pub removed: bool,
     pub stdin: Option<Arc<Mutex<ChildStdin>>>,
+    /// {Status, FailingStreak, Log} once a healthcheck ran; null without one.
+    pub health: Value,
+    /// network name -> endpoint ({IPAddress, Aliases, NetworkID, ...}).
+    pub nets: Value,
+    /// Last tty size (rows, cols) asked for.
+    pub size: Option<(u16, u16)>,
+    /// {Name, MaximumRetryCount}.
+    pub policy: Value,
+}
+
+impl St {
+    pub fn new(status: &'static str) -> St {
+        St {
+            status,
+            paused: false,
+            restarting: false,
+            manual_stop: false,
+            pid: 0,
+            code: 0,
+            started: ZERO_TIME.into(),
+            finished: ZERO_TIME.into(),
+            runs: 0,
+            restarts: 0,
+            removed: false,
+            stdin: None,
+            health: Value::Null,
+            nets: json!({}),
+            size: None,
+            policy: json!({"Name": "no", "MaximumRetryCount": 0}),
+        }
+    }
+
+    /// docker's State.Status.
+    pub fn state_name(&self) -> &'static str {
+        match self.status {
+            "running" if self.paused => "paused",
+            "exited" if self.restarting => "restarting",
+            s => s,
+        }
+    }
 }
 
 struct Out {
@@ -39,7 +85,7 @@ struct Out {
 
 pub struct Container {
     pub id: String,
-    pub name: String,
+    pub name: Mutex<String>,
     pub image: String,
     pub image_id: String,
     pub created: String,
@@ -84,7 +130,7 @@ impl Container {
             .open(dir.join(format!("{id}-json.log")))?;
         let c = Arc::new(Container {
             id,
-            name,
+            name: Mutex::new(name),
             image,
             image_id,
             created,
@@ -100,6 +146,10 @@ impl Container {
         });
         c.save(&lock(&c.st));
         Ok(c)
+    }
+
+    pub fn name(&self) -> String {
+        lock(&self.name).clone()
     }
 
     /// 12-hex short id: the guest hostname and the store directory name.
@@ -118,9 +168,10 @@ impl Container {
     }
 
     pub fn save(&self, st: &St) {
-        let v = json!({"id": self.id, "name": self.name, "image": self.image, "image_id": self.image_id,
+        let v = json!({"id": self.id, "name": self.name(), "image": self.image, "image_id": self.image_id,
             "created": self.created, "cfg": self.cfg,
-            "state": {"status": st.status, "code": st.code, "started": st.started, "finished": st.finished, "runs": st.runs}});
+            "state": {"status": st.status, "code": st.code, "started": st.started, "finished": st.finished, "runs": st.runs,
+                "restarts": st.restarts, "manual_stop": st.manual_stop, "nets": st.nets, "policy": st.policy}});
         let _ = fs::write(self.dir.join("config.json"), v.to_string());
     }
 
@@ -185,6 +236,51 @@ impl Container {
         st.stdin = None;
     }
 
+    /// `winlinux run` arguments (everything before the image) from the create config.
+    fn run_args(&self, d: &Daemon) -> Result<Vec<String>, String> {
+        let cfg = &self.cfg;
+        let hc = &cfg["HostConfig"];
+        let mut a: Vec<String> = ["run", "--keep", "--cid", self.cid()]
+            .map(String::from)
+            .into();
+        for e in strs(&cfg["Env"]) {
+            a.extend(["-e".into(), e]);
+        }
+        for (flag, key) in [("-w", "WorkingDir"), ("-u", "User")] {
+            if let Some(v) = cfg[key].as_str().filter(|v| !v.is_empty()) {
+                a.extend([flag.into(), v.into()]);
+            }
+        }
+        if self.tty() {
+            a.push("-t".into());
+        }
+        for v in d.volume_args(&self.id, cfg)? {
+            a.extend(["-v".into(), v]);
+        }
+        if let Some(m) = hc["Memory"].as_u64().filter(|m| *m > 0) {
+            a.extend(["--memory".into(), m.to_string()]);
+        }
+        let cpus = match (
+            hc["NanoCpus"].as_u64(),
+            hc["CpuQuota"].as_u64(),
+            hc["CpuPeriod"].as_u64(),
+        ) {
+            (Some(n), ..) if n > 0 => Some(n as f64 / 1e9),
+            (_, Some(q), p) if q > 0 => {
+                Some(q as f64 / p.filter(|p| *p > 0).unwrap_or(100_000) as f64)
+            }
+            _ => None,
+        };
+        if let Some(c) = cpus {
+            a.extend(["--cpus".into(), format!("{c}")]);
+        }
+        if let Some(p) = hc["PidsLimit"].as_i64().filter(|p| *p > 0) {
+            a.extend(["--pids-limit".into(), p.to_string()]);
+        }
+        a.extend(d.network_run_args(self));
+        Ok(a)
+    }
+
     /// Spawns the container; Ok(false) if it already runs.
     pub fn start(self: &Arc<Self>, d: &Arc<Daemon>) -> Result<bool, String> {
         let mut st = lock(&self.st);
@@ -193,24 +289,11 @@ impl Container {
         }
         let cfg = &self.cfg;
         let mut cmd = Command::new(&d.exe);
-        cmd.args(["run", "--keep", "--cid", self.cid()]);
-        for e in strs(&cfg["Env"]) {
-            cmd.args(["-e", &e]);
-        }
-        for (flag, key) in [("-w", "WorkingDir"), ("-u", "User")] {
-            if let Some(v) = cfg[key].as_str().filter(|v| !v.is_empty()) {
-                cmd.args([flag, v]);
-            }
-        }
-        if self.tty() {
-            cmd.arg("-t");
-        }
-        for b in strs(&cfg["HostConfig"]["Binds"]) {
-            cmd.args(["-v", &b]);
-        }
+        cmd.args(self.run_args(d)?);
         let argv = [strs(&cfg["Entrypoint"]), strs(&cfg["Cmd"])].concat();
         // The merged argv is complete: neutralise winlinux's own image-entrypoint merge.
-        cmd.args(["--entrypoint", "", &self.image]).args(argv);
+        let image = cfg["_ImageName"].as_str().unwrap_or(&self.image);
+        cmd.args(["--entrypoint", "", image]).args(argv);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -224,17 +307,36 @@ impl Container {
         );
         lock(&self.out).closed = false;
         st.status = "running";
+        st.paused = false;
+        st.restarting = false;
+        st.manual_stop = false;
+        let hc = crate::exec::health_argv(cfg).is_some();
+        st.health = if hc {
+            json!({"Status": "starting", "FailingStreak": 0, "Log": []})
+        } else {
+            Value::Null
+        };
         st.pid = child.id();
         st.started = now();
         st.finished = ZERO_TIME.into();
-        st.stdin = if cfg["OpenStdin"].as_bool().unwrap_or(false) {
+        // A tty keeps its stdin open even when not attached: EOF would hang up the pty.
+        st.stdin = if cfg["OpenStdin"].as_bool().unwrap_or(false) || self.tty() {
             sin.map(|s| Arc::new(Mutex::new(s)))
         } else {
             None
         };
+        let run = st.runs;
+        let size = st.size.or_else(|| {
+            let cs = &cfg["HostConfig"]["ConsoleSize"];
+            Some((cs[0].as_u64()? as u16, cs[1].as_u64()? as u16)).filter(|s| s.0 > 0 && s.1 > 0)
+        });
         self.save(&st);
         drop(st);
         self.cv.notify_all();
+        if let (true, Some((r, c))) = (self.tty(), size) {
+            self.resize(r, c);
+        }
+        d.cevent(self, "start", json!({}));
         let pumps: Vec<_> = [
             (1u8, Box::new(so) as Box<dyn Read + Send>),
             (2, Box::new(se)),
@@ -250,7 +352,7 @@ impl Container {
             })
         })
         .collect();
-        let (c, d) = (self.clone(), d.clone());
+        let (c, d2) = (self.clone(), d.clone());
         std::thread::spawn(move || {
             let code = child
                 .wait()
@@ -268,6 +370,7 @@ impl Container {
             {
                 let mut st = lock(&c.st);
                 st.status = "exited";
+                st.paused = false;
                 st.pid = 0;
                 st.code = code;
                 st.finished = now();
@@ -276,11 +379,64 @@ impl Container {
                 c.save(&st);
             }
             c.cv.notify_all();
+            d2.cevent(&c, "die", json!({"exitCode": code.to_string()}));
             if c.auto_remove() {
-                d.remove(&c);
+                d2.remove(&c);
+            } else {
+                c.maybe_restart(&d2, code);
             }
         });
+        if hc {
+            let (c, d) = (self.clone(), d.clone());
+            std::thread::spawn(move || crate::exec::health_loop(&c, &d, run));
+        }
         Ok(true)
+    }
+
+    /// Applies the restart policy after a run ended with `code` (docker's back-off:
+    /// 100 ms doubling per restart).
+    fn maybe_restart(self: &Arc<Self>, d: &Arc<Daemon>, code: i64) {
+        let mut st = lock(&self.st);
+        let max = st.policy["MaximumRetryCount"].as_u64().unwrap_or(0);
+        let again = !st.manual_stop
+            && !st.removed
+            && match st.policy["Name"].as_str() {
+                Some("always" | "unless-stopped") => true,
+                Some("on-failure") => code != 0 && (max == 0 || st.restarts < max),
+                _ => false,
+            };
+        if !again {
+            return;
+        }
+        st.restarting = true;
+        let delay = Duration::from_millis(100u64 << st.restarts.min(9));
+        let (mut st, _) = self
+            .cv
+            .wait_timeout_while(st, delay, |s| !s.manual_stop && !s.removed)
+            .unwrap_or_else(|e| e.into_inner());
+        if st.manual_stop || st.removed {
+            st.restarting = false;
+            return;
+        }
+        st.restarts += 1;
+        drop(st);
+        if self.start(d).is_ok() {
+            d.cevent(self, "restart", json!({}));
+        }
+    }
+
+    /// Resizes the container's pty to rows x cols (retries for a few seconds: the pty
+    /// exists only once the guest opened it).
+    pub fn resize(&self, rows: u16, cols: u16) {
+        let pid = {
+            let mut st = lock(&self.st);
+            st.size = Some((rows, cols));
+            if st.status != "running" {
+                return;
+            }
+            st.pid
+        };
+        crate::exec::resize_retry(self.cid(), pid, rows, cols);
     }
 
     /// Blocks per docker's wait conditions; returns the exit code.
@@ -377,6 +533,10 @@ pub struct Daemon {
     pub exe: PathBuf,
     pub dir: PathBuf,
     pub cs: Mutex<HashMap<String, Arc<Container>>>,
+    pub hub: Mutex<crate::events::Hub>,
+    pub execs: Mutex<HashMap<String, Arc<crate::exec::Exec>>>,
+    pub layer_sizes: Mutex<HashMap<String, u64>>,
+    pub nets: Mutex<crate::netvol::Nets>,
 }
 
 pub enum Find {
@@ -390,8 +550,12 @@ impl Daemon {
         let d = Arc::new(Daemon {
             store,
             exe,
+            nets: Mutex::new(crate::netvol::Nets::load(&dir)),
             dir,
             cs: Mutex::new(HashMap::new()),
+            hub: Mutex::default(),
+            execs: Mutex::default(),
+            layer_sizes: Mutex::default(),
         });
         // Reload; runs that were live when the previous daemon died are lost (exit 255).
         for e in fs::read_dir(d.dir.join("containers"))?.flatten() {
@@ -407,20 +571,23 @@ impl Daemon {
                 Some("created") => "created",
                 _ => "exited",
             };
-            let st = St {
-                status,
-                pid: 0,
-                code: if sv["status"] == "running" {
-                    255
-                } else {
-                    sv["code"].as_i64().unwrap_or(0)
-                },
-                started: sv["started"].as_str().unwrap_or(ZERO_TIME).to_string(),
-                finished: sv["finished"].as_str().unwrap_or(ZERO_TIME).to_string(),
-                runs: sv["runs"].as_u64().unwrap_or(0),
-                removed: false,
-                stdin: None,
+            let mut st = St::new(status);
+            st.code = if sv["status"] == "running" {
+                255
+            } else {
+                sv["code"].as_i64().unwrap_or(0)
             };
+            st.started = sv["started"].as_str().unwrap_or(ZERO_TIME).to_string();
+            st.finished = sv["finished"].as_str().unwrap_or(ZERO_TIME).to_string();
+            st.runs = sv["runs"].as_u64().unwrap_or(0);
+            st.restarts = sv["restarts"].as_u64().unwrap_or(0);
+            st.manual_stop = sv["manual_stop"].as_bool().unwrap_or(false);
+            if sv["nets"].is_object() {
+                st.nets = sv["nets"].clone();
+            }
+            if sv["policy"].is_object() {
+                st.policy = sv["policy"].clone();
+            }
             if let Ok(c) = Container::new(
                 e.path(),
                 s("id"),
@@ -451,7 +618,7 @@ impl Daemon {
             return Ok(c.clone());
         }
         let n = key.trim_start_matches('/');
-        if let Some(c) = cs.values().find(|c| c.name == n) {
+        if let Some(c) = cs.values().find(|c| c.name() == n) {
             return Ok(c.clone());
         }
         let mut m = cs.values().filter(|c| !n.is_empty() && c.id.starts_with(n));
@@ -482,7 +649,7 @@ impl Daemon {
             Some(n) => n.trim_start_matches('/').to_string(),
             None => format!("wl_{}", &id[..8]),
         };
-        if let Some(o) = cs.values().find(|c| c.name == name) {
+        if let Some(o) = cs.values().find(|c| c.name() == name) {
             return Err((
                 409,
                 format!(
@@ -491,16 +658,11 @@ impl Daemon {
                 ),
             ));
         }
-        let st = St {
-            status: "created",
-            pid: 0,
-            code: 0,
-            started: ZERO_TIME.into(),
-            finished: ZERO_TIME.into(),
-            runs: 0,
-            removed: false,
-            stdin: None,
-        };
+        let mut st = St::new("created");
+        st.policy = cfg["HostConfig"]["RestartPolicy"].clone();
+        if !st.policy.is_object() {
+            st.policy = json!({"Name": "no", "MaximumRetryCount": 0});
+        }
         let c = Container::new(
             self.dir.join("containers").join(&id),
             id.clone(),
@@ -531,5 +693,6 @@ impl Daemon {
         lock(&self.cs).remove(&c.id);
         lock(&c.st).removed = true;
         c.cv.notify_all();
+        self.cevent(c, "destroy", json!({}));
     }
 }

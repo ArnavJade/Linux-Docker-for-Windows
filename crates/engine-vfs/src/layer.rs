@@ -115,6 +115,20 @@ impl Layer {
         Ok(r.and_then(|g| Inode::decode(g.value())))
     }
 
+    /// Sum of the regular-file sizes (the layer's uncompressed size, docker's image `Size`).
+    pub fn total_size(&self) -> io::Result<u64> {
+        let _g = self.gated()?; // declared first: dropped after the transaction
+        let t = self.rtx()?.open_table(INODES).map_err(dberr)?;
+        let mut n = 0;
+        for r in t.iter().map_err(dberr)? {
+            let (_, v) = r.map_err(dberr)?;
+            if let Some(i) = Inode::decode(v.value()).filter(Inode::is_reg) {
+                n += i.size;
+            }
+        }
+        Ok(n)
+    }
+
     pub fn lookup(&self, parent: u64, name: &[u8]) -> io::Result<Option<u64>> {
         let _g = self.gated()?; // declared first: dropped after the transaction
         let t = self.rtx()?.open_table(DIRENTS).map_err(dberr)?;
