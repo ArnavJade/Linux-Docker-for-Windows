@@ -69,6 +69,10 @@ impl Daemon {
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        if self.child.try_wait().is_ok_and(|s| s.is_some()) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            return; // the test killed it
+        }
         // Stop leftover containers (their winlinux children), then the daemon.
         let (_, v) = self.json("GET", "/containers/json?all=1", None);
         for c in v.as_array().into_iter().flatten() {
@@ -408,6 +412,28 @@ fn autoremove_follow_logs_and_entrypoint() {
     assert_eq!(demux(&b).0, "one\ntwo\n");
     let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
     assert_eq!(c["Config"]["Entrypoint"], json!([]));
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn containers_die_with_the_daemon() {
+    let mut d = Daemon::start();
+    let id = d.create(json!({"Image": IMG, "Cmd": ["sleep", "20"]}));
+    d.req("POST", &format!("/containers/{id}/start"), None);
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    let pid = c["State"]["Pid"].as_u64().unwrap();
+    let alive = || {
+        let filter = format!("PID eq {pid}");
+        let o = Command::new("tasklist")
+            .args(["/NH", "/FI", &filter])
+            .output();
+        String::from_utf8_lossy(&o.unwrap().stdout).contains("winlinux")
+    };
+    assert!(alive());
+    d.child.kill().unwrap(); // as a crash: no chance to clean up
+    d.child.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(!alive(), "container outlived its daemon");
 }
 
 #[test]

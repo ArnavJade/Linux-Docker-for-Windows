@@ -111,6 +111,33 @@ fn pipe_listener(d: Arc<Daemon>, name: String) {
     }
 }
 
+/// Puts the daemon, and so every container it starts, in a kill-on-close job: they stop
+/// with it even if it is killed (docker without live-restore). Otherwise they would keep
+/// their ports and names while the next daemon reports them as exited.
+fn contain_children() -> std::io::Result<()> {
+    use windows_sys::Win32::System::JobObjects::*;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: plain calls on a job created here; its handle is leaked on purpose, so the
+    // job closes when this process ends.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if job.is_null()
+            || SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as _,
+                size_of_val(&info) as u32,
+            ) == 0
+            || AssignProcessToJobObject(job, GetCurrentProcess()) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let (mut host, mut pipe, mut state) = (
         "127.0.0.1:2375".to_string(),
@@ -131,6 +158,9 @@ fn main() {
                 std::process::exit(2);
             }
         }
+    }
+    if let Err(e) = contain_children() {
+        eprintln!("winlinux-dockerd: containers may outlive the daemon: {e}");
     }
     let run = || -> Result<(), String> {
         let store = engine_vfs::Store::open_default().map_err(|e| e.to_string())?;

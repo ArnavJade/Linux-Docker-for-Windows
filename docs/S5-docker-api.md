@@ -78,6 +78,7 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - DNS: a container on a user-defined network gets `nameserver 127.0.0.11`, served by the daemon (`dns.rs`)
   on 127.(B+128).C.D:53 while the container runs: name, alias, short id and NAME.NETWORK of running
   containers on a shared network; everything else goes to `HostConfig.Dns` or the host's DNS servers.
+- The daemon runs in a kill-on-close job: containers stop with it, even if it is killed (no live-restore).
 - A failed start counts as a run with exit code 128, so that waiting clients finish; `--rm` removes it.
 - Volumes: `Binds` and `Mounts` -> `-v <host>:<guest>[:ro]`; a source that is a volume name
   (`[a-zA-Z0-9][a-zA-Z0-9_.-]+`, not a drive letter) maps to `<store>/volumes/<name>/_data`; empty-source
