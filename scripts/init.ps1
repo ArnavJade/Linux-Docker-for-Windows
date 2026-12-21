@@ -287,7 +287,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     $env:WINLINUX_EXE = $wl
     Invoke-Step 's5-dockerd-tests' { cargo test -p docker-api -- --ignored --test-threads=2 }
     $dd = Join-Path $root 'target/release/winlinux-dockerd.exe'
-    $dp = Start-Process -FilePath $dd -ArgumentList '--host', 'tcp://127.0.0.1:23750', '--pipe', 'wl_gate', '--state-dir', (Join-Path $root '.harness/tmp/dockerd-gate') -PassThru -WindowStyle Hidden
+    $dp = Start-Process -FilePath $dd -ArgumentList '--host', 'tcp://127.0.0.1:23750', '--pipe', 'wl_gate', '--state-dir', '.harness/tmp/dockerd-gate' -PassThru -WindowStyle Hidden
     try {
       Invoke-Expect 's5-curl-version' '"ApiVersion":"1.45"' { curl.exe -s --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:23750/v1.45/version }
       # PS 5.1 strips embedded double quotes from native args: send the JSON from a file
