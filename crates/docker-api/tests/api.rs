@@ -416,6 +416,66 @@ fn autoremove_follow_logs_and_entrypoint() {
 
 #[test]
 #[ignore = "needs alpine:3.20"]
+fn volumes_keep_linux_metadata_and_tmpfs_is_fresh() {
+    let d = Daemon::start();
+    let run = |cfg: Value| {
+        let id = d.create(cfg);
+        d.req("POST", &format!("/containers/{id}/start"), None);
+        d.req("POST", &format!("/containers/{id}/wait"), None);
+        let (_, _, b) = d.req(
+            "GET",
+            &format!("/containers/{id}/logs?stdout=1&stderr=1"),
+            None,
+        );
+        (id, demux(&b).0)
+    };
+    let vol = format!("wlvol-meta-{}", std::process::id());
+    let hc = json!({"Binds": [format!("{vol}:/etc/apk")], "Tmpfs": {"/run": "mode=700"}});
+    let sh = |c: &str| json!({"Image": IMG, "Cmd": ["sh", "-c", c], "HostConfig": hc});
+    // seeded from the image; owner, mode, link survive the container
+    let (_, o) = run(sh(
+        "cd /etc/apk; test -d keys && chown 70:71 world && chmod 600 world && ln -s world L; echo $?",
+    ));
+    assert_eq!(o, "0\n");
+    let (id, o) = run(sh(
+        "stat -c '%u:%g %a' -L /etc/apk/L; stat -c %a /run; ls -A /run; touch /run/x",
+    ));
+    assert_eq!(o, "70:71 600\n700\n");
+    d.req("POST", &format!("/containers/{id}/start"), None);
+    d.req("POST", &format!("/containers/{id}/wait"), None);
+    let (_, _, b) = d.req("GET", &format!("/containers/{id}/logs?stdout=1"), None);
+    assert_eq!(
+        demux(&b).0,
+        "70:71 600\n700\n".repeat(2),
+        "tmpfs is empty again"
+    );
+    // anonymous volume: listed, kept by a plain rm, gone with rm -v
+    let anon = || {
+        let id = d.create(json!({"Image": IMG, "Cmd": ["true"], "Volumes": {"/scratch": {}}}));
+        let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+        assert_eq!(c["Mounts"][0]["Destination"], "/scratch");
+        (id, c["Mounts"][0]["Name"].as_str().unwrap().to_string())
+    };
+    for (query, left) in [("", 200), ("?v=1", 404)] {
+        let (id, name) = anon();
+        d.req("DELETE", &format!("/containers/{id}{query}"), None);
+        assert_eq!(d.req("GET", &format!("/volumes/{name}"), None).0, left);
+        d.req("DELETE", &format!("/volumes/{name}"), None);
+    }
+    assert_eq!(d.req("DELETE", &format!("/volumes/{vol}"), None).0, 409);
+    let (_, all) = d.json("GET", "/containers/json?all=1", None);
+    for c in all.as_array().unwrap() {
+        d.req(
+            "DELETE",
+            &format!("/containers/{}", c["Id"].as_str().unwrap()),
+            None,
+        );
+    }
+    assert_eq!(d.req("DELETE", &format!("/volumes/{vol}"), None).0, 204);
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
 fn containers_die_with_the_daemon() {
     let mut d = Daemon::start();
     let id = d.create(json!({"Image": IMG, "Cmd": ["sleep", "20"]}));

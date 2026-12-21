@@ -89,6 +89,33 @@ pub fn layer_size(store: &Store, digest: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Creates a volume (see `Overlay::add_volume`) in `dir`.
+pub fn create_volume(dir: &std::path::Path) -> io::Result<()> {
+    Layer::open_rw(&dir.join(VOLUME_DB), Some(dir.join("upper"))).map(drop)
+}
+
+/// Sets the mode of the volume's root directory.
+pub fn chmod_volume(dir: &std::path::Path, mode: u32) -> io::Result<()> {
+    Layer::open_rw(&dir.join(VOLUME_DB), Some(dir.join("upper")))?.write(|w| {
+        let mut i = w.inode(layer::ROOT_INO)?.unwrap_or_default();
+        i.mode = i.kind() | mode & 0o7777;
+        w.put_inode(layer::ROOT_INO, &i)
+    })
+}
+
+/// A directory with this file in it is a volume.
+const VOLUME_DB: &str = "upper.redb";
+
+/// Opens the volume in `dir`; None if it is an ordinary directory.
+pub fn open_volume(store: &Store, dir: &std::path::Path) -> io::Result<Option<Overlay>> {
+    let db = dir.join(VOLUME_DB);
+    if !db.exists() {
+        return Ok(None);
+    }
+    let l = Layer::open_rw(&db, Some(dir.join("upper")))?;
+    Ok(Some(Overlay::new(store.clone(), l, Vec::new())))
+}
+
 /// Mounts an image's layers under the writable upper layer of container `id`
 /// (created on first use, reused afterwards).
 pub fn mount_container(store: &Store, image: &Value, id: &str) -> io::Result<Overlay> {

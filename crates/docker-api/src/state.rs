@@ -257,9 +257,7 @@ impl Container {
         if tty {
             a.push("-t".into());
         }
-        for v in d.volume_args(&self.id, cfg)? {
-            a.extend(["-v".into(), v]);
-        }
+        a.extend(d.mount_args(&self.id, cfg)?);
         if let Some(m) = hc["Memory"].as_u64().filter(|m| *m > 0) {
             a.extend(["--memory".into(), m.to_string()]);
         }
@@ -310,6 +308,7 @@ impl Container {
             self.cv.notify_all();
             if self.auto_remove() {
                 d.remove(self);
+                d.remove_anonymous(self);
             }
         })
     }
@@ -420,6 +419,7 @@ impl Container {
             d2.cevent(&c, "die", json!({"exitCode": code.to_string()}));
             if c.auto_remove() {
                 d2.remove(&c);
+                d2.remove_anonymous(&c);
             } else {
                 c.maybe_restart(&d2, code);
             }

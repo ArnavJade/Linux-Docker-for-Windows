@@ -672,15 +672,19 @@ impl Daemon {
     ) -> io::Result<(Value, bool)> {
         let dir = self.vol_dir(name);
         let meta = dir.join("meta.json");
+        let data = dir.join("_data");
+        // A volume of an older version that has files in it stays a plain directory.
+        if fs::read_dir(&data).map_or(true, |mut d| d.next().is_none()) {
+            engine_vfs::create_volume(&data)?;
+        }
         if let Some(v) = fs::read(&meta)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         {
             return Ok((v, false));
         }
-        fs::create_dir_all(dir.join("_data"))?;
         let v = json!({"CreatedAt": now(), "Driver": "local", "Labels": if labels.is_object() { labels.clone() } else { json!({}) },
-            "Mountpoint": dir.join("_data").to_string_lossy(), "Name": name,
+            "Mountpoint": data.to_string_lossy(), "Name": name,
             "Options": if driver_opts.is_object() { driver_opts.clone() } else { Value::Null }, "Scope": "local"});
         fs::write(&meta, v.to_string())?;
         self.event("volume", "create", name, json!({"driver": "local"}));
@@ -711,13 +715,27 @@ impl Daemon {
             .collect()
     }
 
-    /// `-v` specs for `winlinux run` (named volumes resolved to their host directories).
-    pub fn volume_args(&self, cid: &str, cfg: &Value) -> Result<Vec<String>, String> {
-        Ok(self
-            .mount_specs(cfg, cid, true)?
-            .into_iter()
-            .map(|m| format!("{}:{}{}", m.source, m.target, if m.ro { ":ro" } else { "" }))
-            .collect())
+    /// The mount options for `winlinux run` (volumes resolved to their directories).
+    pub fn mount_args(&self, cid: &str, cfg: &Value) -> Result<Vec<String>, String> {
+        let mut a = Vec::new();
+        for m in self.mount_specs(cfg, cid, true)? {
+            let ro = if m.ro { ":ro" } else { "" };
+            a.extend(["-v".into(), format!("{}:{}{ro}", m.source, m.target)]);
+        }
+        for (path, opts) in tmpfs(cfg) {
+            a.extend(["--tmpfs".into(), format!("{path}:{opts}")]);
+        }
+        Ok(a)
+    }
+
+    /// Deletes the anonymous volumes of the removed container `c` (`docker rm -v`, `--rm`).
+    pub fn remove_anonymous(&self, c: &Container) {
+        for m in self.mount_specs(&c.cfg, &c.id, false).unwrap_or_default() {
+            if m.name == anonymous(&c.id, &m.target) && self.vol_users(&m.name).is_empty() {
+                let _ = fs::remove_dir_all(self.vol_dir(&m.name));
+                self.event("volume", "destroy", &m.name, json!({"driver": "local"}));
+            }
+        }
     }
 
     /// Binds and Mounts of a container config as (type, volume name, host path, target).
@@ -787,7 +805,7 @@ impl Daemon {
                 Some("volume") => {
                     // An empty source is an anonymous volume: a stable name from the container.
                     let name = if src.is_empty() {
-                        hex(&sha256_bytes(format!("{cid}{target}").as_bytes()))
+                        anonymous(cid, target)
                     } else {
                         src.to_string()
                     };
@@ -799,13 +817,55 @@ impl Daemon {
                         ro,
                     });
                 }
-                // shortcut: tmpfs mounts and the image's anonymous `Volumes` are not
-                // mounted (the guest sees plain directories); upgrade with an engine tmpfs.
-                _ => {}
+                _ => {} // see `tmpfs`
             }
+        }
+        // `VOLUME` of the image and `-v /path`: anonymous unless something is mounted there
+        for target in cfg["Volumes"]
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.keys())
+        {
+            let same = |t: &str| t.trim_end_matches('/') == target.trim_end_matches('/');
+            if out.iter().any(|m| same(&m.target)) || tmpfs(cfg).iter().any(|(t, _)| same(t)) {
+                continue;
+            }
+            let name = anonymous(cid, target);
+            out.push(MountSpec {
+                typ: "volume",
+                source: vol(&name)?,
+                name,
+                target: target.clone(),
+                ro: false,
+            });
         }
         Ok(out)
     }
+}
+
+/// Name of the anonymous volume of container `cid` at `target`: the same at every start.
+fn anonymous(cid: &str, target: &str) -> String {
+    hex(&sha256_bytes(format!("{cid}{target}").as_bytes()))
+}
+
+/// tmpfs mounts of a container config: (path, options).
+fn tmpfs(cfg: &Value) -> Vec<(String, String)> {
+    let hc = &cfg["HostConfig"];
+    let mut out: Vec<(String, String)> = hc["Tmpfs"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(p, o)| (p.clone(), o.as_str().unwrap_or("").to_string()))
+        .collect();
+    for m in hc["Mounts"].as_array().into_iter().flatten() {
+        if m["Type"] == "tmpfs" {
+            let mode = m["TmpfsOptions"]["Mode"].as_u64().filter(|m| *m > 0);
+            let mode = mode.map_or(String::new(), |m| format!("mode={m:o}"));
+            let ro = if m["ReadOnly"] == true { ",ro" } else { "" };
+            out.push((m["Target"].as_str().unwrap_or("").into(), mode + ro));
+        }
+    }
+    out
 }
 
 pub struct MountSpec {

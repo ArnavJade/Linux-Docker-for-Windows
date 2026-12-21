@@ -88,12 +88,44 @@ pub enum Resolved {
     },
 }
 
+/// A volume: a small filesystem of its own (one writable layer) mounted at `at`. Unlike a
+/// host bind mount it keeps owners, modes, symlinks, sockets and case-sensitive names.
+struct Vol {
+    at: Comps,
+    ov: Overlay,
+    ro: bool,
+}
+
+/// `Node::layer` of an object in volume k is `VOL * (k + 1)` + its layer there, so nodes
+/// (and st_ino, which has 16 bits for it) say which filesystem they belong to. An image
+/// has at most 127 layers.
+const VOL: usize = 256;
+
+/// A volume's index, the volume, and a path inside it.
+type InVol<'v, 'p> = (usize, &'v Vol, &'p [Vec<u8>]);
+
+impl Vol {
+    fn tag(k: usize, mut n: Node) -> Node {
+        n.layer += VOL * (k + 1);
+        n
+    }
+}
+
+/// The node as its own volume knows it.
+fn untag(n: &Node) -> Node {
+    Node {
+        layer: n.layer % VOL,
+        ..n.clone()
+    }
+}
+
 pub struct Overlay {
     pub store: Store,
     /// layers[0] is the writable upper layer.
     layers: Vec<Layer>,
     /// Host bind mounts (hostfs.rs).
     mounts: Vec<HostMount>,
+    vols: Vec<Vol>,
 }
 
 pub const MAX_SYMLINK_HOPS: u32 = 40;
@@ -107,6 +139,7 @@ impl Overlay {
             store,
             layers,
             mounts: Vec::new(),
+            vols: Vec::new(),
         }
     }
 
@@ -130,23 +163,69 @@ impl Overlay {
         self.mounts.push(m);
     }
 
-    /// The mount containing `comps` (at or below its mount point) and the rest below it.
+    /// Mounts the volume `ov`. Every process of a container adds its volumes in the same
+    /// order: node layers name them by position.
+    pub fn add_volume(&mut self, at: Comps, ov: Overlay, ro: bool) -> Res<()> {
+        if (self.vols.len() + 2) * VOL > 1 << 16 {
+            return Err(ENOSPC); // out of st_ino bits
+        }
+        self.vols.push(Vol { at, ov, ro });
+        Ok(())
+    }
+
+    /// The volume containing `comps`, unless a host mount lies deeper.
+    fn vol_of<'a>(&self, comps: &'a [Vec<u8>]) -> Option<InVol<'_, 'a>> {
+        if self.mount_of(comps).is_some() {
+            return None;
+        }
+        self.deepest_vol(comps)
+    }
+
+    fn deepest_vol<'a>(&self, comps: &'a [Vec<u8>]) -> Option<InVol<'_, 'a>> {
+        let vols = self.vols.iter().enumerate();
+        let (k, v) = vols
+            .filter(|(_, v)| comps.starts_with(&v.at))
+            .max_by_key(|(_, v)| v.at.len())?;
+        Some((k, v, &comps[v.at.len()..]))
+    }
+
+    /// The volume a change of `parent`/`name` goes to; EBUSY for a mount point.
+    fn vol_target<'a>(&self, parent: &'a [Vec<u8>], name: &[u8]) -> Res<Option<InVol<'_, 'a>>> {
+        let Some(t) = self.vol_of(parent) else {
+            return Ok(None); // host_target checks the rest
+        };
+        if self.is_mount_point(parent, name) {
+            return Err(EBUSY);
+        }
+        if t.1.ro { Err(EROFS) } else { Ok(Some(t)) }
+    }
+
+    fn vol_node(&self, n: &Node) -> Option<(usize, &Vol)> {
+        let k = (n.layer != HOST).then(|| (n.layer / VOL).checked_sub(1))??;
+        Some((k, &self.vols[k]))
+    }
+
+    /// The host mount containing `comps` (at or below its mount point) and the rest below it.
     fn mount_of<'a>(&self, comps: &'a [Vec<u8>]) -> Option<(&HostMount, &'a [Vec<u8>])> {
         let m = self
             .mounts
             .iter()
             .filter(|m| comps.starts_with(&m.at))
             .max_by_key(|m| m.at.len())?;
-        Some((m, &comps[m.at.len()..]))
+        let vol = self.deepest_vol(comps).map_or(0, |(_, v, _)| v.at.len());
+        (m.at.len() > vol).then(|| (m, &comps[m.at.len()..]))
     }
 
     fn is_mount_point(&self, parent: &[Vec<u8>], name: &[u8]) -> bool {
         let full = [parent, &[name.to_vec()]].concat();
-        self.mounts.iter().any(|m| m.at == full)
+        self.mounts.iter().any(|m| m.at == full) || self.vols.iter().any(|v| v.at == full)
     }
 
-    /// Host mount root node if `comps` is a mount point.
+    /// The mounted root node if `comps` is a mount point.
     fn mount_root(&self, comps: &[Vec<u8>]) -> Option<Res<Node>> {
+        if let Some(k) = self.vols.iter().position(|v| v.at == comps) {
+            return Some(self.vols[k].ov.root().map(|n| Vol::tag(k, n)));
+        }
         self.mounts.iter().find(|m| m.at == comps).map(hostfs::root)
     }
 
@@ -175,6 +254,10 @@ impl Overlay {
     pub fn lookup(&self, dir: &Node, name: &[u8]) -> Res<Option<Node>> {
         if dir.layer == HOST {
             return hostfs::lookup(dir, name);
+        }
+        if let Some((k, v)) = self.vol_node(dir) {
+            let n = v.ov.lookup(&untag(dir), name)?;
+            return Ok(n.map(|n| Vol::tag(k, n)));
         }
         for (k, &(l, ino)) in dir.dirs.iter().enumerate() {
             let (child, inode) = match self.layers[l].lookup_inode(ino, name).map_err(ioe)? {
@@ -221,6 +304,10 @@ impl Overlay {
         }
         if dir.layer == HOST {
             return hostfs::readdir(dir);
+        }
+        if let Some((k, v)) = self.vol_node(dir) {
+            let l = v.ov.readdir(&untag(dir))?;
+            return Ok(l.into_iter().map(|(s, n)| (s, Vol::tag(k, n))).collect());
         }
         let mut seen: BTreeMap<Vec<u8>, bool> = BTreeMap::new();
         for &(l, ino) in &dir.dirs {
@@ -364,6 +451,58 @@ impl Overlay {
         Ok(Resolved::Found { comps, node })
     }
 
+    /// Copies the directory at `at` into the empty volume `vol` (docker does this when an
+    /// image has files where a new volume is mounted), in one transaction. Files of the
+    /// image share its blobs; only files the container has written are copied. No-op if
+    /// the volume has anything in it or `at` is no directory.
+    /// shortcut: names of one hard-linked file become separate files.
+    pub fn seed_volume(&self, at: &[Vec<u8>], vol: &Overlay) -> Res<()> {
+        let src = match self.walk(at) {
+            Ok(n) if n.inode.is_dir() => n,
+            Ok(_) | Err(ENOENT) => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let up = &vol.layers[0];
+        up.write(|w| {
+            if w.has_children(ROOT_INO)? {
+                return Ok(());
+            }
+            let errno = |e| io::Error::other(Errno(e));
+            let mut todo = vec![(src.clone(), ROOT_INO)];
+            while let Some((n, ino)) = todo.pop() {
+                let (size, [a, m, _]) = self.size_times(&n);
+                let mut i = Inode {
+                    opaque: false,
+                    origin: 0,
+                    size,
+                    ..n.inode.clone()
+                };
+                ((i.atime, i.atime_nsec), (i.mtime, i.mtime_nsec)) = (a, m);
+                (i.ctime, i.ctime_nsec) = now();
+                if i.is_dir() {
+                    for (name, c) in self.readdir(&n).map_err(errno)? {
+                        let child = w.alloc_ino()?;
+                        w.set_dirent(ino, &name, child)?;
+                        todo.push((c, child));
+                    }
+                } else {
+                    i.nlink = 1;
+                }
+                if i.is_reg() && !matches!(i.data, Data::Blob(_)) {
+                    let to = vol.upper_file(ino);
+                    match self.data_path(&n) {
+                        Some(from) => drop(std::fs::copy(from, to)?),
+                        None => drop(std::fs::File::create(to)?),
+                    }
+                    i.data = Data::Upper;
+                }
+                w.put_inode(ino, &i)?;
+            }
+            Ok(())
+        })
+        .map_err(ioe)
+    }
+
     pub fn read_link(&self, n: &Node) -> Res<Vec<u8>> {
         match &n.inode.data {
             Data::Inline(t) if n.inode.is_symlink() => Ok(t.clone()),
@@ -373,6 +512,9 @@ impl Overlay {
 
     /// Host file holding a regular file's bytes (None = empty file).
     pub fn data_path(&self, n: &Node) -> Option<PathBuf> {
+        if let Some((_, v)) = self.vol_node(n) {
+            return v.ov.data_path(&untag(n));
+        }
         match &n.inode.data {
             Data::Blob(h) => Some(self.store.blob_path(h)),
             Data::Upper => Some(self.upper_file(n.ino)),
@@ -402,6 +544,9 @@ impl Overlay {
         if n.layer == HOST {
             return hostfs::size_times(n);
         }
+        if let Some((_, v)) = self.vol_node(n) {
+            return v.ov.size_times(&untag(n));
+        }
         let i = &n.inode;
         let (mut size, mut m, mut c) = (i.size, (i.mtime, i.mtime_nsec), (i.ctime, i.ctime_nsec));
         if i.data == Data::Upper {
@@ -423,6 +568,13 @@ impl Overlay {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         if let Some((m, _)) = self.mount_of(comps) {
             return if m.ro { Err(EROFS) } else { self.walk(comps) }; // host files are written in place
+        }
+        if let Some((k, v, rest)) = self.vol_of(comps) {
+            return if v.ro {
+                Err(EROFS)
+            } else {
+                Ok(Vol::tag(k, v.ov.copy_up(rest)?))
+            };
         }
         let n = self.copy_up_meta(comps)?;
         if !n.inode.is_reg() || n.inode.data == Data::Upper {
@@ -570,6 +722,9 @@ impl Overlay {
         if let Some((p, _)) = self.host_target(parent, name)? {
             return hostfs::create(&p, &inode);
         }
+        if let Some((k, v, rest)) = self.vol_target(parent, name)? {
+            return Ok(Vol::tag(k, v.ov.create(rest, name, inode)?));
+        }
         let t = now();
         (inode.mtime, inode.mtime_nsec) = t;
         (inode.atime, inode.atime_nsec) = t;
@@ -626,6 +781,9 @@ impl Overlay {
     pub fn remove(&self, parent: &[Vec<u8>], name: &[u8], dir: bool) -> Res<()> {
         if let Some((p, _)) = self.host_target(parent, name)? {
             return hostfs::remove(&p, dir);
+        }
+        if let Some((_, v, rest)) = self.vol_target(parent, name)? {
+            return v.ov.remove(rest, name, dir);
         }
         self.optimistic(|| {
             let pnode = self.walk(parent)?;
@@ -716,6 +874,13 @@ impl Overlay {
             (None, None) => {}
             _ => return Err(EXDEV), // across the mount boundary
         }
+        match (self.vol_target(sp, sn)?, self.vol_target(dp, dn)?) {
+            (Some((ks, v, sp)), Some((kd, _, dp))) if ks == kd => {
+                return v.ov.rename(sp, sn, dp, dn, noreplace);
+            }
+            (None, None) => {}
+            _ => return Err(EXDEV),
+        }
         self.optimistic(|| {
             let spn = self.walk(sp)?;
             let src = self.lookup(&spn, sn)?.ok_or(ENOENT)?;
@@ -794,6 +959,11 @@ impl Overlay {
             (None, None) => {}
             _ => return Err(EXDEV),
         }
+        match (self.vol_of(target), self.vol_target(dp, dn)?) {
+            (Some((kt, v, t)), Some((kd, _, dp))) if kt == kd => return v.ov.link(t, dp, dn),
+            (None, None) => {}
+            _ => return Err(EXDEV),
+        }
         self.optimistic(|| {
             let t = self.walk(target)?;
             if t.inode.is_dir() {
@@ -834,6 +1004,13 @@ impl Overlay {
                 Err(EROFS)
             } else {
                 hostfs::set_meta(&hostfs::path(m, rest)?, f)
+            };
+        }
+        if let Some((k, v, rest)) = self.vol_of(comps) {
+            return if v.ro {
+                Err(EROFS)
+            } else {
+                Ok(Vol::tag(k, v.ov.set_meta(rest, f)?))
             };
         }
         let n = self.copy_up_meta(comps)?;

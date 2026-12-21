@@ -64,6 +64,9 @@ enum Cmd {
         /// Bind mount a host directory or file: HOSTPATH:CONTAINERPATH[:ro]
         #[arg(short = 'v', long = "volume")]
         volume: Vec<String>,
+        /// Mount an empty directory that lasts for this run: PATH[:mode=1777,ro]
+        #[arg(long)]
+        tmpfs: Vec<String>,
         /// Memory limit, e.g. 128m, 1g (bytes with optional b/k/m/g suffix)
         #[arg(short = 'm', long, value_parser = parse_memory)]
         memory: Option<u64>,
@@ -136,17 +139,35 @@ fn mount_from_args(a: &[String]) -> Result<engine_vfs::Overlay, String> {
     let rec = load_image(&store, image).map_err(|e| e.to_string())?;
     let mut ov = mount_container(&store, &rec, id).map_err(|e| e.to_string())?;
     for v in vols {
-        ov.add_mount(open_volume(v)?.0);
+        match open_mount(&store, v)? {
+            Mount::Host(m, _) => ov.add_mount(m),
+            Mount::Volume(at, vol, ro) => {
+                ov.add_volume(at, vol, ro)
+                    .map_err(|e| format!("{v}: errno {e}"))?;
+            }
+        }
     }
     Ok(ov)
 }
 
+/// What a `-v` spec mounts.
+enum Mount {
+    /// A host directory, or a single file (true).
+    Host(engine_vfs::hostfs::HostMount, bool),
+    /// A directory made by `engine_vfs::create_volume`: a Linux filesystem.
+    Volume(engine_vfs::overlay::Comps, engine_vfs::Overlay, bool),
+}
+
 /// Parses a `-v` spec; a missing host directory is created (like `docker -v`).
-/// Returns the mount and whether it binds a single file.
-fn open_volume(spec: &str) -> Result<(engine_vfs::hostfs::HostMount, bool), String> {
+fn open_mount(store: &Store, spec: &str) -> Result<Mount, String> {
     let v = engine_vfs::hostfs::parse_volume(spec)?;
     if !v.host.exists() {
         std::fs::create_dir_all(&v.host).map_err(|e| format!("{spec}: {e}"))?;
+    }
+    if let Some(ov) =
+        engine_vfs::open_volume(store, &v.host).map_err(|e| format!("volume {spec}: {e}"))?
+    {
+        return Ok(Mount::Volume(v.guest, ov, v.ro));
     }
     let host = std::fs::canonicalize(&v.host).map_err(|e| format!("{spec}: {e}"))?;
     let file = host.is_file();
@@ -155,14 +176,40 @@ fn open_volume(spec: &str) -> Result<(engine_vfs::hostfs::HostMount, bool), Stri
         host,
         ro: v.ro,
     };
-    Ok((m, file))
+    Ok(Mount::Host(m, file))
 }
 
-/// Creates each mount point in the overlay (like Docker) and activates the mounts.
-fn add_volumes(p: &mut Process, vols: &[String]) -> Result<(), String> {
+/// `--tmpfs PATH[:OPTIONS]` as a `-v` spec: a volume made anew for this run.
+/// shortcut: it lives on disk and `size=` is ignored, until a program relies on ENOSPC.
+fn make_tmpfs(dir: &std::path::Path, spec: &str) -> Result<String, String> {
+    let (path, opts) = spec.split_once(':').unwrap_or((spec, ""));
+    let mut mode = 0o1777;
+    for o in opts.split(',') {
+        if let Some(m) = o.strip_prefix("mode=") {
+            mode = u32::from_str_radix(m, 8).map_err(|_| format!("--tmpfs {spec}: bad mode"))?;
+        }
+    }
+    let ro = if opts.split(',').any(|o| o == "ro") {
+        ":ro"
+    } else {
+        ""
+    };
+    engine_vfs::create_volume(dir)
+        .and_then(|()| engine_vfs::chmod_volume(dir, mode))
+        .map_err(|e| format!("--tmpfs {spec}: {e}"))?;
+    Ok(format!("{}:{path}{ro}", dir.display()))
+}
+
+/// Creates each mount point in the overlay (like Docker) and activates the mounts; with
+/// `seed`, a new volume first gets the image's files at that path.
+fn add_volumes(p: &mut Process, vols: &[String], seed: bool) -> Result<(), String> {
     for v in vols {
-        let (m, file) = open_volume(v)?;
-        let comps: Vec<&[u8]> = m.at.iter().map(|c| c.as_slice()).collect();
+        let m = open_mount(&p.vfs.ov.store, v)?;
+        let (at, file) = match &m {
+            Mount::Host(m, file) => (&m.at, *file),
+            Mount::Volume(at, ..) => (at, false),
+        };
+        let comps: Vec<&[u8]> = at.iter().map(|c| c.as_slice()).collect();
         let (name, parent) = comps.split_last().unwrap();
         p.ensure_dir(parent, 0o755)
             .map_err(|e| format!("{v}: mkdir: errno {e}"))?;
@@ -182,7 +229,20 @@ fn add_volumes(p: &mut Process, vols: &[String]) -> Result<(), String> {
             p.ensure_dir(&comps, 0o755)
                 .map_err(|e| format!("{v}: mkdir: errno {e}"))?;
         }
-        p.vfs.ov.add_mount(m);
+        match m {
+            Mount::Host(m, _) => p.vfs.ov.add_mount(m),
+            Mount::Volume(at, vol, ro) => {
+                let ov = &mut p.vfs.ov;
+                let seeded = if seed {
+                    ov.seed_volume(&at, &vol)
+                } else {
+                    Ok(())
+                };
+                seeded
+                    .and_then(|()| ov.add_volume(at, vol, ro))
+                    .map_err(|e| format!("{v}: errno {e}"))?;
+            }
+        }
     }
     Ok(())
 }
@@ -550,6 +610,7 @@ fn run_container(
     strace: bool,
     keep: bool,
     volumes: Vec<String>,
+    tmpfs: Vec<String>,
     limits: Limits,
     cid: Option<String>,
     nw: Network,
@@ -585,8 +646,15 @@ fn run_container(
         image.to_string(),
         id.clone(),
     ];
-    p.mount_args.extend(volumes.iter().cloned());
-    add_volumes(&mut p, &volumes)?;
+    let tmp = store.container_dir(&id).join("tmpfs");
+    let _ = std::fs::remove_dir_all(&tmp); // of the previous run
+    let tmpfs = tmpfs.iter().enumerate();
+    let tmpfs = tmpfs
+        .map(|(k, t)| make_tmpfs(&tmp.join(k.to_string()), t))
+        .collect::<Result<Vec<_>, _>>()?;
+    p.mount_args.extend(volumes.iter().chain(&tmpfs).cloned());
+    add_volumes(&mut p, &volumes, true)?;
+    add_volumes(&mut p, &tmpfs, false)?;
     if let Some(h) = &host_elf {
         let data = std::fs::read(h).map_err(|e| format!("{}: {e}", h.display()))?;
         let name = h.file_name().unwrap().to_string_lossy().into_owned();
@@ -721,6 +789,7 @@ fn run(cli: Cli) -> Result<(), String> {
             interactive: _,
             keep,
             volume,
+            tmpfs,
             memory,
             cpus,
             pids_limit,
@@ -754,7 +823,7 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             let code = run_container(
                 &store, image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
-                volume, limits, cid, nw,
+                volume, tmpfs, limits, cid, nw,
             )
             .unwrap_or_else(fail_code);
             use std::io::Write;

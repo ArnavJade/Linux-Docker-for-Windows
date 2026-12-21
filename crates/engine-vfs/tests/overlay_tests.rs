@@ -770,3 +770,82 @@ fn sweep_removes_only_dead_containers() {
     assert_eq!(s.sweep_containers(zero), 1);
     assert!(!s.container_dir("live").exists());
 }
+
+#[test]
+fn volumes_are_linux_filesystems() {
+    let store = tmp_store();
+    let mut o = mount(
+        &store,
+        &[tar_bytes(&[
+            E::Dir("data"),
+            E::Dir("data/sub"),
+            E::File("data/sub/f", b"image"),
+            E::Sym("data/l", "sub/f"),
+            E::Dir("empty"),
+        ])],
+    );
+    let data = comps("data");
+    o.set_meta(&data, |i| (i.uid, i.mode) = (70, S_IFDIR | 0o700))
+        .unwrap();
+    // a file the container wrote (its bytes are in the upper layer)
+    let n = o.create(&data, b"own", reg()).unwrap();
+    std::fs::write(o.data_path(&n).unwrap(), b"mine").unwrap();
+
+    let dir = store.root.join("volumes/v/_data");
+    assert!(engine_vfs::open_volume(&store, &dir).unwrap().is_none());
+    engine_vfs::create_volume(&dir).unwrap();
+    let open = || engine_vfs::open_volume(&store, &dir).unwrap().unwrap();
+    let v = open();
+    o.seed_volume(&data, &v).unwrap();
+    o.add_volume(data.clone(), v, false).unwrap();
+    o.add_volume(comps("empty/ro"), open(), true).unwrap();
+
+    // seeded: contents, links, owner and mode, and independent of the image
+    let root = found(&o, "/data").unwrap();
+    assert_eq!((root.inode.uid, root.inode.mode & 0o777), (70, 0o700));
+    assert_eq!(names(&o, "/data"), ["l", "own", "sub"]);
+    assert_eq!(
+        (read(&o, "/data/l"), read(&o, "/data/own")),
+        (b"image".into(), b"mine".into())
+    );
+    let n = o.copy_up(&comps("data/sub/f")).unwrap();
+    std::fs::write(o.data_path(&n).unwrap(), b"new").unwrap();
+    // what bind mounts cannot do: case, chown, symlinks, names Windows forbids
+    for f in [&b"File"[..], b"file", b"a:b"] {
+        o.create(&data, f, reg()).unwrap();
+    }
+    let n = o.set_meta(&comps("data/file"), |i| {
+        (i.uid, i.mode) = (999, S_IFREG | 0o600)
+    });
+    assert_eq!(n.unwrap().inode.uid, 999);
+    o.link(&comps("data/file"), &data, b"hard").unwrap();
+    assert_eq!(found(&o, "/data/File").unwrap().inode.uid, 0);
+    assert_eq!(
+        found(&o, "/data/hard").unwrap().st_ino(),
+        found(&o, "/data/file").unwrap().st_ino()
+    );
+    // the same volume elsewhere: shared contents, read-only, other st_ino
+    assert_eq!(read(&o, "/empty/ro/sub/f"), b"new");
+    assert_ne!(
+        found(&o, "/empty/ro/file").unwrap().st_ino(),
+        found(&o, "/data/file").unwrap().st_ino()
+    );
+    let ro = comps("empty/ro");
+    assert_eq!(o.create(&ro, b"x", reg()).unwrap_err(), EROFS);
+    assert_eq!(o.remove(&ro, b"file", false), Err(EROFS));
+    assert_eq!(o.copy_up(&comps("empty/ro/file")).unwrap_err(), EROFS);
+    assert_eq!(o.set_meta(&ro, |_| ()).unwrap_err(), EROFS);
+    // mount points stay; nothing moves between filesystems
+    assert_eq!(o.remove(&[], b"data", true), Err(EBUSY));
+    assert_eq!(o.rename(&data, b"file", &[], b"file", false), Err(EXDEV));
+    assert_eq!(o.link(&comps("data/file"), &[], b"file"), Err(EXDEV));
+    o.rename(&data, b"file", &comps("data/sub"), b"g", false)
+        .unwrap();
+    o.remove(&data, b"own", false).unwrap();
+    assert_eq!(names(&o, "/data/sub"), ["f", "g"]);
+    // a used volume is not seeded again, and none of this reached the container
+    o.seed_volume(&comps("empty"), &open()).unwrap();
+    let plain = reopen(&store, 1);
+    assert_eq!(names(&plain, "/data"), ["l", "own", "sub"]);
+    assert_eq!(read(&plain, "/data/sub/f"), b"image");
+}

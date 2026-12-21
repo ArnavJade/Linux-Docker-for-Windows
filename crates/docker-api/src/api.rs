@@ -357,6 +357,7 @@ fn create(d: &Arc<Daemon>, req: &Req) -> io::Result<Resp> {
     b.insert("User".into(), json!(pick("User").as_str().unwrap_or("")));
     b.insert("Labels".into(), merge("Labels"));
     b.insert("ExposedPorts".into(), merge("ExposedPorts"));
+    b.insert("Volumes".into(), merge("Volumes"));
     for k in ["StopSignal", "Healthcheck"] {
         if given(k).is_none() && !icfg[k].is_null() {
             b.insert(k.into(), icfg[k].clone());
@@ -711,6 +712,9 @@ fn container_op(
                 c.wait_stopped(Duration::from_secs(30));
             }
             d.remove(c);
+            if req.flag("v") {
+                d.remove_anonymous(c);
+            }
             Ok(Empty(204))
         }
         ("GET", ["logs"]) => logs(c, req, conn),
