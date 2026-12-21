@@ -38,7 +38,10 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S2-04 clocks/timers | DONE (limits pending S4) | `timer.rs` (D29): alarm/setitimer/getitimer, timer_create/settime/gettime/getoverrun/delete, clock_nanosleep, system-wide CLOCK_MONOTONIC; mountinfo (cgroup2, devpts, sysfs, shm), cgroup v2 files, real /proc/meminfo (D37). cgroup limits read `max` until Stage 4 job objects |
 | S3-01 pipes/poll/epoll | PARTIAL | pipes, poll/select, epoll, eventfd, timerfd, signalfd (polling readiness), mkfifo FIFOs (D36); inotify TODO |
 | S3-02 sockets | DONE | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), DNS files (D22); synthesized NETLINK_ROUTE + SIOCGIF* (`netlink.rs`, D38); cross-process accept lock (D39) |
-| S3-03 AF_UNIX + PTY | PARTIAL: AF_UNIX DONE (081d62c), console tty DONE (see log); /dev/ptmx TODO | `unix.rs` (D26), `tty.rs` (D27); ptmx plan in §7 |
+| S3-03 AF_UNIX + PTY | DONE (session 8) | `unix.rs` (D26), `tty.rs` (D27), software /dev/ptmx + /dev/pts (`pty.rs`, D90): python pty, tmux, script, stty |
+| S4-01 resource limits | DONE (session 8) | job objects: `--memory/--cpus/--pids-limit`, real cgroup v2 files (D93, `.harness/notes/S4-01.md`) |
+| S5-01 Docker Engine API | PARTIAL (session 8) | `winlinux-dockerd.exe` (D96): images, containers, logs, attach; no exec, no image delete, not tried with a real docker CLI |
+| seccomp | DONE (session 8) | `seccomp.rs` (D99): strict + cBPF filters |
 | S2-01 full VMA + shared memory | DONE (d7afde4, 757a962) | MAP_SHARED via section views (anon, files, /dev/shm), fork-shared; memfd_create; /proc/self/maps; SysV shm (`sysvshm.rs`, D40); gaps in §4 D24 |
 | S2-01 .. S6-03 (rest) | TODO | see `.harness/feature_list.json` + design doc §5 |
 
@@ -107,10 +110,18 @@ Verified real-world results so far:
   process gone (D40, D41) — this is the design doc's Stage 3 exit gate (gate
   step `s3-postgres`). Also `ip addr/route/link`, `ifconfig`, node
   `os.networkInterfaces()`, python `if_nameindex` (D38).
+- **Session 8 sweep fixes**: ruby:3.3-alpine (D94: one `[stack]` maps line),
+  elixir/erlang incl. `System.cmd` (D95 stale shared VMA, D97 inheritable
+  SCM_RIGHTS handles), rust:1-alpine `cargo build` (D98 section-limited
+  rewriter), archlinux `pacman -Sy && pacman -S which` (D99 seccomp). Full
+  per-image results of the 22-image sweep: `.harness/sweep/REPORT.md` (taken
+  BEFORE these fixes).
 - Not working yet: see the §7 "Known gaps that WILL bite" list (/dev/ptmx,
   inotify, bind mounts, shared file offsets across fork, ...).
 
 ## 2a. Work in progress
+
+**Session 8** (see §8): everything is committed. Nothing is in progress.
 
 **Session 7** (see §8): F44 fixed (D70), fs: scratch slot saved in signal
 frames (D71), job control (D72), EFAULT-safe host copies (D73); three Sonnet
@@ -1650,9 +1661,29 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   Gate ALL GREEN 82 steps before the s3-java step was added (that step was
   checked by hand only: rerun the full gate first next session).
 
+### Session 8 (2026-12-19/20)
+* Baseline gate at b79ab1b ALL GREEN (84 steps). E1/S3-03 software ptys (D90),
+  warm fork spare (D91), uninterruptible snapshot writes (D92: the
+  "fork: snapshot failed: errno 4" seen in s3-mariadb, apt/dpkg, mongo).
+  Gate ALL GREEN 87 steps -> dc5e5d2.
+* Parallel workers (Sonnet, worktrees): S4-01 job-object limits (merged
+  07cb256, D93); S5-01 dockerd (merged f1f7f95, D96; its gate runs were
+  disturbed by machine load and by the D92 bug, the docker-api integration
+  tests pass after the merge); 22-image compatibility sweep (report in
+  `.harness/sweep/REPORT.md`, untracked scratch dir).
+* Sweep fixes: ruby (D94), BEAM fork (D95), Erlang ports/System.cmd (D97),
+  cargo/rustc (D98), seccomp + pacman (D99). Debug tools: VEH trace +
+  faultcatch (D94). F56: Sophos EDR deletes copied winlinux.exe files.
+* Not done from the sweep: haproxy chroot (F6, non-fatal: needs a per-process
+  root in path resolution), influxdb madvise ENOMEM (F7, intermittent, not
+  reproduced solo), mongo host crash (F2b, untested after D94-D99).
+* Final gate not recorded in session 8; session 9 ran it: stages 1-4 ALL GREEN,
+  `s5-dockerd-tests` failed only because it ran a stale `target/debug/winlinux.exe`
+  (F57).
+
 ## 9. How to continue (instructions for the next agent)
 
-0. Check §2a for uncommitted work in progress (none at the end of session 4).
+0. Check §2a for uncommitted work in progress (none at the end of session 8).
 1. `git log --oneline -n 10`, read §2 status + §7 open issues + latest §8 entry.
 2. Run `powershell -NoProfile -File scripts/init.ps1` (fmt, clippy, fixtures,
    unit tests). It must print `ALL GREEN`. Fix regressions first.
@@ -1667,14 +1698,18 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 7): D72 left items (restart_block
-   remaining time, console Ctrl-Z -> SIGTSTP - needs the E1 console-input
-   watcher, a foreground job usually is not reading the console); C1 leftovers
-   (xattr checks, setfsuid; D83); then the larger designs (A1 event-driven readiness
-   - would also replace inotify's 2 ms reader polling, B2 ChildTable, D-G1/2
-   placeholder views, E1/E2 ldisc + software /dev/ptmx = rest of S3-03), then
-   Stage 4 (job-object limits) and S5 Docker API. Write-through durability on
-   volatile-cache disks needs real hardware (D64).
+7. Recommended next order (after session 8): re-run the image sweep
+   (`.harness/sweep/b*.sh` show how; images are cached) to confirm D94-D99 and
+   triage mongo (F2b) and influxdb (F7); `winlinux exec` + dockerd exec
+   (needs the running container's upper layer to accept a second process:
+   today `upper.redb` is opened exclusively); dockerd `-t` on a D90 pty; chroot
+   (per-process root prefix in path resolution, also pivot_root-less
+   sandboxes); try the dockerd with a real docker CLI (needs the user's OK to
+   download docker.exe). Older items: restart_block remaining time, console
+   Ctrl-Z -> SIGTSTP, A1 event-driven readiness, B2 ChildTable, D-G1/2
+   placeholder views. Write-through durability needs real hardware (D64).
+   Fork cost: D91 spare done; next is a rewrite cache for exec (the same
+   binaries are re-swept on every exec).
    Debugging a hang: `scripts/stackscan.ps1 -ProcessId <pid>` (F34) on each
    winlinux.exe of the container, plus `--strace` entry lines (F21).
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.
