@@ -1,0 +1,39 @@
+name: linux-reference
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable   # rust-toolchain.toml pins the Windows one
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build fixtures
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+          ./scripts/build-fixtures.ps1
+      - name: Run on real Linux and record strace
+        run: |
+          mkdir -p out
+          printf 'FROM alpine:3.20\nRUN apk add --no-cache strace\n' | docker build -t ref -
+          fail=0
+          for src in tests/fixtures/*.rs; do
+            n=$(basename "$src" .rs)
+            case $n in hello|sys_basic) continue;; esac   # no "NAME OK" line / needs arguments
+            run="docker run --rm -v $PWD/target/fixtures:/f:ro -v $PWD/out:/out"
+            timeout 60 $run ref /f/$n > out/$n.txt 2>&1 || true
+            if grep -q "^$n OK" out/$n.txt; then echo "ok   $n"
+            else echo "FAIL $n"; tail -5 out/$n.txt; fail=1; fi
+            timeout 60 $run --cap-add SYS_PTRACE ref strace -f -o /out/$n.strace /f/$n >/dev/null 2>&1 || true
+          done
+          exit $fail
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-reference
+          path: out
