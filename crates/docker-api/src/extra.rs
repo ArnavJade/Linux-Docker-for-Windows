@@ -276,10 +276,16 @@ fn run_in(
     argv: &[&str],
     stdin: &[u8],
 ) -> io::Result<(i32, Vec<u8>, String)> {
-    let mut ch = Command::new(&d.exe)
-        .arg("exec")
-        .arg(c.cid())
-        .args(argv)
+    let running = lock(&c.st).status == "running";
+    let mut cmd = if running {
+        crate::exec::wait_ready(d, c.cid());
+        let mut x = Command::new(&d.exe);
+        x.arg("exec").arg(c.cid()).args(argv);
+        x
+    } else {
+        c.oneshot(d, argv).map_err(io::Error::other)?
+    };
+    let mut ch = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -349,17 +355,8 @@ pub fn archive(
     req: &mut Req,
     conn: &mut Box<dyn Duplex>,
 ) -> io::Result<Resp> {
-    // shortcut: runs `tar`/`stat` of the image inside the running container; a stopped
-    // container needs a direct overlay read.
-    if lock(&c.st).status != "running" {
-        return err(
-            409,
-            format!(
-                "Container {} is not running (docker cp of a stopped container is not supported yet)",
-                c.id
-            ),
-        );
-    }
+    // shortcut: runs `tar`/`stat` of the image inside the container (exec when running,
+    // a one-shot run on its layer when stopped), so the image needs them (busybox does).
     let path = req.query.get("path").cloned().unwrap_or_default();
     if path.is_empty() {
         return err(400, "bad parameter: path cannot be empty");

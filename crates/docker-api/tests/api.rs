@@ -428,3 +428,830 @@ fn pull_present_image_streams_json() {
         "{text}"
     );
 }
+
+// ------------------------------------------------------------- stage 5b
+
+/// Sends an upgrade request and returns the stream positioned after the 101 head.
+fn hijack(d: &Daemon, path: &str, body: &Value) -> (TcpStream, BufReader<TcpStream>) {
+    let mut s = d.conn();
+    let b = body.to_string();
+    write!(s, "POST {path} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len()).unwrap();
+    let mut r = BufReader::new(s.try_clone().unwrap());
+    let mut head = String::new();
+    loop {
+        let mut l = String::new();
+        r.read_line(&mut l).unwrap();
+        head += &l;
+        if l == "\r\n" {
+            break;
+        }
+    }
+    assert!(head.starts_with("HTTP/1.1 101 UPGRADED"), "{head}");
+    (s, r)
+}
+
+fn run_sleeper(d: &Daemon, extra: Value) -> String {
+    let mut b = json!({"Image": IMG, "Cmd": ["sleep", "100"]});
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        b[k] = v.clone();
+    }
+    let id = d.create(b);
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/start"), None).0,
+        204
+    );
+    id
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn exec_plain_tty_detach_and_resize() {
+    let d = Daemon::start();
+    let id = run_sleeper(&d, json!({}));
+    let mk = |b: Value| {
+        let (st, v) = d.json("POST", &format!("/containers/{id}/exec"), Some(&b));
+        assert_eq!(st, 201, "{v}");
+        v["Id"].as_str().unwrap().to_string()
+    };
+    // non-tty: multiplexed stdout/stderr and the exit code
+    let e = mk(
+        json!({"Cmd": ["sh", "-c", "echo out; echo err >&2; exit 4"], "AttachStdout": true, "AttachStderr": true}),
+    );
+    let (_s, mut r) = hijack(
+        &d,
+        &format!("/exec/{e}/start"),
+        &json!({"Detach": false, "Tty": false}),
+    );
+    let mut raw = Vec::new();
+    r.read_to_end(&mut raw).unwrap();
+    assert_eq!(demux(&raw), ("out\n".into(), "err\n".into()));
+    let (_, j) = d.json("GET", &format!("/exec/{e}/json"), None);
+    assert_eq!(
+        (j["Running"].as_bool(), j["ExitCode"].as_i64()),
+        (Some(false), Some(4)),
+        "{j}"
+    );
+    // env, workdir, stdin through the hijacked connection
+    let e = mk(
+        json!({"Cmd": ["sh", "-c", "echo $FOO; pwd; cat"], "Env": ["FOO=bar"], "WorkingDir": "/etc", "AttachStdin": true, "AttachStdout": true}),
+    );
+    let (mut s, mut r) = hijack(&d, &format!("/exec/{e}/start"), &json!({}));
+    s.write_all(b"piped\n").unwrap();
+    s.shutdown(Shutdown::Write).unwrap();
+    let mut raw = Vec::new();
+    r.read_to_end(&mut raw).unwrap();
+    assert_eq!(demux(&raw).0, "bar\n/etc\npiped\n");
+    // tty: raw stream, a pty, resize through /exec/{id}/resize
+    let e = mk(
+        json!({"Cmd": ["sh", "-c", "sleep 1; tty; stty size"], "Tty": true, "AttachStdout": true}),
+    );
+    let (_s, mut r) = hijack(&d, &format!("/exec/{e}/start"), &json!({"Tty": true}));
+    assert_eq!(
+        d.req("POST", &format!("/exec/{e}/resize?h=31&w=97"), None)
+            .0,
+        200
+    );
+    let mut raw = Vec::new();
+    r.read_to_end(&mut raw).unwrap();
+    let t = String::from_utf8(raw).unwrap();
+    assert!(t.contains("/dev/pts/") && t.contains("31 97"), "{t:?}");
+    // detach: 200 at once, exit code filled in later
+    let e = mk(json!({"Cmd": ["sh", "-c", "sleep 1; exit 6"]}));
+    assert_eq!(
+        d.req(
+            "POST",
+            &format!("/exec/{e}/start"),
+            Some(&json!({"Detach": true}))
+        )
+        .0,
+        200
+    );
+    let (_, j) = d.json("GET", &format!("/exec/{e}/json"), None);
+    assert_eq!(j["Running"].as_bool(), Some(true));
+    for _ in 0..100 {
+        let (_, j) = d.json("GET", &format!("/exec/{e}/json"), None);
+        if j["Running"] == false {
+            assert_eq!(j["ExitCode"].as_i64(), Some(6));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // errors
+    assert_eq!(d.json("GET", "/exec/nosuch/json", None).0, 404);
+    assert_eq!(
+        d.json(
+            "POST",
+            &format!("/containers/{id}/exec"),
+            Some(&json!({"Cmd": []}))
+        )
+        .0,
+        400
+    );
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    assert!(c["ExecIDs"].as_array().unwrap().len() >= 4);
+    d.req("POST", &format!("/containers/{id}/kill"), None);
+    d.json("POST", &format!("/containers/{id}/wait"), None);
+    assert_eq!(
+        d.json(
+            "POST",
+            &format!("/containers/{id}/exec"),
+            Some(&json!({"Cmd": ["true"]}))
+        )
+        .0,
+        409
+    );
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn tty_container_console_size_and_resize() {
+    let d = Daemon::start();
+    let id = d.create(json!({"Image": IMG, "Cmd": ["sh", "-c", "sleep 1; stty size; cat"], "Tty": true, "OpenStdin": true,
+        "HostConfig": {"ConsoleSize": [30, 100]}}));
+    let (mut s, mut r) = hijack(
+        &d,
+        &format!("/containers/{id}/attach?stream=1&stdin=1&stdout=1"),
+        &json!({}),
+    );
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/start"), None).0,
+        204
+    );
+    let mut got = String::new();
+    let mut buf = [0u8; 256];
+    while !got.contains("30 100") {
+        let n = r.read(&mut buf).unwrap();
+        assert!(n > 0, "{got:?}");
+        got += &String::from_utf8_lossy(&buf[..n]);
+    }
+    assert!(
+        !got.contains('\u{1}'),
+        "tty stream is raw, not framed: {got:?}"
+    );
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/resize?h=20&w=50"), None)
+            .0,
+        200
+    );
+    s.write_all(b"ping\n").unwrap(); // echoed by the pty, then by cat
+    while !got.contains("ping\r\nping") {
+        let n = r.read(&mut buf).unwrap();
+        assert!(n > 0, "{got:?}");
+        got += &String::from_utf8_lossy(&buf[..n]);
+    }
+    // resize of a stopped container is refused
+    d.req("POST", &format!("/containers/{id}/kill"), None);
+    d.json("POST", &format!("/containers/{id}/wait"), None);
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/resize?h=1&w=1"), None)
+            .0,
+        409
+    );
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn images_tag_history_delete() {
+    let d = Daemon::start();
+    let (_, i) = d.json("GET", "/images/alpine:3.20/json", None);
+    let id = i["Id"].as_str().unwrap().to_string();
+    assert!(i["Size"].as_u64().unwrap() > 1_000_000, "{i}");
+    // lookup by full id, by short id with and without sha256:
+    for key in [id.clone(), id[7..19].to_string(), id[..19].to_string()] {
+        let (st, j) = d.json("GET", &format!("/images/{key}/json"), None);
+        assert_eq!((st, j["Id"].as_str()), (200, Some(id.as_str())), "{key}");
+    }
+    assert_eq!(d.json("GET", "/images/sha256:0000000000/json", None).0, 404);
+    // tag, list (one entry, both tags), history
+    assert_eq!(
+        d.req(
+            "POST",
+            "/images/alpine:3.20/tag?repo=wltest/del&tag=1",
+            None
+        )
+        .0,
+        201
+    );
+    assert_eq!(
+        d.req("POST", "/images/nosuch:1/tag?repo=x&tag=1", None).0,
+        404
+    );
+    let (_, l) = d.json("GET", "/images/json", None);
+    let e = l
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["Id"] == id.as_str())
+        .unwrap();
+    let t: Vec<&str> = e["RepoTags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x.as_str())
+        .collect();
+    assert!(
+        t.contains(&"alpine:3.20") && t.contains(&"wltest/del:1"),
+        "{t:?}"
+    );
+    let (_, l) = d.json(
+        "GET",
+        "/images/json?filters=%7B%22reference%22%3A%5B%22wltest%2F*%22%5D%7D",
+        None,
+    );
+    assert_eq!(l.as_array().unwrap().len(), 1);
+    let (st, h) = d.json("GET", "/images/wltest/del:1/history", None);
+    assert_eq!(st, 200);
+    assert_eq!(h[0]["Id"].as_str(), Some(id.as_str()));
+    assert!(
+        h.as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["Size"].as_u64().unwrap_or(0) > 1_000_000)
+    );
+    // untag only the alias; the image stays
+    let (st, r) = d.json("DELETE", "/images/wltest/del:1", None);
+    assert_eq!(
+        (st, r[0]["Untagged"].as_str()),
+        (200, Some("wltest/del:1")),
+        "{r}"
+    );
+    assert_eq!(r.as_array().unwrap().len(), 1);
+    assert_eq!(d.json("GET", "/images/alpine:3.20/json", None).0, 200);
+    assert_eq!(d.json("DELETE", "/images/wltest/del:1", None).0, 404);
+    // a container pins the tag it was created from (never delete alpine:3.20 itself here:
+    // the store is shared with other work)
+    assert_eq!(
+        d.req(
+            "POST",
+            "/images/alpine:3.20/tag?repo=wltest/del&tag=2",
+            None
+        )
+        .0,
+        201
+    );
+    let c = d.create(json!({"Image": "wltest/del:2", "Cmd": ["true"]}));
+    let (st, m) = d.json("DELETE", "/images/wltest/del:2", None);
+    assert_eq!(st, 409, "{m}");
+    assert!(m["message"].as_str().unwrap().contains("being used by"));
+    assert_eq!(d.req("DELETE", &format!("/containers/{c}"), None).0, 204);
+    assert_eq!(d.req("DELETE", "/images/wltest/del:2", None).0, 200);
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn events_and_filters() {
+    let d = Daemon::start();
+    let t0 = unix_now() - 1;
+    let id = d.create(json!({"Image": IMG, "Cmd": ["true"], "Labels": {"wl.test": "yes"}}));
+    d.req("POST", &format!("/containers/{id}/start"), None);
+    d.json("POST", &format!("/containers/{id}/wait"), None);
+    let other = d.create(json!({"Image": IMG, "Cmd": ["true"]}));
+    // history replay with since/until
+    let q = format!("/events?since={t0}&until={}", unix_now() + 1);
+    let (st, _, b) = d.req("GET", &q, None);
+    assert_eq!(st, 200);
+    let evs: Vec<Value> = String::from_utf8(b)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let acts: Vec<(&str, &str)> = evs
+        .iter()
+        .filter(|e| e["id"] == id.as_str())
+        .map(|e| (e["Type"].as_str().unwrap(), e["Action"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        acts,
+        [
+            ("container", "create"),
+            ("container", "start"),
+            ("container", "die")
+        ],
+        "{evs:?}"
+    );
+    let e = evs.iter().find(|e| e["Action"] == "die").unwrap();
+    assert_eq!(
+        (
+            e["Actor"]["Attributes"]["exitCode"].as_str(),
+            e["Actor"]["Attributes"]["wl.test"].as_str(),
+            e["from"].as_str()
+        ),
+        (Some("0"), Some("yes"), Some(IMG))
+    );
+    // filters
+    let f = |filters: &str| {
+        let q = format!(
+            "/events?since={t0}&until={}&filters={filters}",
+            unix_now() + 1
+        );
+        let (_, _, b) = d.req("GET", &q, None);
+        String::from_utf8(b).unwrap().lines().count()
+    };
+    assert_eq!(f("%7B%22event%22%3A%5B%22die%22%5D%7D"), 1);
+    assert_eq!(f("%7B%22label%22%3A%5B%22wl.test%3Dyes%22%5D%7D"), 3);
+    assert_eq!(f("%7B%22type%22%3A%5B%22volume%22%5D%7D"), 0);
+    // live stream: an event produced while connected arrives
+    let mut s = d.conn();
+    write!(
+        s,
+        "GET /events?filters=%7B%22event%22%3A%5B%22destroy%22%5D%7D HTTP/1.1\r\nHost: x\r\n\r\n"
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    d.req("DELETE", &format!("/containers/{other}"), None);
+    let mut r = BufReader::new(s);
+    let mut l = String::new();
+    loop {
+        l.clear();
+        r.read_line(&mut l).unwrap();
+        if l.starts_with('{') {
+            break;
+        }
+    }
+    let e: Value = serde_json::from_str(&l).unwrap();
+    assert_eq!(
+        (e["Action"].as_str(), e["id"].as_str()),
+        (Some("destroy"), Some(other.as_str()))
+    );
+    // container list filters
+    let list = |q: &str| {
+        d.json("GET", &format!("/containers/json?all=1&filters={q}"), None)
+            .1
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(list("%7B%22label%22%3A%5B%22wl.test%22%5D%7D"), 1);
+    assert_eq!(list("%7B%22label%22%3A%5B%22wl.test%3Dno%22%5D%7D"), 0);
+    assert_eq!(
+        list(&format!("%7B%22id%22%3A%5B%22{}%22%5D%7D", &id[..8])),
+        1
+    );
+    assert_eq!(list("%7B%22status%22%3A%5B%22exited%22%5D%7D"), 1);
+    assert_eq!(list("%7B%22status%22%3A%5B%22running%22%5D%7D"), 0);
+    assert_eq!(list("%7B%22ancestor%22%3A%5B%22alpine%3A3.20%22%5D%7D"), 1);
+    assert_eq!(list("%7B%22exited%22%3A%5B%220%22%5D%7D"), 1);
+    let (_, l) = d.json("GET", "/containers/json?all=1", None);
+    assert_eq!(l[0]["Labels"]["wl.test"], "yes");
+    assert!(l[0]["Status"].as_str().unwrap().starts_with("Exited (0)"));
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn networks_and_volumes() {
+    let d = Daemon::start();
+    // default networks
+    let (st, l) = d.json("GET", "/networks", None);
+    let names: Vec<&str> = l
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["Name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        (
+            st,
+            ["bridge", "host", "none"].iter().all(|n| names.contains(n))
+        ),
+        (200, true)
+    );
+    let (_, b) = d.json("GET", "/networks/bridge", None);
+    assert_eq!(b["IPAM"]["Config"][0]["Subnet"], "172.17.0.0/16");
+    assert_eq!(d.req("DELETE", "/networks/bridge", None).0, 403);
+    assert_eq!(d.json("GET", "/networks/nosuch", None).0, 404);
+    // user network: subnet 172.18, labels, duplicate name
+    let (st, n) = d.json(
+        "POST",
+        "/networks/create",
+        Some(&json!({"Name": "wlnet1", "Labels": {"a": "b"}})),
+    );
+    assert_eq!(st, 201, "{n}");
+    let nid = n["Id"].as_str().unwrap().to_string();
+    assert_eq!(
+        d.json("POST", "/networks/create", Some(&json!({"Name": "wlnet1"})))
+            .0,
+        409
+    );
+    let (_, i) = d.json("GET", &format!("/networks/{}", &nid[..12]), None);
+    assert_eq!(
+        (
+            i["IPAM"]["Config"][0]["Subnet"].as_str(),
+            i["Labels"]["a"].as_str()
+        ),
+        (Some("172.18.0.0/16"), Some("b"))
+    );
+    let (_, l) = d.json(
+        "GET",
+        "/networks?filters=%7B%22label%22%3A%5B%22a%3Db%22%5D%7D",
+        None,
+    );
+    assert_eq!(l.as_array().unwrap().len(), 1);
+    // a container created on it gets an address and aliases; connect/disconnect
+    let c = d.create(
+        json!({"Image": IMG, "Cmd": ["true"], "HostConfig": {"NetworkMode": "wlnet1"},
+        "NetworkingConfig": {"EndpointsConfig": {"wlnet1": {"Aliases": ["web"]}}}}),
+    );
+    let (_, ci) = d.json("GET", &format!("/containers/{c}/json"), None);
+    let ep = &ci["NetworkSettings"]["Networks"]["wlnet1"];
+    assert_eq!(ep["IPAddress"], "172.18.0.2");
+    assert!(ep["Aliases"].as_array().unwrap().iter().any(|a| a == "web"));
+    let (_, i) = d.json("GET", "/networks/wlnet1", None);
+    assert_eq!(i["Containers"][c.as_str()]["IPv4Address"], "172.18.0.2/16");
+    assert_eq!(d.req("DELETE", "/networks/wlnet1", None).0, 403, "in use");
+    assert_eq!(
+        d.req(
+            "POST",
+            "/networks/bridge/connect",
+            Some(&json!({"Container": c}))
+        )
+        .0,
+        200
+    );
+    let (_, ci) = d.json("GET", &format!("/containers/{c}/json"), None);
+    assert_eq!(
+        ci["NetworkSettings"]["Networks"]["bridge"]["IPAddress"],
+        "172.17.0.2"
+    );
+    assert_eq!(
+        d.req(
+            "POST",
+            "/networks/bridge/disconnect",
+            Some(&json!({"Container": c}))
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        d.req(
+            "POST",
+            "/networks/bridge/disconnect",
+            Some(&json!({"Container": c}))
+        )
+        .0,
+        403
+    );
+    let (_, l) = d.json(
+        "GET",
+        "/containers/json?all=1&filters=%7B%22network%22%3A%5B%22wlnet1%22%5D%7D",
+        None,
+    );
+    assert_eq!(l.as_array().unwrap().len(), 1);
+    d.req("DELETE", &format!("/containers/{c}"), None);
+    assert_eq!(d.req("DELETE", "/networks/wlnet1", None).0, 204);
+    assert_eq!(d.json("POST", "/networks/prune", None).0, 200);
+    // volumes
+    assert_eq!(
+        d.json(
+            "POST",
+            "/volumes/create",
+            Some(&json!({"Name": "bad/name"}))
+        )
+        .0,
+        400
+    );
+    let (st, v) = d.json(
+        "POST",
+        "/volumes/create",
+        Some(&json!({"Name": "wlvol1", "Labels": {"k": "v"}})),
+    );
+    assert_eq!(st, 201, "{v}");
+    assert!(v["Mountpoint"].as_str().unwrap().ends_with("_data"));
+    assert_eq!(d.json("GET", "/volumes/wlvol1", None).1["Labels"]["k"], "v");
+    let (_, l) = d.json(
+        "GET",
+        "/volumes?filters=%7B%22label%22%3A%5B%22k%3Dv%22%5D%7D",
+        None,
+    );
+    assert_eq!(l["Volumes"].as_array().unwrap().len(), 1);
+    // data persists across containers; Binds and Mounts forms
+    let run = |binds: Value, mounts: Value, cmd: &str| {
+        let c = d.create(json!({"Image": IMG, "Cmd": ["sh", "-c", cmd], "HostConfig": {"Binds": binds, "Mounts": mounts}}));
+        d.req("POST", &format!("/containers/{c}/start"), None);
+        d.json("POST", &format!("/containers/{c}/wait"), None);
+        let (_, _, b) = d.req("GET", &format!("/containers/{c}/logs?stdout=1"), None);
+        (c, demux(&b).0)
+    };
+    let (c1, _) = run(json!(["wlvol1:/data"]), json!([]), "echo kept > /data/f");
+    let (_, ci) = d.json("GET", &format!("/containers/{c1}/json"), None);
+    assert_eq!(
+        (
+            ci["Mounts"][0]["Type"].as_str(),
+            ci["Mounts"][0]["Name"].as_str(),
+            ci["Mounts"][0]["Destination"].as_str()
+        ),
+        (Some("volume"), Some("wlvol1"), Some("/data"))
+    );
+    let (c2, out) = run(
+        json!([]),
+        json!([{"Type": "volume", "Source": "wlvol1", "Target": "/v2", "ReadOnly": true}]),
+        "cat /v2/f; echo x > /v2/g 2>/dev/null || echo ro",
+    );
+    assert_eq!(out, "kept\nro\n");
+    assert_eq!(d.req("DELETE", "/volumes/wlvol1", None).0, 409, "in use");
+    d.req("DELETE", &format!("/containers/{c1}"), None);
+    d.req("DELETE", &format!("/containers/{c2}"), None);
+    // implicit creation by name, prune keeps named volumes
+    let (c3, _) = run(json!(["wlvol2:/d"]), json!([]), "true");
+    d.req("DELETE", &format!("/containers/{c3}"), None);
+    assert_eq!(
+        d.json("POST", "/volumes/prune", None).1["VolumesDeleted"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(d.req("DELETE", "/volumes/wlvol2", None).0, 204);
+    assert_eq!(d.req("DELETE", "/volumes/wlvol1", None).0, 204);
+    assert_eq!(d.req("DELETE", "/volumes/wlvol1", None).0, 404);
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn top_stats_pause_rename_update_archive() {
+    let d = Daemon::start();
+    let id = run_sleeper(
+        &d,
+        json!({"HostConfig": {"Memory": 67108864, "NanoCpus": 500000000, "PidsLimit": 50}}),
+    );
+    // top
+    let mut t = Value::Null;
+    for _ in 0..50 {
+        t = d.json("GET", &format!("/containers/{id}/top"), None).1;
+        if !t["Processes"].as_array().unwrap().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(t["Titles"][1], "PID");
+    assert!(
+        t["Processes"][0][7].as_str().unwrap().contains("sleep"),
+        "{t}"
+    );
+    // stats (one-shot) incl. the configured memory limit, and a short stream
+    let (_, s) = d.json("GET", &format!("/containers/{id}/stats?stream=0"), None);
+    assert_eq!(s["memory_stats"]["limit"].as_u64(), Some(67108864));
+    assert!(
+        s["memory_stats"]["usage"].as_u64().unwrap() > 0
+            && s["pids_stats"]["current"].as_u64().unwrap() >= 1,
+        "{s}"
+    );
+    assert!(
+        s["cpu_stats"]["system_cpu_usage"].as_u64().unwrap() > 0
+            && s["precpu_stats"]["cpu_usage"]["total_usage"].is_u64()
+    );
+    let mut sc = d.conn();
+    write!(sc, "GET /containers/{id}/stats HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut r = BufReader::new(sc);
+    let mut n = 0;
+    while n < 2 {
+        let mut l = String::new();
+        r.read_line(&mut l).unwrap();
+        if l.starts_with('{') {
+            assert_eq!(
+                serde_json::from_str::<Value>(&l).unwrap()["id"].as_str(),
+                Some(id.as_str())
+            );
+            n += 1;
+        }
+    }
+    drop(r);
+    // rename
+    assert_eq!(
+        d.req(
+            "POST",
+            &format!("/containers/{id}/rename?name=renamed1"),
+            None
+        )
+        .0,
+        204
+    );
+    assert_eq!(d.json("GET", "/containers/renamed1/json", None).0, 200);
+    assert_eq!(
+        d.json("GET", &format!("/containers/{id}/json"), None).1["Name"],
+        "/renamed1"
+    );
+    assert_eq!(
+        d.req(
+            "POST",
+            &format!("/containers/{id}/rename?name=bad%2Fname"),
+            None
+        )
+        .0,
+        400
+    );
+    let o = d.create(json!({"Image": IMG, "Cmd": ["true"]}));
+    assert_eq!(
+        d.req(
+            "POST",
+            &format!("/containers/{o}/rename?name=renamed1"),
+            None
+        )
+        .0,
+        409
+    );
+    // pause / unpause
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/pause"), None).0,
+        204
+    );
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/pause"), None).0,
+        409
+    );
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    assert_eq!(
+        (
+            c["State"]["Status"].as_str(),
+            c["State"]["Paused"].as_bool(),
+            c["State"]["Running"].as_bool()
+        ),
+        (Some("paused"), Some(true), Some(true))
+    );
+    let (_, l) = d.json(
+        "GET",
+        "/containers/json?filters=%7B%22status%22%3A%5B%22paused%22%5D%7D",
+        None,
+    );
+    assert_eq!(l.as_array().unwrap().len(), 1);
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/unpause"), None).0,
+        204
+    );
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/unpause"), None).0,
+        409
+    );
+    // update (restart policy) and inspect HostConfig
+    let (st, _) = d.json(
+        "POST",
+        &format!("/containers/{id}/update"),
+        Some(&json!({"RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 3}})),
+    );
+    assert_eq!(st, 200);
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    assert_eq!(
+        (
+            c["HostConfig"]["RestartPolicy"]["Name"].as_str(),
+            c["HostConfig"]["Memory"].as_u64()
+        ),
+        (Some("on-failure"), Some(67108864))
+    );
+    // archive: stat (HEAD), GET a file as tar, PUT a tar back
+    let (st, head, _) = d.req(
+        "HEAD",
+        &format!("/containers/{id}/archive?path=/etc/hostname"),
+        None,
+    );
+    assert!(
+        st == 200 && head.contains("X-Docker-Container-Path-Stat: "),
+        "{head}"
+    );
+    let (st, _, tar) = d.req(
+        "GET",
+        &format!("/containers/{id}/archive?path=/etc/hostname"),
+        None,
+    );
+    assert!(
+        st == 200 && tar.len() >= 512 && String::from_utf8_lossy(&tar[..8]).starts_with("hostname")
+    );
+    assert_eq!(
+        d.req(
+            "GET",
+            &format!("/containers/{id}/archive?path=/nosuch"),
+            None
+        )
+        .0,
+        404
+    );
+    let mut t = vec![0u8; 1024];
+    t[..5].copy_from_slice(b"up.sh"); // one 5-byte file "hello" in a ustar block
+    t[100..107].copy_from_slice(b"0000644");
+    t[124..135].copy_from_slice(b"00000000005");
+    t[156] = b'0';
+    t[257..262].copy_from_slice(b"ustar");
+    t[148..156].copy_from_slice(b"        ");
+    let sum: u32 = t[..512].iter().map(|b| u32::from(*b)).sum();
+    t[148..155].copy_from_slice(format!("{sum:06o}\0").as_bytes());
+    t[512..517].copy_from_slice(b"hello");
+    t.extend(vec![0u8; 1024]);
+    let mut s = d.conn();
+    write!(s, "PUT /containers/{id}/archive?path=/tmp HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", t.len()).unwrap();
+    s.write_all(&t).unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    assert_eq!(split(&raw).0, 200, "{}", String::from_utf8_lossy(&raw));
+    let (_, _, b) = d.req(
+        "GET",
+        &format!("/containers/{id}/archive?path=/tmp/up.sh"),
+        None,
+    );
+    assert!(b.windows(5).any(|w| w == b"hello"));
+    // a stopped container is served from its own layer
+    d.req("POST", &format!("/containers/{id}/kill"), None);
+    d.json("POST", &format!("/containers/{id}/wait"), None);
+    let (st, _, b) = d.req(
+        "GET",
+        &format!("/containers/{id}/archive?path=/tmp/up.sh"),
+        None,
+    );
+    assert!(st == 200 && b.windows(5).any(|w| w == b"hello"), "{st}");
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn restart_policy_health_stop_signal() {
+    let d = Daemon::start();
+    // on-failure:2 restarts twice, then stays exited
+    let id = d.create(json!({"Image": IMG, "Cmd": ["sh", "-c", "exit 3"], "HostConfig": {"RestartPolicy": {"Name": "on-failure", "MaximumRetryCount": 2}}}));
+    d.req("POST", &format!("/containers/{id}/start"), None);
+    for _ in 0..100 {
+        let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+        if c["RestartCount"] == 2 && c["State"]["Status"] == "exited" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    assert_eq!(
+        (
+            c["RestartCount"].as_u64(),
+            c["State"]["Status"].as_str(),
+            c["State"]["ExitCode"].as_i64()
+        ),
+        (Some(2), Some("exited"), Some(3)),
+        "{c}"
+    );
+    // always: restarts after a crash, but `stop` ends it for good
+    let id = run_sleeper(
+        &d,
+        json!({"Cmd": ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 0.1; done"], "HostConfig": {"RestartPolicy": {"Name": "always"}}}),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/stop?t=20"), None)
+            .0,
+        204
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    assert_eq!(
+        (c["State"]["Status"].as_str(), c["RestartCount"].as_u64()),
+        (Some("exited"), Some(0)),
+        "{c}"
+    );
+    // StopSignal from the config: SIGUSR1 handler exits 9
+    let id = run_sleeper(
+        &d,
+        json!({"Cmd": ["sh", "-c", "trap 'exit 9' USR1; while :; do sleep 0.1; done"], "StopSignal": "SIGUSR1"}),
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/stop?t=20"), None)
+            .0,
+        204
+    );
+    assert_eq!(
+        d.json("GET", &format!("/containers/{id}/json"), None).1["State"]["ExitCode"].as_i64(),
+        Some(9)
+    );
+    // healthcheck: starting -> unhealthy while /ready is missing -> healthy after it appears
+    let hc = json!({"Test": ["CMD-SHELL", "test -f /ready"], "Interval": 1_000_000_000u64, "Timeout": 5_000_000_000u64, "Retries": 2});
+    let id = run_sleeper(
+        &d,
+        json!({"Cmd": ["sh", "-c", "sleep 5; touch /ready; sleep 100"], "Healthcheck": hc}),
+    );
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    assert_eq!(c["State"]["Health"]["Status"], "starting");
+    let health = |want: &str| {
+        for _ in 0..100 {
+            let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+            if c["State"]["Health"]["Status"] == want {
+                return c;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        panic!("never {want}");
+    };
+    let c = health("unhealthy");
+    assert!(c["State"]["Health"]["Log"][0]["ExitCode"].as_i64().unwrap() != 0);
+    health("healthy");
+    let (_, l) = d.json("GET", "/containers/json", None);
+    assert!(
+        l[0]["Status"].as_str().unwrap().ends_with("(healthy)"),
+        "{l}"
+    );
+    let (_, l) = d.json(
+        "GET",
+        "/containers/json?filters=%7B%22health%22%3A%5B%22healthy%22%5D%7D",
+        None,
+    );
+    assert_eq!(l.as_array().unwrap().len(), 1);
+}

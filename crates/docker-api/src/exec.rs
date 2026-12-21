@@ -46,8 +46,21 @@ pub fn resize_retry(cid12: &str, pid: u32, rows: u16, cols: u16) {
     });
 }
 
+/// Waits (up to 10 s) until the container's `winlinux run` has published its run state;
+/// an exec right after `start` would otherwise fail with "run.json not found".
+pub fn wait_ready(d: &Daemon, cid12: &str) {
+    let f = d.store.container_dir(cid12).join("run.json");
+    for _ in 0..100 {
+        if f.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// The `winlinux exec` command line for `ex`.
 fn command(d: &Daemon, ex: &Exec) -> Command {
+    wait_ready(d, &ex.cid[..12]);
     let mut cmd = Command::new(&d.exe);
     cmd.arg("exec");
     if ex.tty {

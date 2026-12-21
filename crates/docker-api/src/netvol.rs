@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------- networks
 
-/// Network records (docker `NetworkResource` plus `Subnet`, `Gateway`, `Next`).
+/// Network records (docker `NetworkResource` plus `Subnet`, `Gateway`).
 pub struct Nets {
     pub list: Vec<Value>,
     file: PathBuf,
@@ -37,7 +37,7 @@ impl Nets {
                 list.push(json!({"Name": name, "Id": net_id(name), "Created": now(),
                     "Driver": if name == "bridge" { "bridge" } else { name }, "Labels": {}, "Options": {},
                     "Internal": false, "Attachable": false, "EnableIPv6": false, "Builtin": true,
-                    "Subnet": subnet, "Gateway": gw, "Next": 2}));
+                    "Subnet": subnet, "Gateway": gw}));
             }
         }
         Nets { list, file }
@@ -96,6 +96,17 @@ impl Daemon {
         };
         let n = &mut ns.list[i];
         let name = n["Name"].as_str().unwrap_or("").to_string();
+        // Lowest free host address of the subnet (addresses are reused after removal).
+        let used: Vec<String> = self
+            .list()
+            .iter()
+            .filter(|o| o.id != c.id)
+            .filter_map(|o| {
+                lock(&o.st).nets[&name]["IPAddress"]
+                    .as_str()
+                    .map(String::from)
+            })
+            .collect();
         let mut st = lock(&c.st);
         if st.nets[&name].is_object() {
             return Err((
@@ -108,9 +119,10 @@ impl Daemon {
         }
         let (ip, prefix) = match parse_cidr(n["Subnet"].as_str().unwrap_or("")) {
             Some((base, p)) => {
-                let next = n["Next"].as_u64().unwrap_or(2) as u32;
-                n["Next"] = json!(next + 1);
-                (ip_str(base + next), p)
+                let host = (2..(1u32 << (32 - p)) - 1)
+                    .find(|h| !used.contains(&ip_str(base + h)))
+                    .unwrap_or(2);
+                (ip_str(base + host), p)
             }
             None => (String::new(), 0),
         };
@@ -333,7 +345,7 @@ pub fn net_create(d: &Daemon, req: &Req) -> io::Result<Resp> {
     ns.list.push(json!({"Name": name, "Id": id, "Created": now(), "Driver": b["Driver"].as_str().unwrap_or("bridge"),
         "Labels": if b["Labels"].is_object() { &b["Labels"] } else { &Value::Null }, "Options": b["Options"],
         "Internal": b["Internal"].as_bool().unwrap_or(false), "Attachable": b["Attachable"].as_bool().unwrap_or(false),
-        "Subnet": format!("{}/{p}", ip_str(base)), "Gateway": gw, "Next": 2}));
+        "Subnet": format!("{}/{p}", ip_str(base)), "Gateway": gw}));
     if ns.list.last().is_some_and(|n| n["Labels"].is_null()) {
         let l = ns.list.len() - 1;
         ns.list[l]["Labels"] = json!({});

@@ -237,7 +237,7 @@ impl Container {
     }
 
     /// `winlinux run` arguments (everything before the image) from the create config.
-    fn run_args(&self, d: &Daemon) -> Result<Vec<String>, String> {
+    fn run_args(&self, d: &Daemon, tty: bool) -> Result<Vec<String>, String> {
         let cfg = &self.cfg;
         let hc = &cfg["HostConfig"];
         let mut a: Vec<String> = ["run", "--keep", "--cid", self.cid()]
@@ -251,7 +251,7 @@ impl Container {
                 a.extend([flag.into(), v.into()]);
             }
         }
-        if self.tty() {
+        if tty {
             a.push("-t".into());
         }
         for v in d.volume_args(&self.id, cfg)? {
@@ -281,6 +281,16 @@ impl Container {
         Ok(a)
     }
 
+    /// `winlinux run` of `argv` on this (stopped) container's own writable layer and
+    /// mounts: `docker cp` into/out of an exited container.
+    pub fn oneshot(&self, d: &Daemon, argv: &[&str]) -> Result<Command, String> {
+        let mut cmd = Command::new(&d.exe);
+        cmd.args(self.run_args(d, false)?);
+        let image = self.cfg["_ImageName"].as_str().unwrap_or(&self.image);
+        cmd.args(["--entrypoint", "", image]).args(argv);
+        Ok(cmd)
+    }
+
     /// Spawns the container; Ok(false) if it already runs.
     pub fn start(self: &Arc<Self>, d: &Arc<Daemon>) -> Result<bool, String> {
         let mut st = lock(&self.st);
@@ -289,7 +299,7 @@ impl Container {
         }
         let cfg = &self.cfg;
         let mut cmd = Command::new(&d.exe);
-        cmd.args(self.run_args(d)?);
+        cmd.args(self.run_args(d, self.tty())?);
         let argv = [strs(&cfg["Entrypoint"]), strs(&cfg["Cmd"])].concat();
         // The merged argv is complete: neutralise winlinux's own image-entrypoint merge.
         let image = cfg["_ImageName"].as_str().unwrap_or(&self.image);
