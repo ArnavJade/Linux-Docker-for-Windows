@@ -342,7 +342,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       }
       $bd = Join-Path $root '.harness/tmp/s5-build'
       New-Item -ItemType Directory -Force (Join-Path $bd 'sub') | Out-Null
-      Set-Content -Path (Join-Path $bd 'sub/a.txt') -Encoding ascii -Value 'ctx'
+      Set-Content -Path (Join-Path $bd 'sub/a.txt') -Encoding ascii -NoNewline -Value 'ctx'
       Set-Content -Path (Join-Path $bd 'Dockerfile') -Encoding ascii -Value @'
 FROM alpine:3.20 AS one
 ARG WHO
@@ -355,14 +355,14 @@ USER nobody
 CMD ["sh", "-c", "echo $(cat /out)-$(stat -c %U /out)-$(id -un)"]
 '@
       # classic build, run, save, remove, load, run again
-      Invoke-Expect 's5-cli-build-save-load' '(?s)^me-ctx-nobody-nobody$.*^me-ctx-nobody-nobody$' {
+      Invoke-Expect 's5-cli-build-save-load' '^me-ctx-nobody-nobody\+me-ctx-nobody-nobody$' {
         function Db { & $wl run -v "${bd}:/work" -w /work -e DOCKER_BUILDKIT=0 -e DOCKER_HOST=tcp://127.0.0.1:23750 docker:cli docker @args }
         Db build -t gatebuild --build-arg WHO=me . | Out-Null
-        Db run --rm gatebuild
+        $before = Db run --rm gatebuild
         Db save -o /work/image.tar gatebuild
         Db rmi gatebuild | Out-Null
         Db load -i /work/image.tar | Out-Null
-        Db run --rm gatebuild
+        "$before+$(Db run --rm gatebuild)"
         Db rmi gatebuild | Out-Null
       }
       $cd = Join-Path $root '.harness/tmp/s5-compose'
