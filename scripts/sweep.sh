@@ -35,7 +35,7 @@ traefik|60|Version: +3|traefik:v3||traefik version
 haproxy|60|^haok|haproxy:alpine||printf 'defaults\n mode http\n timeout connect 5s\n timeout client 5s\n timeout server 5s\nfrontend f\n bind *:8080\n http-request return status 200 content-type text/plain string haok\n' >/tmp/h.cfg; (haproxy -f /tmp/h.cfg -db >/tmp/h.log 2>&1 &); sleep 2; wget -qO- http://127.0.0.1:8080/
 mongo|150|ok: 1|mongo:7||mongod --fork --logpath /tmp/m.log --dbpath /tmp; mongosh --quiet --eval 'db.t.insertOne({a:1}); db.runCommand({ping:1})'; tail -3 /tmp/m.log | cut -c1-300
 rabbit|200|RabbitMQ version|rabbitmq:3-alpine||(rabbitmq-server >/tmp/r.log 2>&1 &); sleep 40; rabbitmqctl status | head -15; tail -5 /tmp/r.log
-influx|90|ready for queries|influxdb:2-alpine||(influxd >/tmp/i.log 2>&1 &); sleep 12; wget -qO- http://127.0.0.1:8086/health; tail -3 /tmp/i.log | cut -c1-300
+influx|90|"name":"bolt","status":"pass"|influxdb:2-alpine||(influxd >/tmp/i.log 2>&1 &); sleep 12; wget -qO- http://127.0.0.1:8086/health; tail -3 /tmp/i.log | cut -c1-300
 mysql|200|^42$|mysql:8|-e MYSQL_ROOT_PASSWORD=pw|(docker-entrypoint.sh mysqld >/tmp/l 2>&1 &); for i in $(seq 90); do grep -q 'port: 3306' /tmp/l && break; sleep 1; done; mysql -h127.0.0.1 -uroot -ppw -N -e 'select 6*7'; tail -4 /tmp/l
 postgres|120|^42$|postgres:17|-e POSTGRES_PASSWORD=pw|(docker-entrypoint.sh postgres >/tmp/l 2>&1 &); for i in $(seq 60); do [ $(grep -c 'ready to accept' /tmp/l) = 2 ] && break; sleep 1; done; PGPASSWORD=pw psql -h 127.0.0.1 -U postgres -Atc 'select 6*7'; tail -4 /tmp/l
 nats|40|server_id|nats:2||@8222 /varz -m 8222

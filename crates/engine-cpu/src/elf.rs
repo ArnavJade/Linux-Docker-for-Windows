@@ -271,8 +271,15 @@ pub fn build_stack(
         sp
     };
     let execfn_p = push(execfn);
-    let argv_p: Vec<u64> = argv.iter().map(|a| push(a)).collect();
-    let envp_p: Vec<u64> = envp.iter().map(|e| push(e)).collect();
+    // Ascending and contiguous, argv before envp: setproctitle code (libuv, nginx, redis,
+    // postgres) overwrites the strings as one buffer.
+    let mut strs = |v: &[Vec<u8>]| {
+        let mut p: Vec<u64> = v.iter().rev().map(|a| push(a)).collect();
+        p.reverse();
+        p
+    };
+    let envp_p = strs(envp);
+    let argv_p = strs(argv);
     let plat_p = push(b"x86_64");
     let rnd_p = push(&random16()[..]); // 17 bytes incl. trailing NUL; first 16 are AT_RANDOM
     let hwcap = std::arch::x86_64::__cpuid(1).edx as u64;
@@ -323,6 +330,32 @@ pub fn brk_base_after(mem: &GuestMemory, hi: u64) -> u64 {
         .filter(|(s, v)| v.end > lo && *s < top)
         .map(|(_, v)| v.end)
         .fold(lo, u64::max)
+}
+
+#[cfg(test)]
+mod stack_tests {
+    #[test]
+    fn argv_then_envp_strings_are_contiguous() {
+        let mem = crate::mem::GuestMemory::new().unwrap();
+        let e = super::LoadedElf {
+            entry: 0,
+            bias: 0,
+            lo: 0,
+            hi: 0,
+            phdr: 0,
+            phnum: 0,
+            interp: None,
+        };
+        let v = |s: &[&str]| s.iter().map(|x| x.as_bytes().to_vec()).collect::<Vec<_>>();
+        let sp = super::build_stack(&mem, &v(&["ab", "c"]), &v(&["X=1", "Y=2"]), b"f", &e, None);
+        let want = b"ab\0c\0X=1\0Y=2\0f\0";
+        // SAFETY: argv[0] of the stack just built, followed by all its strings.
+        let got = unsafe {
+            let argv0 = *((sp.unwrap() + 8) as *const *const u8);
+            std::slice::from_raw_parts(argv0, want.len())
+        };
+        assert_eq!(got, want);
+    }
 }
 
 #[cfg(test)]

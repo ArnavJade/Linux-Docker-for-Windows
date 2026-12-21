@@ -128,6 +128,14 @@ impl Pos {
         Some(r)
     }
 
+    /// Receiver side of a snapshot: takes the sender's position, unless it is shared:
+    /// that one is live, and another process may have moved it since the snapshot.
+    pub fn restore(&self, v: u64) {
+        if self.shared.get().is_none() {
+            *self.local.lock().unwrap() = v;
+        }
+    }
+
     /// Receiver side of `share`: takes ownership of the two handles.
     pub fn adopt(&self, section: usize, mutex: usize) {
         match Shared::map(section, mutex) {
@@ -195,6 +203,8 @@ mod tests {
         };
         let b = Pos::new(0);
         b.adopt(dup(s), dup(m));
+        assert_eq!(*b.lock().unwrap(), 15);
+        b.restore(5); // the snapshot's value must not rewind a shared position
         assert_eq!(*b.lock().unwrap(), 15);
         *b.lock().unwrap() = 40;
         assert_eq!(*a.lock().unwrap(), 40);

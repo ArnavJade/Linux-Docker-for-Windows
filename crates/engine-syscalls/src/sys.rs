@@ -515,8 +515,13 @@ impl Process {
                     unsafe { windows_sys::Win32::Foundation::CloseHandle(s as _) };
                     return Err(EACCES);
                 }
-                // The mapping stops at EOF: Windows cannot map beyond a file's end.
-                let n = len.min(size - off);
+                // Only a writable section can be mapped beyond EOF (mem.rs map_view).
+                // shortcut: a longer mapping of a read-only fd stops at EOF.
+                let n = if f.writable() {
+                    len
+                } else {
+                    len.min(size - off)
+                };
                 let start = self.mem.map_shared(s, off, n, prot, access, &name)?;
                 return self.mmap_exec(start, n, prot, &name);
             }

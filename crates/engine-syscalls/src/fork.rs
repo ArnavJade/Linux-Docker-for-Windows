@@ -387,7 +387,7 @@ fn decode_file<T: Read>(
         _ => return Err("bad file kind in snapshot".into()),
     };
     if let Some(f) = &f {
-        *f.pos.lock().unwrap() = pos;
+        f.pos.restore(pos);
     }
     Ok(f)
 }

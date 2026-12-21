@@ -16,7 +16,9 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 
 pub const PAGE: u64 = 0x1000;
 /// RLIMIT_AS / RLIMIT_DATA soft limits (rlimit.rs keeps them current; one guest process
@@ -32,7 +34,7 @@ pub const BRK_MAX: u64 = 1 << 30;
 // reserves innodb_buffer_pool_size_max = 8 TiB up front (PROT_NONE, NORESERVE).
 const ARENA_SIZE: u64 = 0x1000_0000_0000;
 const SHARED_BASE: u64 = 0x3000_0000_0000;
-const SHARED_SIZE: u64 = 0x100_0000_0000;
+const SHARED_SIZE: u64 = 0x1000_0000_0000; // LMDB users map up to TiBs
 
 pub fn page_down(x: u64) -> u64 {
     x & !(PAGE - 1)
@@ -422,6 +424,36 @@ impl GuestMemory {
             },
         );
         Ok(start)
+    }
+
+    /// A fault at `addr` in a mapping that reaches beyond its file's end: Some(true) if the
+    /// file has grown over it since (the page is usable now), Some(false) if it is still
+    /// past EOF (SIGBUS), None for any other fault.
+    /// shortcut: only guest instructions get here; a syscall buffer in such a page is
+    /// EFAULT until the guest has touched it.
+    pub fn grow_to(&self, addr: u64, write: bool) -> Option<bool> {
+        let m = self.inner.lock().unwrap();
+        let (_, v) = m.vmas.range(..=addr).next_back()?;
+        let need = if write {
+            PROT_WRITE
+        } else {
+            PROT_READ | PROT_WRITE | PROT_EXEC
+        };
+        if addr >= v.end || !v.shared || v.prot & need == 0 {
+            return None;
+        }
+        let (&base, view) = m.views.range(..=addr).next_back()?;
+        let mut len = mapped_file_len(base)? as i64;
+        if view.offset + (addr - base) >= page_up(len as u64) {
+            return Some(false);
+        }
+        let (mut byte, mut n) = (0u8, 0);
+        // SAFETY: our own section handle (the lock keeps the view); ReadProcessMemory
+        // probes the page without faulting.
+        Some(unsafe {
+            NtExtendSection(view.section, &mut len);
+            ReadProcessMemory(-1isize as _, addr as _, (&raw mut byte).cast(), 1, &mut n) != 0
+        })
     }
 
     /// Section views (base, view) for fork snapshots.
@@ -889,10 +921,58 @@ fn map_view(base: u64, v: &View) -> Result<(), i32> {
             base as _,
         )
     };
-    if p.Value as u64 != base {
-        return Err(ENOMEM);
+    if p.Value as u64 == base {
+        return Ok(());
     }
-    Ok(())
+    // A file section smaller than the view (LMDB, bolt map far beyond EOF, then grow the
+    // file): Windows maps it as an extendable view, for sections opened for writing.
+    let (mut at, mut offset, mut size) = (base as usize, v.offset as i64, v.size as usize);
+    // SAFETY: maps our section at the free address `base`; out-pointers are locals.
+    let st = unsafe {
+        NtMapViewOfSection(
+            v.section,
+            -1,
+            &mut at,
+            0,
+            0,
+            &mut offset,
+            &mut size,
+            2, // ViewUnmap: not inherited
+            MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if st < 0 { Err(ENOMEM) } else { Ok(()) }
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtMapViewOfSection(
+        section: usize,
+        process: isize,
+        base: *mut usize,
+        zero_bits: usize,
+        commit: usize,
+        offset: *mut i64,
+        size: *mut usize,
+        inherit: u32,
+        kind: u32,
+        protect: u32,
+    ) -> i32;
+    fn NtExtendSection(section: usize, size: *mut i64) -> i32;
+}
+
+/// Current length of the file mapped at `base`.
+fn mapped_file_len(base: u64) -> Option<u64> {
+    let mut b = [0u16; 1024];
+    // SAFETY: the buffer and its length match.
+    let n = unsafe { K32GetMappedFileNameW(-1isize as _, base as _, b.as_mut_ptr(), 1024) };
+    let name = String::from_utf16(&b[..n as usize])
+        .ok()
+        .filter(|n| !n.is_empty())?;
+    std::fs::metadata(format!(r"\\?\GLOBALROOT{name}"))
+        .ok()
+        .map(|m| m.len())
 }
 
 fn set_prot(at: u64, len: u64, prot: u32) -> Result<(), i32> {

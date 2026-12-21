@@ -869,7 +869,15 @@ impl Process {
                     access,
                     rip,
                 } => {
-                    let (sig, si_code) = signal::fault_signal(code, access);
+                    let past_eof = match code {
+                        0xC000_0005 => self.mem.grow_to(addr, access == 1),
+                        _ => None,
+                    };
+                    let (sig, si_code) = match past_eof {
+                        Some(true) => continue,
+                        Some(false) => (7, 2), // SIGBUS, BUS_ADRERR
+                        None => signal::fault_signal(code, access),
+                    };
                     let info = signal::SigInfo {
                         signo: sig as i32,
                         code: si_code,

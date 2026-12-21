@@ -156,6 +156,26 @@ fn main() {
         let mut c = [0u8; 1];
         assert_eq!(pread(fd, c.as_mut_ptr(), 1, 100), 1);
         assert_eq!(c[0], 0x5a, "MAP_SHARED_VALIDATE write not in the file");
+
+        // Mapping far beyond EOF (bolt, LMDB, etcd): madvise covers it, data the file
+        // grows by shows up, also in a forked child; past EOF is SIGBUS.
+        const G: usize = 1 << 30;
+        let m = mmap(std::ptr::null_mut(), G, 1, 1, fd, 0);
+        assert!(m as isize > 0, "map beyond EOF");
+        assert_eq!(syscall(28, m, G, 1 /* MADV_RANDOM */), 0, "madvise beyond EOF");
+        assert_eq!(*m.add(100), 0x5a);
+        assert_eq!(ftruncate(fd, 5 << 20), 0);
+        assert_eq!(pwrite(fd, b"grown".as_ptr(), 5, 4 << 20), 5);
+        assert_eq!(std::slice::from_raw_parts(m.add(4 << 20), 5), b"grown");
+        assert_eq!(ftruncate(fd, 9 << 20), 0);
+        in_child(|| assert_eq!(*m.add(8 << 20), 0));
+        let pid = fork();
+        if pid == 0 {
+            _exit(std::hint::black_box(*m.add(64 << 20)) as i32);
+        }
+        let mut st = 0;
+        waitpid(pid, &mut st, 0);
+        assert_eq!(st & 0x7f, 7, "SIGBUS past EOF");
     }
     println!("shm OK");
 }
