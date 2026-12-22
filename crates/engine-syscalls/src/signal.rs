@@ -220,8 +220,8 @@ pub enum Delivery {
     /// A handler frame was set up in the thread context.
     Handler,
     Ignored,
-    /// Default action terminates the process.
-    Fatal,
+    /// This signal's default action terminates the process.
+    Fatal(u32),
 }
 
 /// Linux siginfo_t (128 bytes) with the fields we fill.
@@ -605,26 +605,25 @@ impl Process {
         loop {
             let tp = tp() & !mask();
             let pp = self.sig_pending.load(Ordering::SeqCst) & !mask();
-            let (sig, info) = if tp != 0 {
+            let info = if tp != 0 {
                 let sig = tp.trailing_zeros() + 1;
                 tp_clear(sig);
-                (sig, self.thread_info(sig))
+                self.thread_info(sig)
             } else if pp != 0 {
                 let sig = pp.trailing_zeros() + 1;
                 if self.sig_pending.fetch_and(!bit(sig), Ordering::SeqCst) & bit(sig) == 0 {
                     continue; // another thread took it
                 }
-                let info = self.sig_info.lock().unwrap()[sig as usize]
+                self.sig_info.lock().unwrap()[sig as usize]
                     .take()
-                    .unwrap_or(SigInfo::user(sig, 0));
-                (sig, info)
+                    .unwrap_or(SigInfo::user(sig, 0))
             } else {
                 return None;
             };
             match self.deliver(ctx, info) {
                 Delivery::Handler => return None,
                 Delivery::Ignored => continue,
-                Delivery::Fatal => return Some(sig),
+                Delivery::Fatal(by) => return Some(by),
             }
         }
     }
@@ -635,7 +634,7 @@ impl Process {
             let mut s = self.sig.lock().unwrap();
             let a = s.actions[sig as usize];
             if a.handler > 1 && a.flags & SA_RESETHAND != 0 {
-                s.actions[sig as usize] = KSigaction::default();
+                s.actions[sig as usize].handler = 0; // flags and mask stay
             }
             a
         };
@@ -647,15 +646,24 @@ impl Process {
                 self.do_stop(sig);
                 return Delivery::Ignored;
             }
-            0 => return Delivery::Fatal,
+            0 => return Delivery::Fatal(sig),
             _ => {}
         }
         if act.flags & SA_RESTORER == 0 {
-            return Delivery::Fatal; // no way back from the handler
+            return Delivery::Fatal(sig); // no way back from the handler
         }
         match self.build_frame(ctx, &act, info) {
             Ok(()) => Delivery::Handler,
-            Err(_) => Delivery::Fatal, // could not write the frame: kernel forces SIGSEGV
+            // could not write the frame: the kernel forces SIGSEGV, whose handler
+            // may well run (it need not use the same stack)
+            Err(_) if sig != 11 && mask() & bit(11) == 0 => self.deliver(
+                ctx,
+                SigInfo {
+                    code: crate::timer::SI_KERNEL,
+                    ..SigInfo::user(11, 0)
+                },
+            ),
+            Err(_) => Delivery::Fatal(11),
         }
     }
 
@@ -779,6 +787,10 @@ pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
         }
         let n: [u64; 3] = read_val(&p.mem, ss)?;
         let fl = n[1] as i32;
+        // SS_AUTODISARM (bit 31) is accepted and ignored
+        if !matches!(fl & i32::MAX, 0 | SS_ONSTACK | SS_DISABLE) {
+            return Err(EINVAL);
+        }
         if fl & SS_DISABLE != 0 {
             ALTSTACK.set((0, 0, SS_DISABLE));
         } else {

@@ -1288,7 +1288,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         12 => ok(p.mem.brk(a[0])),
         13 => {
             let sig = a[0] as usize;
-            if !(1..=64).contains(&sig) || (a[1] != 0 && (sig == 9 || sig == 19)) {
+            if a[3] != 8 || !(1..=64).contains(&sig) || (a[1] != 0 && (sig == 9 || sig == 19)) {
                 return Err(EINVAL);
             }
             let new = if a[1] != 0 {
@@ -1309,6 +1309,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(0)
         }
+        // rt_sigprocmask / rt_sigsuspend with a sigset of another size
+        14 if a[3] != 8 => Err(EINVAL),
+        130 if a[1] != 8 => Err(EINVAL),
         14 => {
             let old = crate::signal::mask();
             if a[1] != 0 {
@@ -2514,7 +2517,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 write_val(m, a[1], &(p.pdeathsig.load(Ordering::SeqCst) as i32))?;
                 ok(0)
             }
-            4 => ok(0), // SET_DUMPABLE
+            4 if a[1] <= 1 => {
+                p.attrs.dumpable.store(a[1] == 1, Ordering::SeqCst);
+                ok(0)
+            }
             36 => {
                 crate::proctab::set_state(crate::proctab::SUBREAPER, a[1] != 0);
                 ok(0)
@@ -2525,7 +2531,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 write_val(m, a[1], &(on as i32))?;
                 ok(0)
             }
-            3 => ok(1), // GET_DUMPABLE
+            3 => ok(p.attrs.dumpable.load(Ordering::SeqCst)),
             7 => ok(p.cred.lock().unwrap().caps.keep as u64),
             8 if a[1] <= 1 => {
                 p.cred.lock().unwrap().caps.keep = a[1] == 1;

@@ -16,6 +16,7 @@ pub mod perm;
 pub mod pidfd;
 pub mod pipe;
 pub mod ports;
+pub mod procctl;
 pub mod procfs;
 pub mod proctab;
 pub mod pty;
@@ -197,6 +198,8 @@ pub struct Process {
     pub epoch: AtomicU32,
     /// Job control (SIGSTOP/SIGCONT).
     pub stop: signal::Stop,
+    /// prctl and personality settings.
+    pub attrs: procctl::Attrs,
 }
 
 /// How the guest process ended.
@@ -211,7 +214,7 @@ impl Exit {
     pub fn docker_code(self) -> i32 {
         match self {
             Exit::Code(c) => c & 0xff,
-            Exit::Signal(s) => 128 + s,
+            Exit::Signal(s) => 128 + (s & 0x7f),
         }
     }
     /// Exit code of a forked winlinux child process (decoded by fork::wait_status).
@@ -287,6 +290,7 @@ impl Process {
             gthreads: Default::default(),
             epoch: AtomicU32::new(0),
             stop: Default::default(),
+            attrs: Default::default(),
         })
     }
 
@@ -623,6 +627,7 @@ impl Process {
             c.exec();
         }
         self.timers.clear_posix();
+        self.attrs.dumpable.store(true, Ordering::SeqCst);
         *self.exe.lock().unwrap() = canon;
         *self.cmdline.lock().unwrap() = argv
             .iter()
@@ -705,7 +710,12 @@ impl Process {
 
     /// The process is about to end with `e`: its row becomes a zombie that knows why, and
     /// its children go to their new parent.
-    fn ending(&self, e: Exit) -> Exit {
+    fn ending(&self, mut e: Exit) -> Exit {
+        if let Exit::Signal(s) = e
+            && self.dumps_core(s)
+        {
+            e = Exit::Signal(s | 0x80); // WCOREDUMP for whoever waits
+        }
         if self.pid == 1 {
             return e; // init: the container ends with it
         }
@@ -714,6 +724,20 @@ impl Process {
         }
         proctab::set_exited(self.pid, e.win_code());
         e
+    }
+
+    /// Linux writes a core file named `core` (our core_pattern) into the working
+    /// directory: for these signals, with RLIMIT_CORE and a directory we may write.
+    /// shortcut: only the wait status says so, no file is written.
+    fn dumps_core(&self, sig: i32) -> bool {
+        matches!(sig, 3..=8 | 11 | 24 | 25 | 31)
+            && rlimit::get(4).is_ok_and(|r| r.rlim_cur != 0)
+            && self.attrs.dumpable.load(Ordering::Relaxed)
+            && self
+                .vfs
+                .ov
+                .walk(&self.cwd.lock().unwrap())
+                .is_ok_and(|n| self.may(&n.inode, perm::MAY_WRITE).is_ok())
     }
 
     /// Ends the whole process from any thread (exit_group with other threads alive,
