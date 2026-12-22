@@ -84,7 +84,11 @@ addresses in `bridge.rs`, and `bind(0.0.0.0)` listens on each.
 
 Read: `B-process-signals.md` "B1 / D8" (options, risks, staged design).
 
-Measured (ours, D91, D109): Windows needs about 106 ms to start the 9 MB executable, mounting 17 ms, exec
+**Measured again on 2026-12-22:** a new process reaches `main` in 4 to 15 ms (not 106), so fork + exec is
+35 ms in bash, 53 ms in Python's subprocess, 32 ms for a bare fork, 455 ms for a fork with 300 MB. 100 times
+`/bin/true` 3.6 s, 10 `dpkg` 0.6 s, `apt-get install figlet` 4.8 s. Large memory is now the slow part.
+
+Measured before (ours, D91, D109): Windows needs about 106 ms to start the 9 MB executable, mounting 17 ms, exec
 of busybox 40 ms. One warm spare process per forking process hides the start: best case 84 instead of
 160 ms per fork + exec. Programs that fork many children at once (Go) still start most of them cold.
 
@@ -254,10 +258,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
   the last master is killed.
 - F3 capabilities are enforced for files, uid/gid changes, chroot and limits; not CAP_NET_BIND_SERVICE,
   CAP_KILL and others (table in note 2.3.3). No ambient set.
-- F5 registry (note 2.4.3): credentials from `%USERPROFILE%\.docker\config.json` (`auths`, `credHelpers`,
-  `credsStore`); retry with growing pauses on 429 and 5xx (honour `Retry-After`); resume with
-  `Range: bytes=N-`, hash the part again, check the digest at the end; never send the `Authorization`
-  header to another host after a redirect.
+- F5 registry: done (D130). Left: a partial blob is not kept for the next pull; no push.
 
 **dockerd:** list in `docs/S5-docker-api.md`, "Shortcuts".
 

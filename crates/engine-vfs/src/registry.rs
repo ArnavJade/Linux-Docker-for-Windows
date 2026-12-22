@@ -1,11 +1,14 @@
-//! OCI Distribution v1.1 / Docker Registry v2 image puller (anonymous bearer-token auth).
+//! OCI Distribution v1.1 / Docker Registry v2 image puller (anonymous, basic and token logins; see creds.rs).
 //! Resolves image indexes to linux/amd64, verifies every manifest/config/layer SHA-256,
 //! and extracts layers into the blob store + per-layer redb.
+use crate::creds::{Auth, base64, host_of};
 use crate::layer::extract_tar;
-use crate::store::{Store, copy_hashing, exists, hex, sha256_bytes};
+use crate::store::{Store, exists, hex, sha256_bytes};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256 as Hasher};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Seek, Write};
+use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageRef {
@@ -72,16 +75,46 @@ fn err(msg: impl Into<String>) -> io::Error {
     io::Error::other(msg.into())
 }
 
+/// How often a request is tried in vain before we give up.
+const TRIES: u32 = 6;
+
 struct Client {
     agent: ureq::Agent,
     r: ImageRef,
-    token: Option<String>,
+    auth: Auth,
+    /// The `Authorization` header the registry asked for.
+    header: Option<String>,
+}
+
+/// Docker's rule for registries on this machine: no TLS.
+fn is_local(host: &str) -> bool {
+    let h = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    h == "localhost" || h.parse().is_ok_and(|i: std::net::Ipv4Addr| i.is_loopback())
+}
+
+/// `Bearer realm="..",scope="a:b:pull,push"` -> its parameters.
+fn params(challenge: &str) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    let mut rest = challenge.split_once(' ').map_or("", |(_, r)| r);
+    while let Some((k, r)) = rest.split_once('=') {
+        let k = k.trim_matches([',', ' ']).to_ascii_lowercase();
+        let (val, r) = match r.strip_prefix('"') {
+            Some(q) => q.split_once('"').unwrap_or((q, "")),
+            None => r.split_once(',').unwrap_or((r, "")),
+        };
+        v.push((k, val.to_string()));
+        rest = r;
+    }
+    v
 }
 
 impl Client {
-    fn new(r: ImageRef) -> Client {
+    fn new(r: ImageRef, auth: Auth) -> Client {
+        // ureq does not send `Authorization` on to another host after a redirect
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
             .tls_config(
                 ureq::tls::TlsConfig::builder()
                     .provider(ureq::tls::TlsProvider::NativeTls)
@@ -90,68 +123,140 @@ impl Client {
             .user_agent("winlinux/0.1")
             .build()
             .into();
+        let header = match &auth {
+            Auth::Bearer(t) => Some(format!("Bearer {t}")),
+            _ => None,
+        };
         Client {
             agent,
             r,
-            token: None,
+            auth,
+            header,
         }
     }
 
-    fn get(&mut self, path: &str, accept: &str) -> io::Result<ureq::http::Response<ureq::Body>> {
-        let url = format!("https://{}/v2/{}/{}", self.r.registry, self.r.repo, path);
-        for _ in 0..2 {
-            let mut req = self.agent.get(&url).header("Accept", accept);
-            if let Some(t) = &self.token {
-                req = req.header("Authorization", format!("Bearer {t}"));
-            }
-            let resp = req.call().map_err(|e| err(format!("GET {url}: {e}")))?;
-            if resp.status() == 401 && self.token.is_none() {
-                let chal = resp
-                    .headers()
-                    .get("www-authenticate")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                self.token = Some(self.fetch_token(&chal)?);
-                continue;
-            }
-            if !resp.status().is_success() {
-                return Err(err(format!("GET {url}: HTTP {}", resp.status())));
-            }
-            return Ok(resp);
-        }
-        Err(err(format!("GET {url}: unauthorized")))
+    fn base(&self) -> String {
+        let s = if is_local(&self.r.registry) {
+            "http"
+        } else {
+            "https"
+        };
+        format!("{s}://{}/v2/", self.r.registry)
     }
 
-    /// Anonymous token from a `Bearer realm="..",service="..",scope=".."` challenge.
-    fn fetch_token(&self, challenge: &str) -> io::Result<String> {
-        let params = challenge
-            .strip_prefix("Bearer ")
-            .ok_or_else(|| err(format!("unsupported auth challenge: {challenge}")))?;
-        let mut realm = None;
-        let mut query = Vec::new();
-        for part in params.split(',') {
-            let Some((k, v)) = part.trim().split_once('=') else {
-                continue;
+    fn get(
+        &mut self,
+        path: &str,
+        accept: &str,
+        from: u64,
+    ) -> io::Result<ureq::http::Response<ureq::Body>> {
+        let url = format!("{}{}/{path}", self.base(), self.r.repo);
+        self.get_url(&url, accept, from)
+    }
+
+    /// GET with login, and again after errors that may pass. `from` > 0: the rest of a blob.
+    fn get_url(
+        &mut self,
+        url: &str,
+        accept: &str,
+        from: u64,
+    ) -> io::Result<ureq::http::Response<ureq::Body>> {
+        let (mut tries, mut logged_in) = (0, false);
+        loop {
+            let mut req = self.agent.get(url).header("Accept", accept);
+            if let Some(h) = &self.header {
+                req = req.header("Authorization", h);
+            }
+            if from > 0 {
+                req = req.header("Range", format!("bytes={from}-"));
+            }
+            tries += 1;
+            let (e, wait) = match req.call() {
+                Ok(r) if r.status().is_success() => return Ok(r),
+                Ok(r) if r.status() == 401 && !logged_in => {
+                    logged_in = true; // or once more: tokens expire during a long pull
+                    self.header = Some(self.log_in(&r)?);
+                    continue;
+                }
+                Ok(r) if r.status() == 401 || r.status() == 403 => {
+                    return Err(err(format!(
+                        "GET {url}: access denied, the image may not exist or need `docker login`"
+                    )));
+                }
+                Ok(r) if r.status() == 429 || r.status().is_server_error() => {
+                    let after = r.headers().get("retry-after");
+                    let after = after.and_then(|v| v.to_str().ok()?.parse().ok());
+                    (format!("HTTP {}", r.status()), after)
+                }
+                Ok(r) => return Err(err(format!("GET {url}: HTTP {}", r.status()))),
+                Err(e) => (e.to_string(), None),
             };
-            let v = v.trim_matches('"');
-            match k {
-                "realm" => realm = Some(v.to_string()),
-                "service" => query.push(format!("service={v}")),
-                _ => {}
+            // shortcut: a registry that wants more than a minute of patience gets an error
+            if tries >= TRIES || wait.is_some_and(|s: u64| s > 60) {
+                return Err(err(format!("GET {url}: {e}")));
             }
+            std::thread::sleep(pause(tries, wait));
         }
-        query.push(format!("scope=repository:{}:pull", self.r.repo));
-        let url = format!(
-            "{}?{}",
-            realm.ok_or_else(|| err("auth challenge without realm"))?,
-            query.join("&")
-        );
-        let mut resp = self
-            .agent
-            .get(&url)
-            .call()
-            .map_err(|e| err(format!("token: {e}")))?;
+    }
+
+    /// Answers the 401 `r`: the `Authorization` header for the next request.
+    fn log_in(&self, r: &ureq::http::Response<ureq::Body>) -> io::Result<String> {
+        let all = r.headers().get_all("www-authenticate");
+        let all: Vec<&str> = all.iter().filter_map(|v| v.to_str().ok()).collect();
+        let find = |scheme: &str| {
+            let is = |c: &&&str| {
+                c.get(..6)
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(scheme))
+            };
+            all.iter().find(is).copied()
+        };
+        if let Some(c) = find("bearer") {
+            return self.fetch_token(c).map(|t| format!("Bearer {t}"));
+        }
+        match (find("basic"), &self.auth) {
+            (Some(_), Auth::Basic(u, p)) => {
+                Ok(format!("Basic {}", base64(format!("{u}:{p}").as_bytes())))
+            }
+            (Some(_), _) => Err(err(format!(
+                "{} needs a login: run `docker login {}`",
+                self.r.registry, self.r.registry
+            ))),
+            _ => Err(err(format!("unsupported auth challenge: {all:?}"))),
+        }
+    }
+
+    /// Token from a `Bearer realm="..",service="..",scope=".."` challenge.
+    fn fetch_token(&self, challenge: &str) -> io::Result<String> {
+        let p = params(challenge);
+        let get = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        let realm = get("realm").ok_or_else(|| err("auth challenge without realm"))?;
+        // the registry names the server that gets the password: never in clear text
+        if !realm.starts_with("https://") && !is_local(&self.r.registry) {
+            return Err(err(format!("refusing to log in at {realm}: not https")));
+        }
+        let mut q = vec![("service", get("service").unwrap_or("").to_string())];
+        if !self.r.repo.is_empty() {
+            q.push(("scope", format!("repository:{}:pull", self.r.repo)));
+        }
+        let resp = if let Auth::Identity(t) = &self.auth {
+            q.extend([
+                ("grant_type", "refresh_token".to_string()),
+                ("client_id", "winlinux".to_string()),
+                ("refresh_token", t.clone()),
+            ]);
+            self.agent.post(realm).send_form(q)
+        } else {
+            let mut req = self.agent.get(realm).query_pairs(q);
+            if let Auth::Basic(u, p) = &self.auth {
+                let h = base64(format!("{u}:{p}").as_bytes());
+                req = req.header("Authorization", format!("Basic {h}"));
+            }
+            req.call()
+        };
+        let mut resp = resp.map_err(|e| err(format!("token: {e}")))?;
+        if resp.status() == 401 || resp.status() == 403 {
+            return Err(err("unauthorized: incorrect username or password"));
+        }
         if !resp.status().is_success() {
             return Err(err(format!("token endpoint HTTP {}", resp.status())));
         }
@@ -172,7 +277,7 @@ impl Client {
         accept: &str,
         expect_digest: Option<&str>,
     ) -> io::Result<(Value, String)> {
-        let mut resp = self.get(path, accept)?;
+        let mut resp = self.get(path, accept, 0)?;
         let body = resp
             .body_mut()
             .with_config()
@@ -192,17 +297,77 @@ impl Client {
     }
 
     /// Downloads a blob to `dst`, verifying its sha256 digest (deletes `dst` on mismatch).
+    /// A broken transfer goes on where it stopped.
+    /// shortcut: only within this pull; a new one loads the blob from the start.
     fn download(&mut self, digest: &str, dst: &std::path::Path) -> io::Result<u64> {
-        let resp = self.get(&format!("blobs/{digest}"), "*/*")?;
-        let mut f = File::create(dst)?;
-        let (h, n) = copy_hashing(&mut resp.into_body().into_reader(), &mut f)?;
-        drop(f);
-        if format!("sha256:{}", hex(&h)) != digest {
+        let r = self.download_to(digest, File::create(dst)?);
+        if r.is_err() {
             let _ = fs::remove_file(dst);
-            return Err(err(format!("blob digest mismatch: expected {digest}")));
         }
-        Ok(n)
+        r
     }
+
+    fn download_to(&mut self, digest: &str, mut f: File) -> io::Result<u64> {
+        let (mut hash, mut n, mut in_vain) = (Hasher::new(), 0u64, 0);
+        loop {
+            let resp = self.get(&format!("blobs/{digest}"), "*/*", n)?;
+            if n > 0 && resp.status() != 206 {
+                (hash, n) = (Hasher::new(), 0); // no ranges here: from the start
+                f.set_len(0)?;
+                f.seek(io::SeekFrom::Start(0))?;
+            }
+            let len = resp.headers().get("content-length");
+            let len = len.and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+            let (end, start) = (len.map(|l| n + l), n);
+            let mut body = resp.into_body().into_reader();
+            let mut buf = vec![0u8; 256 * 1024];
+            let broken = loop {
+                match body.read(&mut buf) {
+                    Ok(0) if end.is_some_and(|e| n < e) => break err("connection closed early"),
+                    Ok(0) => {
+                        if format!("sha256:{}", hex(&hash.finalize())) != digest {
+                            return Err(err(format!("blob digest mismatch: expected {digest}")));
+                        }
+                        return Ok(n);
+                    }
+                    Ok(k) => {
+                        hash.update(&buf[..k]);
+                        f.write_all(&buf[..k])?;
+                        n += k as u64;
+                    }
+                    Err(e) => break e,
+                }
+            };
+            in_vain = if n > start { 0 } else { in_vain + 1 };
+            if in_vain >= TRIES {
+                return Err(broken);
+            }
+            std::thread::sleep(pause(in_vain, None));
+        }
+    }
+}
+
+/// Before try number `tries` + 1: what the server says, or 0.5, 1, 2, 4, ... s, a little
+/// different for each process.
+fn pause(tries: u32, server: Option<u64>) -> Duration {
+    let own = 250u64 << tries.min(6);
+    Duration::from_millis(server.map_or(own, |s| s * 1000) + std::process::id() as u64 % 250)
+}
+
+/// `docker login`: does the registry accept `auth`?
+pub fn check_login(registry: &str, auth: Auth) -> io::Result<()> {
+    let registry = match host_of(registry) {
+        "" | "docker.io" => "registry-1.docker.io",
+        h => h,
+    };
+    let r = ImageRef {
+        registry: registry.into(),
+        repo: String::new(),
+        reference: String::new(),
+    };
+    let mut c = Client::new(r, auth);
+    let url = c.base();
+    c.get_url(&url, "*/*", 0).map(|_| ())
 }
 
 /// Wraps a layer blob in the right decompressor by sniffing magic bytes.
@@ -218,10 +383,16 @@ pub fn decompress(f: File) -> io::Result<Box<dyn Read>> {
     })
 }
 
-/// Pulls `image` into the store and writes its record; returns the record.
-pub fn pull(store: &Store, image: &str, log: &mut dyn FnMut(&str)) -> io::Result<Value> {
+/// Pulls `image` into the store and writes its record; returns the record. `auth` gets the
+/// registry's host.
+pub fn pull(
+    store: &Store,
+    image: &str,
+    auth: impl FnOnce(&str) -> Auth,
+    log: &mut dyn FnMut(&str),
+) -> io::Result<Value> {
     let r = ImageRef::parse(image);
-    let mut c = Client::new(r.clone());
+    let mut c = Client::new(r.clone(), auth(&r.registry));
     let (mut manifest, mut mdigest) =
         c.get_json(&format!("manifests/{}", r.reference), ACCEPT, None)?;
     if let Some(list) = manifest["manifests"].as_array() {
@@ -291,6 +462,17 @@ pub fn pull(store: &Store, image: &str, log: &mut dyn FnMut(&str)) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn challenges() {
+        let c =
+            r#"Bearer realm="https://a/token",service="reg istry",scope="repository:x:pull,push""#;
+        let p = params(c);
+        assert_eq!(p[0], ("realm".into(), "https://a/token".into()));
+        assert_eq!(p[2], ("scope".into(), "repository:x:pull,push".into()));
+        assert!(params("Basic").is_empty());
+        assert!(is_local("localhost:5000") && is_local("127.0.0.1:5000") && !is_local("ghcr.io"));
+    }
+
     #[test]
     fn parse_refs() {
         let p = ImageRef::parse;

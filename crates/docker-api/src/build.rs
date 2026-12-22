@@ -5,6 +5,7 @@ use crate::dockerfile::*;
 use crate::http::*;
 use crate::images::{self, find_image, rec_id};
 use crate::state::*;
+use engine_vfs::creds::{Auth, host_of, unbase64};
 use engine_vfs::overlay::{Comps, split};
 use engine_vfs::pack::{self, Perm, Unpacked};
 use engine_vfs::registry::ImageRef;
@@ -447,6 +448,8 @@ struct Builder<'a> {
     stages: Vec<(String, Img)>,
     /// By-id records that keep the layers made so far; removed at the end.
     pins: Vec<String>,
+    /// `X-Registry-Config`: registry -> credentials.
+    auths: Value,
 }
 
 impl Builder<'_> {
@@ -487,7 +490,12 @@ impl Builder<'_> {
             return Ok(Img::of(&r, esc));
         }
         self.say(&format!("Pulling {name}\n"))?;
-        let r = engine_vfs::registry::pull(&self.d.store, name, &mut |_| {}).map_err(text)?;
+        let auth = |registry: &str| {
+            let mut all = self.auths.as_object().into_iter().flatten();
+            let mine = all.find(|(k, _)| host_of(k) == host_of(registry));
+            mine.map_or(Auth::Anonymous, |(_, v)| Auth::from_json(v))
+        };
+        let r = engine_vfs::registry::pull(&self.d.store, name, auth, &mut |_| {}).map_err(text)?;
         Ok(Img::of(&r, esc))
     }
 
@@ -857,6 +865,11 @@ pub fn build(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
         network: q("networkmode").to_string(),
         stages: vec![],
         pins: vec![],
+        auths: req
+            .headers
+            .get("x-registry-config")
+            .and_then(|h| serde_json::from_slice(&unbase64(h)?).ok())
+            .unwrap_or_default(),
     };
     let mut r = b.run(&src, q("target"), req.flag("pull"), &obj("labels"));
     let mut names = Vec::new();

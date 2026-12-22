@@ -250,25 +250,6 @@ pub fn update(c: &Container, req: &Req) -> io::Result<Resp> {
 
 // ------------------------------------------------------------ archive (cp)
 
-fn b64(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::new();
-    for ch in b.chunks(3) {
-        let n = ch
-            .iter()
-            .enumerate()
-            .fold(0u32, |a, (i, x)| a | u32::from(*x) << (16 - 8 * i));
-        for i in 0..4 {
-            s.push(if i <= ch.len() {
-                T[(n >> (18 - 6 * i) & 63) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    s
-}
-
 /// Runs `argv` in the container (non-tty); returns (exit code, stdout, stderr).
 fn run_in(
     d: &Daemon,
@@ -346,7 +327,7 @@ fn path_stat(d: &Daemon, c: &Container, path: &str) -> Result<String, (u16, Stri
     let mtime = rfc3339(std::time::UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64));
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
     let j = json!({"name": name, "size": p.first().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0), "mode": m, "mtime": mtime, "linkTarget": target});
-    Ok(b64(j.to_string().as_bytes()))
+    Ok(engine_vfs::creds::base64(j.to_string().as_bytes()))
 }
 
 pub fn archive(

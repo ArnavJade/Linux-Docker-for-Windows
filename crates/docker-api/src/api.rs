@@ -3,6 +3,7 @@ use crate::http::*;
 use crate::images::{self, find_image, has_label};
 use crate::state::*;
 use crate::{build, events, exec, extra, netvol};
+use engine_vfs::creds::Auth;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -58,6 +59,7 @@ pub fn route(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
             )?;
             Ok(Sent)
         }
+        ("POST", ["auth"]) => auth(req),
         ("GET", ["version"]) => Ok(Json(200, version())),
         ("GET", ["info"]) => Ok(Json(200, info(d))),
         ("GET", ["system", "df"]) => Ok(Json(200, df(d))),
@@ -243,6 +245,21 @@ pub fn unix(t: &str) -> i64 {
     days * 86400 + n(11, 13) * 3600 + n(14, 16) * 60 + n(17, 19)
 }
 
+/// `docker login`: the CLI stores the credentials itself, we only try them.
+fn auth(req: &Req) -> io::Result<Resp> {
+    let Ok(b) = serde_json::from_slice::<Value>(&req.body) else {
+        return err(400, "invalid JSON body");
+    };
+    let server = b["serveraddress"].as_str().unwrap_or("");
+    match engine_vfs::registry::check_login(server, Auth::from_json(&b)) {
+        Ok(()) => Ok(Json(
+            200,
+            json!({"Status": "Login Succeeded", "IdentityToken": ""}),
+        )),
+        Err(e) => err(401, e.to_string()),
+    }
+}
+
 fn images_create(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
     let from = req.query.get("fromImage").map_or("", |s| s.as_str());
     if from.is_empty() {
@@ -260,7 +277,9 @@ fn images_create(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
         json!({"status": format!("Pulling from {}", from), "id": if tag.is_empty() { "latest" } else { tag }}),
     )?;
     let mut werr = None;
-    let r = engine_vfs::registry::pull(&d.store, &image, &mut |m| {
+    let auth = req.headers.get("x-registry-auth");
+    let auth = auth.map_or(Auth::Anonymous, |h| Auth::from_header(h));
+    let r = engine_vfs::registry::pull(&d.store, &image, |_| auth, &mut |m| {
         if let Err(e) = line(json!({"status": m})) {
             werr = Some(e);
         }

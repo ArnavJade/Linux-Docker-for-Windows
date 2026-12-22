@@ -1,6 +1,7 @@
 //! Container filesystem: OCI image pull, content-addressed blob store, redb layer
 //! metadata and the overlay VFS (see DESIGN.md / HANDOFF.md).
 pub mod broker;
+pub mod creds;
 mod gate;
 pub mod gc;
 pub mod hostfs;

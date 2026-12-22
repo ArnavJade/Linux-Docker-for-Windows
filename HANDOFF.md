@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D130, F91.
+> `docs/HANDOFF-archive.md`. Next free numbers: D131, F92.
 
 ## 1. Goal
 
@@ -28,7 +28,7 @@ Tickets S0-01 to S5-03 are done. Status per ticket:
 
 | Area | Works |
 |---|---|
-| Images, storage | pull (digest-checked, gzip/zstd), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit, blob collection (`winlinux prune`) |
+| Images, storage | pull (digest-checked, gzip/zstd, `docker login` credentials, retry and resume), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit, blob collection (`winlinux prune`) |
 | CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, MAP_SHARED, memfd, SysV shm |
 | Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection, job control, sessions, /proc, rlimits, timers |
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console |
@@ -145,7 +145,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 
 **Speed**
 - Still looked at every 10 ms: pipes that are full, ptys, inotify, the console (D124)
-- B1 fork + exec about 85 ms: apt/dpkg slow [4]; B14 `fs:` stubs 2.8 times slower; D6 no vDSO [9]
+- B1 fork + exec about 35 ms in bash, 0.45 s with 300 MB of memory [4]; B14 `fs:` stubs 2.8 times slower; D6 no vDSO [9]
 
 **Correctness, larger**
 - B4 faults are dispatched on the guest stack: Go nil panics can damage a neighbour's stack [9]
@@ -153,7 +153,6 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - D1 MAP_SHARED with MAP_FIXED, growing a shared mapping, shrinking a mapped file [9]
 - C16 cause of the redb hang between processes unknown, avoided by the gate [10]
 - B12 ptrace missing; A14 Linux AIO, A15 mqueue and SysV semaphores/messages missing (ENOSYS) [10]
-- F5 registry: no login, no retry or resume [10]
 
 **Smaller gaps** by area: [10]. dockerd (BuildKit, export/import, swarm): "Shortcuts" in
 `docs/S5-docker-api.md`.

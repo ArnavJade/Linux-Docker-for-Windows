@@ -2087,3 +2087,16 @@ private ports, connect/disconnect while running), `init.ps1 -Stage 5`.
 
 **Checks**: `restart` fixture extended (fails on the old engine with 1500 ms), 640 parallel runs of
 `futex_ops`, `forklow`, `pidfd`, `restart` without a failure, `init.ps1 -Stage 5` ALL GREEN.
+
+## Session 11, part 5: registry logins
+
+* **D130** (F5) `creds.rs`: `winlinux pull` reads `%USERPROFILE%\.docker\config.json` (`auths`, `credHelpers`,
+  `credsStore`); the daemon takes `X-Registry-Auth`, `X-Registry-Config` (build) and answers `POST /auth`
+  (`docker login`). Basic, bearer and refresh tokens; a password goes only to an https token server.
+  429, 5xx and lost connections are tried 6 times (`Retry-After` up to a minute); a broken blob goes on with
+  `Range`. Registries on localhost/127.x use http, as with Docker.
+* **F91** A process of ours now starts in 4 to 15 ms, not in 106 ms (D91). Cause unknown: Windows or the virus
+  scanner changed, not our code. Do not build a larger pool of spares because of the old number.
+
+**Checks**: `registry_tests.rs` (a small registry that wants a login, says 429 and breaks the transfer),
+pulls from Docker Hub and mcr.microsoft.com. Not tried: a real private image, real credential helpers.

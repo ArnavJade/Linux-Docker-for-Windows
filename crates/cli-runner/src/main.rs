@@ -839,8 +839,13 @@ fn run(cli: Cli) -> Result<(), String> {
     }
     match cli.cmd {
         Cmd::Pull { image } => {
-            let rec = engine_vfs::registry::pull(&store, &image, &mut |m| eprintln!("{m}"))
-                .map_err(|e| e.to_string())?;
+            let rec = engine_vfs::registry::pull(
+                &store,
+                &image,
+                engine_vfs::creds::Auth::stored,
+                &mut |m| eprintln!("{m}"),
+            )
+            .map_err(|e| e.to_string())?;
             println!(
                 "pulled {} ({})",
                 rec["name"].as_str().unwrap_or("?"),

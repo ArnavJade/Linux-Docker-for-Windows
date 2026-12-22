@@ -42,7 +42,7 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 ## Endpoints (optional `/vN.NN` prefix everywhere)
 | Group | Endpoints |
 |---|---|
-| system | `_ping`, `version`, `info`, `events` (history ring of 2000, since/until/filters type, event, container, image, label, network, volume), `system/df` |
+| system | `_ping`, `auth`, `version`, `info`, `events` (history ring of 2000, since/until/filters type, event, container, image, label, network, volume), `system/df` |
 | images | `json` (+filters reference/label/dangling/before/since, one entry per image with all tags), `create` (pull), `{name}/json`, `{name}/history`, `{name}/tag`, DELETE (untag; 409 when a container uses it; removes record + layer DBs no other image uses). Lookup by tag, `sha256:` id or short id |
 | containers | `create` (name validation, image labels/StopSignal/Healthcheck merged), `json` (+filters label, name, id, status, ancestor, network, exited, health, volume, before, since; limit), `prune`, `{id}/json|start|stop|restart|kill|wait|logs|attach|resize|pause|unpause|rename|update|top|stats|archive|exec`, DELETE |
 | exec | `containers/{id}/exec`, `exec/{id}/start` (101 hijack, plain 200 stream, Detach; tty raw / non-tty framed), `exec/{id}/json`, `exec/{id}/resize` |
