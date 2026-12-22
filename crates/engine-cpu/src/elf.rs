@@ -302,7 +302,7 @@ pub fn build_stack(
         (AT_HWCAP2, 0),
         (AT_EXECFN, execfn_p),
         (AT_PLATFORM, plat_p),
-        (AT_MINSIGSTKSZ, 2048),
+        (AT_MINSIGSTKSZ, 1024 + crate::cpu::frame_xsave_size() as u64),
         (AT_NULL, 0),
     ];
     let mut words: Vec<u64> = vec![argv.len() as u64];

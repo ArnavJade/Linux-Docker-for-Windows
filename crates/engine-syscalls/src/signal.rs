@@ -44,6 +44,8 @@ const UC_SIZE: u64 = 304;
 const UC_MCONTEXT: u64 = 40;
 const UC_SIGMASK: u64 = 296;
 const SIGINFO_SIZE: u64 = 128;
+/// A signal frame without its XSAVE state, with room for the alignment of both.
+const MIN_FRAME: u64 = 8 + UC_SIZE + SIGINFO_SIZE + 64 + 16;
 
 /// Per-thread signal state, shared with the process's thread registry so other
 /// threads can direct signals here (tgkill) and see the mask (async injection).
@@ -617,7 +619,11 @@ impl Process {
             r.rsp - 128
         };
         // FPU/XSAVE state
-        let xs = engine_cpu::cpu::xsave_size().min(ctx.xsave.len()) as u64;
+        let xs = engine_cpu::cpu::frame_xsave_size() as u64;
+        let alt = on_alt || act.flags & SA_ONSTACK != 0 && aflags != SS_DISABLE;
+        if alt && sp.saturating_sub(ass) < xs + MIN_FRAME {
+            return Err(EFAULT); // would overflow the alternate stack
+        }
         sp = (sp - xs) & !63;
         let fpstate = sp;
         write(m, fpstate, &ctx.xsave[..xs as usize])?;
@@ -700,7 +706,7 @@ impl Process {
         engine_cpu::cpu::scratch_set(mc[24]);
         let fpstate = mc[23];
         if fpstate != 0 {
-            let xs = engine_cpu::cpu::xsave_size().min(ctx.xsave.len());
+            let xs = engine_cpu::cpu::frame_xsave_size();
             crate::guest::read(&self.mem, fpstate, &mut ctx.xsave[..xs])?;
         }
         set_mask(u[(UC_SIGMASK / 8) as usize]);
