@@ -1,5 +1,6 @@
 //! Linux syscall personality on top of engine-cpu (execution) and engine-vfs (rootfs).
 //! One `Process` = one container init process (fork/threads arrive in S3).
+pub mod aio;
 pub mod bridge;
 pub mod cgroup;
 pub mod events;
@@ -197,6 +198,8 @@ pub struct Process {
     pub epoch: AtomicU32,
     /// Job control (SIGSTOP/SIGCONT).
     pub stop: signal::Stop,
+    /// Linux AIO contexts; not inherited by fork.
+    pub aio: aio::Contexts,
 }
 
 /// How the guest process ended.
@@ -287,6 +290,7 @@ impl Process {
             gthreads: Default::default(),
             epoch: AtomicU32::new(0),
             stop: Default::default(),
+            aio: Default::default(),
         })
     }
 
@@ -621,6 +625,7 @@ impl Process {
             c.exec();
         }
         self.timers.clear_posix();
+        self.aio.clear();
         *self.exe.lock().unwrap() = canon;
         *self.cmdline.lock().unwrap() = argv
             .iter()
