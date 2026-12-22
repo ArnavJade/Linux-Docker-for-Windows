@@ -1,8 +1,10 @@
 # winlinux — agent map
 
-Run unmodified Linux x86-64 containers natively on Windows (no VM). Design:
-`Native Linux Containers on Windows.md`. **Status, findings, toolchain traps
-and next steps: `HANDOFF.md` (read first).**
+Run unmodified Linux x86-64 containers natively on Windows (no VM).
+**Read `HANDOFF.md` first** (state, traps, what remains, next steps). For the task you
+pick, read its section in `docs/research/REMAINING.md`. Look up only, never read whole:
+`docs/HANDOFF-archive.md` (every D##/F## number, history) and the original design
+`Native Linux Containers on Windows.md` (881 KB).
 
 Rules:
 - Toolchain is `stable-x86_64-pc-windows-gnu` (no MSVC on this machine). Never
@@ -13,4 +15,5 @@ Rules:
 - Unsafe code: confine to small modules, `// SAFETY:` comment on each block.
 - Long logs go to `.harness/logs/`, never into the conversation.
 - Bash tool: prefix `MSYS_NO_PATHCONV=1` when passing Linux paths to winlinux.exe.
-- After each ticket: commit, update HANDOFF.md and `.harness/feature_list.json`.
+- After each ticket: commit, update HANDOFF.md in place (keep it short; decisions, findings
+  and the log go to the end of the archive) and `.harness/feature_list.json`.
