@@ -28,6 +28,7 @@ pub mod sigbox;
 pub mod signal;
 pub mod splice;
 pub mod sys;
+pub mod sysvipc;
 pub mod sysvshm;
 pub mod timer;
 pub mod tty;

@@ -130,14 +130,34 @@ thread_local! {
     };
 }
 
+/// How long an overlapped operation may take.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Wait {
+    /// It completes at once or not at all: data seen by `available` may be gone already
+    /// (another thread or process read it).
+    Never,
+    UntilSignal,
+    Done,
+}
+
+impl Wait {
+    pub fn unless(nonblock: bool) -> Wait {
+        if nonblock {
+            Wait::Never
+        } else {
+            Wait::UntilSignal
+        }
+    }
+}
+
 /// One ReadFile/WriteFile; `ov` = the handle is overlapped (our pipes), else synchronous
 /// (host std handles, which may be files: an OVERLAPPED there would pin the offset).
-/// Returns bytes transferred or the Win32 error. With `intr` a pending signal cancels a
-/// blocked overlapped operation (ERROR_OPERATION_ABORTED unless it completed first).
+/// Returns bytes transferred or the Win32 error; ERROR_OPERATION_ABORTED if `wait` ended a
+/// blocked overlapped operation before it completed.
 pub(crate) fn io_intr(
     h: HANDLE,
     ov: bool,
-    intr: bool,
+    wait: Wait,
     op: impl FnOnce(*mut u32, *mut OVERLAPPED) -> i32,
 ) -> Result<u32, u32> {
     use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult};
@@ -159,8 +179,8 @@ pub(crate) fn io_intr(
         if op(&mut n, &mut o) == 0 && GetLastError() != ERROR_IO_PENDING {
             return Err(GetLastError());
         }
-        while intr && WaitForSingleObject(o.hEvent, 0) != 0 {
-            if crate::signal::interrupted() {
+        while wait != Wait::Done && WaitForSingleObject(o.hEvent, 0) != 0 {
+            if wait == Wait::Never || crate::signal::interrupted() {
                 CancelIoEx(h, &o);
                 break;
             }
@@ -201,11 +221,12 @@ fn read_any(h: HANDLE, buf: &mut [u8], nonblock: bool, ov: bool) -> Result<usize
     // nonblocking writer still sees space (measured: 64 KiB read => quota 0).
     let len = buf.len().min(if ov { 32 << 10 } else { u32::MAX as usize }) as u32;
     // SAFETY: buf is valid for len bytes until `io` returns.
-    match io_intr(h, ov, true, |n, o| unsafe {
+    match io_intr(h, ov, Wait::unless(nonblock), |n, o| unsafe {
         ReadFile(h, buf.as_mut_ptr(), len, n, o)
     }) {
         Ok(n) => Ok(n as usize),
         Err(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_HANDLE_EOF) => Ok(0),
+        Err(ERROR_OPERATION_ABORTED) if nonblock => Err(EAGAIN),
         Err(ERROR_OPERATION_ABORTED) => Err(EINTR), // signal (above) or console Ctrl-C
         Err(_) => Err(EIO),
     }
@@ -271,7 +292,9 @@ fn write_any(h: HANDLE, buf: &[u8], ov: bool) -> Result<usize, i32> {
         }
         let p = buf[done..].as_ptr();
         // SAFETY: buf[done..] is valid for len bytes until `io` returns.
-        match io_intr(h, ov, ov, |n, o| unsafe { WriteFile(h, p, len, n, o) }) {
+        match io_intr(h, ov, Wait::UntilSignal, |n, o| unsafe {
+            WriteFile(h, p, len, n, o)
+        }) {
             Ok(n) => done += n as usize,
             Err(_) if done > 0 => break,
             Err(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => return Err(EPIPE),
@@ -287,7 +310,7 @@ fn write_any(h: HANDLE, buf: &[u8], ov: bool) -> Result<usize, i32> {
 pub fn write_uninterruptible(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
     let len = buf.len().min(1 << 20) as u32;
     // SAFETY: buf is valid for len bytes until `io_intr` returns.
-    match io_intr(h, true, false, |n, o| unsafe {
+    match io_intr(h, true, Wait::Done, |n, o| unsafe {
         WriteFile(h, buf.as_ptr(), len, n, o)
     }) {
         Ok(n) => Ok(n as usize),
@@ -373,7 +396,9 @@ pub fn open_fifo(name: &str, write: bool, rdwr: bool, nonblock: bool) -> Result<
         return Ok(h); // reads see EOF until a writer connects
     }
     // SAFETY: the OVERLAPPED is owned by io_intr, which waits for completion.
-    match io_intr(h.0, true, true, |_, o| unsafe { ConnectNamedPipe(h.0, o) }) {
+    match io_intr(h.0, true, Wait::UntilSignal, |_, o| unsafe {
+        ConnectNamedPipe(h.0, o)
+    }) {
         Ok(_) | Err(ERROR_PIPE_CONNECTED) => Ok(h),
         Err(ERROR_OPERATION_ABORTED) => Err(EINTR),
         Err(_) => Err(EIO),

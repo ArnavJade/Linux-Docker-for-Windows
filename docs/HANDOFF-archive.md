@@ -2100,3 +2100,41 @@ private ports, connect/disconnect while running), `init.ps1 -Stage 5`.
 
 **Checks**: `registry_tests.rs` (a small registry that wants a login, says 429 and breaks the transfer),
 pulls from Docker Hub and mcr.microsoft.com. Not tried: a real private image, real credential helpers.
+
+## Session 11, part 6: SysV semaphores and message queues
+
+* **D131** (A15) `sysvipc.rs`: one named section + mutex per container holds 128 semaphore sets (8192 semaphores),
+  2048 undo entries and 128 queues (64 KiB each, committed by `msgget`). Blocked calls wait in the futex table
+  under keys with bit 62 set, so nothing polls (a look every 500 ms finds processes that died without a parent).
+  `SEM_UNDO` is applied by the parent's watcher before the child counts as dead. A named object dies with its
+  last handle, so its creator gives a handle to the container's init (`keep`); SysV shared memory uses the same
+  and now outlives its creator. Missing: `MSG_COPY`, POSIX queues.
+* **F92** CI: the Windows runner does not install the toolchain of `rust-toolchain.toml` by itself; cargo ends with
+  code 1 after a second. The workflow installs it.
+* **F93** `children` failed once on real Linux: any thread may take SIGCHLD, so a spinning thread ran the handler
+  late. The spinners block it now.
+
+* **F94** `docker compose` hung once in a gate, and in 3 of 100 runs with `GOGC=1`: `epoll_wait` with timeout 0 never
+  returned, so Go's garbage collector waited forever. `Unix::poll` took the hello message of a new connection
+  without the readers' lock; a thread that received at that moment got the hello, and the read in `poll` waited (or
+  took a data message away). Now `drain_hello` needs the lock and keeps what is no hello, and a nonblocking read
+  is cancelled if it does not complete at once (`pipe::Wait`), which also covers two processes on one pipe.
+  How it was found: SIGQUIT makes a Go program print its goroutines; `GOGC=1` makes such races frequent; `--strace`
+  hid it, a table of each thread's current system call showed it.
+
+**Checks**: fixture `sysvipc` (as init and as a child), 100 of 100 in the stress run; fixture `unix`
+(`poll_while_receiving`) hangs 3 of 3 times on the old engine; 400 runs of compose with `GOGC=1` without a hang.
+
+**First LTP run** (4dc8b88, before SysV IPC): 550 of the 967 tests that pass on Linux pass in winlinux; list in
+`docs/research/LTP-first-run.md`. `init.ps1 -Stage 5` ALL GREEN on the final code of parts 5 and 6.
+
+* **F95** How F94 was hunted, with the wrong turns. (1) The API of the gate's dockerd showed no exec and no
+  connection: the client hung, not the daemon. (2) A second process with one thread looked guilty; it was the
+  spare for fork. (3) `kill -QUIT` through `winlinux exec` printed the goroutines: "stopping the world", and no other
+  goroutine running. I took that for a lost futex wake and read `futex.rs` and `waiter.rs` for nothing. (4) Compose
+  with `GOGC=1` reproduced it in 3 % of runs. (5) 48 runs with `--strace` did not: it changes the timing. (6) A
+  temporary slot per thread (number, arguments, time of the current system call), printed after 12 s, showed
+  `epoll_pwait(.., timeout 0)` stuck in both hangs looked at. `scripts/stackscan.ps1` was there and not used; it
+  reads the stacks of a hung process, so it is the first thing to try next time.
+* A `taskkill /F` from Git Bash does nothing: MSYS turns `/F` into a path. Output sent to /dev/null hid that, and
+  the exe could not be rebuilt. Use PowerShell `Stop-Process -Id`.

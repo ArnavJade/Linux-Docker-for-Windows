@@ -18,6 +18,7 @@ struct SigAction {
 unsafe extern "C" {
     fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
     fn fork() -> i32;
+    fn pthread_sigmask(how: i32, set: *const [u64; 16], old: *mut [u64; 16]) -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn setpgid(pid: i32, pgid: i32) -> i32;
@@ -113,7 +114,12 @@ extern "C" fn on_chld(_: i32) {
 /// the time waitpid returns; a late SIGCHLD would interrupt the next blocking call.
 fn sigchld_before_reap() {
     set_handler(SIGCHLD, on_chld as *const () as usize);
-    // Spinners preempt the host reaper thread, which opened the race under load.
+    // Spinners preempt the host reaper thread, which opened the race under load. They block
+    // SIGCHLD, else one of them may take the signal and run the handler late (Linux does that).
+    let mut chld = [0u64; 16];
+    chld[0] = 1 << (SIGCHLD - 1);
+    // SAFETY: a valid set; threads started now inherit the mask.
+    unsafe { pthread_sigmask(0, &chld, std::ptr::null_mut()) };
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let spin: Vec<_> = (0..8)
         .map(|_| {
@@ -121,6 +127,8 @@ fn sigchld_before_reap() {
             std::thread::spawn(move || while !s.load(SeqCst) {})
         })
         .collect();
+    // SAFETY: as above.
+    unsafe { pthread_sigmask(1, &chld, std::ptr::null_mut()) };
     let mut late = 0;
     for i in 1..=15 {
         let pid = spawn(|| 0);

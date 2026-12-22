@@ -1250,6 +1250,36 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         30 => ok(crate::sysvshm::shmat(p, a[0] as i32, a[1], a[2])?),
         31 => ok(crate::sysvshm::shmctl(p, a[0] as i32, a[1], a[2])?),
         67 => ok(crate::sysvshm::shmdt(p, a[0])?),
+        64 => ok(crate::sysvipc::semget(p, a[0] as i32, a[1] as i32, a[2])?),
+        65 | 220 => {
+            let t = nr == 220 && a[3] != 0;
+            let t = t.then(|| read_ts(p, a[3])).transpose()?;
+            ok(crate::sysvipc::semop(
+                p,
+                a[0] as i32,
+                a[1],
+                a[2] & 0xffff_ffff,
+                t,
+            )?)
+        }
+        66 => ok(crate::sysvipc::semctl(
+            p,
+            a[0] as i32,
+            a[1] as i32,
+            a[2],
+            a[3],
+        )?),
+        68 => ok(crate::sysvipc::msgget(p, a[0] as i32, a[1])?),
+        69 => ok(crate::sysvipc::msgsnd(p, a[0] as i32, a[1], a[2], a[3])?),
+        70 => ok(crate::sysvipc::msgrcv(
+            p,
+            a[0] as i32,
+            a[1],
+            a[2],
+            a[3] as i64,
+            a[4],
+        )?),
+        71 => ok(crate::sysvipc::msgctl(p, a[0] as i32, a[1], a[2])?),
         11 => {
             p.mem.unmap(a[0], a[1])?;
             p.cpu.on_code_invalidate(a[0], a[1]);

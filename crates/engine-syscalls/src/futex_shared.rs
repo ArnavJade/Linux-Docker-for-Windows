@@ -141,6 +141,13 @@ impl Table {
         n
     }
 
+    /// How many wait for `offset`.
+    pub fn count(&self, offset: u64) -> u64 {
+        let used = (self.sh.used.load(SeqCst) as usize).min(SLOTS);
+        let all = self.sh.slots[..used].iter();
+        all.filter(|s| s.key.load(SeqCst) == offset + 4).count() as u64
+    }
+
     fn free_dead(&self) {
         for s in &self.sh.slots {
             let k = s.key.load(SeqCst);

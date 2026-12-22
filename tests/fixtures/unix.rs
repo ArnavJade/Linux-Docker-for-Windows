@@ -81,7 +81,48 @@ fn recv_fd(sock: i32, buf: &mut [u8]) -> (usize, i32) {
     (n as usize, fd)
 }
 
+/// Threads that poll a new connection while another one receives: nobody hangs in a poll
+/// that must not wait, and no byte gets lost.
+fn poll_while_receiving() {
+    let l = UnixListener::bind("/tmp/race.sock").unwrap();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        eprintln!("poll_while_receiving hangs");
+        std::process::exit(1);
+    });
+    for i in 0..2000u32 {
+        let (mut c, mut a) = (UnixStream::connect("/tmp/race.sock").unwrap(), l.accept().unwrap().0);
+        c.set_nonblocking(true).unwrap();
+        let fd = c.as_raw_fd();
+        done.store(false, std::sync::atomic::Ordering::SeqCst);
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                        // SAFETY: a valid pollfd.
+                        unsafe { poll(&mut [fd, 1], 1, 0) };
+                    }
+                });
+            }
+            s.spawn(move || a.write_all(&i.to_le_bytes()).unwrap());
+            let (mut b, mut n) = ([0u8; 4], 0);
+            while n < 4 {
+                match c.read(&mut b[n..]) {
+                    Ok(0) => panic!("end of file, bytes lost"),
+                    Ok(k) => n += k,
+                    Err(e) => assert_eq!(e.kind(), ErrorKind::WouldBlock),
+                }
+            }
+            assert_eq!(b, i.to_le_bytes());
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+    std::fs::remove_file("/tmp/race.sock").unwrap();
+}
+
 fn main() {
+    poll_while_receiving();
     // stream over a path; socket file type; errors for missing / non-listening names
     let l = UnixListener::bind("/tmp/a.sock").unwrap();
     let md = std::fs::metadata("/tmp/a.sock").unwrap();

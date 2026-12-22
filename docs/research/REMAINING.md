@@ -106,6 +106,8 @@ Baseline for progress: 10 `dpkg` calls in bash 0.67 s, 15 commands in sh 0.58 s.
 
 ## 5. Conformance runs (S6-03)
 
+**State:** LTP runs in CI. First result and the list of failures: `LTP-first-run.md`. gVisor: not started.
+
 Purpose: find wrong behaviour that images do not show. The CI already compares our fixtures with real
 Linux; the `linux-reference` artifact holds their strace logs.
 
@@ -224,7 +226,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - A8 SIGIO is never sent. A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
 - A10 abstract name with another type gives ECONNREFUSED instead of EPROTOTYPE; no autobind.
 - A11 descriptors are lost when they arrive through plain `read()` or their sender has exited.
-- A14 Linux AIO and A15 POSIX queues, SysV semaphores and messages: ENOSYS.
+- A14 Linux AIO and A15 POSIX queues: ENOSYS. SysV semaphores and messages: done (D131).
 - splice drops bytes when the output fails. inotify: no IN_ACCESS; mmap writes, fallocate and changes made
   by Windows are silent. pidfd_getfd gives EPERM.
 
@@ -234,8 +236,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - B12 ptrace missing (strace, gdb): the note has a staged subset.
 - si_uid is 0. A signal for the process may run its handler on any thread; Linux prefers the main thread.
 - seccomp: filters apply to all threads, no TRACE or USER_NOTIF; Docker's default profile is not applied.
-- D7 SysV shared memory: a segment nobody has attached dies with its creator, not with IPC_RMID; shmat
-  ignores the address. D2 mprotect over several mappings is not atomic.
+- D7 SysV shared memory: shmat ignores the address; shm_nattch does not count fork and exit. D2 mprotect over several mappings is not atomic.
 - RLIMIT_STACK, MEMLOCK and RSS are only stored. MADV_WIPEONFORK/DONTFORK accepted, not done.
 
 **Files** (`C-filesystem.md`)

@@ -89,6 +89,8 @@ struct St {
 #[derive(Default)]
 struct Rx {
     pending: Option<Msg>,
+    /// A message that `drain_hello` met.
+    raw: Option<Vec<u8>>,
     eof: bool,
 }
 
@@ -296,6 +298,12 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }
 
+/// The next message is a hello.
+fn hello_first(h: HANDLE) -> bool {
+    let mut hdr = [0u8; 4];
+    pipe::peek(h, &mut hdr) >= Some(4) && u32::from_le_bytes(hdr) == KIND_HELLO
+}
+
 /// Reads one whole pipe message; None = the peer closed the pipe.
 fn read_msg(h: HANDLE, nonblock: bool) -> R<Option<Vec<u8>>> {
     if nonblock {
@@ -312,9 +320,12 @@ fn read_msg(h: HANDLE, nonblock: bool) -> R<Option<Vec<u8>>> {
         // SAFETY: buf[got..] is valid for len bytes until `io` returns.
         // Only the first read of a message may be interrupted (later parts must
         // complete it, or the framing would be lost).
-        match pipe::io_intr(h, true, got == 0, |n, o| unsafe {
-            ReadFile(h, p, len, n, o)
-        }) {
+        let wait = if got == 0 {
+            pipe::Wait::unless(nonblock)
+        } else {
+            pipe::Wait::Done
+        };
+        match pipe::io_intr(h, true, wait, |n, o| unsafe { ReadFile(h, p, len, n, o) }) {
             Ok(n) => {
                 got += n as usize;
                 break;
@@ -339,6 +350,7 @@ fn read_msg(h: HANDLE, nonblock: bool) -> R<Option<Vec<u8>>> {
             Err(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_HANDLE_EOF) => {
                 return Ok(None);
             }
+            Err(ERROR_OPERATION_ABORTED) if nonblock => return Err(EAGAIN),
             Err(ERROR_OPERATION_ABORTED) => return Err(EINTR),
             Err(_) => return Err(EIO),
         }
@@ -682,9 +694,11 @@ impl Unix {
     }
 
     /// Next message from the connection or the pump; None = EOF.
-    fn next(&self, p: Option<&Process>, nonblock: bool) -> R<Option<Msg>> {
+    fn next(&self, p: Option<&Process>, rx: &mut Rx, nonblock: bool) -> R<Option<Msg>> {
         loop {
-            let raw = if self.ty == DGRAM && self.st.lock().unwrap().name.is_some() {
+            let raw = if rx.raw.is_some() {
+                rx.raw.take()
+            } else if self.ty == DGRAM && self.st.lock().unwrap().name.is_some() {
                 let pump = self.pump().ok_or(EINVAL)?;
                 let intr = || p.is_some_and(|p| p.signal_pending());
                 match pump.pop(nonblock, &intr)? {
@@ -747,7 +761,7 @@ impl Unix {
             }
             let mut m = match rx.pending.take() {
                 Some(m) => m,
-                None => match self.next(p, nonblock && out.n == 0) {
+                None => match self.next(p, &mut rx, nonblock && out.n == 0) {
                     Ok(Some(m)) => m,
                     Ok(None) => {
                         if self.ty == STREAM {
@@ -795,31 +809,21 @@ impl Unix {
         Ok(())
     }
 
-    /// Consumes leading hello messages so they do not count as readable data.
-    fn drain_hello(&self, h: HANDLE) {
-        loop {
-            let mut hdr = [0u8; 4];
-            let mut got = 0u32;
-            // SAFETY: valid pipe handle; buffers are locals.
-            let ok = unsafe {
-                PeekNamedPipe(
-                    h,
-                    hdr.as_mut_ptr().cast(),
-                    4,
-                    &mut got,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 || got < 4 || u32::from_le_bytes(hdr) != KIND_HELLO {
-                return;
-            }
+    /// Consumes leading hello messages so they do not count as readable data. Only a reader
+    /// (the lock of `rx`) may do that. Another process with this socket can still be faster:
+    /// then we get the message behind the hello, and keep it for `next`.
+    fn drain_hello(&self, rx: &mut Rx, h: HANDLE) {
+        while rx.raw.is_none() && hello_first(h) {
             match read_msg(h, true) {
-                Ok(Some(m)) if m.len() >= HDR => {
+                Ok(Some(m)) if m.len() >= HDR && u32_at(&m, 0) == KIND_HELLO => {
                     self.st.lock().unwrap().peer_cred =
                         Some([u32_at(&m, 8), u32_at(&m, 12), u32_at(&m, 16)]);
                 }
-                _ => return,
+                Ok(m) => {
+                    rx.raw = m;
+                    return;
+                }
+                Err(_) => return,
             }
         }
     }
@@ -847,7 +851,7 @@ impl Unix {
     pub fn poll(&self, events: u32) -> u32 {
         // A reader blocked in recv holds `rx`; never wait for it here.
         let rx_ready = match self.rx.try_lock() {
-            Ok(rx) => rx.pending.is_some() || rx.eof,
+            Ok(rx) => rx.pending.is_some() || rx.raw.is_some() || rx.eof,
             Err(_) => false,
         };
         let (conn, bound_dgram, listening) = {
@@ -871,9 +875,17 @@ impl Unix {
             return if listening { r & !4 } else { r };
         }
         if let Some(h) = conn {
-            self.drain_hello(h.0);
+            if hello_first(h.0)
+                && let Ok(mut rx) = self.rx.try_lock()
+            {
+                self.drain_hello(&mut rx, h.0);
+                if rx.raw.is_some() {
+                    return r | (events & 1);
+                }
+            }
             match pipe::available(h.0) {
                 Some(0) => {}
+                Some(_) if hello_first(h.0) => {} // a reader is about to take it
                 Some(_) => r |= events & 1,
                 None => r |= (events & 1) | 0x10,
             }
@@ -918,7 +930,17 @@ impl Unix {
                 // SO_PEERCRED: struct ucred {pid, uid, gid}
                 let conn = self.st.lock().unwrap().conn.clone();
                 if let Some(h) = conn {
-                    self.drain_hello(h.0);
+                    // a reader that holds the lock may be about to store the credentials
+                    for _ in 0..50 {
+                        if self.st.lock().unwrap().peer_cred.is_some() {
+                            break;
+                        }
+                        if let Ok(mut rx) = self.rx.try_lock() {
+                            self.drain_hello(&mut rx, h.0);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
                 let c = self
                     .st

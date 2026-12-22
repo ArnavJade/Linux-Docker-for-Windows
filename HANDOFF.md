@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D131, F92.
+> `docs/HANDOFF-archive.md`. Next free numbers: D132, F96.
 
 ## 1. Goal
 
@@ -29,15 +29,16 @@ Tickets S0-01 to S5-03 are done. Status per ticket:
 | Area | Works |
 |---|---|
 | Images, storage | pull (digest-checked, gzip/zstd, `docker login` credentials, retry and resume), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit, blob collection (`winlinux prune`) |
-| CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, MAP_SHARED, memfd, SysV shm |
+| CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, MAP_SHARED, memfd |
 | Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection, job control, sessions, /proc, rlimits, timers |
-| I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console |
+| I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console, SysV shared memory, semaphores and message queues |
 | Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
 | Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, classic build) |
 
-Last checks (session 11): `init.ps1 -Stage 5` ALL GREEN; all 26 fixtures
-pass on real Linux (GitHub Actions); 41 images in `scripts/sweep.sh` work.
+Last checks (session 11): `init.ps1 -Stage 5` ALL GREEN on the committed code; 41 images in
+`scripts/sweep.sh` work (before parts 5 and 6). The fixtures passed on real Linux at `4dc8b88`; **not yet run there:** the
+new `sysvipc` and the changed `unix` and `children`. LTP: 550 of 967 (§10).
 
 ## 3. Environment and toolchain (not obvious)
 
@@ -99,7 +100,7 @@ engine-syscalls  lib (Process, exec, run loop), sys (dispatch, most syscalls), v
                  procfs, cgroup, perm, seccomp, rlimit, rusage
                  fork, proctab, pidfd, signal, sigbox (signals between processes), timer, futex,
                  futex_shared (between processes)
-                 waiter (all sleeping, AFD, WaitSet), events (poll/epoll), pipe, splice, inotify, locks, fpos, shm, sysvshm
+                 waiter (all sleeping, AFD, WaitSet), events (poll/epoll), pipe, splice, inotify, locks, fpos, shm, sysvshm, sysvipc
                  net, bridge, ports, netlink, unix, pty, tty (console), relay (-t without console)
 cli-runner       winlinux.exe: main, supervise (process outside the sandbox), runcfg, publish (-p)
 docker-api       winlinux-dockerd.exe: http, api, exec, extra, images, build, dockerfile, netvol, dns,
@@ -117,7 +118,8 @@ token → guest. Syscall: patched site → stub → `sys::dispatch` → result i
 - `winlinux run --strace IMAGE CMD`: every syscall; a last line that ends in `...` is where a thread
   is blocked. `WINLINUX_WARN=1`: unimplemented calls. `WINLINUX_TIMING=1`: fork/exec phases.
 - One fixture: `winlinux run --host-elf target/fixtures/NAME alpine:3.20`, parameters with `-e K=V`.
-- Hang: `scripts/stackscan.ps1 -ProcessId PID` for each winlinux.exe of the container.
+- Hang: first `scripts/stackscan.ps1 -ProcessId PID` for each winlinux.exe of the container, while it hangs. A Go
+  program prints its goroutines on `winlinux exec CID kill -QUIT PID`. `--strace` can hide a race (F95).
 - Only fails in the sandbox? Compare with `WINLINUX_NO_SANDBOX=1` (for `run` and `exec`). Who denied
   it: `cdbX64.exe -p PID -cf scripts/nt-denied.cdb < /dev/null` (F73).
 - Races: `scripts/stress.sh 10` (F90). A failure in 1 of 40 runs is a bug, not noise.
@@ -132,7 +134,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 `docs/research/REMAINING.md`, section in brackets.
 
 **Tickets**
-- S6-03 conformance runs with LTP and gVisor tests [5]
+- S6-03 conformance runs: LTP runs in CI, 417 tests to look at (§10); gVisor not started [5]
 - S5-04 containerd shim and snapshotter [6]
 - S6-01 translating backend (DBT) for self-modifying code [7]; S6-02 linux/arm64 [8]
 
@@ -152,7 +154,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - D3 linear decoding can patch data inside `.text` [9]
 - D1 MAP_SHARED with MAP_FIXED, growing a shared mapping, shrinking a mapped file [9]
 - C16 cause of the redb hang between processes unknown, avoided by the gate [10]
-- B12 ptrace missing; A14 Linux AIO, A15 mqueue and SysV semaphores/messages missing (ENOSYS) [10]
+- B12 ptrace missing; A14 Linux AIO, A15 POSIX queues (mqueue) missing (ENOSYS) [10]
 
 **Smaller gaps** by area: [10]. dockerd (BuildKit, export/import, swarm): "Shortcuts" in
 `docs/S5-docker-api.md`.
@@ -174,8 +176,37 @@ only the section REMAINING.md names, and check the code before you believe an "o
 1. `git log --oneline -5`, `git status`. `.archify/` and `.harness/sweep/` are untracked on purpose:
    leave them. Run the quick gate; fix regressions first.
 2. Take the first open item, read its section in REMAINING.md:
-   1. conformance runs [5]: they will show which smaller gaps matter
+   1. the LTP failures, in parallel as §10 says
    2. containerd shim [6], then the rest
 3. Per ticket: fixture or test, quick gate (`-Stage 5` when the engine changed), commit, then update
    §2/§7, `.harness/feature_list.json` and the archive. Long logs to `.harness/logs/`. Push only when
    the user says so, then read the CI result.
+
+## 10. Open issues and what was tried (for the parallel session)
+
+The user plans several agents: research in parallel, then fixes. Nothing below is being worked on now.
+
+**First, one agent alone (all others need its result):** push (ask the user), wait for `conformance` (about 36
+minutes) and read the reasons: `GET .../commits/main/check-runs`, then `.../check-runs/<job id>/annotations?per_page=100`
+of the job `windows`. Without login GitHub allows 60 requests an hour: poll every 2 minutes at most. Put the tests that
+pass into `tests/conformance/ltp.txt`; group the failures by cause, not by name.
+
+| Issue | Tried, and what came out | Open question or next step |
+|---|---|---|
+| 417 LTP tests fail | One run in CI. Only names are known, 152 of them cut off; `docs/research/LTP-first-run.md` | Reasons (above). Then split by the areas A to I there |
+| A CI round takes 36 min | Measured: LTP build 2.5, run on Linux 3.5, build of winlinux 2.5, **run in winlinux 26** (3 at once, 967 containers); logs and artifacts need a login, so results come through annotations (4 KB each, 10 per level and step) | The Windows run is what to shorten: let the workflow take a list of tests, or split it over several jobs. Or run LTP here, which needs the LTP image on this machine (a download: ask the user) |
+| Rare hangs and races | One gate runs each fixture once and misses them. What works: `scripts/stress.sh 100 NAME`, `GOGC=1` for Go programs, then stackscan (F90, F94, F95). Fixed so far: pidfd, restart, SIGCHLD, AF_UNIX hello | Same pattern elsewhere: "look whether there is data, then a blocking read" without a lock. Pipes and AF_UNIX are done; stdin (`read_std`), ptys, inotify and netlink were not checked |
+| FIFO: one writer per reader, O_RDWR cannot write | Only read the code and note A6. A Windows pipe instance takes one client; if init keeps the handles, readers never see end of file | Needs counted readers and writers in a named section, and end of file from the count. `sysvipc::keep` can hold the handles |
+| POSIX queues (mqueue), Linux AIO | Not started (ENOSYS) | Queues can use the table and the waiting of `sysvipc.rs`, but need fds, poll and mq_notify |
+| Fork with much memory: 455 ms at 300 MB | Measured only (F91) | [4]; do not enlarge the pool of spares |
+| containerd shim | Not started | Needs containerd here: a download, ask the user [6] |
+
+**Working in parallel on this machine**
+- One git worktree and one `--target-dir` per agent that builds: a running winlinux.exe blocks the next build (F63).
+  Not tried yet whether Sophos accepts several copies of the exe (F56): test that with one agent first.
+- `init.ps1 -Stage 5` uses fixed names (port 23750, pipe `wl_gate`, `.harness/tmp`, the common store): only one at a time.
+  Give the others their own `WINLINUX_ROOT` and let them run unit tests and single fixtures.
+- 8 cores and 25 GB of commit are shared: tests that measure time (`epoll`) fail under load.
+- `sys.rs` (dispatch) and `init.ps1` are touched by nearly every fix: agents add their code in their own module, one
+  agent merges, then the full gate runs once.
+- Stop processes with PowerShell `Stop-Process -Id`, not `taskkill /F` from Git Bash (F95).

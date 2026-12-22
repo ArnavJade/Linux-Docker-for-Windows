@@ -55,7 +55,18 @@ jobs:
           say() { # LEVEL TITLE, text on stdin
             echo "::$1 title=$2::$(fold -s -w 3500 | head -c 60000 | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"
           }
-          grep -v PASS out/results.txt | tr '\n' ' ' | say notice "pass on Linux, not in winlinux"
+          # why each test did not pass: its first complaint, in pieces of what an annotation holds
+          awk '$2 != "PASS" { f = "out/log/" $1; why = ""; k = 0
+            while ((getline l < f) > 0) {
+              gsub(/\r|\033\[[0-9;]*m/, "", l)
+              if (k < 2 && l ~ /TFAIL|TBROK|TCONF|winlinux:|not found|rror/) { why = why substr(l, 1, 85) "~"; k++ }
+            }
+            close(f); print $1, $2, why }' out/results.txt > out/why.txt
+          mkdir -p why && split -C 3900 -d out/why.txt why/
+          i=1; for f in why/*; do
+            say $(echo notice warning error | cut -d' ' -f$((i / 10 + 1))) "why $(basename $f)" < $f; i=$((i + 1))
+            if [ $i = 29 ]; then break; fi
+          done
           sort <(awk '$2 == "PASS" { print $1 }' out/results.txt | tr -d '\r') > out/pass.txt
           { wc -l < out/pass.txt; awk '$2 == "PASS"' ref/results.txt | wc -l; } | say notice "passed in winlinux, on Linux"
           bad=$(comm -23 <(tr -d '\r' < tests/conformance/ltp.txt | sort) out/pass.txt)

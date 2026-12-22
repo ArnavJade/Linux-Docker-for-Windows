@@ -3,9 +3,8 @@
 //! slots (slot 0 = header with the id generation counter). Each segment's pages:
 //! named pagefile section `Local\winlinux-sysv-<container>-<id>`; shmat maps a
 //! fresh handle to it with `GuestMemory::map_shared`, so fork shares it (D24).
-//! shortcuts: a segment lives while some process holds a handle to it (its
-//! creator keeps one until exit, every attachment holds one), not until IPC_RMID
-//! alone; shm_nattch counts shmat/shmdt calls (not fork inheritance or exit);
+//! The container's init holds a handle to each segment until IPC_RMID.
+//! shortcuts: shm_nattch counts shmat/shmdt calls (not fork inheritance or exit);
 //! IPC_RMID frees the id at once (attached mappings stay valid); shmat ignores a
 //! requested address.
 use crate::guest::write_val;
@@ -38,6 +37,8 @@ struct Seg {
     atime: AtomicU64,
     dtime: AtomicU64,
     ctime: AtomicU64,
+    /// The handle in init that keeps it alive.
+    kept: AtomicU64,
 }
 
 struct Table {
@@ -48,7 +49,7 @@ struct Table {
 static TABLE: OnceLock<Option<Table>> = OnceLock::new();
 /// This process's attachments: guest address -> (shmid, bytes).
 static ATTACHED: Mutex<Vec<(u64, i32, u64)>> = Mutex::new(Vec::new());
-/// Creator handles kept open so a segment outlives its last detach.
+/// The handles of segments that init itself made (for others see `sysvipc::keep`).
 static CREATED: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
 
 fn wide(s: &str) -> Vec<u16> {
@@ -71,8 +72,12 @@ fn table(p: &Process) -> R<&'static Table> {
                     size as u32,
                     name.as_ptr(),
                 );
+                let new = GetLastError() != ERROR_ALREADY_EXISTS;
                 if h.is_null() {
                     return None;
+                }
+                if new {
+                    crate::sysvipc::keep(h);
                 }
                 let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
                 if v.Value.is_null() {
@@ -151,7 +156,14 @@ pub fn shmget(p: &Process, key: i32, size: u64, flags: u64) -> R<u64> {
             s.id.store(0, SeqCst);
             return Err(ENOMEM);
         }
-        CREATED.lock().unwrap().push((id, h as usize));
+        let kept = crate::sysvipc::keep(h);
+        s.kept.store(kept as u64, SeqCst);
+        if kept == 0 {
+            CREATED.lock().unwrap().push((id, h as usize));
+        } else {
+            // SAFETY: our own handle; init has one now.
+            unsafe { CloseHandle(h) };
+        }
         let (uid, gid) = p.owner();
         s.key.store(key, SeqCst);
         s.size.store(size, SeqCst);
@@ -239,6 +251,7 @@ pub fn shmctl(p: &Process, id: i32, cmd: u64, buf: u64) -> R<u64> {
         0 => {
             // IPC_RMID: the key and id disappear now; attachments stay mapped.
             s.key.store(0, SeqCst);
+            crate::sysvipc::unkeep(s.kept.swap(0, SeqCst) as usize);
             s.id.store(0, SeqCst);
             let mut c = CREATED.lock().unwrap();
             if let Some(i) = c.iter().position(|e| e.0 == id) {

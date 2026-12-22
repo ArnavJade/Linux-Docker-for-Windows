@@ -1261,6 +1261,7 @@ fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
                 let a = p.sig.lock().unwrap().actions[crate::signal::SIGCHLD as usize];
                 a.handler == 1 || a.flags & SA_NOCLDWAIT != 0
             };
+            crate::sysvipc::gone(&p, ch.pid);
             {
                 let mut m = p.children.m.lock().unwrap();
                 let _ = ch.code.set(code);
