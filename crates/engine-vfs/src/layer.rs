@@ -13,6 +13,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use crate::gate::{Gate, GateGuard};
+use crate::quota::Quota;
+use std::sync::Arc;
 
 pub const INODES: TableDefinition<u64, &[u8]> = TableDefinition::new("inodes");
 /// (parent ino, raw name bytes) -> child ino; WHITEOUT marks an overlay tombstone.
@@ -34,8 +36,25 @@ pub struct Layer {
     db: Db,
     /// Upper layers only: directory holding file bytes named by inode hex.
     pub upper_dir: Option<PathBuf>,
-    /// Writable layers: cross-process lock held around every transaction (F31).
+    /// Layers somebody writes to: cross-process lock held around every transaction (F31).
     gate: Option<Gate>,
+    /// Upper layers only: the size limit, if it has one.
+    pub quota: Option<Arc<Quota>>,
+}
+
+/// Opens an upper layer's database, FILE_FLAG_WRITE_THROUGH (see `WriteThrough`).
+fn open_db(path: &Path, options: &std::fs::OpenOptions) -> io::Result<std::fs::File> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    crate::sandbox::open_in(dir, name.as_ref(), options)
+}
+
+fn quota_of(db: &Path, files: Option<&PathBuf>) -> io::Result<Option<Arc<Quota>>> {
+    let (Some(dir), Some(files)) = (db.parent(), files) else {
+        return Ok(None);
+    };
+    Ok(Quota::open(dir, files.clone())?.map(Arc::new))
 }
 
 impl Layer {
@@ -44,6 +63,25 @@ impl Layer {
             db: Db::Ro(ReadOnlyDatabase::open(path).map_err(dberr)?),
             upper_dir: None,
             gate: None, // immutable: no writer to exclude
+            quota: None,
+        })
+    }
+
+    /// Opens a layer that others may be writing to, for reading.
+    pub fn open_shared_ro(path: &Path, upper_dir: PathBuf) -> io::Result<Layer> {
+        let gate = Gate::for_db(path)?;
+        let held = gate.enter()?;
+        let mut b = Builder::new();
+        b.set_concurrency_mode(ConcurrencyMode::MultiWriter);
+        let file = open_db(path, std::fs::OpenOptions::new().read(true))?;
+        let db = b.open_read_only_with_backend(FileBackend::new(file));
+        let db = Db::Ro(db.map_err(dberr)?);
+        drop(held);
+        Ok(Layer {
+            db,
+            quota: quota_of(path, Some(&upper_dir))?,
+            upper_dir: Some(upper_dir),
+            gate: Some(gate),
         })
     }
 
@@ -65,12 +103,7 @@ impl Layer {
         let mut b = Builder::new();
         b.set_concurrency_mode(ConcurrencyMode::MultiWriter);
         let db = if upper_dir.is_some() {
-            use std::os::windows::fs::OpenOptionsExt;
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(FILE_FLAG_WRITE_THROUGH)
-                .open(path)?;
+            let file = open_db(path, std::fs::OpenOptions::new().read(true).write(true))?;
             b.create_with_backend(WriteThrough(FileBackend::new(file)))
         } else {
             b.create(path) // image import: one big commit, synced once
@@ -81,6 +114,7 @@ impl Layer {
         }
         let mut l = Layer {
             db: Db::Rw(db),
+            quota: quota_of(path, upper_dir.as_ref())?,
             upper_dir,
             gate: None,
         };
@@ -210,6 +244,10 @@ impl Layer {
         // A kill right here leaves orphan data files (space only); inos are never reused.
         for ino in doomed {
             if let Some(p) = self.data_file(ino) {
+                if let Some(q) = &self.quota {
+                    let len = std::fs::metadata(&p).map_or(0, |m| m.len());
+                    let _ = q.resize(len, 0);
+                }
                 let _ = std::fs::remove_file(p);
             }
         }
@@ -230,8 +268,6 @@ impl Layer {
 /// flush on a cached handle would let a power loss tear its commit protocol.)
 #[derive(Debug)]
 struct WriteThrough(FileBackend);
-
-const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
 
 type B<T> = Result<T, redb::BackendError>;
 type Bd = std::ops::Bound<u64>;

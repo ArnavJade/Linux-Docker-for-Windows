@@ -7,7 +7,8 @@ use engine_vfs::hostfs::{HostMount, parse_volume};
 use engine_vfs::sandbox::{self, Launcher, Owned, To};
 use engine_vfs::{Store, open_volume};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Console::*;
@@ -18,6 +19,7 @@ use windows_sys::Win32::System::Threading::*;
 pub struct Run {
     pub env: Vec<String>,
     pub volumes: Vec<String>,
+    pub tmpfs: Vec<String>,
     pub host_elf: Option<PathBuf>,
     pub network: Option<String>,
     pub limits: Limits,
@@ -37,7 +39,9 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
         sandbox::prepare_store(store).map_err(err)?;
         sandbox::grant(&dir, To::One(&id), false).map_err(err)?;
         let mut mounts = Vec::new();
-        let volumes = r.volumes.iter().map(|v| resolve(store, v, &mut mounts));
+        let mut sids = Vec::new();
+        let volumes = r.volumes.iter();
+        let volumes = volumes.map(|v| resolve(store, v, &mut mounts, &mut sids));
         let volumes = volumes.collect::<Result<Vec<_>, _>>()?;
         let net = match r
             .network
@@ -57,18 +61,27 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
             elf = Some(to_file.to_string_lossy().into_owned());
         }
         let job = create_job(&id, r.limits).map_err(err)?;
+        let done = Arc::new(Mutex::new(false));
         // a second handle: `job` goes to the launcher, which the broker keeps
         let kill = open_job(&id, JOB_OBJECT_TERMINATE).ok_or("container job")?;
         let dns = engine_syscalls::net::host_dns(); // not visible from inside
         let settings = json!({"volumes": volumes, "net": net, "host_elf": elf, "dns": dns});
         let b = Broker {
-            launcher: Launcher::new(&id, job).map_err(err)?,
+            launcher: Launcher::new(&id, job, &sids).map_err(err)?,
             mounts,
             settings: settings.to_string(),
             net: engine_syscalls::netlink::wire_ifaces,
+            plan: engine_cpu::plan::serve,
         };
         let b = broker::serve(&id, b).map_err(|e| format!("broker: {e}"))?;
+        if let Some(max) = hard_limit(r.limits.storage, &r.tmpfs)? {
+            let (dir, job) = (dir.clone(), kill.0 as usize);
+            let running = done.clone();
+            std::thread::spawn(move || watch_size(&dir, max, job as _, &running));
+        }
         let code = start(store, &b.launcher, &id, &r.env).and_then(wait);
+        // from here on the watcher does not touch the job
+        *done.lock().unwrap() = true;
         // SAFETY: a job handle we own; ends what init left behind (docker semantics).
         unsafe { TerminateJobObject(kill.0, 137) };
         code
@@ -88,15 +101,17 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
 
 pub fn exec(store: &Store, cid: &str, env: &[String]) -> Result<i32, String> {
     let job = Some(cid).filter(|c| valid_id(c));
-    let job = job.and_then(|c| open_job(c, JOB_OBJECT_ASSIGN_PROCESS));
+    let job = job.and_then(|c| open_job(c, JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY));
     let job = job.ok_or_else(|| format!("container {cid} is not running"))?;
-    let l = Launcher::new(cid, job).map_err(|e| e.to_string())?;
+    let sids = sandbox::volumes_of(&job).map_err(|e| e.to_string())?;
+    let l = Launcher::new(cid, job, &sids).map_err(|e| e.to_string())?;
     let p = start(store, &l, cid, env)?;
     drop(l); // the job must close with the container's supervisor
     wait(p)
 }
 
 const JOB_OBJECT_ASSIGN_PROCESS: u32 = 1; // these are not in windows-sys
+const JOB_OBJECT_QUERY: u32 = 4;
 const JOB_OBJECT_TERMINATE: u32 = 8;
 
 fn open_job(id: &str, access: u32) -> Option<Owned> {
@@ -105,9 +120,14 @@ fn open_job(id: &str, access: u32) -> Option<Owned> {
     (!h.is_null()).then_some(Owned(h))
 }
 
-/// Makes a `-v` spec usable from inside: a volume is opened to containers, a host
+/// Makes a `-v` spec usable from inside: for a volume the container gets its SID, a host
 /// directory or file is served by the broker. Returns the spec with a resolved path.
-fn resolve(store: &Store, spec: &str, mounts: &mut Vec<HostMount>) -> Result<String, String> {
+fn resolve(
+    store: &Store,
+    spec: &str,
+    mounts: &mut Vec<HostMount>,
+    sids: &mut Vec<String>,
+) -> Result<String, String> {
     let err = |e: std::io::Error| format!("{spec}: {e}");
     let v = parse_volume(spec)?;
     if !v.host.exists() {
@@ -121,8 +141,11 @@ fn resolve(store: &Store, spec: &str, mounts: &mut Vec<HostMount>) -> Result<Str
         .collect();
     let ro = if v.ro { "ro" } else { "rw" };
     let resolved = format!("{}:{at}:{ro}", host.display());
-    if open_volume(store, &host).map_err(err)?.is_some() {
-        sandbox::grant(&host, To::AllWrite, false).map_err(err)?;
+    if let Some(vol) = open_volume(store, &host, false).map_err(err)? {
+        sandbox::grant(&host, To::Volume, false).map_err(err)?;
+        // the container fills an empty volume from its image, a read-only one too
+        let empty = vol.is_empty_volume() == Ok(true);
+        sids.push(sandbox::volume_sid(&host, v.ro && !empty).map_err(err)?);
     } else {
         mounts.push(HostMount {
             at: v.guest,
@@ -158,6 +181,85 @@ fn start(store: &Store, l: &Launcher, cid: &str, env: &[String]) -> Result<Owned
     l.spawn(&arguments(), &block, std, &[])
         .map(|s| s.process)
         .map_err(|e| e.to_string())
+}
+
+/// What the container's directory may hold at most: its limits (which its own processes
+/// keep, unless they are hostile) and room for metadata. None without `--storage-opt`: a
+/// container that may write everywhere needs no limit for its tmpfs.
+fn hard_limit(storage: Option<u64>, tmpfs: &[String]) -> Result<Option<u64>, String> {
+    let Some(storage) = storage else {
+        return Ok(None);
+    };
+    let mut max = storage;
+    for t in tmpfs {
+        max = max.saturating_add(crate::tmpfs_size(t)?.unwrap_or(storage));
+    }
+    Ok(Some(max.saturating_add(max / 8).saturating_add(64 << 20)))
+}
+
+/// Ends the container when its directory outgrows `max`.
+fn watch_size(dir: &Path, max: u64, job: HANDLE, done: &Mutex<bool>) {
+    loop {
+        let t = std::time::Instant::now();
+        let size = dir_size(dir);
+        let done = done.lock().unwrap();
+        if *done {
+            return;
+        }
+        if size > max {
+            eprintln!("winlinux: the container wrote {size} bytes, past its storage limit: killed");
+            // SAFETY: the handle is open until `done` is set, which the lock prevents.
+            unsafe { TerminateJobObject(job, 137) };
+            return;
+        }
+        drop(done);
+        // at most a few percent of the time in a large tree
+        std::thread::sleep((t.elapsed() * 20).max(Duration::from_secs(1)));
+    }
+}
+
+/// Bytes of the files below `dir`, without following links out of it.
+/// shortcut: files that are deleted but still open are not seen, until a hostile program
+/// uses that; their space comes back when it ends.
+fn dir_size(dir: &Path) -> u64 {
+    // the \\?\ form, for paths of any length
+    let mut todo = vec![dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())];
+    let mut n = 0;
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_symlink() => continue, // junctions too
+                Ok(t) if t.is_dir() => todo.push(e.path()),
+                _ => {}
+            }
+            n += stream_sizes(&e.path());
+        }
+    }
+    n
+}
+
+/// All data of a file or directory, with its named streams.
+fn stream_sizes(path: &Path) -> u64 {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let mut n = 0;
+    // SAFETY: NUL-terminated path; the structure is what the level names; the search
+    // handle is closed below.
+    unsafe {
+        let mut d: WIN32_FIND_STREAM_DATA = std::mem::zeroed();
+        let p = (&raw mut d).cast();
+        let h = FindFirstStreamW(sandbox::wide(path).as_ptr(), FindStreamInfoStandard, p, 0);
+        if h == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        loop {
+            n += d.StreamSize.max(0) as u64;
+            if FindNextStreamW(h, p) == 0 {
+                break;
+            }
+        }
+        FindClose(h);
+    }
+    n
 }
 
 /// Ctrl-C and Ctrl-Break are for the container, which is on the same console.
@@ -209,13 +311,20 @@ mod tests {
             return probe();
         }
         let base = std::env::temp_dir().join(format!("winlinux-box-{}", std::process::id()));
-        for d in ["own", "other", "read"] {
+        for d in ["own", "other", "read", "vol", "vol-ro", "vol-other"] {
             std::fs::create_dir_all(base.join(d)).unwrap();
             std::fs::write(base.join(d).join("f"), "x").unwrap();
         }
         sandbox::grant(&base.join("own"), To::One("box1"), false).unwrap();
         sandbox::grant(&base.join("other"), To::One("box2"), false).unwrap();
         sandbox::grant(&base.join("read"), To::AllRead, false).unwrap();
+        for v in ["vol", "vol-ro", "vol-other"] {
+            // older versions opened volumes to every container
+            sandbox::grant(&base.join(v), To::AllRead, false).unwrap();
+            sandbox::grant(&base.join(v), To::Volume, false).unwrap();
+        }
+        let sids = [("vol", false), ("vol-ro", true)];
+        let sids = sids.map(|(v, ro)| sandbox::volume_sid(&base.join(v), ro).unwrap());
         // like the daemon's: made without security attributes
         let name = format!(r"\\.\pipe\winlinux-test-{}", std::process::id());
         // SAFETY: NUL-terminated name; the handle is owned.
@@ -231,7 +340,8 @@ mod tests {
             std::env::set_var("WINLINUX_PIPE", &name);
         }
         let job = format!("box1test{}", std::process::id());
-        let l = Launcher::new("box1", create_job(&job, Limits::default()).unwrap()).unwrap();
+        let box1 = create_job(&job, Limits::default()).unwrap();
+        let l = Launcher::new("box1", box1, &sids).unwrap();
         assert!(create_job(&job, Limits::default()).is_err()); // nobody can prepare ours
         let b = Broker {
             launcher: l,
@@ -242,6 +352,7 @@ mod tests {
             }],
             settings: "7".into(),
             net: Vec::new,
+            plan: |_, _| Some(b"plan".to_vec()),
         };
         let b = broker::serve("box1", b).unwrap();
         // a client that is not in the container's job gets no answer
@@ -264,6 +375,8 @@ mod tests {
         let env = sandbox::environment("box1", &["USERPROFILE"]);
         let args = "supervise::tests::confined --exact --nocapture";
         let p = b.launcher.spawn(args, &env, std, &[]).unwrap();
+        let query = open_job(&job, JOB_OBJECT_QUERY).unwrap();
+        assert_eq!(sandbox::volumes_of(&query).unwrap(), sids); // what `exec` gives its process
         let code = wait(p.process).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
         assert_eq!(code, 0, "see the output of the probe above");
@@ -282,8 +395,20 @@ mod tests {
         assert_eq!(read(base.join("own/f")).unwrap(), b"x");
         assert_eq!(read(base.join("read/f")).unwrap(), b"x");
         assert!(read(win.join("System32/kernel32.dll")).is_ok());
+        write(base.join("vol/g"), "y").unwrap();
+        assert_eq!(read(base.join("vol/f")).unwrap(), b"x");
+        assert_eq!(read(base.join("vol-ro/f")).unwrap(), b"x");
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        // a request larger than a pipe's buffer; one that lies about its length
+        let code = vec![0x90; 5 << 20];
+        assert_eq!(broker::plan(&[], &code).unwrap(), b"plan");
+        let mut liar = std::fs::File::options();
+        let liar = liar.read(true).write(true);
+        let mut liar = liar.open(r"\\.\pipe\winlinux-broker-box1").unwrap();
+        liar.write_all(b"\x10\0\0\0\0\0\0\0\xff\0\0\0settings")
+            .unwrap();
+        assert!(!matches!(liar.read(&mut [0; 9]), Ok(1..)));
         // the broker: only the mounts, and nothing to write in a read-only one
         assert_eq!(broker::settings(), Ok(7.into()));
         let open = |p: &str, w| broker::open(base.join(p).to_str().unwrap().as_bytes(), w);
@@ -294,8 +419,10 @@ mod tests {
         assert!(read(win.join("win.ini")).is_err());
         assert!(read_dir(var("USERPROFILE")).is_err());
         assert!(read(repo.join("Cargo.toml")).is_err());
-        assert!(read(base.join("other/f")).is_err());
-        for d in ["read", "other", "."] {
+        for d in ["other", "vol-other"] {
+            assert!(read(base.join(d).join("f")).is_err(), "{d}");
+        }
+        for d in ["read", "other", "vol-ro", "vol-other", "."] {
             assert!(write(base.join(d).join("g"), "y").is_err(), "{d}");
         }
         assert!(write(repo.join("probe.tmp"), "y").is_err());
@@ -333,6 +460,23 @@ mod tests {
             let e = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, k.as_ptr(), 0, KEY_READ, &mut h) };
             assert_eq!(e, ERROR_ACCESS_DENIED);
         }
+    }
+
+    #[test]
+    fn size_watcher() {
+        assert_eq!(hard_limit(None, &["/x:size=1m".into()]), Ok(None));
+        let max = hard_limit(Some(8 << 20), &["/x:size=8m".into(), "/y".into()]);
+        assert_eq!(max, Ok(Some((27 << 20) + (64 << 20))));
+        let dir = std::env::temp_dir().join(format!("winlinux-size-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a/b")).unwrap();
+        let open = std::fs::File::create(dir.join("a/b/f")).unwrap();
+        open.set_len(5000).unwrap(); // still open: the directory entry says 0
+        std::fs::write(dir.join("g"), "123").unwrap();
+        std::fs::write(dir.join(r".\g:hidden"), "4567").unwrap();
+        std::fs::write(dir.join(r".\a:hidden"), "89").unwrap();
+        assert_eq!(dir_size(&dir), 5009);
+        drop(open);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

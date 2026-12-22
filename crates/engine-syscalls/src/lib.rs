@@ -372,6 +372,7 @@ impl Process {
     }
 
     pub fn proc_info(&self) -> ProcInfo {
+        let mounts = self.vfs.ov.mounted();
         let fd_paths = {
             let t = self.fds.lock().unwrap();
             t.fds
@@ -428,6 +429,7 @@ impl Process {
             fd_paths,
             maps,
             cwd: join(&self.cwd.lock().unwrap()),
+            mounts,
         }
     }
 

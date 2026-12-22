@@ -457,6 +457,29 @@ fn volumes_keep_linux_metadata_and_tmpfs_is_fresh() {
         "70:71 600\n700\n".repeat(2),
         "tmpfs is empty again"
     );
+    // `:ro` can be read (a `docker exec` has the same rights), also while another
+    // container writes; a limited tmpfs is full at its size
+    let hc = json!({"Binds": [format!("{vol}:/v:ro")], "StorageOpt": {"size": "50m"},
+        "Mounts": [{"Type": "tmpfs", "Target": "/t", "TmpfsOptions": {"SizeBytes": 65536}}]});
+    let id = d.create(json!({"Image": IMG, "Cmd": ["sleep", "60"], "HostConfig": hc}));
+    d.req("POST", &format!("/containers/{id}/start"), None);
+    run(sh("echo later > /etc/apk/new"));
+    let script = "cat /v/new; touch /v/x; dd if=/dev/zero of=/t/f bs=4k; stat -c %s /t/f; df -m / | tail -1 | awk '{print $2}'";
+    let (_, x) = d.json(
+        "POST",
+        &format!("/containers/{id}/exec"),
+        Some(&json!({"AttachStdout": true, "AttachStderr": true, "Cmd": ["sh", "-c", script]})),
+    );
+    let x = x["Id"].as_str().unwrap();
+    let (_, _, b) = d.req("POST", &format!("/exec/{x}/start"), Some(&json!({})));
+    let (out, e) = demux(&b);
+    assert_eq!(out, "later\n65536\n50\n", "{e}");
+    assert!(
+        e.contains("Read-only file system") && e.contains("No space left"),
+        "{e}"
+    );
+    d.req("POST", &format!("/containers/{id}/kill"), None);
+    d.req("POST", &format!("/containers/{id}/wait"), None);
     // anonymous volume: listed, kept by a plain rm, gone with rm -v
     let anon = || {
         let id = d.create(json!({"Image": IMG, "Cmd": ["true"], "Volumes": {"/scratch": {}}}));

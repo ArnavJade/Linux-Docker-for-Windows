@@ -3,12 +3,14 @@
 use crate::hostfs::{self, HOST, HostMount};
 use crate::inode::{Data, Inode};
 use crate::layer::{Layer, ROOT_INO, WHITEOUT};
+use crate::quota::Quota;
 use crate::store::Store;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -100,6 +102,19 @@ struct Vol {
 /// (and st_ino, which has 16 bits for it) say which filesystem they belong to. An image
 /// has at most 127 layers.
 const VOL: usize = 256;
+
+/// st_dev of the root filesystem.
+pub const ROOT_DEV: u64 = 0x2a;
+
+/// A line of /proc/mounts.
+#[derive(Clone, Debug)]
+pub struct Mounted {
+    pub at: Comps,
+    pub ro: bool,
+    /// Is a tmpfs, with this size limit.
+    pub tmpfs: Option<Option<u64>>,
+    pub dev: u64,
+}
 
 /// A volume's index, the volume, and a path inside it.
 type InVol<'v, 'p> = (usize, &'v Vol, &'p [Vec<u8>]);
@@ -451,6 +466,11 @@ impl Overlay {
         Ok(Resolved::Found { comps, node })
     }
 
+    /// Has the volume nothing in it (so that `seed_volume` would fill it)?
+    pub fn is_empty_volume(&self) -> Res<bool> {
+        Ok(self.layers[0].list(ROOT_INO).map_err(ioe)?.is_empty())
+    }
+
     /// Copies the directory at `at` into the empty volume `vol` (docker does this when an
     /// image has files where a new volume is mounted), in one transaction. Files of the
     /// image share its blobs; only files the container has written are copied. No-op if
@@ -523,6 +543,55 @@ impl Overlay {
             }
             _ => None,
         }
+    }
+
+    /// The size limit of the layer that `n`'s bytes are in.
+    pub fn quota(&self, n: &Node) -> Option<&Arc<Quota>> {
+        if n.layer == HOST {
+            return None;
+        }
+        let ov = self.vol_node(n).map_or(self, |(_, v)| &v.ov);
+        ov.layers[0].quota.as_ref()
+    }
+
+    /// (is a tmpfs, size, free bytes) of the filesystem `n` is in.
+    /// shortcut: a bind mount reports the disk of the store.
+    pub fn space(&self, n: &Node) -> (bool, u64, u64) {
+        let q = self.quota(n);
+        let (size, free) = q.and_then(|q| q.space()).unwrap_or_else(|| {
+            let dir = self.layers[0].upper_dir.as_deref();
+            crate::quota::disk_space(dir.unwrap_or(&self.store.root))
+        });
+        (q.is_some_and(|q| q.tmpfs), size, free)
+    }
+
+    /// The device number of the filesystem `n` is in (st_dev).
+    pub fn device(n: &Node) -> u64 {
+        match n.layer {
+            HOST => ROOT_DEV + 1,
+            l if l < VOL => ROOT_DEV,
+            l => ROOT_DEV + 1 + (l / VOL) as u64,
+        }
+    }
+
+    /// The volumes, tmpfs and bind mounts, for /proc/mounts.
+    pub fn mounted(&self) -> Vec<Mounted> {
+        let vols = self.vols.iter().enumerate().map(|(k, v)| {
+            let q = v.ov.layers[0].quota.as_ref().filter(|q| q.tmpfs);
+            Mounted {
+                at: v.at.clone(),
+                ro: v.ro,
+                tmpfs: q.map(|q| q.space().map(|s| s.0)),
+                dev: ROOT_DEV + 2 + k as u64,
+            }
+        });
+        let hosts = self.mounts.iter().map(|m| Mounted {
+            at: m.at.clone(),
+            ro: m.ro,
+            tmpfs: None,
+            dev: ROOT_DEV + 1,
+        });
+        vols.chain(hosts).collect()
     }
 
     /// Opens a regular file's bytes (None = empty file).
@@ -611,6 +680,12 @@ impl Overlay {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let src = self.data_path(&n);
+        let quota = self.layers[0].quota.as_ref();
+        let len = src.as_ref().and_then(|s| std::fs::metadata(s).ok());
+        let len = len.map_or(0, |m| m.len());
+        if let Some(q) = quota {
+            q.resize(0, len)?;
+        }
         let copied = match &src {
             Some(s) => std::fs::copy(s, &tmp).map(drop),
             None => std::fs::File::create(&tmp).map(drop),
@@ -636,7 +711,11 @@ impl Overlay {
                 Ok(i)
             })
         });
-        let _ = std::fs::remove_file(&tmp); // the loser's (or a failed) copy
+        if std::fs::remove_file(&tmp).is_ok()
+            && let Some(q) = quota
+        {
+            let _ = q.resize(len, 0); // the loser's (or a failed) copy
+        }
         Ok(Node {
             inode: r.map_err(ioe)?,
             ..n

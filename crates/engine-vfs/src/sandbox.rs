@@ -9,12 +9,14 @@
 //!   children (broker.rs), which also keeps software restriction policies in force;
 //! * an environment without the user's variables.
 //!
-//! Two SIDs of our own: one of all containers (image store: read; volumes, shared names:
-//! write) and one per container (its directory, processes and named objects), so
-//! containers cannot open each other's processes.
+//! SIDs of our own: one of all containers (image store, patch plans: read; shared names),
+//! one per container (its directory, processes and named objects), so containers cannot
+//! open each other's processes, and two per volume (change, read), held by the containers
+//! that mount it.
 //!
 //! `WINLINUX_NO_SANDBOX=1` turns all of it off, for debugging.
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -59,10 +61,21 @@ pub fn wanted() -> bool {
     !active() && std::env::var_os("WINLINUX_NO_SANDBOX").is_none_or(|v| v != "1")
 }
 
-fn container_sid(cid: &str) -> String {
-    let h = crate::store::sha256_bytes(cid.as_bytes());
+fn hashed_sid(kind: u32, name: &str) -> String {
+    let h = crate::store::sha256_bytes(name.as_bytes());
     let w = |i: usize| u32::from_le_bytes(h[i..i + 4].try_into().unwrap());
-    format!("S-1-9-2003791467-2-{}-{}-{}", w(0), w(4), w(8))
+    format!("S-1-9-2003791467-{kind}-{}-{}-{}", w(0), w(4), w(8))
+}
+
+fn container_sid(cid: &str) -> String {
+    hashed_sid(2, cid)
+}
+
+/// The SID that may change the volume in `dir`, or only read it.
+pub fn volume_sid(dir: &Path, ro: bool) -> io::Result<String> {
+    let dir = std::fs::canonicalize(dir)?;
+    let name = dir.to_string_lossy().to_lowercase();
+    Ok(hashed_sid(if ro { 4 } else { 3 }, &name))
 }
 
 fn last(what: &str) -> io::Error {
@@ -182,27 +195,77 @@ fn token_info(tok: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64
     }
 }
 
+fn sid_string(sid: PSID) -> String {
+    let mut s = null_mut();
+    // SAFETY: a valid SID; the string is NUL-terminated and freed after copying.
+    unsafe {
+        if ConvertSidToStringSidW(sid, &mut s) == 0 {
+            return String::new();
+        }
+        let n = (0..).take_while(|&i| *s.add(i) != 0).count();
+        let out = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+        LocalFree(s.cast());
+        out
+    }
+}
+
+/// The volume SIDs of the container whose job is `job`, for another process of the same
+/// container. From the token of a running one: nothing inside can change that.
+pub fn volumes_of(job: &Owned) -> io::Result<Vec<String>> {
+    use windows_sys::Win32::System::JobObjects::*;
+    let mut list = [0u64; 1 + 1024]; // two counts, then the pids
+    let mut last_error = io::Error::other("sandbox: the container has no process");
+    // SAFETY: the buffer's size is passed along (a longer list is cut); handles are owned;
+    // token information is read as the structure of its class.
+    unsafe {
+        let size = size_of_val(&list) as u32;
+        let p = list.as_mut_ptr().cast();
+        QueryInformationJobObject(job.0, JobObjectBasicProcessIdList, p, size, null_mut());
+        let n = (list[0] >> 32) as usize;
+        for &pid in list[1..].iter().take(n) {
+            let process = Owned(OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid as u32,
+            ));
+            let mut tok = null_mut();
+            if process.0.is_null() || OpenProcessToken(process.0, TOKEN_QUERY, &mut tok) == 0 {
+                last_error = last("container process");
+                continue; // it has just ended
+            }
+            let sids = token_info(Owned(tok).0, TokenRestrictedSids)?;
+            let sids = &*sids.as_ptr().cast::<TOKEN_GROUPS>();
+            let sids = std::slice::from_raw_parts(sids.Groups.as_ptr(), sids.GroupCount as usize);
+            let volume = |s: &String| {
+                s.starts_with("S-1-9-2003791467-3-") || s.starts_with("S-1-9-2003791467-4-")
+            };
+            return Ok(sids
+                .iter()
+                .map(|s| sid_string(s.Sid))
+                .filter(volume)
+                .collect());
+        }
+    }
+    Err(last_error)
+}
+
 /// The user's SID. (Not `OW`, owner rights: a restricted token does not get those.)
 fn user_sid() -> &'static str {
     static SID: OnceLock<String> = OnceLock::new();
     SID.get_or_init(|| {
         let mut tok = null_mut();
-        // SAFETY: our own token; the SID string is NUL-terminated and freed after copying.
+        // SAFETY: our own token, whose information is read as the structure of its class.
         unsafe {
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok);
             let user = token_info(Owned(tok).0, TokenUser).expect("own token");
-            let mut s = null_mut();
-            ConvertSidToStringSidW((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid, &mut s);
-            let n = (0..).take_while(|&i| *s.add(i) != 0).count();
-            let user = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
-            LocalFree(s.cast());
-            user
+            sid_string((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid)
         }
     })
 }
 
 /// The token of container `cid`'s processes, and the descriptor for the processes.
-fn token(cid: &str) -> io::Result<(Owned, PSECURITY_DESCRIPTOR)> {
+/// `volumes`: the SIDs of its volumes.
+fn token(cid: &str, volumes: &[String]) -> io::Result<(Owned, PSECURITY_DESCRIPTOR)> {
     let own = container_sid(cid);
     let mut tok = null_mut();
     // SAFETY: plain token calls; every pointer is to a live local or an owned SID.
@@ -218,6 +281,7 @@ fn token(cid: &str) -> io::Result<(Owned, PSECURITY_DESCRIPTOR)> {
         let tok = Owned(tok);
         let sids = [WINDOWS_FILES, EVERYONE, ALL, &own]
             .into_iter()
+            .chain(volumes.iter().map(|v| &**v))
             .map(Sid::parse)
             .collect::<io::Result<Vec<_>>>()?;
         let entry = |sid| SID_AND_ATTRIBUTES {
@@ -308,9 +372,10 @@ pub struct Spawned {
 }
 
 impl Launcher {
-    /// `job`: the container's job object; every process is born in it.
-    pub fn new(cid: &str, job: Owned) -> io::Result<Launcher> {
-        let (token, sd) = token(cid)?;
+    /// `job`: the container's job object; every process is born in it. `volumes`: what it
+    /// may open besides its own directory (`volume_sid`).
+    pub fn new(cid: &str, job: Owned, volumes: &[String]) -> io::Result<Launcher> {
+        let (token, sd) = token(cid, volumes)?;
         Ok(Launcher {
             token,
             process_sd: sd as usize,
@@ -653,39 +718,79 @@ unsafe fn copy_key(src: HKEY, dst: HKEY, sa: &SECURITY_ATTRIBUTES) {
     }
 }
 
-/// Lets containers read the image store (and write patch plans); once per store.
-/// shortcut: a hostile container can plant a wrong plan for others to run; let the
-/// supervisor compute the plans when containers must not trust each other.
+/// Lets containers read the image store and the patch plans; once per store.
 pub fn prepare_store(store: &crate::Store) -> io::Result<()> {
     let marker = store.root.join("sandbox-acl-1");
-    if marker.exists() {
+    // Until version 2 every container could write plans, for all others to run.
+    let plans = store.root.join("sandbox-acl-2");
+    if plans.exists() {
         return Ok(());
     }
     let gate = crate::gate::Gate::for_db(&store.root)?;
     let _g = gate.enter()?;
-    if marker.exists() {
-        return Ok(());
+    if !marker.exists() {
+        if std::fs::read_dir(store.root.join("blobs/sha256"))?
+            .next()
+            .is_some()
+        {
+            eprintln!("winlinux: preparing the image store for sandboxed containers (once)...");
+        }
+        // tmp: files are written there and renamed into the others, ACL included
+        for d in ["tmp", "images", "layers", "blobs"] {
+            grant(&store.root.join(d), To::AllRead, true)?;
+        }
+        std::fs::write(marker, "")?;
     }
-    if std::fs::read_dir(store.root.join("blobs/sha256"))?
-        .next()
-        .is_some()
-    {
-        eprintln!("winlinux: preparing the image store for sandboxed containers (once)...");
+    if !plans.exists() {
+        let dir = store.root.join("plans");
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        grant(&dir, To::AllRead, true)?;
+        std::fs::write(plans, "")?;
     }
-    // tmp: files are written there and renamed into the others, ACL included
-    for d in ["tmp", "images", "layers", "blobs"] {
-        grant(&store.root.join(d), To::AllRead, true)?;
+    Ok(())
+}
+
+/// Opens `rel` in `dir` for the outside (dockerd, the supervisor), where `dir` is ours but
+/// what is in it may come from a hostile container: a link there, which would be followed
+/// with the user's rights, is an error. Inside the sandbox this is a plain open.
+pub fn open_in(dir: &Path, rel: &Path, options: &std::fs::OpenOptions) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH, GetFinalPathNameByHandleW,
+    };
+    let path = dir.join(rel);
+    let mut o = options.clone();
+    if active() {
+        return o.custom_flags(FILE_FLAG_WRITE_THROUGH).open(path);
     }
-    grant(&store.root.join("plans"), To::AllWrite, true)?;
-    std::fs::write(marker, "")
+    let flags = FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OPEN_REPARSE_POINT;
+    let f = o.custom_flags(flags).open(&path)?;
+    let mut real = vec![0u16; 1 << 15];
+    // SAFETY: an open file; the buffer's length is passed along.
+    let n = unsafe {
+        let len = real.len() as u32;
+        GetFinalPathNameByHandleW(f.as_raw_handle() as _, real.as_mut_ptr(), len, 0)
+    };
+    let real = String::from_utf16_lossy(&real[..(n as usize).min(real.len())]);
+    // checked after opening, on the open file: nobody can swap it any more
+    let want = std::fs::canonicalize(dir)?.join(rel);
+    if !f.metadata()?.is_file() || real.to_lowercase() != want.to_string_lossy().to_lowercase() {
+        let e = format!("{} leads to {real}: refused", path.display());
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, e));
+    }
+    Ok(f)
 }
 
 /// Who `grant` admits to a directory tree.
 pub enum To<'a> {
     /// Every container may read.
     AllRead,
-    /// Every container may change (volumes are shared).
-    AllWrite,
+    /// The containers that mount this volume may read or change it.
+    Volume,
     /// One container may change.
     One(&'a str),
 }
@@ -693,17 +798,14 @@ pub enum To<'a> {
 /// Adds an inheritable grant to `dir` and everything in it, unless `dir` has one already
 /// (`force`: even then; an earlier call may have been interrupted in a large tree).
 pub fn grant(dir: &Path, to: To, force: bool) -> io::Result<()> {
-    let own;
+    let volume = matches!(to, To::Volume);
     let (sid, write) = match to {
-        To::AllRead => (ALL, false),
-        To::AllWrite => (ALL, true),
-        To::One(cid) => {
-            own = container_sid(cid);
-            (&*own, true)
-        }
+        To::AllRead => (ALL.to_string(), false),
+        To::Volume => (volume_sid(dir, false)?, true),
+        To::One(cid) => (container_sid(cid), true),
     };
     let path = wide(dir);
-    let sid = Sid::parse(sid)?;
+    let sid = Sid::parse(&sid)?;
     let err = |e: u32| {
         let e = io::Error::from_raw_os_error(e as i32);
         io::Error::new(e.kind(), format!("sandbox: {}: {e}", dir.display()))
@@ -737,15 +839,27 @@ pub fn grant(dir: &Path, to: To, force: bool) -> io::Result<()> {
             LocalFree(sd);
             return Ok(());
         }
-        let mut ea: EXPLICIT_ACCESS_W = std::mem::zeroed();
         // FILE_ALL_ACCESS without WRITE_DAC and WRITE_OWNER, or read + execute
-        ea.grfAccessPermissions = if write { 0x0013_01FF } else { 0x0012_00A9 };
-        ea.grfAccessMode = GRANT_ACCESS;
-        ea.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
-        ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-        ea.Trustee.ptstrName = sid.0.cast();
+        const WRITE: u32 = 0x0013_01FF;
+        const READ: u32 = 0x0012_00A9;
+        let entry = |sid: &Sid, access, mode| {
+            let mut ea: EXPLICIT_ACCESS_W = std::mem::zeroed();
+            ea.grfAccessPermissions = access;
+            ea.grfAccessMode = mode;
+            ea.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+            ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            ea.Trustee.ptstrName = sid.0.cast();
+            ea
+        };
+        let mut ea = vec![entry(&sid, if write { WRITE } else { READ }, GRANT_ACCESS)];
+        let others = (Sid::parse(ALL)?, Sid::parse(&volume_sid(dir, true)?)?);
+        if volume {
+            // before volumes had their own SIDs, they were open to all containers
+            ea.push(entry(&others.0, 0, REVOKE_ACCESS));
+            ea.push(entry(&others.1, READ, GRANT_ACCESS));
+        }
         let mut new = null_mut();
-        let mut e = SetEntriesInAclW(1, &ea, old, &mut new);
+        let mut e = SetEntriesInAclW(ea.len() as u32, ea.as_ptr(), old, &mut new);
         if e == 0 {
             let mut info = DACL_SECURITY_INFORMATION;
             let mut sacl = null_mut();

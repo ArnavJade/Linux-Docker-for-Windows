@@ -8,6 +8,7 @@ pub mod inode;
 pub mod layer;
 pub mod overlay;
 pub mod pack;
+pub mod quota;
 pub mod registry;
 pub mod sandbox;
 pub mod store;
@@ -161,12 +162,17 @@ pub fn chmod_volume(dir: &std::path::Path, mode: u32) -> io::Result<()> {
 const VOLUME_DB: &str = "upper.redb";
 
 /// Opens the volume in `dir`; None if it is an ordinary directory.
-pub fn open_volume(store: &Store, dir: &std::path::Path) -> io::Result<Option<Overlay>> {
+pub fn open_volume(store: &Store, dir: &std::path::Path, ro: bool) -> io::Result<Option<Overlay>> {
     let db = dir.join(VOLUME_DB);
     if !db.exists() {
         return Ok(None);
     }
-    let l = Layer::open_rw(&db, Some(dir.join("upper")))?;
+    let upper = dir.join("upper");
+    let l = if ro {
+        Layer::open_shared_ro(&db, upper)?
+    } else {
+        Layer::open_rw(&db, Some(upper))?
+    };
     Ok(Some(Overlay::new(store.clone(), l, Vec::new())))
 }
 

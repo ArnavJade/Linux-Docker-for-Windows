@@ -31,6 +31,8 @@ pretending would break tcmalloc.
 
 ## 1. Sandbox limits and quotas (S4-03 rest)
 
+**DONE in session 11** (D120 to D123 in the archive). Kept for the reasoning; only the network item is open.
+
 Code: `engine-vfs/src/{sandbox,broker,gc}.rs`, `engine-cpu/src/plan.rs`, `cli-runner/src/supervise.rs`.
 Background: D113 to D117, F70 to F73 in the archive.
 

@@ -266,6 +266,9 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     # cpu cap: informational only (timing-sensitive), never fails the gate
     Invoke-Step 's4-cpu-cap-info' { $t = Measure-Command { & $wl run --cpus 0.5 alpine:3.20 sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done' }; $t2 = Measure-Command { & $wl run alpine:3.20 sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done' }; "cpus=0.5: {0:n1}s unlimited: {1:n1}s" -f $t.TotalSeconds, $t2.TotalSeconds }
     # orphan-free kill: killing the top-level winlinux.exe takes the whole container with it
+    # tmpfs size= and --storage-opt: ENOSPC at the limit, df shows it
+    Invoke-Expect 's4-tmpfs-fixture' '^tmpfs OK$' { & $wl run --tmpfs /q:size=1m --host-elf target/fixtures/tmpfs alpine:3.20 }
+    Invoke-Expect 's4-storage-opt' '^full 8 0$' { & $wl run --storage-opt size=8m alpine:3.20 sh -c 'cat /dev/zero > /x; echo full $(df -m / | tail -1 | tr -s '' '' | cut -d '' '' -f 2,4)' }
     Invoke-Expect 's4-orphan-kill' '^orphans-0 ' {
       $p = Start-Process -FilePath $wl -ArgumentList @('run', 'alpine:3.20', 'sh', '-c', '"for i in $(seq 10); do sleep 100 & done; sleep 100"') -PassThru -WindowStyle Hidden
       $kids = @()

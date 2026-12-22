@@ -68,9 +68,12 @@ enum Cmd {
         /// Bind mount a host directory or file: HOSTPATH:CONTAINERPATH[:ro]
         #[arg(short = 'v', long = "volume")]
         volume: Vec<String>,
-        /// Mount an empty directory that lasts for this run: PATH[:mode=1777,ro]
+        /// Mount an empty directory that lasts for this run: PATH[:size=64m,mode=1777,ro]
         #[arg(long)]
         tmpfs: Vec<String>,
+        /// Limit of what the container may write to its own files: size=10g
+        #[arg(long, value_parser = parse_storage)]
+        storage_opt: Option<u64>,
         /// Memory limit, e.g. 128m, 1g (bytes with optional b/k/m/g suffix)
         #[arg(short = 'm', long, value_parser = parse_memory)]
         memory: Option<u64>,
@@ -170,7 +173,7 @@ fn open_mount(store: &Store, spec: &str) -> Result<Mount, String> {
         std::fs::create_dir_all(&v.host).map_err(|e| format!("{spec}: {e}"))?;
     }
     if let Some(ov) =
-        engine_vfs::open_volume(store, &v.host).map_err(|e| format!("volume {spec}: {e}"))?
+        engine_vfs::open_volume(store, &v.host, v.ro).map_err(|e| format!("volume {spec}: {e}"))?
     {
         return Ok(Mount::Volume(v.guest, ov, v.ro));
     }
@@ -192,8 +195,8 @@ fn open_mount(store: &Store, spec: &str) -> Result<Mount, String> {
 }
 
 /// `--tmpfs PATH[:OPTIONS]` as a `-v` spec: a volume made anew for this run.
-/// shortcut: it lives on disk and `size=` is ignored, until a program relies on ENOSPC.
-fn make_tmpfs(dir: &std::path::Path, spec: &str) -> Result<String, String> {
+/// shortcut: it lives on disk, until a program needs its speed.
+fn make_tmpfs(dir: &std::path::Path, spec: &str, storage: u64) -> Result<String, String> {
     let (path, opts) = spec.split_once(':').unwrap_or((spec, ""));
     let mut mode = 0o1777;
     for o in opts.split(',') {
@@ -206,10 +209,32 @@ fn make_tmpfs(dir: &std::path::Path, spec: &str) -> Result<String, String> {
     } else {
         ""
     };
-    engine_vfs::create_volume(dir)
+    let size = tmpfs_size(spec)?.unwrap_or(storage);
+    engine_vfs::quota::set(dir, true, size)
+        .and_then(|()| engine_vfs::create_volume(dir))
         .and_then(|()| engine_vfs::chmod_volume(dir, mode))
         .map_err(|e| format!("--tmpfs {spec}: {e}"))?;
     Ok(format!("{}:{path}{ro}", dir.display()))
+}
+
+/// The `size=` of a `--tmpfs` spec: bytes, with a suffix, or a share of the memory (50%).
+fn tmpfs_size(spec: &str) -> Result<Option<u64>, String> {
+    let opts = spec.split_once(':').map_or("", |s| s.1);
+    let Some(size) = opts.split(',').find_map(|o| o.strip_prefix("size=")) else {
+        return Ok(None);
+    };
+    match size.strip_suffix('%') {
+        Some(p) => {
+            let p: u64 = p.parse().map_err(|_| format!("--tmpfs {spec}: bad size"))?;
+            Ok(Some(engine_syscalls::vfs::host_mem().0 / 100 * p))
+        }
+        None if size == "0" => Ok(Some(0)), // no limit
+        None => parse_memory(size).map(Some),
+    }
+}
+
+fn parse_storage(s: &str) -> Result<u64, String> {
+    parse_memory(s.strip_prefix("size=").ok_or("only size= is supported")?)
 }
 
 /// Creates each mount point in the overlay (like Docker) and activates the mounts; with
@@ -245,14 +270,15 @@ fn add_volumes(p: &mut Process, vols: &[String], seed: bool) -> Result<(), Strin
             Mount::Host(m, _) => p.vfs.ov.add_mount(m),
             Mount::Volume(at, vol, ro) => {
                 let ov = &mut p.vfs.ov;
-                let seeded = if seed {
-                    ov.seed_volume(&at, &vol)
-                } else {
-                    Ok(())
-                };
-                seeded
-                    .and_then(|()| ov.add_volume(at, vol, ro))
-                    .map_err(|e| format!("{v}: errno {e}"))?;
+                let err = |e| format!("{v}: errno {e}");
+                if seed && vol.is_empty_volume().map_err(err)? {
+                    // the supervisor lets us write to an empty one, also with `ro`
+                    let host = engine_vfs::hostfs::parse_volume(v)?.host;
+                    if let Ok(Some(vol)) = engine_vfs::open_volume(&ov.store, &host, false) {
+                        ov.seed_volume(&at, &vol).map_err(err)?;
+                    }
+                }
+                ov.add_volume(at, vol, ro).map_err(err)?;
             }
         }
     }
@@ -350,6 +376,7 @@ struct Limits {
     memory: Option<u64>,
     cpus: Option<f64>,
     pids: Option<u32>,
+    storage: Option<u64>,
 }
 
 /// docker-style byte count: a number with an optional b/k/m/g suffix (case-insensitive).
@@ -673,6 +700,7 @@ fn run_container(
             supervise::Run {
                 env,
                 volumes,
+                tmpfs,
                 host_elf,
                 network: nw.mode,
                 limits,
@@ -698,6 +726,11 @@ fn run_container(
             id
         }
     };
+    let dir = store.container_dir(&id);
+    match limits.storage {
+        Some(n) => engine_vfs::quota::set(&dir, false, n).map_err(|e| e.to_string())?,
+        None => engine_vfs::quota::clear(&dir),
+    }
     let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
     let net = nw.join(store, &given["net"])?;
     let host = nw.hostname.clone().unwrap_or_else(|| id.clone());
@@ -712,7 +745,7 @@ fn run_container(
     let _ = std::fs::remove_dir_all(&tmp); // of the previous run
     let tmpfs = tmpfs.iter().enumerate();
     let tmpfs = tmpfs
-        .map(|(k, t)| make_tmpfs(&tmp.join(k.to_string()), t))
+        .map(|(k, t)| make_tmpfs(&tmp.join(k.to_string()), t, limits.storage.unwrap_or(0)))
         .collect::<Result<Vec<_>, _>>()?;
     p.mount_args.extend(volumes.iter().chain(&tmpfs).cloned());
     add_volumes(&mut p, &volumes, true)?;
@@ -800,6 +833,9 @@ fn run(cli: Cli) -> Result<(), String> {
     let store = Store::open_default().map_err(|e| e.to_string())?;
     if std::env::var_os("WINLINUX_NO_PLAN_CACHE").is_none() {
         let _ = engine_cpu::plan::CACHE_DIR.set(store.root.join("plans"));
+        if sandbox::active() {
+            let _ = engine_cpu::plan::ASK.set(engine_vfs::broker::plan);
+        }
     }
     match cli.cmd {
         Cmd::Pull { image } => {
@@ -870,6 +906,7 @@ fn run(cli: Cli) -> Result<(), String> {
             keep,
             volume,
             tmpfs,
+            storage_opt,
             memory,
             cpus,
             pids_limit,
@@ -887,6 +924,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Err("minimum memory limit allowed is 6MB".into());
             }
             let limits = Limits {
+                storage: storage_opt,
                 memory,
                 cpus,
                 pids: pids_limit
@@ -973,6 +1011,18 @@ mod limit_tests {
         assert!(
             parse_memory("0").is_err() && parse_memory("m").is_err() && parse_memory("1x").is_err()
         );
+    }
+
+    #[test]
+    fn sizes_of_filesystems() {
+        assert_eq!(tmpfs_size("/x"), Ok(None));
+        assert_eq!(tmpfs_size("/x:ro,mode=700"), Ok(None));
+        assert_eq!(tmpfs_size("/x:mode=700,size=1m"), Ok(Some(1 << 20)));
+        assert_eq!(tmpfs_size("/x:size=0"), Ok(Some(0)));
+        assert!(tmpfs_size("/x:size=50%").unwrap().unwrap() > 100 << 20);
+        assert!(tmpfs_size("/x:size=much").is_err());
+        assert_eq!(parse_storage("size=10G"), Ok(10 << 30));
+        assert!(parse_storage("10G").is_err());
     }
 
     #[test]

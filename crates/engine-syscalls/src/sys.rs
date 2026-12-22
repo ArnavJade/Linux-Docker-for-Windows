@@ -2366,18 +2366,46 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         135 => ok(0), // personality
         137 | 138 => {
-            if nr == 137 {
-                p.stat_at(AT_FDCWD as u64, a[0], 0)?;
+            const TMPFS: i64 = 0x0102_1994;
+            let of_path = |path: &[u8]| match path {
+                _ if path.starts_with(b"/proc") => 0x9fa0,
+                _ if path.starts_with(b"/sys/fs/cgroup") => 0x6367_7270,
+                _ if path.starts_with(b"/sys") => 0x6265_6572,
+                _ => TMPFS, // in /dev
+            };
+            let of_node = |n: &engine_vfs::Node, at: &[Vec<u8>]| {
+                let (tmpfs, size, free) = p.vfs.ov.space(n);
+                let dev = at.first().is_some_and(|c| c == b"dev");
+                (if tmpfs || dev { TMPFS } else { 0x794c_7630 }, size, free)
+            };
+            let virt = |path: &[u8]| (of_path(path), 0, 0);
+            let (ty, size, free) = if nr == 137 {
+                match p.lookup(AT_FDCWD, &p.path_arg(a[0])?, true)? {
+                    Target::Ov { node, comps } => of_node(&node, &comps),
+                    Target::OvMissing { .. } => return Err(ENOENT),
+                    Target::Virt { path, .. } => virt(&path),
+                }
             } else {
-                p.fd(a[0])?;
-            }
+                let f = p.fd(a[0])?;
+                match &f.kind {
+                    FileKind::Host { node, comps, .. }
+                    | FileKind::Empty { node, comps }
+                    | FileKind::Dir {
+                        node: Some(node),
+                        comps,
+                        ..
+                    } => of_node(node, comps),
+                    _ => virt(&p.file_path(&f)),
+                }
+            };
+            let blocks = |b: u64| (b / 4096) as i64;
             let mut s = [0i64; 15];
             (s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[8], s[9]) = (
-                0x794c7630,
+                ty,
                 4096,
-                1 << 24,
-                1 << 23,
-                1 << 23,
+                blocks(size),
+                blocks(free),
+                blocks(free),
                 1 << 20,
                 1 << 19,
                 255,
@@ -3161,8 +3189,16 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
 
 fn truncate(f: &OpenFile, len: u64) -> R<Flow> {
     match &f.kind {
-        FileKind::Host { file, node, comps } if f.writable() => {
+        FileKind::Host {
+            file,
+            node,
+            comps,
+            quota,
+        } if f.writable() => {
             crate::rlimit::check_fsize(len)?;
+            if let Some(q) = quota {
+                q.resize(f.size(), len)?;
+            }
             file.set_len(len)
                 .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
             crate::inotify::event_at(crate::inotify::IN_MODIFY, comps, node.st_ino(), false);

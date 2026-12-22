@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D120, F80.
+> `docs/HANDOFF-archive.md`. Next free numbers: D124, F83.
 
 ## 1. Goal
 
@@ -23,7 +23,7 @@ levels: unit tests, Linux fixtures, the same fixtures on real Linux, real images
 
 ## 2. What is implemented
 
-Tickets S0-01 to S5-03 are done, except the quotas of S4-03. Status per ticket:
+Tickets S0-01 to S5-03 are done. Status per ticket:
 `.harness/feature_list.json`.
 
 | Area | Works |
@@ -33,10 +33,10 @@ Tickets S0-01 to S5-03 are done, except the quotas of S4-03. Status per ticket:
 | Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection, job control, sessions, /proc, rlimits, timers |
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console |
 | Network | TCP/UDP/IPv6, host and bridge networks, `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
-| Containment | restricted token + supervisor + broker, job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
+| Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, classic build) |
 
-Last checks (session 10, code of `4428a95`): `init.ps1 -Stage 5` ALL GREEN; all 24 fixtures pass
+Last checks (session 11): `init.ps1 -Stage 5` ALL GREEN; all 24 fixtures pass
 on real Linux (GitHub Actions); 41 images in `scripts/sweep.sh` work.
 
 ## 3. Environment and toolchain (not obvious)
@@ -124,15 +124,15 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 `docs/research/REMAINING.md`, section in brackets.
 
 **Tickets**
-- S4-03 rest: disk and tmpfs quotas, ENOSPC [1]
 - S6-03 conformance runs with LTP and gVisor tests [5]
 - S5-04 containerd shim and snapshotter [6]
 - S6-01 translating backend (DBT) for self-modifying code [7]; S6-02 linux/arm64 [8]
 
-**Security, until fixed do not run images you do not trust** [1]
-- A container can change every volume and plant wrong plans in `plans/` for others; fill the disk;
-  use broker memory without limit; reach the host's loopback and LAN.
-- Not tested: junctions in a container's own directory followed by `docker cp`/`commit`.
+**Security, do not run images you do not trust** (D120 to D123)
+- A container can reach the host's loopback and LAN (needs a WFP filter, administrator rights).
+- Without `--storage-opt size=` a container can fill the disk; volumes never have a limit (as Docker).
+- It can hold named mutexes that all containers share, and so block others.
+- Planted links are refused (test with junctions; file symlinks need a right this machine lacks).
 - Containers on different bridge networks can reach each other [3]
 
 **Speed**
@@ -168,11 +168,10 @@ only the section REMAINING.md names, and check the code before you believe an "o
 1. `git log --oneline -5`, `git status`. `.archify/` and `.harness/sweep/` are untracked on purpose:
    leave them. Run the quick gate; fix regressions first.
 2. Take the first open item, read its section in REMAINING.md:
-   1. sandbox limits and quotas [1]
-   2. event-driven waiting [2]
-   3. isolation between bridge networks [3]
-   4. conformance runs [5]: they will show which smaller gaps matter
-   5. containerd shim [6], then the rest
+   1. event-driven waiting [2]
+   2. isolation between bridge networks [3]
+   3. conformance runs [5]: they will show which smaller gaps matter
+   4. containerd shim [6], then the rest
 3. Per ticket: fixture or test, quick gate (`-Stage 5` when the engine changed), commit, then update
    §2/§7, `.harness/feature_list.json` and the archive. Long logs to `.harness/logs/`. Push only when
    the user says so, then read the CI result.

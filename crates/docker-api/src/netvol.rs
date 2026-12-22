@@ -860,10 +860,18 @@ fn tmpfs(cfg: &Value) -> Vec<(String, String)> {
         .collect();
     for m in hc["Mounts"].as_array().into_iter().flatten() {
         if m["Type"] == "tmpfs" {
-            let mode = m["TmpfsOptions"]["Mode"].as_u64().filter(|m| *m > 0);
-            let mode = mode.map_or(String::new(), |m| format!("mode={m:o}"));
-            let ro = if m["ReadOnly"] == true { ",ro" } else { "" };
-            out.push((m["Target"].as_str().unwrap_or("").into(), mode + ro));
+            let o = &m["TmpfsOptions"];
+            let mut opts = Vec::new();
+            if let Some(m) = o["Mode"].as_u64().filter(|m| *m > 0) {
+                opts.push(format!("mode={m:o}"));
+            }
+            if let Some(s) = o["SizeBytes"].as_u64().filter(|s| *s > 0) {
+                opts.push(format!("size={s}"));
+            }
+            if m["ReadOnly"] == true {
+                opts.push("ro".into());
+            }
+            out.push((m["Target"].as_str().unwrap_or("").into(), opts.join(",")));
         }
     }
     out

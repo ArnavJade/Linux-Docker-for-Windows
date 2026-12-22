@@ -123,7 +123,8 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - `docker load` needs docker's manifest.json (no plain OCI layouts). `export`/`import` are missing.
 - Image id is the manifest digest for pulled images, the config digest (as in docker) for built ones. Blobs of deleted layers stay on disk.
   Untagging a tag a container was created from is refused (409), stricter than docker.
-- tmpfs is on disk and `size=` is ignored. `:nocopy` and volume `driver_opts` are ignored.
+- tmpfs is on disk; `size=` is a limit (ENOSPC). `ShmSize` is ignored. `StorageOpt: {size}` works,
+  other storage options are ignored. `:nocopy` and volume `driver_opts` are ignored.
 - Volume contents are not readable as files on Windows; use `docker cp`.
 - `top` has fixed `ps -ef` columns (ps_args ignored); stats one-shot sleeps 250 ms between two samples.
 - docker cp needs `tar` and `stat` in the image (busybox/GNU). Archive bodies are held in memory (<= 64 MiB).

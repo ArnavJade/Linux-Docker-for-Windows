@@ -265,7 +265,14 @@ fn decode_file<T: Read>(
                     if host {
                         // SAFETY: `h` is a file handle duplicated into this process for us.
                         let file = unsafe { std::fs::File::from_raw_handle(h as _) };
-                        Some(OpenFile::new(FileKind::Host { file, node, comps }, fl))
+                        let quota = p.vfs.ov.quota(&node).cloned();
+                        let kind = FileKind::Host {
+                            file,
+                            node,
+                            comps,
+                            quota,
+                        };
+                        Some(OpenFile::new(kind, fl))
                     } else {
                         Some(OpenFile::new(FileKind::Empty { node, comps }, fl))
                     }

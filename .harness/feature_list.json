@@ -380,10 +380,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 4"
    ],
-   "verify_commands": [],
-   "passes": false,
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
+   ],
+   "passes": true,
    "verified_commit": null,
-   "notes": "broker done (D115); open: disk/tmpfs quotas (ENOSPC)"
+   "notes": "broker (D115, D122), volume SIDs (D120), plans by the supervisor (D121), quotas (D123); tests supervise::tests::{confined,size_watcher}, fixture tmpfs"
   },
   {
    "id": "S5-01",

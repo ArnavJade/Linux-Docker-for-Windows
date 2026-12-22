@@ -12,7 +12,8 @@ use engine_abi::errno::*;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
 use windows_sys::Win32::System::Pipes::*;
@@ -22,37 +23,73 @@ use windows_sys::Win32::System::Threading::{
 
 pub type Msg = Vec<Vec<u8>>;
 
-const MAX: u32 = 64 << 20;
+/// The largest message (`plan` sends all the code of a program), and what one supervisor
+/// holds of its container's requests at any time: it runs outside the container's limits.
+const MAX: usize = 256 << 20;
+/// Threads of the container with a connection; more have to wait.
+const MAX_CONNECTIONS: usize = 4096;
 
-fn send(f: &mut File, errno: i32, m: &[Vec<u8>]) -> io::Result<()> {
-    let mut b = vec![0; 4];
-    b.extend(errno.to_le_bytes());
+fn send(f: &mut File, errno: i32, m: &[impl AsRef<[u8]>]) -> io::Result<()> {
+    let n: usize = m.iter().map(|s| 4 + s.as_ref().len()).sum();
+    let mut f = io::BufWriter::with_capacity(4096, f);
+    f.write_all(&(n as u32 + 4).to_le_bytes())?;
+    f.write_all(&errno.to_le_bytes())?;
     for s in m {
-        b.extend((s.len() as u32).to_le_bytes());
-        b.extend(s);
+        f.write_all(&(s.as_ref().len() as u32).to_le_bytes())?;
+        f.write_all(s.as_ref())?;
     }
-    let n = b.len() as u32 - 4;
-    b[..4].copy_from_slice(&n.to_le_bytes());
-    f.write_all(&b)
+    f.flush()
 }
 
-fn recv(f: &mut File) -> io::Result<(i32, Msg)> {
+/// A share of `MAX` in use.
+struct Share(usize);
+
+static IN_USE: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+impl Share {
+    fn take(n: usize) -> Share {
+        let used = IN_USE.0.lock().unwrap();
+        let mut used = IN_USE.1.wait_while(used, |u| *u + n > MAX).unwrap();
+        *used += n;
+        Share(n)
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        *IN_USE.0.lock().unwrap() -= self.0;
+        IN_USE.1.notify_all();
+    }
+}
+
+fn recv(f: &mut File) -> io::Result<(i32, Msg, Share)> {
     let bad = || io::Error::from(io::ErrorKind::InvalidData);
     let mut n = [0; 4];
     f.read_exact(&mut n)?;
-    let n = Some(u32::from_le_bytes(n)).filter(|n| (4..=MAX).contains(n));
-    let mut b = vec![0; n.ok_or_else(bad)? as usize];
-    f.read_exact(&mut b)?;
-    let (errno, mut b) = b.split_first_chunk().ok_or_else(bad)?;
+    let n = Some(u32::from_le_bytes(n) as usize).filter(|n| (4..=MAX).contains(n));
+    let n = n.ok_or_else(bad)?;
+    let share = Share::take(n);
+    let mut f = io::BufReader::with_capacity(4096, f.take(n as u64));
+    let mut four = [0; 4];
+    f.read_exact(&mut four)?;
+    let errno = i32::from_le_bytes(four);
     let mut m = Vec::new();
-    while !b.is_empty() {
-        let (n, rest) = b.split_first_chunk().ok_or_else(bad)?;
-        let n = u32::from_le_bytes(*n) as usize;
-        let (s, rest) = rest.split_at_checked(n).ok_or_else(bad)?;
-        m.push(s.to_vec());
-        b = rest;
+    let mut left = n - 4;
+    while left > 0 {
+        f.read_exact(&mut four)?;
+        let n = u32::from_le_bytes(four) as usize;
+        left = left.checked_sub(4 + n).ok_or_else(bad)?;
+        // empty strings cost us more than the sender
+        if m.len() >= 1 << 16 {
+            return Err(bad());
+        }
+        let mut s = Vec::new();
+        if (&mut f).take(n as u64).read_to_end(&mut s)? < n {
+            return Err(bad());
+        }
+        m.push(s);
     }
-    Ok((i32::from_le_bytes(*errno), m))
+    Ok((errno, m, share))
 }
 
 fn pipe_name(cid: &str) -> Vec<u16> {
@@ -61,7 +98,7 @@ fn pipe_name(cid: &str) -> Vec<u16> {
 
 /// One request to the supervisor. Every thread that waits for an answer has a connection
 /// of its own; idle ones are kept.
-pub fn call(m: &[Vec<u8>]) -> Res<Msg> {
+pub fn call(m: &[impl AsRef<[u8]>]) -> Res<Msg> {
     static IDLE: Mutex<Vec<File>> = Mutex::new(Vec::new());
     let idle = IDLE.lock().unwrap().pop();
     let mut f = match idle {
@@ -71,7 +108,7 @@ pub fn call(m: &[Vec<u8>]) -> Res<Msg> {
             EIO
         })?,
     };
-    let (errno, r) = send(&mut f, 0, m)
+    let (errno, r, _) = send(&mut f, 0, m)
         .and_then(|()| recv(&mut f))
         .map_err(|_| EIO)?;
     IDLE.lock().unwrap().push(f);
@@ -104,6 +141,11 @@ pub fn open(path: &[u8], write: bool) -> Res<File> {
     Ok(unsafe { File::from_raw_handle(handle_value(&r, 0)? as _) })
 }
 
+/// The patch plan of `code` with these entry points (engine-cpu, plan.rs `ASK`).
+pub fn plan(targets: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+    call(&[b"plan", targets, code]).ok()?.pop()
+}
+
 /// Starts `winlinux.exe __fork H`, where H is `pipe` as the child sees it; the child
 /// gets `std` as its standard handles. Returns its pid and process handle.
 pub fn fork(pipe: HANDLE, std: [HANDLE; 3]) -> Res<(u32, HANDLE)> {
@@ -129,6 +171,8 @@ pub struct Broker {
     pub settings: String,
     /// Answers `net`: the host's adapters (engine-syscalls, netlink.rs).
     pub net: fn() -> Msg,
+    /// Answers `plan` (entry points, code): engine-cpu, plan.rs.
+    pub plan: fn(&[u8], &[u8]) -> Option<Vec<u8>>,
 }
 
 /// Serves container `cid` until this process ends.
@@ -140,7 +184,11 @@ pub fn serve(cid: &str, b: Broker) -> io::Result<Arc<Broker>> {
     let shared = b.clone();
     std::thread::spawn(move || {
         let mut next = Some(first);
+        static OPEN: AtomicUsize = AtomicUsize::new(0);
         loop {
+            while OPEN.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             let Some(f) = next.take().or_else(|| instance(&name, &sa, false).ok()) else {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 continue;
@@ -149,8 +197,19 @@ pub fn serve(cid: &str, b: Broker) -> io::Result<Arc<Broker>> {
             let ok = unsafe { ConnectNamedPipe(f.as_raw_handle() as _, std::ptr::null_mut()) };
             // SAFETY: directly after the call.
             if ok != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
-                let b = b.clone();
-                std::thread::spawn(move || drop(connection(f, &b)));
+                struct Leave;
+                impl Drop for Leave {
+                    fn drop(&mut self) {
+                        OPEN.fetch_sub(1, Ordering::Relaxed); // after a panic too
+                    }
+                }
+                OPEN.fetch_add(1, Ordering::Relaxed);
+                let (b, leave) = (b.clone(), Leave);
+                // no thread to be had: the client sees a closed pipe
+                let _ = std::thread::Builder::new().spawn(move || {
+                    let _leave = leave;
+                    drop(connection(f, &b))
+                });
             }
         }
     });
@@ -191,10 +250,10 @@ fn connection(mut f: File, b: &Broker) -> io::Result<()> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     loop {
-        let (_, m) = recv(&mut f)?;
+        let (_, m, _share) = recv(&mut f)?;
         match m.first().map_or(Err(EINVAL), |_| answer(b, &client, &m)) {
             Ok(r) => send(&mut f, 0, &r)?,
-            Err(e) => send(&mut f, e, &[])?,
+            Err(e) => send(&mut f, e, &[[]; 0])?,
         }
     }
 }
@@ -238,6 +297,10 @@ fn answer(b: &Broker, client: &Owned, m: &Msg) -> Res<Msg> {
             ])
         }
         b"net" => Ok((b.net)()),
+        b"plan" => {
+            let (t, code) = (m.get(1).ok_or(EINVAL)?, m.get(2).ok_or(EINVAL)?);
+            Ok(vec![(b.plan)(t, code).ok_or(EINVAL)?])
+        }
         b"settings" => Ok(vec![b.settings.clone().into_bytes()]),
         _ => hostfs::serve(&b.mounts, m),
     }

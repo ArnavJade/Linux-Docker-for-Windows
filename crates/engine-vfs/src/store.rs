@@ -104,7 +104,11 @@ impl Store {
         let dir = self.container_dir(id);
         fs::create_dir_all(&dir)?;
         if keep {
-            File::create(dir.join("keep"))?;
+            // not `create`: what is there may be a link made by the container
+            match File::create_new(dir.join("keep")) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => {}
+            }
         }
         let owner = fs::OpenOptions::new()
             .write(true)

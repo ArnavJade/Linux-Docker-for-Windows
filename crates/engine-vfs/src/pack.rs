@@ -4,6 +4,7 @@ use crate::inode::{Data, Inode};
 use crate::layer::{Layer, ROOT_INO, WHITEOUT, Writer, extract_tar};
 use crate::overlay::{Comps, Node, Overlay};
 use crate::registry::{ImageRef, decompress};
+use crate::sandbox;
 use crate::store::{Store, copy_hashing, exists, hex, sha256_bytes};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
@@ -195,8 +196,9 @@ pub fn commit_container(store: &Store, cid: &str) -> io::Result<String> {
             let mut n = up.inode(ino)?.ok_or_else(bad)?;
             n.origin = 0;
             if n.data == Data::Upper {
-                let f = up.data_file(ino).ok_or_else(bad)?;
-                let (h, len) = store.put_blob(&mut File::open(f)?)?;
+                let rel = format!("upper/{ino:016x}").replace('/', "\\");
+                let mut f = sandbox::open_in(&dir, rel.as_ref(), File::options().read(true))?;
+                let (h, len) = store.put_blob(&mut f)?;
                 n.size = len;
                 n.data = if len > 0 { Data::Blob(h) } else { Data::None };
             }

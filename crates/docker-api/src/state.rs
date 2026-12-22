@@ -258,6 +258,10 @@ impl Container {
             a.push("-t".into());
         }
         a.extend(d.mount_args(&self.id, cfg)?);
+        for (k, v) in hc["StorageOpt"].as_object().into_iter().flatten() {
+            let v = v.as_str().unwrap_or_default();
+            a.extend(["--storage-opt".into(), format!("{k}={v}")]);
+        }
         if let Some(m) = hc["Memory"].as_u64().filter(|m| *m > 0) {
             a.extend(["--memory".into(), m.to_string()]);
         }

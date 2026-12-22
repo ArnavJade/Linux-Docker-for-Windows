@@ -792,13 +792,18 @@ fn volumes_are_linux_filesystems() {
     std::fs::write(o.data_path(&n).unwrap(), b"mine").unwrap();
 
     let dir = store.root.join("volumes/v/_data");
-    assert!(engine_vfs::open_volume(&store, &dir).unwrap().is_none());
+    assert!(
+        engine_vfs::open_volume(&store, &dir, false)
+            .unwrap()
+            .is_none()
+    );
     engine_vfs::create_volume(&dir).unwrap();
-    let open = || engine_vfs::open_volume(&store, &dir).unwrap().unwrap();
+    let mount = |ro| engine_vfs::open_volume(&store, &dir, ro).unwrap().unwrap();
+    let open = || mount(false);
     let v = open();
     o.seed_volume(&data, &v).unwrap();
     o.add_volume(data.clone(), v, false).unwrap();
-    o.add_volume(comps("empty/ro"), open(), true).unwrap();
+    o.add_volume(comps("empty/ro"), mount(true), true).unwrap();
 
     // seeded: contents, links, owner and mode, and independent of the image
     let root = found(&o, "/data").unwrap();
@@ -964,4 +969,51 @@ fn layers_survive_tar_and_copy_merges_into_the_image() {
     assert_eq!(got[0]["layers"], serde_json::json!([base]));
     drop((u, empty, image, top, l));
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A container can put links into its own directory; whoever works on that directory from
+/// outside must not follow them.
+#[test]
+fn planted_links_are_refused() {
+    let store = tmp_store();
+    let dir = store.container_dir("evil");
+    let open = || Layer::open_rw(&dir.join("upper.redb"), Some(dir.join("upper")));
+    let o = Overlay::new(store.clone(), open().unwrap(), Vec::new());
+    let n = o.create(&[], b"f", reg()).unwrap();
+    std::fs::write(o.data_path(&n).unwrap(), b"mine").unwrap();
+    engine_vfs::pack::commit_container(&store, "evil").unwrap();
+
+    let secret = store.root.join("secret");
+    std::fs::create_dir_all(&secret).unwrap();
+    let name = o.data_path(&n).unwrap();
+    std::fs::write(secret.join(name.file_name().unwrap()), b"the user's").unwrap();
+    std::fs::rename(dir.join("upper"), dir.join("old")).unwrap();
+    let link = |cmd: &[&str], from: &std::path::Path, to: &std::path::Path| {
+        let mut c = std::process::Command::new("cmd");
+        let c = c.args(["/c", "mklink"]).args(cmd).arg(from).arg(to);
+        c.output().unwrap().status.success()
+    };
+    assert!(link(&["/J"], &dir.join("upper"), &secret));
+    let e = engine_vfs::pack::commit_container(&store, "evil").unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+
+    // symlinks to files need a privilege or developer mode
+    drop(o);
+    let other = store.root.join("other.redb");
+    std::fs::rename(dir.join("upper.redb"), &other).unwrap();
+    if link(&[], &dir.join("upper.redb"), &other) {
+        assert_eq!(
+            open().err().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(link(&[], &dir.join("keep"), &secret.join("k")));
+        std::fs::write(secret.join("k"), "kept").unwrap();
+        drop(store.claim_container("evil", true).unwrap());
+        assert_eq!(std::fs::read(secret.join("k")).unwrap(), b"kept");
+    } else {
+        eprintln!("no right to make symlinks here: that part is not tested");
+    }
+    // cleaning up removes the links, not what they lead to
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(secret.join(name.file_name().unwrap()).exists());
 }

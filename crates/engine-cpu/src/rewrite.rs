@@ -53,12 +53,13 @@ fn is_padding(i: &Instruction) -> bool {
 }
 
 /// Chooses the instruction window [lo, hi] (indices) containing `idx` to move into a stub.
+/// `is_target`: is this address jumped to?
 pub fn plan_window(
     ins: &[Instruction],
     idx: usize,
-    targets: &HashSet<u64>,
+    is_target: impl Fn(u64) -> bool,
 ) -> Option<(usize, usize)> {
-    let is_target = |i: &Instruction| targets.contains(&i.ip());
+    let is_target = |i: &Instruction| is_target(i.ip());
     let (mut lo, mut size) = (idx, ins[idx].len());
     while size < 5 && lo > 0 && !is_target(&ins[lo]) {
         let p = &ins[lo - 1];

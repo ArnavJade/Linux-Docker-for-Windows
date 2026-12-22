@@ -1986,3 +1986,40 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    winlinux.exe of the container, plus `--strace` entry lines (F21).
    Fork perf idea: keep a pre-spawned idle `__fork` child warm.
    Add a fixture per feature in `tests/fixtures/` and extend `run_fixtures.rs`.
+
+---
+
+## Session 11 (2026-12-22): sandbox limits (S4-03 rest)
+
+**Decisions**
+* **D120** One SID per volume and access: `S-1-9-2003791467-3-<hash of its directory>` may write,
+  `-4-<hash>` may read. The token of a container holds only the SIDs of its own mounts; `exec`
+  copies them from a running process of the container. The old grant "all containers" is revoked on
+  the first use of a volume. A `:ro` mount of an EMPTY volume still gets the write SID, because
+  Docker fills it from the image.
+* **D121** The supervisor computes the rewriter's plans (broker request `plan`: code and jump
+  targets in, plan out). `plans/` is read-only for containers, so nobody can plant a wrong plan. Its
+  decoder runs on hostile bytes outside the token, but it is safe Rust, takes one request at a time
+  and stops at 8 Mi kept instructions and 4096 stored plans per container. The analysis became twice as
+  fast on the way (24.8 s -> 10.7 s on 400 real ELF files, identical plans).
+* **D122** Broker: 256 MiB in flight for all requests of a container together, 4096 connections.
+* **D123** Size limits have two halves. In the engine (`quota.rs`): a page counter in a named section,
+  ENOSPC at the write, `statfs`/`df` with the real numbers; this is for honest programs. In the
+  supervisor: it measures the directory and kills the container (137) well above the limit; this is
+  for hostile ones. `--tmpfs /p:size=`, `--storage-opt size=`, and the same fields in the API. Store
+  marker is now `sandbox-acl-2`.
+
+**Findings**
+* **F80** A named section loses its NAME when the last handle closes, even while a view is still
+  mapped. Forked children then counted in a section of their own. Keep the handle.
+* **F81** `icacls` cannot grant to a SID it cannot map to an account; use our own `sandbox` calls.
+  In Rust `dir.join("a:hidden")` (a named stream) replaces the whole path, because `a:` is a drive.
+* **F82** Only `commit`, the opening of a layer and the `keep` marker touched a container's files from
+  outside the token; `docker cp` runs `tar` inside. All three now refuse links (`sandbox::open_in`).
+
+**Known limits**: a hostile program can hide deleted files it keeps open from the hard limit; holes in
+files count as data; tmpfs without `size=` has no limit of its own; statfs of a bind mount shows the
+store's disk; `--shm-size` is ignored.
+
+**Checks**: `init.ps1 -Stage 5` ALL GREEN with the new steps `s4-tmpfs-fixture`, `s4-storage-opt`. Not
+tested: planted file symlinks (creating one needs a right this machine does not give).

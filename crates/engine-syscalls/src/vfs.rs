@@ -51,6 +51,8 @@ pub enum FileKind {
         file: std::fs::File,
         node: Node,
         comps: Comps,
+        /// Size limit of the filesystem it is in.
+        quota: Option<Arc<engine_vfs::quota::Quota>>,
     },
     /// Overlay regular file with no data (empty, read-only).
     Empty {
@@ -281,7 +283,12 @@ impl OpenFile {
             return s.send(buf, 0, self.nonblock(), None);
         }
         let n = match &self.kind {
-            FileKind::Host { file, node, comps } => {
+            FileKind::Host {
+                file,
+                node,
+                comps,
+                quota,
+            } => {
                 let mut pos = self.pos.lock().unwrap();
                 // Linux: pwrite on an O_APPEND fd appends too (and leaves the position alone).
                 let append = self.flags.load(Ordering::Relaxed) & O_APPEND != 0;
@@ -305,6 +312,14 @@ impl OpenFile {
                         crate::rlimit::check_fsize(u64::MAX)?;
                     }
                     buf = &buf[..buf.len().min(room as usize)];
+                }
+                if let Some(q) = quota
+                    && !buf.is_empty()
+                {
+                    let len = file.metadata().map_or(0, |m| m.len());
+                    let from = if append { len } else { at };
+                    let n = q.write(len, from, buf.len() as u64)?;
+                    buf = &buf[..n as usize];
                 }
                 let n = file
                     .seek_write(buf, at)
@@ -480,6 +495,7 @@ pub struct ProcInfo {
     pub fd_paths: Vec<(i32, Vec<u8>)>,
     pub maps: String,
     pub cwd: Vec<u8>,
+    pub mounts: Vec<engine_vfs::overlay::Mounted>,
     /// This process's /proc/<pid>/stat|status row and its mapped size.
     pub me: crate::proctab::Info,
     pub vsize: u64,
@@ -596,7 +612,7 @@ impl Vfs {
         let i = &n.inode;
         let (size, [a, m, c]) = self.ov.size_times(n);
         Stat {
-            st_dev: 0x2a,
+            st_dev: Overlay::device(n),
             st_ino: n.st_ino(),
             st_nlink: i.nlink.max(1) as u64,
             st_mode: i.mode,
@@ -698,11 +714,21 @@ impl Vfs {
         let Some(file) = self.ov.open_data(&node, write)? else {
             return Ok(OpenFile::new(FileKind::Empty { node, comps }, flags));
         };
+        let quota = self.ov.quota(&node).cloned();
         if flags & O_TRUNC != 0 && acc != O_RDONLY {
+            if let Some(q) = &quota {
+                q.resize(file.metadata().map_or(0, |m| m.len()), 0)?;
+            }
             file.set_len(0)
                 .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
         }
-        Ok(OpenFile::new(FileKind::Host { file, node, comps }, flags))
+        let kind = FileKind::Host {
+            file,
+            node,
+            comps,
+            quota,
+        };
+        Ok(OpenFile::new(kind, flags))
     }
 
     pub fn open_virt(&self, path: Vec<u8>, node: VNode, flags: u32) -> R<Arc<OpenFile>> {
@@ -1003,8 +1029,8 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"statm"] => {
                     VNode::File(crate::proctab::statm(&pi.me, pi.vsize).into_bytes())
                 }
-                [b"self", b"mounts"] | [b"mounts"] => VNode::File(PROC_MOUNTS.as_bytes().to_vec()),
-                [b"self", b"mountinfo"] => VNode::File(MOUNTINFO.as_bytes().to_vec()),
+                [b"self", b"mounts"] | [b"mounts"] => VNode::File(mounts(&pi.mounts).into_bytes()),
+                [b"self", b"mountinfo"] => VNode::File(mountinfo(&pi.mounts).into_bytes()),
                 [b"loadavg"] => {
                     let n = crate::proctab::list().len().max(1);
                     VNode::File(format!("0.00 0.00 0.00 1/{n} {}\n", pi.me.pid).into_bytes())
@@ -1132,8 +1158,44 @@ const MOUNTINFO: &str = "1 0 0:42 / / rw,relatime - overlay overlay rw\n2 1 0:3 
 5 1 0:7 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro\n6 5 0:8 / /sys/fs/cgroup ro,nosuid,nodev,noexec,relatime - cgroup2 cgroup rw\n\
 7 3 0:9 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k\n";
 
+/// Mount point, options, filesystem and source of a volume, tmpfs or bind mount.
+fn mount_fields(m: &engine_vfs::overlay::Mounted) -> (String, String, &'static str, &'static str) {
+    let mut at = String::new();
+    for b in join(&m.at) {
+        match b {
+            b' ' | b'\t' | b'\n' | b'\\' => at += &format!("\\{b:03o}"),
+            b => at.push(b as char),
+        }
+    }
+    let mut opts = format!("{},relatime", if m.ro { "ro" } else { "rw" });
+    if let Some(Some(size)) = m.tmpfs {
+        opts += &format!(",size={}k", size >> 10);
+    }
+    match m.tmpfs {
+        Some(_) => (at, opts, "tmpfs", "tmpfs"),
+        None => (at, opts, "ext4", "/dev/sda1"),
+    }
+}
+
+fn mounts(more: &[engine_vfs::overlay::Mounted]) -> String {
+    let more = more.iter().map(|m| {
+        let (at, opts, fs, src) = mount_fields(m);
+        format!("{src} {at} {fs} {opts} 0 0\n")
+    });
+    PROC_MOUNTS.to_string() + &more.collect::<String>()
+}
+
+fn mountinfo(more: &[engine_vfs::overlay::Mounted]) -> String {
+    let more = more.iter().enumerate().map(|(k, m)| {
+        let (at, opts, fs, src) = mount_fields(m);
+        let (id, dev) = (k + 8, m.dev);
+        format!("{id} 1 0:{dev} / {at} {opts} - {fs} {src} rw\n")
+    });
+    MOUNTINFO.to_string() + &more.collect::<String>()
+}
+
 /// (total, avail phys, free phys, total pagefile, avail pagefile) in bytes.
-pub(crate) fn host_mem() -> (u64, u64, u64, u64, u64) {
+pub fn host_mem() -> (u64, u64, u64, u64, u64) {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: MEMORYSTATUSEX is plain data with dwLength set as the API requires.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
