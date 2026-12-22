@@ -149,6 +149,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-pidfd-fixture' '^pidfd OK$' { & $wl run --host-elf target/fixtures/pidfd alpine:3.20 }
     # SysV semaphores and message queues; shared memory outlives its creator (A15)
     Invoke-Expect 's3-sysvipc-fixture' '^sysvipc OK$' { & $wl run --host-elf target/fixtures/sysvipc alpine:3.20 }
+    Invoke-Expect 's3-pipes-fixture' '^pipes OK$' { & $wl run --host-elf target/fixtures/pipes alpine:3.20 }
     Invoke-Expect 's3-python-pidfd' '^True 1 1 7$' { & $wl run python:3.12-slim python3 -c 'import os,select,time; p=os.fork(); (time.sleep(0.3), os._exit(7)) if p==0 else None; fd=os.pidfd_open(p); q=select.poll(); q.register(fd,select.POLLIN); a=q.poll(0); b=q.poll(10000); r=os.waitid(os.P_PIDFD,fd,os.WEXITED); print(a==[], len(b), r.si_code, r.si_status)' }
     Invoke-Expect 's3-stop-term-cont' '^T-alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 5 & p=$!; sleep 0.3; kill -STOP $p; sleep 0.3; read x y s z < /proc/$p/stat; kill -TERM $p; sleep 0.3; kill -0 $p && a=alive; kill -CONT $p; wait $p; echo $s-$a-$?' }
     Invoke-Expect 's3-rlimits-fixture' '^rlimits OK$' { & $wl run --host-elf target/fixtures/rlimits alpine:3.20 }

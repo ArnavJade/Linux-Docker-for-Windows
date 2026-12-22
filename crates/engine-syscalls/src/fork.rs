@@ -135,7 +135,7 @@ fn encode_file<T: Write>(
         }
         FileKind::Pipe(h) => {
             o.u64(5)?;
-            o.u64(put_h(h.raw()))?;
+            o.bytes(&h.encode(put_h))?;
         }
         FileKind::Unix(u) => {
             o.u64(6)?;
@@ -309,10 +309,8 @@ fn decode_file<T: Read>(
             let s = [Stdio::In, Stdio::Out, Stdio::Err][i.u64().map_err(e)? as usize % 3];
             Some(OpenFile::new(FileKind::Stdio(s), flags))
         }
-        5 => match get_h(i.u64().map_err(e)?) {
-            0 => None,
-            h => Some(OpenFile::new(FileKind::Pipe(Handle(h as _)), flags)),
-        },
+        5 => crate::ring::Pipe::decode(&i.bytes().map_err(e)?, get_h)
+            .map(|p| OpenFile::new(FileKind::Pipe(p), flags)),
         6 => crate::unix::Unix::from_bytes(&i.bytes().map_err(e)?, p, get_h)
             .map(|u| OpenFile::new(FileKind::Unix(u), flags)),
         7 => {
@@ -934,7 +932,7 @@ pub fn child_main(
     }
     {
         let mut t = p.fds.lock().unwrap();
-        t.fds.clear();
+        *t = Default::default();
         let n = i.u64().map_err(e)?;
         for _ in 0..n {
             let fd = i.u64().map_err(e)? as i32;
@@ -1261,6 +1259,7 @@ fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
                 let a = p.sig.lock().unwrap().actions[crate::signal::SIGCHLD as usize];
                 a.handler == 1 || a.flags & SA_NOCLDWAIT != 0
             };
+            crate::futex_shared::died(&p.hostname);
             crate::sysvipc::gone(&p, ch.pid);
             {
                 let mut m = p.children.m.lock().unwrap();

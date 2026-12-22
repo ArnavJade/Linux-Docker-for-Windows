@@ -140,6 +140,13 @@ pub fn private() -> *const SECURITY_ATTRIBUTES {
         .as_ptr()
 }
 
+/// For named objects of the containers that have the volume in `dir`, and a name for it.
+pub fn of_volume(dir: &Path) -> io::Result<(String, Attributes)> {
+    let (rw, ro) = (volume_sid(dir, false)?, volume_sid(dir, true)?);
+    let a = attributes(Some(&format!("{rw})(A;;GA;;;{ro}")));
+    Ok((rw, a))
+}
+
 /// For the supervisor's objects that container `cid` uses.
 pub fn of_container(cid: &str) -> Attributes {
     attributes(Some(&container_sid(cid)))

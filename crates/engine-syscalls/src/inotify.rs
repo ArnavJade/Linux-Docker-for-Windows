@@ -141,6 +141,11 @@ static HOST: OnceLock<String> = OnceLock::new();
 static RING: OnceLock<Option<Ring>> = OnceLock::new();
 static PROC: OnceLock<Weak<Process>> = OnceLock::new();
 
+/// The container's name; empty before `set_host`.
+pub fn host() -> &'static [u8] {
+    HOST.get().map_or(b"", |h| h.as_bytes())
+}
+
 pub fn set_host(h: &[u8]) {
     let _ = HOST.set(String::from_utf8_lossy(h).into_owned());
 }

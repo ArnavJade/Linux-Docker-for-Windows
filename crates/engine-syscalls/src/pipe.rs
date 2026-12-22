@@ -1,5 +1,5 @@
-//! Linux pipes as overlapped Windows named pipes. They are not inheritable: fork
-//! duplicates each fd's handle into the child explicitly (F30).
+//! The engine's own pipes (AF_UNIX, fork snapshots) as overlapped Windows named pipes, and
+//! host std handles. Guest pipes are in ring.rs.
 // HANDLEs are opaque kernel values typed as pointers; they are never dereferenced.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 use engine_abi::errno::*;
@@ -315,92 +315,6 @@ pub fn write_uninterruptible(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
     }) {
         Ok(n) => Ok(n as usize),
         Err(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Err(EPIPE),
-        Err(_) => Err(EIO),
-    }
-}
-
-/// A fresh pipe name for a FIFO inode created by mknod (stored as its inline data).
-pub fn fifo_name() -> String {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static N: AtomicU32 = AtomicU32::new(0);
-    format!(
-        r"\\.\pipe\winlinux-f-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-/// open(2) of a FIFO named `name`: the reader is a named-pipe server instance and
-/// blocks until a writer connects; a writer is a client and blocks until a reader
-/// exists (O_NONBLOCK: ENXIO). O_RDWR opens a reader without waiting.
-/// shortcut: one writer per reader open at a time (a second concurrent writer
-/// waits for the next reader open, Linux would merge them); O_RDWR cannot write.
-pub fn open_fifo(name: &str, write: bool, rdwr: bool, nonblock: bool) -> Result<Handle, i32> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
-    };
-    use windows_sys::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-    };
-    let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    if write {
-        loop {
-            // SAFETY: w is NUL-terminated; the attributes are static (not inheritable).
-            let h = unsafe {
-                CreateFileW(
-                    w.as_ptr(),
-                    GENERIC_WRITE,
-                    0,
-                    std::ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
-                    std::ptr::null_mut(),
-                )
-            };
-            if h != INVALID_HANDLE_VALUE {
-                return Ok(Handle(h));
-            }
-            // SAFETY: plain error query.
-            let e = unsafe { GetLastError() };
-            if e != ERROR_FILE_NOT_FOUND && e != ERROR_PIPE_BUSY {
-                return Err(EIO);
-            }
-            if nonblock && e == ERROR_FILE_NOT_FOUND {
-                return Err(ENXIO);
-            }
-            if crate::signal::interrupted() {
-                return Err(EINTR);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-    // SAFETY: w is NUL-terminated; the attributes are static (not inheritable).
-    let h = unsafe {
-        CreateNamedPipeW(
-            w.as_ptr(),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            PIPE_UNLIMITED_INSTANCES,
-            1 << 16,
-            1 << 16,
-            0,
-            engine_vfs::sandbox::private(),
-        )
-    };
-    if h == INVALID_HANDLE_VALUE {
-        return Err(EIO);
-    }
-    let h = Handle(h);
-    if nonblock || rdwr {
-        return Ok(h); // reads see EOF until a writer connects
-    }
-    // SAFETY: the OVERLAPPED is owned by io_intr, which waits for completion.
-    match io_intr(h.0, true, Wait::UntilSignal, |_, o| unsafe {
-        ConnectNamedPipe(h.0, o)
-    }) {
-        Ok(_) | Err(ERROR_PIPE_CONNECTED) => Ok(h),
-        Err(ERROR_OPERATION_ABORTED) => Err(EINTR),
         Err(_) => Err(EIO),
     }
 }

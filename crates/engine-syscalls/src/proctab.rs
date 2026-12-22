@@ -35,7 +35,9 @@ struct Slot {
     /// Job-control event for the parent's wait4: seq << 16 | kind << 8 | sig
     /// (kind JOB_STOPPED / JOB_CONTINUED; 0 = none yet).
     job: AtomicU32,
-    _pad: [u8; 16],
+    /// The main thread sleeps in a syscall (state S in /proc).
+    asleep: AtomicU32,
+    _pad: [u8; 12],
 }
 const _: () = assert!(size_of::<Slot>() == 512);
 
@@ -55,6 +57,7 @@ pub struct Info {
     pub cmdline: Vec<u8>,
     /// See `Slot::job`.
     pub job: u32,
+    pub asleep: bool,
     /// Full credentials: only known for the calling process.
     pub cred: Option<crate::Cred>,
 }
@@ -114,6 +117,7 @@ impl Slot {
             comm: comm.split(|&b| b == 0).next().unwrap_or(&[]).to_vec(),
             cmdline: get(&self.cmdline, clen),
             job: self.job.load(SeqCst),
+            asleep: self.asleep.load(SeqCst) != 0,
             cred: None,
         }
     }
@@ -164,8 +168,23 @@ pub fn peek(host: &[u8]) -> Vec<Info> {
     }
 }
 
-/// Opens (or creates) the table and claims this process's slot. Once per OS process.
+thread_local! {
+    static MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The calling thread goes to sleep or woke up. Only the main thread's state is shown.
+pub fn sleeping(on: bool) {
+    if MAIN.get()
+        && let Some(s) = my_slot()
+    {
+        s.asleep.store(on as u32, SeqCst);
+    }
+}
+
+/// Opens (or creates) the table and claims this process's slot. Once per OS process, on
+/// its main thread.
 pub fn register(p: &Process) {
+    MAIN.set(true);
     let t = TABLE.get_or_init(|| {
         let name = section_name(&p.hostname);
         let size = SLOTS * size_of::<Slot>();
@@ -237,6 +256,7 @@ fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): 
         {
             s.winpid.store(winpid, SeqCst);
             s.job.store(0, SeqCst);
+            s.asleep.store(0, SeqCst);
             s.ppid.store(ppid, SeqCst);
             s.pgid.store(pgid, SeqCst);
             s.sid.store(sid, SeqCst);
@@ -293,6 +313,15 @@ pub fn set_job(kind: u32, sig: u32) {
 impl Info {
     pub fn stopped(&self) -> bool {
         self.job >> 8 & 0xff == JOB_STOPPED
+    }
+
+    /// The state letter with its meaning.
+    fn state(&self) -> &'static str {
+        match (self.stopped(), self.asleep) {
+            (true, _) => "T (stopped)",
+            (_, true) => "S (sleeping)",
+            _ => "R (running)",
+        }
     }
 }
 
@@ -409,7 +438,7 @@ pub fn stat_line(i: &Info, vsize: u64) -> String {
          18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
         i.pid,
         String::from_utf8_lossy(&i.comm),
-        if i.stopped() { 'T' } else { 'R' },
+        &i.state()[..1],
         i.ppid,
         i.pgid,
         i.sid,
@@ -460,11 +489,7 @@ pub fn status(i: &Info, vsize: u64) -> String {
          NoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed_list:\t0-{}\n\
          voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         String::from_utf8_lossy(&i.comm),
-        if i.stopped() {
-            "T (stopped)"
-        } else {
-            "R (running)"
-        },
+        i.state(),
         i.ppid,
         u[0],
         u[1],

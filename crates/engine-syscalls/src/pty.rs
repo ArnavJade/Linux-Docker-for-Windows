@@ -12,12 +12,16 @@
 //! one to `...-S`; "is any slave open" = does `OpenEventW(...-S)` succeed. The
 //! kernel closes those handles when a process dies, so master reads see EIO once
 //! the last slave holder is gone, even after a TerminateProcess.
+//! Four named events (`Ev`) end the waits: who finds nothing to do resets his event under the
+//! mutex and sleeps on it; who changes a ring sets the event of the end that waits for that.
 //! Numbering starts at 1: /dev/pts/0 is the host console (D27) when there is one.
 // HANDLEs are opaque kernel values typed as pointers; they are never dereferenced.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
+use crate::waiter::{LOOK, WaitSet};
 use crate::{Process, R};
 use engine_abi::errno::*;
 use engine_abi::{Termios, Winsize};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;
@@ -142,6 +146,10 @@ fn name(host: &[u8], n: u32, what: &str) -> Vec<u16> {
     ))
 }
 
+/// What a wait is for: output for the master, room in `inq` for it, input for the slave, room
+/// in `outq` for it.
+const EVS: usize = 4;
+
 /// One open end (an open file description; shared by dup, re-opened by fork).
 pub struct Pty {
     pub n: u32,
@@ -154,6 +162,7 @@ pub struct Pty {
     mtx: HANDLE,
     /// Our `-M` / `-S` liveness token.
     token: HANDLE,
+    ev: [HANDLE; EVS],
 }
 
 // SAFETY: the view and the handles are process-wide; all access to the view goes
@@ -233,6 +242,15 @@ pub fn ctty_of(host: &[u8], sid: u32) -> Option<u32> {
 
 struct Guard<'a> {
     pty: &'a Pty,
+    /// `marks` when the lock was taken.
+    was: [u32; EVS],
+}
+
+/// A change of number `i` is what `ev[i]` announces.
+fn marks(s: &Shared) -> [u32; EVS] {
+    // a new line discipline can make bytes readable that are there already
+    let input = s.inq.head ^ (s.termios.c_lflag & ICANON) << 30;
+    [s.outq.head, s.inq.tail, input, s.outq.tail]
 }
 
 impl std::ops::Deref for Guard<'_> {
@@ -250,8 +268,14 @@ impl std::ops::DerefMut for Guard<'_> {
 }
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        // SAFETY: we own the mutex (acquired in `lock`).
-        unsafe { ReleaseMutex(self.pty.mtx) };
+        let now = marks(self);
+        // SAFETY: we own the mutex (acquired in `lock`); our own event handles.
+        unsafe {
+            ReleaseMutex(self.pty.mtx);
+            for i in (0..EVS).filter(|&i| now[i] != self.was[i]) {
+                SetEvent(self.pty.ev[i]);
+            }
+        }
     }
 }
 
@@ -321,11 +345,16 @@ impl Pty {
             let v = MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, SIZE);
             let mtx = CreateMutexW(std::ptr::null(), 0, mn.as_ptr());
             let token = CreateEventW(std::ptr::null(), 1, 0, tn.as_ptr());
-            if v.Value.is_null() || mtx.is_null() || token.is_null() {
+            let ev = [0, 1, 2, 3].map(|i| {
+                let en = name(host, n, &format!("-e{i}"));
+                CreateEventW(std::ptr::null(), 1, 0, en.as_ptr())
+            });
+            let hs = [mtx, token, ev[0], ev[1], ev[2], ev[3]];
+            if v.Value.is_null() || hs.iter().any(|h| h.is_null()) {
                 if !v.Value.is_null() {
                     UnmapViewOfFile(v);
                 }
-                for h in [mtx, token, sec] {
+                for h in hs.into_iter().chain([sec]) {
                     if !h.is_null() {
                         CloseHandle(h);
                     }
@@ -341,6 +370,7 @@ impl Pty {
                 sec,
                 mtx,
                 token,
+                ev,
             })
         }
     }
@@ -389,38 +419,65 @@ impl Pty {
         // SAFETY: waits on our own mutex handle; WAIT_ABANDONED (an owner died) also
         // grants ownership, and the state is still consistent at byte granularity.
         unsafe { WaitForSingleObject(self.mtx, INFINITE) };
-        Guard { pty: self }
+        // SAFETY: the view lives as long as the Pty and the mutex is held.
+        let was = marks(unsafe { &*self.sh });
+        Guard { pty: self, was }
     }
 
     fn peer_alive(&self) -> bool {
         alive(&self.host, self.n, if self.master { "-S" } else { "-M" })
     }
 
-    /// Runs `step` under the lock until it returns Some; sleeps 1-10 ms between
-    /// tries (shortcut: other processes change the state and nothing announces it, until
-    /// 10 ms per keystroke matter). `step` gets `last` = the deadline passed and must
-    /// then answer.
+    /// Runs `step` under the lock until it returns Some; between tries it sleeps until this
+    /// end can go on reading or writing (`wr`). `step` gets `last` = the deadline passed and
+    /// must then answer.
     fn wait<T>(
         &self,
+        wr: bool,
         nonblock: bool,
         deadline: Option<Instant>,
         mut step: impl FnMut(&mut Shared, bool) -> Option<R<T>>,
     ) -> R<T> {
-        let mut nap = Duration::from_millis(1);
+        let ev = self.event(wr);
         loop {
             let last = deadline.is_some_and(|d| Instant::now() >= d);
-            if let Some(r) = step(&mut self.lock(), last) {
-                return r;
-            }
-            if nonblock {
-                return Err(EAGAIN);
+            let death = crate::futex_shared::death_event();
+            {
+                let mut s = self.lock();
+                if let Some(r) = step(&mut s, last) {
+                    return r;
+                }
+                if nonblock {
+                    return Err(EAGAIN);
+                }
+                // SAFETY: our own event handle.
+                unsafe { ResetEvent(ev) };
             }
             if crate::signal::interrupted() {
                 return Err(EINTR);
             }
-            crate::waiter::sleep(&[], Some(Instant::now() + nap)); // a signal ends it early
-            nap = (nap * 2).min(Duration::from_millis(10));
+            let look = Instant::now() + LOOK;
+            let hs = [ev, death.unwrap_or(ev)];
+            let n = 1 + death.is_some() as usize;
+            crate::waiter::sleep(&hs[..n], Some(deadline.map_or(look, |d| d.min(look))));
         }
+    }
+
+    fn event(&self, wr: bool) -> HANDLE {
+        self.ev[2 * !self.master as usize + wr as usize]
+    }
+
+    /// Sleeps until the master may have output to read (relay.rs).
+    pub fn idle(&self) {
+        {
+            let s = self.lock();
+            if s.outq.len() > 0 {
+                return;
+            }
+            // SAFETY: our own event handle.
+            unsafe { ResetEvent(self.ev[0]) };
+        }
+        crate::waiter::sleep(&[self.ev[0]], Some(Instant::now() + LOOK));
     }
 
     pub fn read(&self, buf: &mut [u8], nonblock: bool) -> R<usize> {
@@ -428,7 +485,7 @@ impl Pty {
             return Ok(0);
         }
         if self.master {
-            return self.wait(nonblock, None, |s, _| {
+            return self.wait(false, nonblock, None, |s, _| {
                 let n = s.outq.len().min(buf.len());
                 if n > 0 {
                     for b in &mut buf[..n] {
@@ -446,7 +503,7 @@ impl Pty {
         let limit =
             (t.c_lflag & ICANON == 0 && vtime > 0).then(|| Duration::from_millis(vtime * 100));
         let deadline = crate::signal::deadline(limit);
-        self.wait(nonblock, deadline, |s, last| {
+        self.wait(false, nonblock, deadline, |s, last| {
             let hung = s.inq.len() == 0 && !self.peer_alive();
             if s.termios.c_lflag & ICANON != 0 {
                 if s.lines == 0 {
@@ -495,7 +552,7 @@ impl Pty {
             return Ok(0);
         }
         if !self.master {
-            return self.wait(nonblock, None, |s, _| {
+            return self.wait(true, nonblock, None, |s, _| {
                 if !self.peer_alive() {
                     return Some(Err(EIO)); // hung up
                 }
@@ -512,7 +569,7 @@ impl Pty {
             });
         }
         let mut sigs = Vec::new();
-        let r = self.wait(nonblock, None, |s, _| {
+        let r = self.wait(true, nonblock, None, |s, _| {
             let mut n = 0;
             for &c in buf {
                 if s.inq.room() < 2 {
@@ -534,7 +591,30 @@ impl Pty {
 
     /// poll/epoll readiness (POLLIN 1, POLLOUT 4, POLLERR 8, POLLHUP 0x10).
     pub fn poll(&self, events: u32) -> u32 {
+        self.state(&self.lock()) & (events | 0x10)
+    }
+
+    /// Wake up when one of `want` comes up, which was not there a moment ago.
+    pub fn arm(&self, want: u32, owner: &Arc<crate::vfs::OpenFile>, wait: &mut WaitSet) {
+        let death = crate::futex_shared::death_event();
         let s = self.lock();
+        if self.state(&s) & (want | 0x10) != 0 {
+            return wait.within(Duration::ZERO);
+        }
+        for (wr, bit) in [(false, 1), (true, 4)] {
+            if want & bit != 0 {
+                // SAFETY: our own event handle.
+                unsafe { ResetEvent(self.event(wr)) };
+                wait.object(owner.clone(), self.event(wr));
+            }
+        }
+        wait.within(LOOK);
+        if let Some(d) = death {
+            wait.deaths(d);
+        }
+    }
+
+    fn state(&self, s: &Shared) -> u32 {
         let (rd, room) = if self.master {
             (s.outq.len() > 0, s.inq.room() >= 2)
         } else if s.termios.c_lflag & ICANON != 0 {
@@ -547,18 +627,7 @@ impl Pty {
         } else {
             !self.peer_alive()
         };
-        drop(s);
-        let mut r = 0;
-        if rd || hup {
-            r |= events & 1;
-        }
-        if room {
-            r |= events & 4;
-        }
-        if hup {
-            r |= 0x10;
-        }
-        r
+        (rd || hup) as u32 | (room as u32) << 2 | (hup as u32) << 4
     }
 
     /// Bytes a read would return now (FIONREAD).
@@ -575,7 +644,10 @@ impl Pty {
 impl Drop for Pty {
     fn drop(&mut self) {
         // SAFETY: closing our token once (it is not used again).
-        unsafe { CloseHandle(self.token) };
+        unsafe {
+            CloseHandle(self.token);
+            self.ev.iter().for_each(|&e| _ = SetEvent(e)); // the other end looks whether it is alone now
+        }
         // Last master closed: hang up the slave side's session (SIGHUP + SIGCONT to
         // the session leader, SIGHUP to the foreground group), like tty_vhangup.
         // shortcut: a master killed without closing hangs up nobody (slave reads
@@ -600,6 +672,7 @@ impl Drop for Pty {
             });
             CloseHandle(self.mtx);
             CloseHandle(self.sec);
+            self.ev.iter().for_each(|&e| _ = CloseHandle(e));
         }
     }
 }

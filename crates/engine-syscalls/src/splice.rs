@@ -101,7 +101,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             }
             if let FileKind::Pipe(h) = &inp.kind
                 && a[5] & SPLICE_F_NONBLOCK != 0
-                && crate::pipe::available(h.0) == Some(0)
+                && h.peek(&mut [0])?.is_none()
             {
                 return Err(EAGAIN);
             }
@@ -110,23 +110,28 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         // tee(fd_in, fd_out, len, flags): copy without consuming
         276 => {
             let (inp, out) = (p.fd(a[0])?, p.fd(a[1])?);
-            let (FileKind::Pipe(hi), FileKind::Pipe(_)) = (&inp.kind, &out.kind) else {
+            let (FileKind::Pipe(hi), FileKind::Pipe(ho)) = (&inp.kind, &out.kind) else {
                 return Err(EINVAL);
             };
             if !inp.readable() || !out.writable() {
                 return Err(EBADF);
             }
+            if hi.same(ho) {
+                return Err(EINVAL);
+            }
             let mut buf = vec![0u8; (a[2] as usize).min(CHUNK)];
+            if buf.is_empty() {
+                return ret(0);
+            }
             let n = loop {
-                match crate::pipe::peek(hi.0, &mut buf) {
-                    None => return ret(0), // writer gone: EOF
-                    Some(0) if buf.is_empty() => return ret(0),
-                    Some(0) if inp.nonblock() || a[3] & SPLICE_F_NONBLOCK != 0 => {
+                match hi.peek(&mut buf)? {
+                    Some(0) => return ret(0), // writer gone: EOF
+                    Some(n) => break n,
+                    None if inp.nonblock() || a[3] & SPLICE_F_NONBLOCK != 0 => {
                         return Err(EAGAIN);
                     }
-                    Some(0) if crate::signal::interrupted() => return Err(EINTR),
-                    Some(0) => crate::events::block_on(&inp, crate::events::EPOLLIN, None),
-                    Some(n) => break n,
+                    None if crate::signal::interrupted() => return Err(EINTR),
+                    None => crate::events::block_on(&inp, crate::events::EPOLLIN, None),
                 }
             };
             ret(out.write(&buf[..n], None)?)
