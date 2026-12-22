@@ -235,8 +235,13 @@ struct Globals {
 static G: OnceLock<Globals> = OnceLock::new();
 
 /// Address the entry stub page must live at (a forked child inherits the parent's
-/// patched code, which jumps to the parent's stub address). 0 = anywhere.
+/// patched code, which jumps to the parent's stub address). 0 = not a forked child.
 static ENTRY_STUB_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Where every process puts the page if it can: just below the guest arena. Windows places
+/// heaps and stacks at random in the first 3 TiB or so and DLLs at the top, so at an
+/// address it chose for the parent the child can already have something else.
+const ENTRY_STUB_HOME: u64 = 0x0FFF_0000_0000;
 
 /// Must be called before any other engine-cpu use in a forked child.
 pub fn set_entry_stub_address(addr: u64) {
@@ -260,9 +265,14 @@ fn g() -> &'static Globals {
             "TLS index {idx} >= 64 needs TlsExpansionSlots (not supported)"
         );
         let want = ENTRY_STUB_AT.load(std::sync::atomic::Ordering::Relaxed);
-        let page =
-            unsafe { VirtualAlloc(want as _, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }
-                as *mut u8;
+        // SAFETY: new allocations; the result is checked.
+        let alloc = |at: u64| unsafe {
+            VirtualAlloc(at as _, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8
+        };
+        let mut page = alloc(if want == 0 { ENTRY_STUB_HOME } else { want });
+        if page.is_null() && want == 0 {
+            page = alloc(0);
+        }
         assert!(
             !page.is_null(),
             "cannot allocate the syscall entry page at {want:#x}"
@@ -644,4 +654,12 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     c.R11 = ctxp as u64;
     c.Rip = winlinux_fault_entry as *const () as u64;
     CONTINUE_EXECUTION
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn entry_page_is_at_its_fixed_address() {
+        assert_eq!(super::syscall_entry_stub(), super::ENTRY_STUB_HOME);
+    }
 }

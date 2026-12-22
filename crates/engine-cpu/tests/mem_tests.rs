@@ -3,12 +3,15 @@ use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_cpu::GuestMemory;
 use engine_cpu::mem::Backing;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use windows_sys::Win32::System::Memory::*;
 
-fn mem() -> &'static GuestMemory {
-    static M: OnceLock<GuestMemory> = OnceLock::new();
-    M.get_or_init(|| GuestMemory::new().unwrap())
+/// One test at a time: they share the arena, so another could map into a hole just made.
+fn mem() -> MutexGuard<'static, GuestMemory> {
+    static M: OnceLock<Mutex<GuestMemory>> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(GuestMemory::new().unwrap()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 fn query(a: u64) -> MEMORY_BASIC_INFORMATION {
