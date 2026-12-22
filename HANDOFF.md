@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D128, F87.
+> `docs/HANDOFF-archive.md`. Next free numbers: D130, F91.
 
 ## 1. Goal
 
@@ -32,12 +32,12 @@ Tickets S0-01 to S5-03 are done. Status per ticket:
 | CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, MAP_SHARED, memfd, SysV shm |
 | Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection, job control, sessions, /proc, rlimits, timers |
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console |
-| Network | TCP/UDP/IPv6, host and bridge networks, `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
+| Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
 | Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, classic build) |
 
-Last checks (session 11): `init.ps1 -Stage 5` ALL GREEN; the first 24 of 26 fixtures
-pass on real Linux (GitHub Actions; `tmpfs` and `epoll` wait for the next push); 41 images in `scripts/sweep.sh` work.
+Last checks (session 11): `init.ps1 -Stage 5` ALL GREEN; all 26 fixtures
+pass on real Linux (GitHub Actions); 41 images in `scripts/sweep.sh` work.
 
 ## 3. Environment and toolchain (not obvious)
 
@@ -120,6 +120,9 @@ token → guest. Syscall: patched site → stub → `sys::dispatch` → result i
 - Hang: `scripts/stackscan.ps1 -ProcessId PID` for each winlinux.exe of the container.
 - Only fails in the sandbox? Compare with `WINLINUX_NO_SANDBOX=1` (for `run` and `exec`). Who denied
   it: `cdbX64.exe -p PID -cf scripts/nt-denied.cdb < /dev/null` (F73).
+- Races: `scripts/stress.sh 10` (F90). A failure in 1 of 40 runs is a bug, not noise.
+- CI: workflow `conformance` runs LTP in Docker on Linux, then in winlinux on a Windows runner; the
+  annotations list what passes only on Linux. Expected passes: `tests/conformance/ltp.txt`.
 - CI: workflow `linux-reference` runs the fixtures on real Linux after each push. Failures without
   login: `GET https://api.github.com/repos/ArnavJade/Linux-Docker-for-Windows/check-runs/<job id>/annotations`.
 
@@ -138,7 +141,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - Without `--storage-opt size=` a container can fill the disk; volumes never have a limit (as Docker).
 - It can hold named mutexes that all containers share, and so block others.
 - Planted links are refused (test with junctions; file symlinks need a right this machine lacks).
-- Containers on different bridge networks can reach each other [3]
+- Bridge networks are kept apart by the sender's own engine: a hostile container can cross them (D127)
 
 **Speed**
 - Still looked at every 10 ms: pipes that are full, ptys, inotify, the console (D124)
@@ -172,9 +175,8 @@ only the section REMAINING.md names, and check the code before you believe an "o
 1. `git log --oneline -5`, `git status`. `.archify/` and `.harness/sweep/` are untracked on purpose:
    leave them. Run the quick gate; fix regressions first.
 2. Take the first open item, read its section in REMAINING.md:
-   1. isolation between bridge networks [3]
-   2. conformance runs [5]: they will show which smaller gaps matter
-   3. containerd shim [6], then the rest
+   1. conformance runs [5]: they will show which smaller gaps matter
+   2. containerd shim [6], then the rest
 3. Per ticket: fixture or test, quick gate (`-Stage 5` when the engine changed), commit, then update
    §2/§7, `.harness/feature_list.json` and the archive. Long logs to `.harness/logs/`. Push only when
    the user says so, then read the CI result.

@@ -13,9 +13,10 @@
 //!                                 172.B'.x.x outside our own /16 that no container has:
 //!                                 real networks use these addresses too
 //!
-//! shortcut: a listener on the container's 127.0.0.1 is reachable from other
-//! containers, and networks are not isolated from each other, until loopback gets
-//! its own host address. IPv6 exists only as `::`, `::1` and v4-mapped addresses.
+//! Isolation: `connect` and `sendto` refuse the address of a container that shares no
+//! network with ours (`Members`), and a port it bound on its 127.0.0.1 (ports.rs). This
+//! check runs in the sender's engine: it keeps honest programs apart, not hostile ones.
+//! IPv6 exists only as `::`, `::1` and v4-mapped addresses.
 use crate::R;
 use engine_abi::errno::*;
 use std::net::Ipv4Addr;
@@ -101,6 +102,163 @@ pub fn reserve(ip: Ipv4Addr) -> Option<Claim> {
     own("ip", ip).map(|_| r)
 }
 
+/// The networks of the container with address `ip`, for all containers to read: a named
+/// section that lives as long as this. winlinux-dockerd makes it; a container without one is
+/// in the network of its /16.
+pub struct Members {
+    _section: Claim,
+    view: usize,
+}
+
+const MEMBERS_SIZE: usize = 4096;
+
+fn members_name(ip: Ipv4Addr) -> Vec<u16> {
+    engine_vfs::sandbox::wide(format!("Local\\winlinux-nets-{ip}"))
+}
+
+impl Members {
+    pub fn publish(ip: Ipv4Addr, nets: &[NetRef]) -> Option<Members> {
+        use windows_sys::Win32::System::Memory::*;
+        // SAFETY: a named pagefile section and a view of it, both owned by the result.
+        let m = unsafe {
+            let h = CreateFileMappingW(
+                windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE,
+                engine_vfs::sandbox::shared(),
+                PAGE_READWRITE,
+                0,
+                MEMBERS_SIZE as u32,
+                members_name(ip).as_ptr(),
+            );
+            if h.is_null() {
+                return None;
+            }
+            let section = Claim(h as usize);
+            let v = MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, MEMBERS_SIZE);
+            (!v.Value.is_null()).then_some(Members {
+                _section: section,
+                view: v.Value as usize,
+            })?
+        };
+        m.set(nets);
+        Some(m)
+    }
+
+    /// `docker network connect` and `disconnect` change it while the container runs.
+    pub fn set(&self, nets: &[NetRef]) {
+        let mut s = String::from("\n");
+        for n in nets {
+            s += if n.internal { "!" } else { "" };
+            s += &n.id;
+            s.push('\n');
+        }
+        // SAFETY: our own view of MEMBERS_SIZE bytes; the length is written last.
+        // shortcut: at most 62 networks of 64-character ids fit, the rest is dropped.
+        unsafe {
+            let n = s.len().min(MEMBERS_SIZE - 4);
+            let len = &*(self.view as *const std::sync::atomic::AtomicU32);
+            len.store(0, std::sync::atomic::Ordering::SeqCst);
+            std::ptr::copy_nonoverlapping(s.as_ptr(), (self.view + 4) as *mut u8, n);
+            len.store(n as u32, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for Members {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::*;
+        // SAFETY: unmaps our own view.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.view as _,
+            })
+        };
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetRef {
+    pub id: String,
+    /// Has no way to the outside (`docker network create --internal`).
+    pub internal: bool,
+}
+
+/// The networks of the container with address `ip`.
+fn networks(ip: Ipv4Addr) -> Vec<NetRef> {
+    use windows_sys::Win32::System::Memory::*;
+    let read = || {
+        // SAFETY: a named section of MEMBERS_SIZE bytes, copied out before it is unmapped.
+        unsafe {
+            let h = OpenFileMappingW(FILE_MAP_READ, 0, members_name(ip).as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            let _h = Claim(h as usize);
+            let v = MapViewOfFile(h, FILE_MAP_READ, 0, 0, MEMBERS_SIZE);
+            if v.Value.is_null() {
+                return None;
+            }
+            let len = &*(v.Value as *const std::sync::atomic::AtomicU32);
+            let mut n = 0;
+            for _ in 0..1000 {
+                n = len.load(std::sync::atomic::Ordering::SeqCst) as usize;
+                if n != 0 {
+                    break;
+                }
+                std::thread::yield_now(); // being written
+            }
+            let mut b = vec![0u8; n.min(MEMBERS_SIZE - 4)];
+            let from = (v.Value as *const u8).add(4);
+            std::ptr::copy_nonoverlapping(from, b.as_mut_ptr(), b.len());
+            UnmapViewOfFile(v);
+            Some(String::from_utf8_lossy(&b).into_owned())
+        }
+    };
+    match read() {
+        Some(s) => s
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| NetRef {
+                id: l.trim_start_matches('!').to_string(),
+                internal: l.starts_with('!'),
+            })
+            .collect(),
+        None => vec![NetRef {
+            id: format!("172.{}", ip.octets()[1]),
+            internal: false,
+        }],
+    }
+}
+
+/// May the container `me` talk to the container `to`, or (None) to the outside?
+fn allowed(me: Ipv4Addr, to: Option<Ipv4Addr>) -> bool {
+    let mine = networks(me);
+    match to {
+        Some(ip) => networks(ip)
+            .iter()
+            .any(|n| mine.iter().any(|m| m.id == n.id)),
+        None => mine.iter().any(|n| !n.internal),
+    }
+}
+
+/// `allowed` for this process's container, remembered for a second: datagrams ask each time.
+fn may_reach(me: Ipv4Addr, to: Option<Ipv4Addr>) -> bool {
+    type Seen = std::collections::HashMap<Option<Ipv4Addr>, (bool, std::time::Instant)>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let mut g = SEEN.lock().unwrap();
+    let seen = g.get_or_insert_default();
+    if let Some((ok, at)) = seen.get(&to)
+        && at.elapsed() < std::time::Duration::from_secs(1)
+    {
+        return *ok;
+    }
+    let ok = allowed(me, to);
+    if seen.len() > 1000 {
+        seen.clear();
+    }
+    seen.insert(to, (ok, std::time::Instant::now()));
+    ok
+}
+
 /// Does a live container have `ip`?
 fn claimed(ip: Ipv4Addr) -> bool {
     use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
@@ -170,9 +328,15 @@ impl Net {
         } else if self.none {
             return Err(ENETUNREACH);
         } else if ip == self.gateway() {
-            Ipv4Addr::LOCALHOST
+            Ipv4Addr::LOCALHOST // also in an internal network, as with Docker
         } else if is_internal(ip) && (b == self.ip.octets()[1] || claimed(ip)) {
+            // Docker drops the packets and the caller waits for minutes: say it at once
+            if !may_reach(self.ip, Some(ip)) {
+                return Err(EHOSTUNREACH);
+            }
             Ipv4Addr::new(127, b, c, d)
+        } else if !may_reach(self.ip, None) {
+            return Err(ENETUNREACH);
         } else {
             ip
         })
@@ -243,7 +407,8 @@ pub fn dest(a: Vec<u8>, udp: bool) -> R<Vec<u8>> {
         return Ok(a);
     };
     match crate::ports::real(udp, ip, port_of(&a)) {
-        Some(real) => Ok(with_port(a, real)),
+        Some((_, true)) if ip != n.host_ip() => Err(ECONNREFUSED), // on its 127.0.0.1 only
+        Some((real, _)) => Ok(with_port(a, real)),
         None if udp => Ok(a), // an unnamed socket's port: not registered
         None => Err(ECONNREFUSED),
     }
@@ -362,7 +527,7 @@ mod tests {
         let other = Ipv4Addr::new(172, 31, 255, 247);
         assert_eq!(out(other.octets(), 53), Ok(other.octets()));
         assert!(claim(other));
-        assert_eq!(out(other.octets(), 53), Ok([127, 31, 255, 247]));
+        assert_eq!(out(other.octets(), 53), Err(EHOSTUNREACH)); // of another network
         for (host, guest) in [
             ([127, 18, 3, 4], [127, 0, 0, 1]),
             ([127, 0, 0, 1], [172, 18, 0, 1]),
@@ -385,6 +550,31 @@ mod tests {
         // unnamed UDP keeps the wildcard; foreign addresses cannot be bound
         assert_eq!(bind_in(&n, v4([0; 4], 0), true), Ok(v4([0; 4], 0)));
         assert_eq!(bind_in(&n, v4([10, 0, 0, 1], 1), false), Err(EADDRNOTAVAIL));
+        // networks: a container without a list is in that of its /16
+        let nets = |l: &[&str]| -> Vec<NetRef> {
+            let r = |s: &&str| NetRef {
+                id: s.trim_start_matches('!').into(),
+                internal: s.starts_with('!'),
+            };
+            l.iter().map(r).collect()
+        };
+        let far = Ipv4Addr::new(172, 31, 255, 246);
+        assert!(claim(far));
+        assert!(!allowed(n.ip, Some(far)));
+        assert_eq!(networks(far), nets(&["172.31"]));
+        let (a, b) = (
+            Ipv4Addr::new(172, 31, 254, 1),
+            Ipv4Addr::new(172, 29, 254, 1),
+        );
+        let ma = Members::publish(a, &nets(&["!back"])).unwrap();
+        let _mb = Members::publish(b, &nets(&["front", "back"])).unwrap();
+        assert_eq!(networks(b), nets(&["front", "back"]));
+        assert!(allowed(a, Some(b)));
+        assert!(!allowed(a, None), "internal network");
+        assert!(!allowed(a, Some(far)));
+        ma.set(&nets(&["other"]));
+        assert!(!allowed(a, Some(b)) && allowed(a, None));
+
         let none = parse("none:172.30.0.2").unwrap();
         assert_eq!(dest_in(&none, v4([8, 8, 8, 8], 53)), Err(ENETUNREACH));
         assert!(dest_in(&none, v4([127, 0, 0, 1], 53)).is_ok());

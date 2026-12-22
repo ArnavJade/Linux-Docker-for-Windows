@@ -75,25 +75,10 @@ Rest, only if a program needs it:
 - A2 (eventfd and timerfd shared across fork: counter in a section, waitable timer handle duplicated),
   A3 (epoll sent over SCM_RIGHTS is empty).
 
-## 3. Isolation between bridge networks (A16 rest)
+## 3. Isolation between bridge networks: DONE (D127)
 
-Code: `engine-syscalls/src/{bridge,ports,net}.rs`, `docker-api/src/{netvol,dns}.rs`. Background: D102,
-D105, D107, D118.
-
-A container has one address; 172.B.C.D is 127.B.C.D on Windows, so any container reaches any other one,
-also its services on 127.0.0.1. Docker drops traffic between networks, and gives a container one address
-in each network it joined.
-
-- (idea) The container gets the list of the /16 ranges of its networks (the broker's
-  `settings` are fixed at the start, `docker network connect` later needs more). `connect`/`sendto` to a container address outside them: ETIMEDOUT
-  or EHOSTUNREACH; `accept`/`recvfrom` drops peers from outside.
-- (idea) One address per network needs a list of own addresses in `bridge.rs`; `bind(0.0.0.0)` then has to
-  listen on each.
-- This check runs in our own code: it isolates honest programs, not hostile ones. Say so in
-  `docs/S5-docker-api.md`.
-
-Exit: compose file with two networks and three services: the shared service reaches both, the others do
-not reach each other, names resolve only inside a network.
+Rest, only if a program needs it: one address per network (now one address, repeated); a list of own
+addresses in `bridge.rs`, and `bind(0.0.0.0)` listens on each.
 
 ## 4. Fork and exec cost (B1, D8)
 
@@ -243,7 +228,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - B2 exited children vanish from /proc at once (no `Z`). B9 PR_SET_CHILD_SUBREAPER does nothing.
 - B6 ITIMER_VIRTUAL/PROF count wall time; SIGEV_THREAD_ID goes to the process.
 - B12 ptrace missing (strace, gdb): the note has a staged subset.
-- After SIGCONT, nanosleep and poll restart with the full time. si_uid is 0.
+- si_uid is 0. A signal for the process may run its handler on any thread; Linux prefers the main thread.
 - seccomp: filters apply to all threads, no TRACE or USER_NOTIF; Docker's default profile is not applied.
 - D7 SysV shared memory: a segment nobody has attached dies with its creator, not with IPC_RMID; shmat
   ignores the address. D2 mprotect over several mappings is not atomic.

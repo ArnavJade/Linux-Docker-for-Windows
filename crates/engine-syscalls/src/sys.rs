@@ -1043,7 +1043,7 @@ fn wait_ready(
     timeout: Option<Duration>,
     mut check: impl FnMut(Option<&mut WaitSet>) -> R<u64>,
 ) -> R<u64> {
-    let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
+    let deadline = crate::signal::deadline(timeout);
     let n = check(None)?; // mostly something is ready: no need to register for that
     if n > 0 {
         return Ok(n);
@@ -1098,8 +1098,7 @@ impl Process {
 
 /// nanosleep that returns EINTR (writing the remaining time to `rem`) on a signal.
 fn interruptible_sleep(p: &Process, d: Duration, rem: u64) -> R<Flow> {
-    let start = std::time::Instant::now();
-    let end = start.checked_add(d);
+    let end = crate::signal::deadline(Some(d));
     loop {
         let now = std::time::Instant::now();
         if end.is_some_and(|e| now >= e) {
@@ -1107,7 +1106,7 @@ fn interruptible_sleep(p: &Process, d: Duration, rem: u64) -> R<Flow> {
         }
         if p.signal_pending() {
             if rem != 0 {
-                write_val(&p.mem, rem, &ts(d.saturating_sub(now - start)))?;
+                write_val(&p.mem, rem, &ts(end.map_or(d, |e| e - now)))?;
             }
             return Err(EINTR);
         }
@@ -1312,7 +1311,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             } else {
                 None
             };
-            let start = std::time::Instant::now();
+            let deadline = crate::signal::deadline(timeout);
             loop {
                 if let Some(si) = p.take_pending(set) {
                     if a[1] != 0 {
@@ -1328,10 +1327,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 if p.signal_pending() {
                     return Err(EINTR);
                 }
-                if timeout.is_some_and(|t| start.elapsed() >= t) {
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                     return Err(EAGAIN);
                 }
-                crate::waiter::sleep(&[], timeout.and_then(|t| start.checked_add(t)));
+                crate::waiter::sleep(&[], deadline);
             }
         }
         130 => {
@@ -3210,7 +3209,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         0 | 9 => {
             let bitset = if op & 0x7f == 9 { a[5] as u32 } else { !0 };
             let deadline = if op & 0x7f == 0 && a[3] != 0 {
-                Some(std::time::Instant::now() + read_ts(p, a[3])?) // FUTEX_WAIT: relative
+                crate::signal::deadline(Some(read_ts(p, a[3])?)) // FUTEX_WAIT: relative
             } else {
                 abs_deadline(realtime)?
             };

@@ -38,6 +38,8 @@ pub struct St {
     pub health: Value,
     /// network name -> endpoint ({IPAddress, Aliases, NetworkID, ...}).
     pub nets: Value,
+    /// While it runs on a bridge: its address, and its networks for the engine to check.
+    pub members: Option<(String, engine_syscalls::bridge::Members)>,
     /// Published ports of the current run: "80/tcp" -> [{HostIp, HostPort}].
     pub ports: Value,
     /// Last tty size (rows, cols) asked for.
@@ -63,6 +65,7 @@ impl St {
             stdin: None,
             health: Value::Null,
             nets: json!({}),
+            members: None,
             ports: Value::Null,
             size: None,
             policy: json!({"Name": "no", "MaximumRetryCount": 0}),
@@ -327,6 +330,7 @@ impl Container {
 
     fn try_start(self: &Arc<Self>, d: &Arc<Daemon>) -> Result<bool, String> {
         let used = d.addresses(self); // before our own lock: it takes the others'
+        let all = lock(&d.nets).list.clone(); // its lock comes before `st`
         let mut st = lock(&self.st);
         if st.status == "running" {
             return Ok(false);
@@ -336,7 +340,7 @@ impl Container {
         let _ = fs::remove_file(d.store.container_dir(self.cid()).join("run.json"));
         let mut cmd = Command::new(&d.exe);
         cmd.args(self.run_args(d, self.tty())?);
-        let net = d.join_networks(self, &mut st.nets, &used)?;
+        let net = d.join_networks(self, &mut st.nets, &used, &all)?;
         cmd.args(net.args);
         let argv = [strs(&cfg["Entrypoint"]), strs(&cfg["Cmd"])].concat();
         // The merged argv is complete: neutralise winlinux's own image-entrypoint merge.
@@ -366,6 +370,7 @@ impl Container {
         };
         st.pid = child.id();
         st.ports = net.ports;
+        st.members = net.members;
         st.started = now();
         st.finished = ZERO_TIME.into();
         // A tty keeps its stdin open even when not attached: EOF would hang up the pty.
@@ -423,6 +428,7 @@ impl Container {
                 st.paused = false;
                 st.pid = 0;
                 st.ports = Value::Null;
+                st.members = None;
                 st.code = code;
                 st.finished = now();
                 st.runs += 1;

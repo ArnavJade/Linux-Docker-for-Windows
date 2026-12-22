@@ -456,7 +456,8 @@ fn race_copy_up_no_lost_writes() {
                     .append(true)
                     .open(o.data_path(&n).unwrap())
                     .unwrap();
-                writeln!(f, "line{t}").unwrap();
+                // one write each: `writeln!` makes three, and other lines get in between
+                f.write_all(format!("line{t}\n").as_bytes()).unwrap();
             });
         }
     });

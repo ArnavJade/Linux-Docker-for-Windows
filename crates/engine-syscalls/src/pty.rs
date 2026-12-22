@@ -443,8 +443,9 @@ impl Pty {
         }
         let t = self.lock().termios;
         let (vmin, vtime) = (t.c_cc[VMIN] as usize, t.c_cc[VTIME] as u64);
-        let deadline = (t.c_lflag & ICANON == 0 && vtime > 0)
-            .then(|| Instant::now() + Duration::from_millis(vtime * 100));
+        let limit =
+            (t.c_lflag & ICANON == 0 && vtime > 0).then(|| Duration::from_millis(vtime * 100));
+        let deadline = crate::signal::deadline(limit);
         self.wait(nonblock, deadline, |s, last| {
             let hung = s.inq.len() == 0 && !self.peer_alive();
             if s.termios.c_lflag & ICANON != 0 {

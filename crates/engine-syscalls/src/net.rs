@@ -27,6 +27,8 @@ const MSG_PEEK: u32 = 2;
 const MSG_WAITALL: u32 = 0x100;
 const WSAEACCES: i32 = 10013;
 const WSAEWOULDBLOCK: i32 = 10035;
+const WSAEALREADY: i32 = 10037;
+const WSAEISCONN: i32 = 10056;
 const WSAEADDRINUSE: i32 = 10048;
 
 /// Readiness of `socks` in one call. HUP and ERR come unasked, as in Linux; a peer that only
@@ -347,8 +349,8 @@ impl Sock {
         timeout_ms: u64,
         mut op: impl FnMut() -> Result<T, i32>,
     ) -> R<T> {
-        let deadline =
-            (timeout_ms != 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
+        let limit = (timeout_ms != 0).then(|| Duration::from_millis(timeout_ms));
+        let deadline = crate::signal::deadline(limit);
         let mut pace = crate::waiter::Pace::default();
         loop {
             match op() {
@@ -476,7 +478,7 @@ impl Sock {
 
     /// Bridge network: binds to `a` on the container's own address and registers the
     /// port. A port Windows refuses (a host service has it) is served by a free one.
-    fn bind_port(&self, a: Vec<u8>) -> R<()> {
+    fn bind_port(&self, a: Vec<u8>, loopback: bool) -> R<()> {
         let bind = |a: &[u8]| {
             // SAFETY: valid socket and sockaddr buffer.
             match unsafe { ws::bind(self.s, a.as_ptr() as _, a.len() as i32) } {
@@ -491,7 +493,7 @@ impl Sock {
         let (udp, asked) = (self.ty == 2, port_of(&a));
         match crate::ports::real(udp, ip, asked) {
             // bound by another socket: Windows decides (EADDRINUSE)
-            Some(real) if asked != 0 => bind(&with_port(a, real)).map_err(map_err)?,
+            Some((real, _)) if asked != 0 => bind(&with_port(a, real)).map_err(map_err)?,
             _ => match bind(&a) {
                 Err(WSAEACCES | WSAEADDRINUSE) if asked != 0 => {
                     bind(&with_port(a, 0)).map_err(map_err)?
@@ -499,12 +501,13 @@ impl Sock {
                 r => r.map_err(map_err)?,
             },
         }
-        self.register_port(asked);
+        self.register_port(asked, loopback);
         Ok(())
     }
 
-    /// Registers the bound port, known to the guest as `guest` (0 = the same).
-    fn register_port(&self, guest: u16) {
+    /// Registers the bound port, known to the guest as `guest` (0 = the same). A socket
+    /// bound on 127.0.0.1 is not for other containers.
+    fn register_port(&self, guest: u16, loopback: bool) {
         if crate::bridge::net().is_none() {
             return;
         }
@@ -513,8 +516,13 @@ impl Sock {
         };
         if let (Some(ip), real @ 1..) = (ip_of(&raw), port_of(&raw)) {
             let guest = if guest == 0 { real } else { guest };
-            *self.port.lock().unwrap() =
-                Some(crate::ports::register(self.ty == 2, ip, guest, real));
+            *self.port.lock().unwrap() = Some(crate::ports::register(
+                self.ty == 2,
+                ip,
+                guest,
+                real,
+                loopback,
+            ));
         }
     }
 
@@ -524,7 +532,10 @@ impl Sock {
     }
     pub fn with_guest_port(self, guest: u16) -> Sock {
         if guest != 0 {
-            self.register_port(guest);
+            // our parent still holds its registration, which says the rest
+            let ip = self.raw_name(false).ok().and_then(|a| ip_of(&a));
+            let old = ip.and_then(|ip| crate::ports::real(self.ty == 2, ip, guest));
+            self.register_port(guest, old.is_some_and(|r| r.1));
         }
         self
     }
@@ -962,7 +973,8 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             }
             match last() {
                 WSAEWOULDBLOCK if f.nonblock() => Err(EINPROGRESS),
-                WSAEWOULDBLOCK => {
+                WSAEISCONN if crate::signal::redone() => ok(0),
+                e if e == WSAEWOULDBLOCK || e == WSAEALREADY && !f.nonblock() => {
                     s.block(false, EPOLLOUT, 0, || match s.poll_now(4 | 1) {
                         0 => Err(WSAEWOULDBLOCK),
                         _ => Ok(()),
@@ -1094,7 +1106,8 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 addr[..2].copy_from_slice(&WIN_AF_INET6.to_le_bytes());
                 addr[23] = 1;
             }
-            s.bind_port(addr)?;
+            let loopback = ip_of(&asked).is_some_and(|i| i.is_loopback());
+            s.bind_port(addr, loopback)?;
             *s.bound.lock().unwrap() = Some(from_win(asked));
             ok(0)
         }
@@ -1109,7 +1122,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 return Err(map_err(last()));
             }
             if s.guest_port() == 0 {
-                s.register_port(0);
+                s.register_port(0, false);
             }
             ok(0)
         }

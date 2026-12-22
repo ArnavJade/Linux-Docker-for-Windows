@@ -811,19 +811,30 @@ impl Process {
                         }
                         seccomp::Verdict::Kill(s) => return ThreadEnd::Group(Exit::Signal(s)),
                     }
+                    signal::begin_call();
                     let flow = loop {
                         match sys::dispatch(self, &mut ctx, nr, args) {
                             Flow::Restart(n) => {
                                 let r = &ctx.regs;
                                 (nr, args) = (n, [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9]);
                             }
-                            // A stop signal (no handler) interrupted the call: Linux
-                            // restarts it after SIGCONT instead of returning EINTR.
-                            // shortcut: relative timeouts (nanosleep, poll) restart in full,
-                            // Linux continues with the time left; fix with restart_block.
-                            Flow::Ret(v)
-                                if v == (-(engine_abi::errno::EINTR as i64)) as u64
-                                    && self.stopped_for() => {}
+                            Flow::Ret(v) if v == (-(engine_abi::errno::EINTR as i64)) as u64 => {
+                                if !self.stopped_for() {
+                                    ctx.regs.rax = v;
+                                    ctx.regs.r11 = ctx.regs.rflags;
+                                    let sp = ctx.regs.rsp;
+                                    signal::set_restart(nr, &args);
+                                    let d = self.deliver_pending(&mut ctx);
+                                    signal::set_restart(u64::MAX, &args); // clear
+                                    if let Some(sig) = d {
+                                        return ThreadEnd::Group(Exit::Signal(sig as i32));
+                                    }
+                                    if ctx.regs.rsp != sp || self.zapped() {
+                                        break Flow::Resume; // into the handler
+                                    }
+                                }
+                                signal::redo();
+                            }
                             f => break f,
                         }
                     };
@@ -831,12 +842,7 @@ impl Process {
                         Flow::Ret(v) => {
                             ctx.regs.rax = v;
                             ctx.regs.r11 = ctx.regs.rflags;
-                            if v == (-(engine_abi::errno::EINTR as i64)) as u64 {
-                                signal::set_restart(nr, &args);
-                            }
-                            let d = self.deliver_pending(&mut ctx);
-                            signal::set_restart(u64::MAX, &args); // clear
-                            if let Some(sig) = d {
+                            if let Some(sig) = self.deliver_pending(&mut ctx) {
                                 return ThreadEnd::Group(Exit::Signal(sig as i32));
                             }
                         }

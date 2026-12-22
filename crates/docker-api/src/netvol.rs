@@ -3,6 +3,7 @@ use crate::api::{Resp, Resp::*, err};
 use crate::http::*;
 use crate::images::has_label;
 use crate::state::*;
+use engine_syscalls::bridge::{Members, NetRef};
 use engine_vfs::store::{hex, sha256_bytes};
 use serde_json::{Value, json};
 use std::fs;
@@ -89,6 +90,18 @@ pub struct Joined {
     pub dns: Option<crate::dns::Dns>,
     /// Keeps the address from other daemons and `winlinux run --ip`.
     pub claim: Option<engine_syscalls::bridge::Claim>,
+    pub members: Option<(String, Members)>,
+}
+
+/// The networks behind the endpoints `eps`, as the engine compares them.
+fn refs(all: &[Value], eps: &Value) -> Vec<NetRef> {
+    all.iter()
+        .filter(|n| eps[n["Name"].as_str().unwrap_or("")].is_object())
+        .map(|n| NetRef {
+            id: n["Id"].as_str().unwrap_or("").into(),
+            internal: n["Internal"] == true,
+        })
+        .collect()
 }
 
 fn mac(ip: &str) -> String {
@@ -172,10 +185,12 @@ impl Daemon {
                 ),
             ));
         }
+        let running = st.members.as_ref().map(|m| m.0.clone());
+        let has = running.or_else(|| address(&st.nets));
         let (ip, prefix) = match parse_cidr(n["Subnet"].as_str().unwrap_or("")) {
             // shortcut: the engine gives a container one address, reachable from every
             // network, so further endpoints repeat it; until loopback aliases per endpoint.
-            Some((_, p)) if address(&st.nets).is_some() => (address(&st.nets).unwrap(), p),
+            Some((_, p)) if let Some(ip) = &has => (ip.clone(), p),
             Some((base, p)) if want.as_str().is_some_and(|w| !w.is_empty()) => {
                 // a subnet the engine cannot use was replaced: keep the host part
                 let w = want.as_str().unwrap_or("");
@@ -211,6 +226,9 @@ impl Daemon {
             "GlobalIPv6Address": "", "GlobalIPv6PrefixLen": 0, "DNSNames": al});
         c.save(&st);
         let id = n["Id"].as_str().unwrap_or("").to_string();
+        if let Some((_, m)) = &st.members {
+            m.set(&refs(&ns.list, &st.nets));
+        }
         ns.save();
         drop((st, ns));
         self.event(
@@ -242,6 +260,9 @@ impl Daemon {
             o.remove(&name);
         }
         c.save(&st);
+        if let Some((_, m)) = &st.members {
+            m.set(&refs(&ns.list, &st.nets));
+        }
         drop((st, ns));
         self.event(
             "network",
@@ -327,12 +348,14 @@ impl Daemon {
     }
 
     /// Wires a starting container into its networks: `winlinux run` arguments, published
-    /// ports and its DNS server. `nets` are its endpoints (the caller holds its lock).
+    /// ports and its DNS server. `nets` are its endpoints (the caller holds its lock), `all`
+    /// the networks there are.
     pub fn join_networks(
         self: &Arc<Self>,
         c: &Container,
         nets: &mut Value,
         used: &[String],
+        all: &[Value],
     ) -> Result<Joined, String> {
         let hc = &c.cfg["HostConfig"];
         let mut j = Joined {
@@ -340,6 +363,7 @@ impl Daemon {
             ports: Value::Null,
             dns: None,
             claim: None,
+            members: None,
         };
         let mut arg = |k: &str, v: &str| j.args.extend([k.to_string(), v.to_string()]);
         if let Some(h) = c.cfg["Hostname"].as_str().filter(|h| !h.is_empty()) {
@@ -365,6 +389,9 @@ impl Daemon {
         arg("--network", "bridge");
         arg("--ip", &ip);
         j.claim = Some(claim);
+        let at = ip.parse().map_err(|_| "invalid address")?;
+        let m = Members::publish(at, &refs(all, nets)).ok_or("cannot set up the networks")?;
+        j.members = Some((ip.clone(), m));
         // user-defined networks have name resolution, the default bridge has none
         if nets
             .as_object()

@@ -2055,3 +2055,35 @@ tested: planted file symlinks (creating one needs a right this machine does not 
 data on top of unread data is no new edge for EPOLLET (except eventfd); clock ids of other processes: EINVAL.
 
 **Checks**: fixtures `epoll` (new), `futex_ops` and `timers` (extended), `init.ps1 -Stage 5`.
+
+## Session 11, part 3: isolation between bridge networks (A16)
+
+* **D127** winlinux-dockerd publishes the networks of each running container in a named section
+  (`bridge.rs` `Members`, by address) and changes it on `network connect`/`disconnect`. `connect` and
+  `sendto` compare the lists of both sides: no common network gives EHOSTUNREACH at once (Docker drops the
+  packets, the caller waits for minutes). A container without a list (`winlinux run`) is in the network of
+  its /16. `--internal`: ENETUNREACH to the outside, the gateway stays reachable, as in Docker. The check
+  runs in the sender's engine, so it does not stop a hostile container.
+* **D128** A port bound on a container's 127.0.0.1 is marked in its registration (`ports.rs`); other containers
+  and `-p` get "connection refused", as in Docker.
+* **F87** A process inside a container cannot kill pid 1, also not with SIGKILL (real Linux and we agree):
+  `docker run IMAGE timeout -s KILL 5 sleep 100` never ends early. Put a shell around it.
+
+**Checks**: docker-api test `networks_are_isolated` (two networks, one shared container, names, addresses,
+private ports, connect/disconnect while running), `init.ps1 -Stage 5`.
+
+## Session 11, part 4: races that the faster waiting showed
+
+* **D129** A syscall that returned EINTR is done again when no handler runs on its thread (a stop signal, or
+  another thread took the signal), as Linux does (`signal::redo`). `signal::deadline` keeps the time at which
+  the call gives up, so repeated signals or SIGSTOP/SIGCONT do not make a sleep longer.
+* **F88** A pidfd was readable before the child's watcher had stored the exit code: `waitid` said EAGAIN (or
+  0 with WNOHANG) in 7 of 60 runs. `fork::wait` now waits for the watcher when the process is already dead.
+* **F89** `race_copy_up_no_lost_writes` failed in 9 of 40 runs, and nothing was lost: `writeln!` on a file makes
+  three writes, so lines mixed. The test now makes one write per line.
+* **F90** A gate runs each fixture once and misses races of a few percent. All fixtures 40 times with
+  `xargs -P 4` (9 minutes) found F88's neighbours: the EINTR above, a wrong count from FUTEX_WAKE between
+  processes, and `forklow` when Windows sits on its fixed address (F79; it now tries three places).
+
+**Checks**: `restart` fixture extended (fails on the old engine with 1500 ms), 640 parallel runs of
+`futex_ops`, `forklow`, `pidfd`, `restart` without a failure, `init.ps1 -Stage 5` ALL GREEN.

@@ -11,6 +11,7 @@ use engine_cpu::ThreadCtx;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub const SIGKILL: u32 = 9;
 pub const SIGSTOP: u32 = 19;
@@ -71,6 +72,10 @@ thread_local! {
     static SUSPEND_RESTORE: Cell<Option<u64>> = const { Cell::new(None) };
     /// The syscall that just returned EINTR and may restart (see `set_restart`).
     static RESTART: Cell<Option<u64>> = const { Cell::new(None) };
+    /// When the current syscall gives up, once it has asked (see `deadline`).
+    static DEADLINE: Cell<Option<Option<Instant>>> = const { Cell::new(None) };
+    /// The current syscall is being done again (see `redo`).
+    static REDONE: Cell<bool> = const { Cell::new(false) };
 }
 
 thread_local! {
@@ -140,6 +145,35 @@ pub fn set_restart(nr: u64, args: &[u64; 6]) {
         _ => false,
     };
     RESTART.set(restartable.then_some(nr));
+}
+
+/// A new syscall begins on this thread.
+pub fn begin_call() {
+    DEADLINE.set(None);
+    REDONE.set(false);
+}
+
+/// A syscall returned EINTR but no handler runs here: a stop signal, or another thread
+/// took the signal. Linux does the call again, with the time that is left.
+pub fn redo() {
+    if let Some(m) = SUSPEND_RESTORE.take() {
+        set_mask(m); // the call installs its temporary mask again
+    }
+    REDONE.set(true);
+}
+
+pub fn redone() -> bool {
+    REDONE.get()
+}
+
+/// When a call that waits for `d` (None = forever) gives up: the same time when it is redone.
+/// shortcut: recvmmsg with SO_RCVTIMEO shares one deadline between its messages.
+pub fn deadline(d: Option<Duration>) -> Option<Instant> {
+    let t = DEADLINE
+        .get()
+        .unwrap_or_else(|| d.and_then(|d| Instant::now().checked_add(d)));
+    DEADLINE.set(Some(t));
+    t
 }
 
 /// rt_sigreturn: the syscall number to redo, if the frame asked for a restart.

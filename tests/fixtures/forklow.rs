@@ -12,9 +12,12 @@ fn main() {
     let n = std::env::var("FORKS").map_or(20, |a| a.parse().unwrap());
     // more forks (FORKS) or a larger range (GIB) make a collision likelier
     let size = std::env::var("GIB").map_or(0xebe0_0000, |g| g.parse::<usize>().unwrap() << 30);
-    let at = 0x7_1400_0000;
-    // SAFETY: PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE.
-    assert_eq!(unsafe { mmap(at, size, 0, 0x10_4022, -1, 0) }, at as isize);
+    // like HotSpot, take another place if the host already sits in this one
+    let took = |at: &usize| {
+        // SAFETY: PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE.
+        unsafe { mmap(*at, size, 0, 0x10_4022, -1, 0) == *at as isize }
+    };
+    assert!([0x7_1400_0000, 0x6_1400_0000, 0x4_1400_0000].iter().any(took));
     let mut bad = 0;
     for _ in 0..n {
         let mut st = -1;

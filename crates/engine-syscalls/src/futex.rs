@@ -107,6 +107,9 @@ impl Futexes {
         // A waker in another container (a file on a volume) does not see our slot, and
         // without a slot nobody does: look at the word as well.
         let look = Duration::from_millis(if slot.is_some() { 50 } else { 2 });
+        // A change seen first in a look is given one look more: its waker is about to come
+        // and tells its caller how many it woke. Changed before we slept: go at once.
+        let mut patience = 0;
         let mut why = ETIMEDOUT;
         while !w.woken.load(Ordering::SeqCst) {
             let now = Instant::now();
@@ -117,10 +120,12 @@ impl Futexes {
                 why = EINTR;
                 break;
             }
-            if slot.as_ref().is_some_and(|s| s.woken()) || cross.is_some() && changed() {
+            let new = cross.is_some() && changed();
+            if slot.as_ref().is_some_and(|s| s.woken()) || new && patience == 0 {
                 why = 0;
                 break;
             }
+            patience = if slot.is_some() && !new { 1 } else { 0 };
             let look = cross.map(|_| now + look);
             let ev = slot.as_ref().map(|s| s.event());
             crate::waiter::sleep(ev.as_slice(), deadline.into_iter().chain(look).min());

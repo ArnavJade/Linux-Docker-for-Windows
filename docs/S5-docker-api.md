@@ -112,7 +112,12 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   GetProcessTimes/GetProcessMemoryInfo); system CPU from GetSystemTimes; network/blkio are zeros.
 
 ## Shortcuts (`shortcut:` limits)
-- A container has one address, repeated on all its networks. Networks are not isolated from each other.
+- A container has one address, repeated on all its networks.
+- Networks are isolated by the engine of the container that connects or sends: "no route to host" at once,
+  where Docker lets the caller wait. This keeps honest programs apart, not hostile ones. A change by
+  `network connect`/`disconnect` counts after at most a second; open connections stay.
+- `--internal` networks have no way out, only to the gateway (the Windows host), but their DNS server still
+  forwards names to the outside.
 - A subnet outside 172.17-31.x.x (compose `ipam`) is replaced by an automatic one; a fixed IPv4 address keeps
   its host part. The gateway is always 172.B.0.1.
 - A port is free for a moment between the daemon's test bind and the container's proxy binding it.

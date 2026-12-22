@@ -1,6 +1,7 @@
 // EINTR / SA_RESTART fixture: a blocking pipe read is interrupted by a signal
 // (EINTR without SA_RESTART, transparently restarted with it), and an ignored
-// signal (SIGCHLD with SIG_DFL) never interrupts it. Prints "restart OK".
+// signal (SIGCHLD with SIG_DFL) never interrupts it. A stopped and continued sleep still
+// ends on time. Prints "restart OK".
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,9 @@ unsafe extern "C" {
     fn fork() -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn _exit(c: i32) -> !;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn nanosleep(d: *mut [i64; 2], rem: *mut [i64; 2]) -> i32;
+    fn poll(fds: *const u8, n: u64, ms: i32) -> i32;
     fn __errno_location() -> *mut i32;
 }
 
@@ -110,6 +114,32 @@ fn main() {
     let mut st = 0;
     // SAFETY: valid child pid and out-pointer.
     assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+
+    // 4. Stopped and continued, nanosleep and poll go on with the time that is left; with
+    // the remaining time written over the request (what sleep(3) does), too.
+    // SAFETY: as above.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        let t0 = Instant::now();
+        // SAFETY: valid timespec for both arguments; poll without fds only waits.
+        unsafe {
+            let mut d = [0, 500_000_000];
+            let ok = nanosleep(&mut d, &mut d) == 0 && poll(std::ptr::null(), 0, 500) == 0;
+            let ms = t0.elapsed().as_millis();
+            _exit(if ok && (1000..1350).contains(&ms) { 0 } else { 1 + (ms / 100) as i32 });
+        }
+    }
+    for wait in [200, 500] {
+        std::thread::sleep(Duration::from_millis(wait));
+        // SAFETY: our own child.
+        unsafe { kill(pid, 19) }; // SIGSTOP
+        std::thread::sleep(Duration::from_millis(100));
+        // SAFETY: our own child.
+        unsafe { kill(pid, 18) }; // SIGCONT
+    }
+    // SAFETY: valid child pid and out-pointer.
+    assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+    assert_eq!(st, 0, "a call ended early or late: about {} ms", (st >> 8) * 100);
 
     println!("restart OK");
 }

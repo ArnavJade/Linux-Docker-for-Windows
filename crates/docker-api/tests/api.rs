@@ -854,6 +854,91 @@ fn unix_now() -> u64 {
 
 #[test]
 #[ignore = "needs alpine:3.20"]
+fn networks_are_isolated() {
+    let d = Daemon::start();
+    for (n, internal) in [("wlfront", false), ("wlback", true)] {
+        let b = json!({"Name": n, "Internal": internal});
+        assert_eq!(d.json("POST", "/networks/create", Some(&b)).0, 201);
+    }
+    // each serves its name on 80, and one more port only on its own 127.0.0.1
+    let up = |name: &str, nets: &[&str]| {
+        let sh =
+            format!("nc -lk -s 127.0.0.1 -p 81 -e echo private & nc -lk -p 80 -e echo {name}-here");
+        let eps: serde_json::Map<_, _> = nets
+            .iter()
+            .map(|n| (n.to_string(), json!({"Aliases": [name]})))
+            .collect();
+        run_sleeper(
+            &d,
+            json!({"Cmd": ["sh", "-c", sh], "HostConfig": {"NetworkMode": nets[0]},
+                "NetworkingConfig": {"EndpointsConfig": eps}}),
+        )
+    };
+    let web = up("web", &["wlfront"]);
+    let db = up("db", &["wlback"]);
+    let app = up("app", &["wlfront", "wlback"]);
+    let ip = |id: &str| {
+        let (_, j) = d.json("GET", &format!("/containers/{id}/json"), None);
+        let n = j["NetworkSettings"]["Networks"]
+            .as_object()
+            .unwrap()
+            .clone();
+        let e = n.values().next().unwrap();
+        e["IPAddress"].as_str().unwrap().to_string()
+    };
+    // what `nc HOST PORT` prints in container `id`
+    let ask = |id: &str, host: &str, port: u16| {
+        let cmd = format!("nc -w 3 {host} {port} </dev/null 2>/dev/null");
+        let b = json!({"Cmd": ["sh", "-c", cmd], "AttachStdout": true});
+        let (_, v) = d.json("POST", &format!("/containers/{id}/exec"), Some(&b));
+        let e = v["Id"].as_str().unwrap();
+        let (_s, mut r) = hijack(&d, &format!("/exec/{e}/start"), &json!({}));
+        let mut raw = Vec::new();
+        r.read_to_end(&mut raw).unwrap();
+        demux(&raw).0
+    };
+    for (id, port, want) in [
+        (&web, 80, "web-here\n"),
+        (&db, 80, "db-here\n"),
+        (&app, 80, "app-here\n"),
+        (&app, 81, "private\n"),
+    ] {
+        let t = std::time::Instant::now();
+        while ask(id, "127.0.0.1", port) != want {
+            assert!(t.elapsed().as_secs() < 20, "{want} is not up");
+        }
+    }
+    // the shared one reaches both and both reach it, by name
+    assert_eq!(ask(&app, "web", 80), "web-here\n");
+    assert_eq!(ask(&app, "db", 80), "db-here\n");
+    assert_eq!(ask(&web, "app", 80), "app-here\n");
+    assert_eq!(ask(&db, "app", 80), "app-here\n");
+    // the others do not reach each other, by name or address; 127.0.0.1 is private
+    assert_eq!(ask(&web, "db", 80), "");
+    assert_eq!(ask(&web, &ip(&db), 80), "");
+    assert_eq!(ask(&db, &ip(&web), 80), "");
+    assert_eq!(ask(&web, "app", 81), "");
+    // connect and disconnect work on running containers
+    let attach = |what: &str| {
+        let b = json!({"Container": web});
+        let r = d.req("POST", &format!("/networks/wlback/{what}"), Some(&b));
+        assert_eq!(r.0, 200);
+        std::thread::sleep(std::time::Duration::from_millis(1100)); // bridge.rs may_reach
+    };
+    attach("connect");
+    assert_eq!(ask(&web, &ip(&db), 80), "db-here\n");
+    attach("disconnect");
+    assert_eq!(ask(&web, &ip(&db), 80), "");
+    for c in [web, db, app] {
+        d.req("DELETE", &format!("/containers/{c}?force=1"), None);
+    }
+    for n in ["wlfront", "wlback"] {
+        assert_eq!(d.req("DELETE", &format!("/networks/{n}"), None).0, 204);
+    }
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
 fn exec_plain_tty_detach_and_resize() {
     let d = Daemon::start();
     let id = run_sleeper(&d, json!({}));

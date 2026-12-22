@@ -1110,6 +1110,11 @@ pub struct Child {
 }
 
 impl Child {
+    fn dead(&self) -> bool {
+        use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
+        // SAFETY: live process handle owned by this entry.
+        unsafe { WaitForSingleObject(self.h.0, 0) == WAIT_OBJECT_0 }
+    }
     fn terminate(&self, code: u32) {
         // SAFETY: live process handle owned by this entry.
         unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.h.0, code) };
@@ -1164,6 +1169,8 @@ pub fn wait(
         let mut m = c.m.lock().unwrap();
         let mut any = false;
         let mut done = None;
+        // dead, but its watcher has not come round yet: a pidfd already says so
+        let mut ending = false;
         for ch in m.values() {
             let hit = match sel {
                 Sel::Any => true,
@@ -1185,6 +1192,7 @@ pub fn wait(
                 done = Some((ch.pid, code));
                 break;
             }
+            ending |= hit && exited && ch.dead();
             if hit
                 && jobs != 0
                 && ch.code.get().is_none()
@@ -1215,10 +1223,10 @@ pub fn wait(
         if !any {
             return Err(ECHILD);
         }
-        if nohang {
+        if nohang && !ending {
             return Ok((0, 0));
         }
-        if p.signal_pending() {
+        if p.signal_pending() && !ending {
             return Err(EINTR);
         }
         drop(m);
