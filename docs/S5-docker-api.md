@@ -7,11 +7,14 @@ per connection), `serde_json` only; no tokio/hyper. Each container is one
 
 ## Run it
 ```
-target\release\winlinux-dockerd.exe                       # tcp://127.0.0.1:2375 + \\.\pipe\winlinux_engine
+target\release\winlinux-dockerd.exe                       # \\.\pipe\winlinux_engine only
 winlinux-dockerd.exe --host tcp://127.0.0.1:PORT --pipe NAME|"" --state-dir DIR
 ```
+On Windows: `docker -H npipe:////./pipe/winlinux_engine ps`. TCP only with `--host` (since session
+10): the API has no login, containers reach the host's loopback, and `-v C:\:/x` through the API
+is a way out of the sandbox. Containers cannot open the pipe (test `supervise::tests::confined`).
 `--pipe ""` disables the pipe. `WINLINUX_EXE` overrides the `winlinux.exe` next to the daemon.
-First stdout line: `listening tcp://ADDR` (tests use port 0). State lives in `--state-dir`
+First stdout line: `listening tcp://ADDR` (tests use port 0) or `listening npipe:////./pipe/NAME`. State lives in `--state-dir`
 (default `%LOCALAPPDATA%\winlinux\dockerd`): `containers/<id64>/{config.json,<id>-json.log}` and
 `networks.json`; named volumes in `<store>/volumes/<name>/{meta.json,_data}`. A run that was live
 when the previous daemon died becomes `exited (255)`.
@@ -101,6 +104,8 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - Images are pinned: a container refers to its image by the record `<none>@<id>`, never by a tag, because every
   fork re-opens the image and a rebuild or pull may move the tag meanwhile. An image that loses its last tag
   stays as an untagged one; `image prune` deletes those no container uses.
+  `rmi` frees little disk space by itself: file contents go with `image prune`,
+  `builder prune` or `winlinux prune`, and only while no container runs.
 - docker cp: GET/PUT/HEAD `archive` run the image's `tar`/`stat` in the container (`winlinux exec` when
   running, a one-shot `winlinux run` on the container's own writable layer and mounts when stopped).
 - stats: CPU time / working set summed over the container's host processes (`proctab::peek` ->
@@ -124,7 +129,7 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - docker cp needs `tar` and `stat` in the image (busybox/GNU). Archive bodies are held in memory (<= 64 MiB).
 - Whole json log read into memory on replay; log chunks are raw read chunks; non-UTF-8 output is lossy.
 - Chunked request bodies are decoded; `Expect: 100-continue` is not handled.
-- Loopback / default pipe ACL: any local process can drive the daemon. No auth. No swarm,
+- Default pipe ACL: any program of the user can drive the daemon, with `--host` any local program and container. No auth. No swarm,
   plugins or secrets.
 - Daemon and containers must share a Windows session (`Local\` named objects).
 
@@ -138,4 +143,5 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   label filters, image inspect by tag and the events stream; all in place.
 
 ## Engine issues seen (not fixed here; outside this crate)
-- `stty size` on a fresh pty (never resized) fails with "stty: standard input"; Linux prints `0 0`.
+- `stty size` on a fresh pty (never resized): `0 0` with GNU stty. BusyBox prints "stty: standard input":
+  it treats 0 rows as an error itself, the ioctl succeeds (checked in session 10, not an engine bug).

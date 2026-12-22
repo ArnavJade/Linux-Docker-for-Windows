@@ -40,6 +40,8 @@ The design doc's 7 stages (0..6) and ticket IDs (S0-01 ... S6-03) are used here.
 | S3-02 sockets | DONE | `net.rs`: Winsock TCP/UDP/IPv6, host networking (§4 D21), bridge (D102), port registry (D105), DNS files (D22); synthesized NETLINK_ROUTE + SIOCGIF* (`netlink.rs`, D38); cross-process accept lock (D39) |
 | S3-03 AF_UNIX + PTY | DONE (session 8) | `unix.rs` (D26), `tty.rs` (D27), software /dev/ptmx + /dev/pts (`pty.rs`, D90): python pty, tmux, script, stty |
 | S4-01 resource limits | DONE (session 8) | job objects: `--memory/--cpus/--pids-limit`, real cgroup v2 files (D93, `.harness/notes/S4-01.md`) |
+| S4-02 sandbox token | DONE (session 10) | `engine-vfs/src/sandbox.rs`: restricted low-integrity token, process mitigations, no child processes, scrubbed environment; `cli-runner/src/supervise.rs`: the unconfined outer `run`/`exec` (D113, D114). Not AppContainer (it blocks the loopback our bridge network is made of) |
+| S4-03 brokered host I/O | DONE except quotas (session 10) | `engine-vfs/src/broker.rs`: bind mounts, fork children, host adapters, settings (D115). Sockets are opened inside the sandbox. tmpfs/disk quotas: not done |
 | S5-01..03 Docker Engine API | DONE (session 9; gaps listed in the doc) | `winlinux-dockerd.exe`; details and limits: `docs/S5-docker-api.md` (`.harness/notes/S5-docker-api.md` is outdated). Real docker CLI + compose: exec, tty, cp, volumes, events, networks with DNS, `-p` (D96, D107) |
 | seccomp | DONE (session 8) | `seccomp.rs` (D99): strict + cBPF filters |
 | S2-01 full VMA + shared memory | DONE (d7afde4, 757a962) | MAP_SHARED via section views (anon, files, /dev/shm), fork-shared; memfd_create; /proc/self/maps; SysV shm (`sysvshm.rs`, D40); gaps in §4 D24 |
@@ -121,8 +123,10 @@ Verified real-world results so far:
 
 ## 2a. Work in progress
 
-**Session 9** (see §8): everything is committed and merged into main. Nothing is
-in progress.
+**Session 10** (see §8): everything is committed on main (not pushed unless the log
+says so). Nothing is in progress.
+
+**Session 9** (see §8): everything is committed and merged into main.
 
 **Session 7** (see §8): F44 fixed (D70), fs: scratch slot saved in signal
 frames (D71), job control (D72), EFAULT-safe host copies (D73); three Sonnet
@@ -1216,6 +1220,45 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   (that needs gRPC over h2c plus the session protocol). load/save/commit too. How:
   `docs/S5-docker-api.md`. Containers pin their image by id.
 * **D112** Restart policies are applied when the daemon starts.
+* **D113** Sandbox (S4-02). `winlinux run`/`exec` starts itself again (same command line)
+  under a restricted token and stays outside as the *supervisor*: it holds the job (the
+  only handle, so killing it kills the container: 5 processes gone in 41 ms), the
+  container lock and the broker, cleans up, and passes on the exit code. The inner
+  process knows it is inside by `WINLINUX_SANDBOX=<cid>` (`sandbox::active()`); this
+  selects code paths only, the token is what confines. `WINLINUX_NO_SANDBOX=1` runs
+  everything in one process as before (debugging; use it for `run` AND `exec`).
+  Token = `CreateRestrictedToken`: no privileges, Administrators deny-only, low integrity,
+  restricting SIDs = TrustedInstaller (System32 files), Everyone, logon session, "all
+  containers" `S-1-9-2003791467-1`, "this container" `S-1-9-2003791467-2-<hash of cid>`.
+  An access needs a grant to the user AND to one of these. `BUILTIN\Users` is left out on
+  purpose (it can read most of C: and D:), so is `RESTRICTED` (it can read HKCU).
+  Mitigations: no win32k calls, no extension DLLs, no remote or low-label images, no
+  child processes. No Arbitrary Code Guard: the rewriter and JITs make code.
+  Cost: +24 ms per `run` (156 -> 180 ms); forks are not slower.
+* **D114** What a container may open: its own directory (write), the image store (read),
+  `plans/` and volumes (write, all containers). `prepare_store` adds these grants once per
+  store (26 s for 125k blobs; marker `sandbox-acl-1`), new files inherit them. The user's
+  own folders are never changed. Named objects shared between containers or with dockerd
+  are made with `sandbox::shared()`, named pipes with `sandbox::private()`.
+* **D115** Broker (S4-03): pipe `\\.\pipe\winlinux-broker-<cid>`, a message = list of byte
+  strings, requests `open stat readdir create remove rename link set_meta` (checked
+  against the `-v` mounts in `hostfs::serve`), `fork` (starts the `__fork` child with the
+  same token and job), `net` (adapters: `GetAdaptersAddresses` is an RPC the token cannot
+  make), `settings`. It serves only processes of the container's job: a pid alone could
+  be reused by a program of the user (tested).
+* **D116** dockerd listens on its named pipe only; TCP needs `--host`. The API has no
+  login, containers reach the host's loopback, and the API can mount any folder: with the
+  old default (127.0.0.1:2375) any container could leave the sandbox. Containers cannot
+  open the pipe (tested).
+* **D117** Blob collection (`gc.rs`): `winlinux prune`, `docker image prune`, `docker builder
+  prune`. Everybody who adds blobs or runs a container holds `blobs.lock` shared; the
+  collector needs it alone, else it does nothing. It reads every `layers/*.redb` and every
+  `upper.redb` (containers, tmpfs, volumes) first; one unreadable file ends it before the
+  first deletion. `rmi` alone only drops the layer databases.
+* **D118** An address in 172.17-31 is a container only if it is in the container's own /16
+  or claimed by a live one; others go to the real network. New networks skip ranges the
+  host is in (F75).
+* **D119** The syscall entry page is at 0x0FFF_0000_0000 in every process (F76).
 * **Upper-layer crash recovery** (session 7, previously untested):
   `overlay_tests::upper_layer_survives_killed_writer` kills a writer process
   (create dir/file + write data + some unlinks in a loop, like `tar x`) with
@@ -1574,6 +1617,32 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   Before, one record that went away made every image lookup fail.
 * **F69** `run.json` of the previous run made an `exec` right after a restart join a
   dead process: it is deleted before each start.
+* **F70** Token facts measured with a spike: TrustedInstaller as a restricting SID opens
+  System32 but nothing of the user's; `S-1-15-2-1` cannot be a restricting SID (error 87);
+  a restricted token does not get OWNER RIGHTS (`OW`) entries, name the user's SID;
+  `icacls` cannot grant made-up SIDs, `SetNamedSecurityInfo` can; named pipes ignore the
+  token's default DACL.
+* **F71** Winsock does not start without its registry catalog, which only `Users` may
+  read (errors 10107, 10041). The supervisor copies the keys to a volatile
+  `HKCU\Software\winlinux-hklm-2-<serial>` (gone at logoff) and passes a read-only handle;
+  the child calls `RegOverridePredefKey` first thing. `RegCopyTree` copies ACLs too and
+  makes keys that cannot be deleted: copy values by hand.
+* **F72** `CreateProcess` inside such a token fails with access denied: its software
+  restriction check (`BasepCheckWinSaferRestrictions`) cannot read its key and fails
+  closed. Hence the broker starts forked children.
+* **F73** Who denied it? WinDbg shows it: `cdbX64.exe -p PID -cf scripts/nt-denied.cdb` prints a
+  stack for each NT call that returns STATUS_ACCESS_DENIED (stdin from /dev/null).
+* **F74** CI: `timeout docker run` sends SIGTERM, which a fixture that is pid 1 ignores, so
+  all runs were cancelled after 20 min. The workflow now kills by container name and
+  reports failures as annotations, readable without login:
+  `GET https://api.github.com/repos/ArnavJade/Linux-Docker-for-Windows/check-runs/<job id>/annotations`.
+* **F75** On a phone hotspot (172.20.10.0/28) no container on a bridge could resolve names:
+  the DNS server's address was taken for a container (D118).
+* **F76** "cannot allocate the syscall entry page" in a forked child (once in `apt-get
+  install`, hundreds of forks): the parent's page was where Windows had put it, among the
+  randomly placed heaps, and the child had a heap there.
+* **F77** `stty size` printing an error on a fresh pty is BusyBox's own doing (0 rows count as
+  an error there); GNU stty prints `0 0`. Not a bug.
 * **F64** compose `depends_on` does not wait for readiness: a client that connects
   at once gets ECONNREFUSED (as on Linux).
 
@@ -1581,12 +1650,23 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 
 * dockerd: BuildKit features, export/import, swarm: see "Shortcuts" in
   `docs/S5-docker-api.md`.
-* Disk use only grows: blobs of deleted layers, build contexts and old plans are
-  never collected. A collector must scan image layers, container layers AND volumes
-  (all three refer to blobs) before it deletes anything.
+* Sandbox limits (session 10). A hostile image can still:
+  - write wrong patch plans into `plans/` for other containers (fix: the supervisor
+    computes plans, or one directory per image);
+  - read and change every volume, also those not mounted in it (one SID for all;
+    fix: a SID per volume, added to the token of containers that mount it);
+  - reach services on the host's loopback and LAN, as before (`--network none` is enforced in
+    our own code, not by Windows);
+  - fill the disk (no quota) and use broker memory (64 MiB per request, no thread limit;
+    the supervisor is outside the job);
+  - make junctions in its own directory: with Windows Developer Mode dockerd (`cp`,
+    `commit`) could be led to other files. Not tested.
+* `-m 64m` is too small for a shell pipeline: the forked child runs out of memory
+  (same without the sandbox; what each process commits is not measured yet).
+* Disk use: `plans/` and what crashes leave in `tmp/` are never collected (blobs are: D117).
+  dockerd prunes blobs only while no container runs.
 * apt/dpkg installs are still slow: process start and fork, not the rewriter (D109).
-* Cosmetic: `io_setup (206)` ENOSYS (nginx, mysql) and `rseq (334)` warnings;
-  `stty size` on a pty that was never resized fails (Linux prints `0 0`).
+* Cosmetic: `io_setup (206)` ENOSYS (nginx, mysql) and `rseq (334)` warnings.
 * Registry: no credential support, no retry/resume of downloads.
 * Upper inode mtime/size are not updated on write (size measured on disk).
 * Linear-sweep rewriting can mis-decode data embedded in text (rare with
@@ -1813,9 +1893,38 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   5b8efed: ALL GREEN, 115 steps. Sweep with that code (8dd2c12, same crates): 41 of
   41 images pass, now with `apt-get install` on Debian 12.
 
+### Session 10 (2026-12-21/22)
+* Baseline first: gate `-Stage 5` at 9a2cba0 was ALL GREEN (115 steps).
+* CI: the Linux reference runs never finished (F74); the workflow is fixed but has not run
+  yet: it needs a push. WinDbg (`cdbX64.exe`, 10.0.29708) works from the shell and found
+  why `CreateProcess` fails under the token (F72, F73).
+* S4-02/S4-03 sandbox: spike first (token, Winsock, process start), then
+  sandbox.rs, broker.rs, supervise.rs (D113-D115, F70-F72). All 25 fixtures give the same
+  result with and without it. `supervise::tests::confined` runs itself inside a sandbox
+  and tries plain Win32 calls: win.ini, the user profile, this repository, another container's
+  directory, HKCU, the supervisor process, starting cmd.exe and dockerd's pipe are all
+  refused. With the job check in broker.rs switched off the test fails, as it should.
+* Holes found by reviewing it as an attacker: pid reuse at the broker, a job object made in
+  advance by another container, dockerd's open TCP port (D116).
+* Regressions found by comparing with `WINLINUX_NO_SANDBOX=1`: the host's DNS server and the
+  adapter list (both now come from the supervisor).
+* Fixed on the way: bridge networking on a 172.16/12 LAN (D118, F75), a rare crash of forked
+  children (D119, F76). New: `winlinux prune` (D117).
+* Image sweep (41 images, `-j 2`): 38 passed at once. `elastic` passed alone (151 s with the
+  sandbox, 163 s without; limit 200 s, so it fails when another heavy image runs beside it).
+  `ubuntu` failed once on F76, then on DNS ("Temporary failure resolving") and an empty
+  answer from curl; `wordpress` answered HTTP 200 later than curl's 5 s limit (its page calls
+  api.wordpress.org). During these the laptop was on a phone hotspot and then changed to
+  another WiFi. On the new network both passed (124 s, 77 s of 90 s). The DNS failure was
+  not reproduced, so an engine cause is unlikely but not excluded: if it comes back on a
+  steady network, run `--strace` on it.
+* Test race fixed: `mem_tests::residency_and_sync` failed about 1 run in 200 (another test
+  mapped into the hole it had just made); 0 in 200 since the tests take turns.
+* Gate `-Stage 5` on the final code: ALL GREEN, same steps as the baseline.
+
 ## 9. How to continue (instructions for the next agent)
 
-0. Check §2a for uncommitted work in progress (none at the end of session 9).
+0. Check §2a for uncommitted work in progress (none at the end of session 10).
 1. `git log --oneline -n 10`, read §2 status + §7 open issues + latest §8 entry.
 2. Run `powershell -NoProfile -File scripts/init.ps1` (fmt, clippy, fixtures,
    unit tests). It must print `ALL GREEN`. Fix regressions first.
@@ -1830,9 +1939,12 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 9): S4-02 sandbox: today
-   a guest runs with the user's own Windows rights, so do NOT run untrusted
-   images; blob garbage collection (§7); A1 event-driven readiness; isolation between bridge networks.
+7. Recommended next order (after session 10): push and read the Linux CI result (F74);
+   the sandbox limits in §7 (volume SIDs, plans); A1 event-driven readiness; isolation
+   between bridge networks; S6-03 conformance runs (LTP/gVisor); S5-04 containerd shim.
+   Sandbox debugging: compare with `WINLINUX_NO_SANDBOX=1`; if only the sandbox fails, F73.
+   New code that opens a Windows object by name, a file outside the store or a system
+   service must work under the token: think of `shared()`/`private()` or a broker request.
    Older items: restart_block remaining time, console Ctrl-Z -> SIGTSTP, B2
    ChildTable, D-G1/2 placeholder views. Durability needs real hardware (D64).
    Regression check for real programs: `bash scripts/sweep.sh [-j N] [NAME...]`

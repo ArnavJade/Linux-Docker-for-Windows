@@ -360,9 +360,12 @@
    "acceptance_criteria": [
     "see design doc \u00a75 Stage 4"
    ],
-   "verify_commands": [],
-   "passes": false,
-   "verified_commit": null
+   "verify_commands": [
+    "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
+   ],
+   "passes": true,
+   "verified_commit": "58c6480",
+   "notes": "restricted token + supervisor (D113, D114), not AppContainer; test supervise::tests::confined"
   },
   {
    "id": "S4-03",
@@ -379,7 +382,8 @@
    ],
    "verify_commands": [],
    "passes": false,
-   "verified_commit": null
+   "verified_commit": null,
+   "notes": "broker done (D115); open: disk/tmpfs quotas (ENOSPC)"
   },
   {
    "id": "S5-01",
