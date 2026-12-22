@@ -4,6 +4,7 @@
 use crate::guest::{
     self, cstr, drain, fill, path as gpath, read_val, slice, slice_mut, write, write_val,
 };
+use crate::memory;
 use crate::perm::{MAY_EXEC, MAY_WRITE};
 use crate::vfs::{
     Dev, FdEntry, FileKind, OpenFile, Target, VNode, getrandom, join, stat_to_statx, virt_stat,
@@ -14,7 +15,6 @@ use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_abi::*;
 use engine_cpu::ThreadCtx;
-use engine_cpu::mem::page_up;
 use engine_vfs::inode::{Data, Inode};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -297,7 +297,7 @@ impl Process {
                     return Err(ELOOP);
                 }
                 self.may(&node.inode, crate::perm::open_mask(flags))?;
-                self.vfs.open_node(comps, node, flags)?
+                memory::open_node(self, comps, node, flags)?
             }
             Target::OvMissing { parent, name } => {
                 if !creat {
@@ -467,253 +467,6 @@ impl Process {
             }
         }
         ok(total)
-    }
-
-    fn mmap(&self, a: [u64; 6]) -> R<Flow> {
-        let (addr, len, prot, mut flags, fd, off) =
-            (a[0], a[1], a[2] as u32, a[3] as u32, a[4] as i32, a[5]);
-        if len == 0 || off & 0xfff != 0 {
-            return Err(EINVAL);
-        }
-        // MAP_SHARED_VALIDATE (3) = MAP_SHARED, but MAP_SYNC needs a DAX file system:
-        // EOPNOTSUPP (InnoDB probes it for its redo log, then uses plain MAP_SHARED).
-        // Before this, 3 fell through to the private-copy path and writes were lost.
-        const MAP_SHARED_VALIDATE: u32 = 3;
-        const MAP_SYNC: u32 = 0x80000;
-        if flags & 3 == MAP_SHARED_VALIDATE {
-            if flags & MAP_SYNC != 0 {
-                return Err(EOPNOTSUPP);
-            }
-            flags = flags & !3 | MAP_SHARED;
-        }
-        let fixed = flags & MAP_FIXED != 0;
-        let noreplace = flags & MAP_FIXED_NOREPLACE != 0;
-        let shared = flags & 3 == MAP_SHARED && !fixed && !noreplace;
-        if shared
-            && (flags & MAP_ANONYMOUS != 0
-                || matches!(self.fd(fd as u64)?.kind, FileKind::Dev(Dev::Zero)))
-        {
-            let name = if flags & MAP_ANONYMOUS != 0 {
-                "/dev/zero (deleted)"
-            } else {
-                "/dev/zero"
-            };
-            let s = crate::shm::anon_section(page_up(len))?;
-            let start = self
-                .mem
-                .map_shared(s, 0, len, prot, crate::shm::ACCESS_ALL, name)?;
-            return self.mmap_exec(start, len, prot, name);
-        }
-        if shared && let FileKind::Host { file, .. } = &self.fd(fd as u64)?.kind {
-            let f = self.fd(fd as u64)?;
-            let size = f.size();
-            if off < size {
-                let name = String::from_utf8_lossy(&self.file_path(&f)).into_owned();
-                let (s, access) = crate::shm::file_section(file, f.writable())?;
-                if prot & PROT_WRITE != 0 && !f.writable() {
-                    // SAFETY: closing the section we just created.
-                    unsafe { windows_sys::Win32::Foundation::CloseHandle(s as _) };
-                    return Err(EACCES);
-                }
-                // Only a writable section can be mapped beyond EOF (mem.rs map_view).
-                // shortcut: a longer mapping of a read-only fd stops at EOF.
-                let n = if f.writable() {
-                    len
-                } else {
-                    len.min(size - off)
-                };
-                let start = self.mem.map_shared(s, off, n, prot, access, &name)?;
-                return self.mmap_exec(start, n, prot, &name);
-            }
-        }
-        if flags & MAP_ANONYMOUS != 0 {
-            // MAP_STACK (thread stacks) is unnamed on Linux: only the main stack is
-            // "[stack]", and musl Ruby takes the first "[stack]" line as its own.
-            return ok(self.mem.map(addr, len, prot, fixed, noreplace, "")?);
-        }
-        let f = self.fd(fd as u64)?;
-        if !f.readable() {
-            return Err(EACCES);
-        }
-        if matches!(
-            f.kind,
-            FileKind::Dir { .. } | FileKind::Stdio(_) | FileKind::Pipe(_)
-        ) {
-            return Err(ENODEV);
-        }
-        // shortcut: MAP_SHARED|MAP_FIXED, shared mappings of virtual files and of
-        // ranges past EOF are private copies (no write-back).
-        let name = String::from_utf8_lossy(&self.file_path(&f)).into_owned();
-        let start = self
-            .mem
-            .map(addr, len, PROT_READ | PROT_WRITE, fixed, noreplace, &name)?;
-        if matches!(f.kind, FileKind::Host { .. }) {
-            let backing = engine_cpu::mem::Backing {
-                file: f.clone(),
-                offset: off,
-            };
-            self.mem.set_backing(start, backing);
-        }
-        let n = (len as usize).min(f.size().saturating_sub(off) as usize);
-        if n > 0 {
-            let (mut done, d) = (0, f.direct_io(false));
-            while done < n {
-                let at = Some(off + done as u64);
-                match fill(&self.mem, start + done as u64, n - done, d, |b| {
-                    f.read(b, at)
-                })? {
-                    0 => break,
-                    k => done += k,
-                }
-            }
-        }
-        if prot & PROT_EXEC != 0 {
-            self.rewrite_exec(start, page_up(len), Some((&f, off)))
-                .map_err(|e| {
-                    eprintln!("winlinux: rewrite of {name} failed: {e}");
-                    ENOMEM
-                })?;
-        }
-        if prot != PROT_READ | PROT_WRITE {
-            self.mem.protect(start, page_up(len), prot)?;
-        }
-        ok(start)
-    }
-
-    /// Rewrites newly executable code; of a file mapping only its SHF_EXECINSTR
-    /// sections, since an executable segment may also hold .dynstr/.rela/.rodata
-    /// that the linear sweep would corrupt (D98).
-    fn rewrite_exec(
-        &self,
-        start: u64,
-        len: u64,
-        file: Option<(&OpenFile, u64)>,
-    ) -> Result<(), String> {
-        let read =
-            |f: &OpenFile, at: u64, b: &mut [u8]| f.read(b, Some(at)).is_ok_and(|n| n == b.len());
-        let parts = file
-            .and_then(|(f, off)| engine_cpu::elf::code_ranges(&|at, b| read(f, at, b), off, len))
-            .unwrap_or_else(|| vec![(0, len)]);
-        for (a, b) in parts {
-            self.cpu.on_exec_mapping(&self.mem, start + a, b - a)?;
-        }
-        Ok(())
-    }
-
-    fn mmap_exec(&self, start: u64, len: u64, prot: u32, name: &str) -> R<Flow> {
-        if prot & PROT_EXEC != 0 {
-            self.mem
-                .protect(start, page_up(len), PROT_READ | PROT_WRITE)?;
-            self.cpu
-                .on_exec_mapping(&self.mem, start, page_up(len))
-                .map_err(|e| {
-                    eprintln!("winlinux: rewrite of {name} failed: {e}");
-                    ENOMEM
-                })?;
-            self.mem.protect(start, page_up(len), prot)?;
-        }
-        ok(start)
-    }
-
-    fn mprotect(&self, addr: u64, len: u64, prot: u32) -> R<Flow> {
-        if addr & 0xfff != 0 {
-            return Err(EINVAL);
-        }
-        let len = page_up(len);
-        if !self.mem.check_mapped(addr, len) {
-            return Err(ENOMEM);
-        }
-        if prot & PROT_EXEC != 0 {
-            // Newly executable loaded code (loader without PROT_EXEC at mmap time):
-            // rewrite only the pieces that hold it; JIT/stack memory and code that is
-            // already executable are left alone (D-G4/D-G5, mem.rs exec_sweep_ranges).
-            for (lo, hi) in self.mem.exec_sweep_ranges(addr, len) {
-                self.mem.protect(lo, hi - lo, PROT_READ | PROT_WRITE)?;
-                let file = self.mem.vma_at(lo).and_then(|(s, v)| {
-                    let b = v.backing?;
-                    let f = b.file.downcast::<OpenFile>().ok()?;
-                    Some((f, b.offset + (lo - s)))
-                });
-                self.rewrite_exec(lo, hi - lo, file.as_ref().map(|(f, o)| (&**f, *o)))
-                    .map_err(|e| {
-                        eprintln!("winlinux: rewrite at {lo:#x} failed: {e}");
-                        ENOMEM
-                    })?;
-            }
-        }
-        self.mem.protect(addr, len, prot)?;
-        ok(0)
-    }
-
-    /// msync(2): writes shared file views in the range back to their files.
-    fn msync(&self, addr: u64, len: u64, flags: u64) -> R<Flow> {
-        const MS_ASYNC: u64 = 1;
-        const MS_SYNC: u64 = 4;
-        if addr & 0xfff != 0
-            || flags & !7 != 0
-            || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC
-        {
-            return Err(EINVAL);
-        }
-        let end = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
-        self.mem.sync(addr, end)?;
-        ok(0)
-    }
-
-    /// mincore(2): one byte per page, 1 = resident (every committed page is).
-    fn mincore(&self, addr: u64, len: u64, vec: u64) -> R<Flow> {
-        if addr & 0xfff != 0 {
-            return Err(EINVAL);
-        }
-        let end = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
-        let v = self.mem.residency(addr, end)?;
-        crate::guest::write(&self.mem, vec, &v)?;
-        ok(0)
-    }
-
-    /// madvise(2). Only the advice that changes contents does anything; the rest are
-    /// hints (eager commit makes WILLNEED/POPULATE_* true already).
-    fn madvise(&self, addr: u64, len: u64, advice: i32) -> R<Flow> {
-        if addr & 0xfff != 0 {
-            return Err(EINVAL);
-        }
-        let end = addr.checked_add(page_up(len)).ok_or(EINVAL)?;
-        if len == 0 {
-            return ok(0);
-        }
-        match advice {
-            // DONTNEED, FREE, DONTNEED_LOCKED
-            MADV_DONTNEED | MADV_FREE | 24 => {
-                let refill = &mut |dst: &mut [u8], b: &engine_cpu::mem::Backing, off: u64| {
-                    let Some(f) = b.file.downcast_ref::<OpenFile>() else {
-                        return;
-                    };
-                    let mut done = 0;
-                    while done < dst.len() {
-                        match f.read(&mut dst[done..], Some(off + done as u64)) {
-                            Ok(k) if k > 0 => done += k,
-                            _ => break, // past EOF stays zero
-                        }
-                    }
-                };
-                self.mem.discard(addr, end, advice == MADV_FREE, refill)?;
-                ok(0)
-            }
-            // REMOVE needs hole punching in a shared mapping; Linux returns EINVAL for
-            // private ones and file systems without support, which callers handle.
-            // shortcut: EINVAL also for shared mappings; implement if a user needs it.
-            9 => Err(EINVAL),
-            // NORMAL..WILLNEED, DONTFORK..COLLAPSE (WIPEONFORK/DONTFORK are accepted but
-            // not honoured by fork; shortcut: record them in the VMA when fork.rs can).
-            0..=3 | 10..=23 | 25 => {
-                if !self.mem.check_mapped(addr, end - addr) {
-                    return Err(ENOMEM);
-                }
-                ok(0)
-            }
-            100 | 101 => Err(EPERM), // HWPOISON / SOFT_OFFLINE need CAP_SYS_ADMIN
-            _ => Err(EINVAL),
-        }
     }
 
     /// Opens a virtual node; ptys and /dev/tty depend on the container and session.
@@ -1244,8 +997,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             r
         }
         8 => p.lseek(a[0], a[1] as i64, a[2] as u32),
-        9 => p.mmap(a),
-        10 => p.mprotect(a[0], a[1], a[2] as u32),
+        9 => memory::mmap(p, a),
+        10 => memory::mprotect(p, a[0], a[1], a[2] as u32),
         29 => ok(crate::sysvshm::shmget(p, a[0] as i32, a[1], a[2])?),
         30 => ok(crate::sysvshm::shmat(p, a[0] as i32, a[1], a[2])?),
         31 => ok(crate::sysvshm::shmctl(p, a[0] as i32, a[1], a[2])?),
@@ -1280,11 +1033,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             a[4],
         )?),
         71 => ok(crate::sysvipc::msgctl(p, a[0] as i32, a[1], a[2])?),
-        11 => {
-            p.mem.unmap(a[0], a[1])?;
-            p.cpu.on_code_invalidate(a[0], a[1]);
-            ok(0)
-        }
+        11 => memory::munmap(p, a[0], a[1]),
         12 => ok(p.mem.brk(a[0])),
         13 => {
             let sig = a[0] as usize;
@@ -1520,33 +1269,16 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             std::thread::yield_now();
             ok(0)
         }
-        25 => {
-            if a[3] & MREMAP_FIXED as u64 != 0 {
-                return Err(EINVAL);
-            }
-            ok(p.mem
-                .remap(a[0], a[1], a[2], a[3] & MREMAP_MAYMOVE as u64 != 0)?)
-        }
-        26 => p.msync(a[0], a[1], a[2]),
-        27 => p.mincore(a[0], a[1], a[2]),
-        // mlock, munlock, mlock2: succeed on mapped ranges (RLIMIT_MEMLOCK reports
-        // unlimited). No VirtualLock: it fails past the small default working-set
-        // quota, and "never swapped" means little on a pageable host anyway.
-        149 | 150 | 325 => {
-            if nr == 325 && a[2] & !1 != 0 {
-                return Err(EINVAL); // only MLOCK_ONFAULT
-            }
-            let lo = engine_cpu::mem::page_down(a[0]);
-            let len = page_up((a[0] - lo).checked_add(a[1]).ok_or(EINVAL)?);
-            if !p.mem.check_mapped(lo, len) {
-                return Err(ENOMEM);
-            }
+        25 => memory::mremap(p, a),
+        26 => memory::msync(p, a[0], a[1], a[2]),
+        27 => memory::mincore(p, a[0], a[1], a[2]),
+        149 | 150 | 325 => memory::mlock(p, nr, a[0], a[1], a[2]),
+        151 => memory::mlockall(p, a[0]),
+        152 => {
+            p.mem.unlock_all();
             ok(0)
         }
-        // mlockall: MCL_CURRENT | MCL_FUTURE [| MCL_ONFAULT]; munlockall
-        151 if a[0] & !7 != 0 || a[0] & 3 == 0 => Err(EINVAL),
-        151 | 152 => ok(0),
-        28 => p.madvise(a[0], a[1], a[2] as i32),
+        28 => memory::madvise(p, a[0], a[1], a[2] as i32),
         32 => {
             let f = p.fd(a[0])?;
             ok(p.fds.lock().unwrap().insert(f, false)?)
@@ -2040,9 +1772,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let node = p.vfs.ov.walk(&comps)?;
             p.may(&node.inode, MAY_WRITE)?;
             let f = p.vfs.open_node(comps, node, O_WRONLY)?;
-            truncate(&f, a[1])
+            truncate(p, &f, a[1])
         }
-        77 => truncate(&*p.fd(a[0])?, a[1]),
+        77 => truncate(p, &*p.fd(a[0])?, a[1]),
         79 => {
             let cwd = p.cwd.lock().unwrap().clone();
             let root = p.root.lock().unwrap();
@@ -3028,7 +2760,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                             .map_err(|e| engine_vfs::overlay::io_errno(&e))?
                             .len();
                         if end > cur {
-                            return truncate(&f, end);
+                            return truncate(p, &f, end);
                         }
                         ok(0)
                     }
@@ -3331,7 +3063,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
     }
 }
 
-fn truncate(f: &OpenFile, len: u64) -> R<Flow> {
+fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
     match &f.kind {
         FileKind::Host {
             file,
@@ -3343,8 +3075,7 @@ fn truncate(f: &OpenFile, len: u64) -> R<Flow> {
             if let Some(q) = quota {
                 q.resize(f.size(), len)?;
             }
-            file.set_len(len)
-                .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+            memory::set_len(p, file, len)?;
             crate::inotify::event_at(crate::inotify::IN_MODIFY, comps, node.st_ino(), false);
             ok(0)
         }

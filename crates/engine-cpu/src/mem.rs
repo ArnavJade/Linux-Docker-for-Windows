@@ -5,20 +5,21 @@
 //! 64 KiB-granular reservations made on demand for MAP_FIXED / ET_EXEC addresses
 //! outside it. Inside a reservation Windows commits, decommits and protects at
 //! 4 KiB granularity, which gives Linux semantics for private mappings.
-//! MAP_SHARED memory is a Windows section view. Views need 64 KiB-aligned bases,
-//! so they live in their own address window (SHARED_BASE) instead of the arena;
-//! a fork child maps the same section at the same base (see `views`).
-//! shortcut: no placeholders, so MAP_FIXED shared mappings and growing mremap of
-//! shared memory are unsupported; upgrade to VirtualAlloc2 placeholders if needed.
+//! MAP_SHARED memory is a section view (`section.rs`), at any 4 KiB address: the pages
+//! under it are cut out of their reservation (`cuts`) and given back when it goes. Without
+//! an address it goes to its own window (SHARED_BASE), so the arena stays in one piece;
+//! a fork child maps the same sections at the same addresses (see `frozen`).
+use crate::section::{self, Object, View};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Memory::*;
-use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+
+mod advise;
+mod remap;
 
 pub const PAGE: u64 = 0x1000;
 /// RLIMIT_AS / RLIMIT_DATA soft limits (rlimit.rs keeps them current; one guest process
@@ -43,7 +44,15 @@ pub fn page_up(x: u64) -> u64 {
     x.wrapping_add(PAGE - 1) & !(PAGE - 1)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Vma::flags`.
+pub const LOCKED: u32 = 1; // mlock
+pub const SEALED: u32 = 2; // mseal
+pub const WIPEONFORK: u32 = 4;
+pub const DONTFORK: u32 = 8;
+/// MADV_GUARD_INSTALL: not accessible, whatever `prot` says.
+pub const GUARD: u32 = 16;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vma {
     pub end: u64,
     pub prot: u32,
@@ -52,6 +61,34 @@ pub struct Vma {
     pub shared: bool,
     /// File behind a private file mapping (MADV_DONTNEED re-reads it).
     pub backing: Option<Backing>,
+    pub flags: u32,
+    /// Id of the SysV segment (shmat), 0 = none.
+    pub shm: i32,
+}
+
+impl Vma {
+    /// The protection of its pages.
+    fn page_prot(&self) -> u32 {
+        if self.flags & GUARD != 0 {
+            PROT_NONE
+        } else {
+            self.prot
+        }
+    }
+}
+
+/// Where a new mapping goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    Any,
+    /// There if it is free, else anywhere.
+    Hint(u64),
+    /// MAP_32BIT
+    Low,
+    /// MAP_FIXED
+    Fixed(u64),
+    /// MAP_FIXED_NOREPLACE
+    NoReplace(u64),
 }
 
 /// An opaque file owner (engine-syscalls' open file) and the file offset of the
@@ -74,18 +111,6 @@ impl std::fmt::Debug for Backing {
     }
 }
 
-/// A mapped section view: `section` is owned (closed when the view goes away).
-#[derive(Clone, Copy, Debug)]
-pub struct View {
-    /// Bytes mapped (not page-rounded: file sections can end mid-page).
-    pub size: u64,
-    /// Offset of the view in the section (64 KiB multiple).
-    pub offset: u64,
-    pub section: usize,
-    /// FILE_MAP_* access the view was mapped with.
-    pub access: u32,
-}
-
 pub fn win_prot(prot: u32) -> u32 {
     let (r, w, x) = (
         prot & PROT_READ != 0,
@@ -105,8 +130,7 @@ pub fn win_prot(prot: u32) -> u32 {
 static EARLY: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
 fn reserve(lo: u64, hi: u64) -> bool {
-    // SAFETY: reserving address space at a fixed address; fails cleanly if taken.
-    !unsafe { VirtualAlloc(lo as _, (hi - lo) as usize, MEM_RESERVE, PAGE_NOACCESS) }.is_null()
+    section::reserve(lo, hi - lo).is_some()
 }
 
 /// Forked child, as early as possible: takes the parent's ranges outside the arena.
@@ -129,8 +153,13 @@ struct Inner {
     arena: (u64, u64),
     brk_base: u64,
     brk_cur: u64,
-    /// Section views by base address.
+    /// Section views by base address: together exactly the shared VMAs.
     views: BTreeMap<u64, View>,
+    /// Addresses inside a reservation where one Windows allocation ends and the next
+    /// starts: no VirtualAlloc or VirtualFree call may span them.
+    cuts: BTreeSet<u64>,
+    /// mlockall(MCL_FUTURE)
+    lock_new: bool,
 }
 
 pub struct GuestMemory {
@@ -140,16 +169,20 @@ pub struct GuestMemory {
 impl Drop for GuestMemory {
     fn drop(&mut self) {
         let m = self.inner.get_mut().unwrap();
-        for (&base, v) in &m.views {
-            // SAFETY: our own views/handles; no guest code runs any more.
-            unsafe {
-                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as _ });
-                windows_sys::Win32::Foundation::CloseHandle(v.section as _);
-            }
-        }
-        for &base in std::iter::once(&m.arena.0).chain(m.extra.keys()) {
-            // SAFETY: releasing reservations this GuestMemory made; no guest code runs any more.
+        let views = std::mem::take(&mut m.views);
+        for (&base, v) in &views {
+            v.clone().unmap(base);
+            // SAFETY: the placeholder that the view leaves; no guest code runs any more.
             unsafe { VirtualFree(base as _, 0, MEM_RELEASE) };
+        }
+        let ours = |a: &u64| {
+            (m.arena.0..m.arena.1).contains(a)
+                || (m.extra.range(..=*a).next_back()).is_some_and(|(_, e)| e > a)
+        };
+        let starts = m.cuts.iter().chain([&m.arena.0]).chain(m.extra.keys());
+        for base in starts.filter(|a| ours(a) && !views.contains_key(a)) {
+            // SAFETY: releases an allocation of this GuestMemory; no guest code runs any more.
+            unsafe { VirtualFree(*base as _, 0, MEM_RELEASE) };
         }
     }
 }
@@ -230,7 +263,8 @@ impl Inner {
                     .ok_or(ENOMEM)?;
                 (s, e)
             };
-            let end = hi.min(rhi);
+            let cut = self.cuts.range(cur + 1..).next().copied();
+            let end = hi.min(rhi).min(cut.unwrap_or(hi));
             f(cur.max(rlo), end)?;
             cur = end;
         }
@@ -239,33 +273,28 @@ impl Inner {
 
     /// Reserves any 64 KiB granules of [lo,hi) not yet reserved.
     fn ensure_reserved(&mut self, lo: u64, hi: u64) -> Result<(), i32> {
-        let (a, b) = (lo & !(GRAN - 1), (hi + GRAN - 1) & !(GRAN - 1));
-        if (b <= self.arena.0 || a >= self.arena.1)
-            && (self.extra.range(..b).next_back()).is_none_or(|(_, e)| *e <= a)
-        {
-            // nothing of it is ours yet: one call (HotSpot asks for gigabytes)
-            return if reserve(a, b) {
-                self.extra.insert(a, b);
-                Ok(())
-            } else {
-                Err(ENOMEM)
-            };
-        }
-        let mut g = lo & !(GRAN - 1);
-        while g < hi {
-            let inside = (g >= self.arena.0 && g < self.arena.1)
-                || self
-                    .extra
-                    .range(..=g)
-                    .next_back()
-                    .is_some_and(|(_, e)| *e > g);
-            if !inside {
-                if !reserve(g, g + GRAN) {
-                    return Err(ENOMEM);
-                }
-                self.extra.insert(g, g + GRAN);
+        let (mut at, b) = (lo & !(GRAN - 1), (hi + GRAN - 1) & !(GRAN - 1));
+        // One call for each gap between what is ours (HotSpot asks for gigabytes).
+        while at < b {
+            if at >= self.arena.0 && at < self.arena.1 {
+                at = self.arena.1;
+                continue;
             }
-            g += GRAN;
+            if let Some((_, &e)) = self.extra.range(..=at).next_back()
+                && e > at
+            {
+                at = e;
+                continue;
+            }
+            let mut end = self.extra.range(at..b).next().map_or(b, |(&s, _)| s);
+            if at < self.arena.0 {
+                end = end.min(self.arena.0);
+            }
+            if !reserve(at, end) {
+                return Err(ENOMEM);
+            }
+            self.extra.insert(at, end);
+            at = end;
         }
         Ok(())
     }
@@ -302,84 +331,226 @@ impl Inner {
             return Ok(());
         }
         self.carve(lo, hi);
+        self.split_view(lo);
+        self.split_view(hi);
+        let views: Vec<u64> = self.views.range(lo..hi).map(|(&b, _)| b).collect();
+        for b in views {
+            let mut v = self.views.remove(&b).unwrap();
+            v.unmap(b);
+            section::plain(b, b + v.size);
+        }
         let keys: Vec<u64> = self.vmas.range(lo..hi).map(|(&k, _)| k).collect();
-        let mut shared = false;
         for k in keys {
             let v = self.vmas.remove(&k).unwrap();
             if v.name == crate::cpu::STUB_VMA {
                 crate::cpu::unregister_stub_range(k, v.end);
             }
-            if v.shared {
-                shared = true;
-                let mut old = 0;
-                // SAFETY: pages of one of our views; the view itself stays until unused.
-                unsafe { VirtualProtect(k as _, (v.end - k) as usize, PAGE_NOACCESS, &mut old) };
-            } else {
+            if !v.shared {
                 self.decommit(k, v.end)?;
             }
-        }
-        if shared {
-            self.drop_unused_views();
         }
         Ok(())
     }
 
-    /// Unmaps views no VMA refers to any more.
-    fn drop_unused_views(&mut self) {
-        let dead: Vec<u64> = self
-            .views
-            .iter()
-            .filter(|(b, v)| !self.overlaps(**b, **b + v.size))
-            .map(|(b, _)| *b)
-            .collect();
-        for b in dead {
-            let v = self.views.remove(&b).unwrap();
-            // SAFETY: our own view and section handle, no VMA uses them.
-            unsafe {
-                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: b as _ });
-                windows_sys::Win32::Foundation::CloseHandle(v.section as _);
+    fn sealed(&self, lo: u64, hi: u64) -> Result<(), i32> {
+        let any = self.pieces(lo, hi).iter().any(|p| p.3.flags & SEALED != 0);
+        if any { Err(EPERM) } else { Ok(()) }
+    }
+
+    /// Chooses the address for a new mapping of `len` bytes; what was at a fixed one is
+    /// unmapped. The range is reserved.
+    fn place(&mut self, at: At, len: u64, shared: bool) -> Result<u64, i32> {
+        let start = match at {
+            At::Fixed(a) | At::NoReplace(a) => {
+                if a & (PAGE - 1) != 0 || a.checked_add(len).is_none_or(|e| e > (1 << 47)) {
+                    return Err(EINVAL);
+                }
+                if self.overlaps(a, a + len) {
+                    if at == At::NoReplace(a) {
+                        return Err(EEXIST);
+                    }
+                    self.sealed(a, a + len)?;
+                    self.unmap(a, a + len)?;
+                }
+                a
             }
+            At::Low => {
+                let mut a = 0x4000_0000;
+                while a + len <= 0x8000_0000 {
+                    if !self.overlaps(a, a + len) && self.ensure_reserved(a, a + len).is_ok() {
+                        return Ok(a);
+                    }
+                    a += GRAN;
+                }
+                return Err(ENOMEM);
+            }
+            At::Hint(a)
+                if page_down(a) >= self.arena.0
+                    && page_down(a).saturating_add(len) <= self.arena.1
+                    && !self.overlaps(page_down(a), page_down(a) + len) =>
+            {
+                page_down(a)
+            }
+            // Without the window (the host has something there) the arena will do.
+            At::Any | At::Hint(_) => (shared && self.window())
+                .then(|| self.find_free_shared(len))
+                .flatten()
+                .or_else(|| self.find_free_top_down(len))
+                .ok_or(ENOMEM)?,
+        };
+        self.ensure_reserved(start, start + len)?;
+        Ok(start)
+    }
+
+    fn window(&mut self) -> bool {
+        self.ensure_reserved(SHARED_BASE, SHARED_BASE + SHARED_SIZE)
+            .is_ok()
+    }
+
+    /// Makes unused, reserved [lo, hi) one placeholder.
+    fn punch(&mut self, lo: u64, hi: u64) -> Result<(), i32> {
+        let mut parts = 0;
+        self.chunks(lo, hi, |a, b| {
+            parts += 1;
+            section::split(a, b).then_some(()).ok_or(ENOMEM)
+        })?;
+        if parts > 1 && !section::join(lo, hi) {
+            return Err(ENOMEM);
+        }
+        let inner: Vec<u64> = self.cuts.range(lo..=hi).copied().collect();
+        for c in inner {
+            self.cuts.remove(&c);
+        }
+        self.cuts.extend([lo, hi]);
+        Ok(())
+    }
+
+    /// Shows `obj` from `offset` on in unused, reserved [lo, hi).
+    fn show(
+        &mut self,
+        lo: u64,
+        hi: u64,
+        prot: u32,
+        obj: &Arc<Object>,
+        offset: u64,
+    ) -> Result<(), i32> {
+        self.punch(lo, hi)?;
+        let mut v = View {
+            size: hi - lo,
+            offset,
+            obj: obj.clone(),
+            mapped: 0,
+        };
+        let r = v.map(lo);
+        self.views.insert(lo, v);
+        r.and_then(|_| self.protect_views(lo, hi, prot))
+            .inspect_err(|_| {
+                let mut v = self.views.remove(&lo).unwrap();
+                v.unmap(lo);
+                section::plain(lo, hi);
+            })
+    }
+
+    /// The parts of [lo, hi) with a view behind them: (from, to, base of the view).
+    fn view_parts(&self, lo: u64, hi: u64) -> Vec<(u64, u64, u64)> {
+        let first = self.views.range(..=lo).next_back().map_or(lo, |(&b, _)| b);
+        self.views
+            .range(first..hi)
+            .map(|(&b, v)| (b.max(lo), (b + v.mapped).min(hi), b))
+            .filter(|(a, b, _)| a < b)
+            .collect()
+    }
+
+    fn view_at(&self, addr: u64) -> Option<(u64, &View)> {
+        let (&b, v) = self.views.range(..=addr).next_back()?;
+        (addr - b < v.size).then_some((b, v))
+    }
+
+    /// Fails with EACCES if a view in [lo, hi) can never have `prot`. A writable file gets
+    /// the right to be executed here, when it is first asked for.
+    /// shortcut: not a read-only one, whose code would run without being rewritten.
+    fn allow(&mut self, lo: u64, hi: u64, prot: u32) -> Result<(), i32> {
+        let first = self.view_at(lo).ok_or(EACCES)?.0;
+        let views: Vec<u64> = self.views.range(first..hi).map(|(&b, _)| b).collect();
+        for b in views {
+            let v = self.views.get_mut(&b).unwrap();
+            if v.obj.write && v.obj.ino != 0 && !v.obj.exec && prot & PROT_EXEC != 0 {
+                v.obj = v.obj.with_exec().ok_or(EACCES)?;
+                self.remap_view(b);
+            } else if !v.obj.allows(prot) {
+                return Err(EACCES);
+            }
+        }
+        Ok(())
+    }
+
+    fn protect_views(&self, lo: u64, hi: u64, prot: u32) -> Result<(), i32> {
+        for (a, b, _) in self.view_parts(lo, hi) {
+            let mut old = 0;
+            // SAFETY: pages of one of our section views.
+            if unsafe { VirtualProtect(a as _, (b - a) as usize, win_prot(prot), &mut old) } == 0 {
+                return Err(EACCES);
+            }
+        }
+        Ok(())
+    }
+
+    /// Maps the view at `base` again, after its file or its bounds changed.
+    fn remap_view(&mut self, base: u64) {
+        let v = self.views.get_mut(&base).unwrap();
+        v.unmap(base);
+        // On an error nothing is mapped; `fault_in` tries again.
+        let _ = v.map(base);
+        let end = base + v.size;
+        for (_, a, b, v) in self.pieces(base, end) {
+            let _ = self.protect_views(a, b, v.page_prot());
         }
     }
 
-    fn find_free_shared(&self, size: u64) -> Option<u64> {
+    /// Makes `at` a border between two views.
+    fn split_view(&mut self, at: u64) {
+        let Some((base, _)) = self.view_at(at).filter(|v| v.0 < at) else {
+            return;
+        };
+        let v = self.views.get_mut(&base).unwrap();
+        v.unmap(base);
+        section::split(base, at);
+        let upper = View {
+            size: base + v.size - at,
+            offset: v.offset + (at - base),
+            ..v.clone()
+        };
+        v.size = at - base;
+        self.views.insert(at, upper);
+        self.cuts.insert(at);
+        self.remap_view(base);
+        self.remap_view(at);
+    }
+
+    fn find_free_shared(&self, len: u64) -> Option<u64> {
         let mut cur = SHARED_BASE;
-        for (&b, v) in &self.views {
-            if b >= cur + size {
+        for (&s, v) in self.vmas.range(SHARED_BASE..SHARED_BASE + SHARED_SIZE) {
+            if s >= cur + len {
                 break;
             }
-            cur = cur.max((b + v.size + GRAN - 1) & !(GRAN - 1));
+            cur = (v.end + GRAN - 1) & !(GRAN - 1);
         }
-        (cur + size <= SHARED_BASE + SHARED_SIZE).then_some(cur)
+        (cur + len <= SHARED_BASE + SHARED_SIZE).then_some(cur)
+    }
+
+    fn insert(&mut self, start: u64, mut v: Vma) {
+        if self.lock_new && v.name != crate::cpu::STUB_VMA {
+            v.flags |= LOCKED;
+        }
+        self.vmas.insert(start, v);
     }
 }
 
 impl GuestMemory {
     pub fn new() -> Result<GuestMemory, String> {
-        // SAFETY: plain address-space reservation.
-        let mut p = unsafe {
-            VirtualAlloc(
-                ARENA_BASE as _,
-                ARENA_SIZE as usize,
-                MEM_RESERVE,
-                PAGE_NOACCESS,
-            )
-        };
-        if p.is_null() {
-            // SAFETY: as above, OS-chosen base.
-            p = unsafe {
-                VirtualAlloc(
-                    std::ptr::null(),
-                    ARENA_SIZE as usize,
-                    MEM_RESERVE,
-                    PAGE_NOACCESS,
-                )
-            };
-        }
-        if p.is_null() {
-            return Err("cannot reserve guest arena".into());
-        }
-        let a = p as u64;
+        let a = section::reserve(ARENA_BASE, ARENA_SIZE)
+            .or_else(|| section::reserve(0, ARENA_SIZE))
+            .ok_or("cannot reserve guest arena")?;
         Ok(GuestMemory {
             inner: Mutex::new(Inner {
                 vmas: BTreeMap::new(),
@@ -388,14 +559,18 @@ impl GuestMemory {
                 brk_base: 0,
                 brk_cur: 0,
                 views: BTreeMap::new(),
+                cuts: BTreeSet::new(),
+                lock_new: false,
             }),
         })
     }
 
-    /// Reserved ranges outside the arena, neighbours merged.
+    /// Reserved ranges outside the arena and the window, neighbours merged.
     pub fn outside(&self) -> Vec<(u64, u64)> {
         let mut v: Vec<(u64, u64)> = Vec::new();
-        for (&s, &e) in &self.inner.lock().unwrap().extra {
+        let m = self.inner.lock().unwrap();
+        let in_window = |a: u64| (SHARED_BASE..SHARED_BASE + SHARED_SIZE).contains(&a);
+        for (&s, &e) in m.extra.iter().filter(|(s, _)| !in_window(**s)) {
             match v.last_mut() {
                 Some(l) if l.1 == s => l.1 = e,
                 _ => v.push((s, e)),
@@ -404,139 +579,102 @@ impl GuestMemory {
         v
     }
 
-    /// mmap(MAP_SHARED): maps `len` bytes of `section` from byte `offset` (page
-    /// multiple). Takes ownership of `section` (closed on failure too). `access` is
-    /// the FILE_MAP_* access the section allows; `prot` is applied on top.
+    /// mmap(MAP_SHARED): shows `len` bytes of `obj` from byte `offset` (page multiple) on.
     pub fn map_shared(
         &self,
-        section: usize,
-        offset: u64,
+        at: At,
         len: u64,
         prot: u32,
-        access: u32,
+        obj: &Arc<Object>,
+        offset: u64,
         name: &str,
     ) -> Result<u64, i32> {
-        let close = || {
-            // SAFETY: the caller handed us this handle.
-            unsafe { windows_sys::Win32::Foundation::CloseHandle(section as _) };
-        };
-        let delta = offset % GRAN;
-        // exact bytes: a file section may end mid-page, and a view may not exceed it
-        let size = delta + len;
+        let len = page_up(len);
+        if len == 0 || len > (1 << 46) {
+            return Err(ENOMEM);
+        }
+        if !obj.allows(prot) {
+            return Err(EACCES);
+        }
         let mut m = self.inner.lock().unwrap();
-        if m.over_limit(page_up(len), false) {
-            close();
+        if m.over_limit(len, false) {
             return Err(ENOMEM);
         }
-        let Some(base) = m.find_free_shared((size + GRAN - 1) & !(GRAN - 1)) else {
-            close();
-            return Err(ENOMEM);
-        };
-        let view = View {
-            size,
-            offset: offset - delta,
-            section,
-            access,
-        };
-        if let Err(e) = map_view(base, &view) {
-            close();
-            return Err(e);
-        }
-        let start = base + delta;
-        let end = start + page_up(len);
-        // Protect before recording: a refused prot (PROT_EXEC on a non-exec section)
-        // must not leave a VMA behind that the next fork cannot rebuild.
-        if let Err(e) = set_prot(base, start - base, PROT_NONE)
-            .and_then(|_| set_prot(start, end - start, prot))
-            .and_then(|_| set_prot(end, page_up(base + size).saturating_sub(end), PROT_NONE))
-        {
-            // SAFETY: unmapping the view we just mapped; nothing else refers to it yet.
-            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: base as _ }) };
-            close();
-            return Err(e);
-        }
-        m.views.insert(base, view);
-        m.vmas.insert(
+        let start = m.place(at, len, true)?;
+        m.show(start, start + len, prot, obj, offset)?;
+        m.insert(
             start,
             Vma {
-                end,
+                end: start + len,
                 prot,
                 name: name.to_string(),
                 shared: true,
-                backing: None,
+                ..Default::default()
             },
         );
         Ok(start)
     }
 
-    /// A fault at `addr` in a mapping that reaches beyond its file's end: Some(true) if the
-    /// file has grown over it since (the page is usable now), Some(false) if it is still
-    /// past EOF (SIGBUS), None for any other fault.
+    /// A fault at `addr` (`need`: PROT_* bits, one of which allows the access) in a shared
+    /// mapping: Some(true) = the page is usable now (its file has grown, or its view was
+    /// away for a moment), Some(false) = past the end of the file (SIGBUS), None for any
+    /// other fault.
     /// shortcut: only guest instructions get here; a syscall buffer in such a page is
     /// EFAULT until the guest has touched it.
-    pub fn grow_to(&self, addr: u64, write: bool) -> Option<bool> {
-        let m = self.inner.lock().unwrap();
+    pub fn fault_in(&self, addr: u64, need: u32) -> Option<bool> {
+        let mut m = self.inner.lock().unwrap();
         let (_, v) = m.vmas.range(..=addr).next_back()?;
-        let need = if write {
-            PROT_WRITE
-        } else {
-            PROT_READ | PROT_WRITE | PROT_EXEC
-        };
-        if addr >= v.end || !v.shared || v.prot & need == 0 {
+        let prot = v.page_prot();
+        if addr >= v.end || !v.shared || prot & need == 0 {
             return None;
         }
-        let (&base, view) = m.views.range(..=addr).next_back()?;
-        let mut len = mapped_file_len(base)? as i64;
-        if view.offset + (addr - base) >= page_up(len as u64) {
+        let page = page_down(addr);
+        let (base, view) = m.view_at(addr)?;
+        if view.offset + (page - base) >= view.obj.len() {
             return Some(false);
         }
-        let (mut byte, mut n) = (0u8, 0);
-        // SAFETY: our own section handle (the lock keeps the view); ReadProcessMemory
-        // probes the page without faulting.
-        Some(unsafe {
-            NtExtendSection(view.section, &mut len);
-            ReadProcessMemory(-1isize as _, addr as _, (&raw mut byte).cast(), 1, &mut n) != 0
-        })
+        if page - base >= view.mapped || !readable(page) && prot & PROT_READ != 0 {
+            m.remap_view(base);
+        }
+        let there = m.view_at(addr).is_some_and(|(b, v)| page - b < v.mapped);
+        Some(there && m.protect_views(page, page + PAGE, prot).is_ok())
     }
 
-    /// Section views (base, view) for fork snapshots.
-    pub fn views(&self) -> Vec<(u64, View)> {
-        self.inner
-            .lock()
-            .unwrap()
+    /// Runs `f` while no view of the file `ino` is mapped: Windows does not shorten a file
+    /// that has one. Other threads that touch the pages wait in `fault_in`.
+    pub fn without_views<R>(&self, ino: u64, f: impl FnOnce() -> R) -> R {
+        let mut m = self.inner.lock().unwrap();
+        let mine: Vec<u64> = m
             .views
             .iter()
-            .map(|(&b, v)| (b, *v))
-            .collect()
+            .filter(|(_, v)| v.obj.ino == ino)
+            .map(|(&b, _)| b)
+            .collect();
+        for b in &mine {
+            m.views.get_mut(b).unwrap().unmap(*b);
+        }
+        let r = f();
+        for b in mine {
+            m.remap_view(b);
+        }
+        r
     }
 
-    /// Fork child: maps a parent's view at the same base (the VMAs follow with
-    /// `restore_shared_vma`). Takes ownership of `view.section`.
-    pub fn restore_view(&self, base: u64, view: View) -> Result<(), i32> {
-        map_view(base, &view)?;
-        set_prot(base, page_up(view.size), PROT_NONE)?;
-        self.inner.lock().unwrap().views.insert(base, view);
-        Ok(())
+    /// Fork child: shows what the parent has at `base` (the VMAs follow with `restore_vma`).
+    pub fn restore_view(&self, base: u64, v: &View) -> Result<(), i32> {
+        let mut m = self.inner.lock().unwrap();
+        if (SHARED_BASE..SHARED_BASE + SHARED_SIZE).contains(&base) {
+            m.window();
+        }
+        m.ensure_reserved(base, base + v.size)?;
+        m.show(base, base + v.size, PROT_NONE, &v.obj, v.offset)
     }
 
-    pub fn restore_shared_vma(
-        &self,
-        start: u64,
-        end: u64,
-        prot: u32,
-        name: &str,
-    ) -> Result<(), i32> {
-        set_prot(start, end - start, prot)?;
-        self.inner.lock().unwrap().vmas.insert(
-            start,
-            Vma {
-                end,
-                prot,
-                name: name.to_string(),
-                shared: true,
-                backing: None,
-            },
-        );
+    /// Fork child: a shared VMA over the views made before.
+    pub fn restore_vma(&self, start: u64, v: Vma) -> Result<(), i32> {
+        let mut m = self.inner.lock().unwrap();
+        m.protect_views(start, v.end, v.page_prot())?;
+        m.vmas.insert(start, v);
         Ok(())
     }
 
@@ -548,7 +686,7 @@ impl GuestMemory {
         f: impl FnOnce((u64, u64), u64, Vec<(u64, View)>, Vec<(u64, Vma)>) -> R,
     ) -> R {
         let m = self.inner.lock().unwrap();
-        let views = m.views.iter().map(|(&b, v)| (b, *v)).collect();
+        let views = m.views.iter().map(|(&b, v)| (b, v.clone())).collect();
         let vmas = m.vmas.iter().map(|(&s, v)| (s, v.clone())).collect();
         f((m.brk_base, m.brk_cur), m.arena.0, views, vmas)
     }
@@ -557,8 +695,7 @@ impl GuestMemory {
         self.inner.lock().unwrap().arena
     }
 
-    /// mmap for anonymous private memory. Returns zeroed pages.
-    /// `addr`: hint, or exact address when `fixed`. `noreplace` = MAP_FIXED_NOREPLACE.
+    /// `map_at` for a hint, or an exact address when `fixed` or `noreplace`.
     pub fn map(
         &self,
         addr: u64,
@@ -568,49 +705,38 @@ impl GuestMemory {
         noreplace: bool,
         name: &str,
     ) -> Result<u64, i32> {
+        let at = match (fixed, noreplace) {
+            (_, true) => At::NoReplace(addr),
+            (true, _) => At::Fixed(addr),
+            _ => At::Hint(addr),
+        };
+        self.map_at(at, len, prot, name)
+    }
+
+    /// mmap for anonymous private memory. Returns zeroed pages.
+    pub fn map_at(&self, at: At, len: u64, prot: u32, name: &str) -> Result<u64, i32> {
         let len = page_up(len);
         if len == 0 || len > (1 << 46) {
             return Err(if len == 0 { EINVAL } else { ENOMEM });
         }
         let mut m = self.inner.lock().unwrap();
         // shortcut: a MAP_FIXED replace is not counted (it only shrinks or keeps the total).
-        if !(fixed && m.overlaps(addr, addr.saturating_add(len)))
+        if !matches!(at, At::Fixed(a) if m.overlaps(a, a.saturating_add(len)))
             && m.over_limit(len, prot & PROT_WRITE != 0)
         {
             return Err(ENOMEM);
         }
-        let start = if fixed || noreplace {
-            if addr & (PAGE - 1) != 0 || addr.checked_add(len).is_none_or(|e| e > (1 << 47)) {
-                return Err(EINVAL);
-            }
-            if m.overlaps(addr, addr + len) {
-                if noreplace {
-                    return Err(EEXIST);
-                }
-                m.unmap(addr, addr + len)?;
-            }
-            addr
-        } else if addr != 0
-            && page_down(addr) >= m.arena.0
-            && page_down(addr) + len <= m.arena.1
-            && !m.overlaps(page_down(addr), page_down(addr) + len)
-        {
-            page_down(addr)
-        } else {
-            m.find_free_top_down(len).ok_or(ENOMEM)?
-        };
-        m.ensure_reserved(start, start + len)?;
+        let start = m.place(at, len, false)?;
         if prot != PROT_NONE {
             m.commit(start, start + len, prot)?;
         }
-        m.vmas.insert(
+        m.insert(
             start,
             Vma {
                 end: start + len,
                 prot,
                 name: name.to_string(),
-                shared: false,
-                backing: None,
+                ..Default::default()
             },
         );
         Ok(start)
@@ -660,39 +786,52 @@ impl GuestMemory {
         if addr & (PAGE - 1) != 0 || len == 0 {
             return Err(EINVAL);
         }
-        self.inner.lock().unwrap().unmap(addr, addr + page_up(len))
+        let hi = addr.checked_add(page_up(len)).filter(|e| *e <= 1 << 47);
+        let hi = hi.ok_or(EINVAL)?;
+        let mut m = self.inner.lock().unwrap();
+        m.sealed(addr, hi)?;
+        m.unmap(addr, hi)
     }
 
+    /// exec: unmaps everything, sealed or not.
+    pub fn clear(&self) {
+        let mut m = self.inner.lock().unwrap();
+        m.lock_new = false;
+        let _ = m.unmap(0, 1 << 47);
+    }
+
+    /// mprotect: changes one VMA after the other, up to the first hole (ENOMEM) or the
+    /// first mapping that does not allow `prot` (EACCES), as Linux does.
     pub fn protect(&self, addr: u64, len: u64, prot: u32) -> Result<(), i32> {
         if addr & (PAGE - 1) != 0 {
             return Err(EINVAL);
         }
-        let (lo, hi) = (addr, addr + page_up(len));
+        let hi = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
         let mut m = self.inner.lock().unwrap();
-        if !m.covered(lo, hi) {
-            return Err(ENOMEM);
-        }
-        m.carve(lo, hi);
-        // Windows state first, then the VMA, one VMA at a time (D-G9): on an error the
-        // VMAs already done are changed, as with Linux's partial mprotect.
-        let todo: Vec<(u64, u64, bool)> = m
-            .vmas
-            .range(lo..hi)
-            .map(|(&s, v)| (s, v.end, v.shared))
-            .collect();
-        for (s, e, shared) in todo {
-            if shared {
-                set_prot(s, e - s, prot).map_err(|_| EACCES)?;
+        m.sealed(addr, hi)?;
+        let mut cur = addr;
+        while cur < hi {
+            let v = m.vmas.range(..=cur).next_back();
+            let end = v.map(|(_, v)| v.end).filter(|e| *e > cur).ok_or(ENOMEM)?;
+            let end = end.min(hi);
+            m.carve(cur, end);
+            let v = m.vmas[&cur].clone();
+            // Windows state first, then the VMA (D-G9).
+            if v.shared {
+                m.allow(cur, end, prot)?;
+                m.protect_views(cur, end, prot)?;
+            } else if v.flags & GUARD != 0 {
+                // stays out of reach until MADV_GUARD_REMOVE
             } else if prot == PROT_NONE {
-                m.noaccess(s, e)?;
+                m.noaccess(cur, end)?;
             } else {
-                m.commit(s, e, prot)?;
+                m.commit(cur, end, prot)?;
             }
-            let v = m.vmas.get_mut(&s).unwrap();
-            v.prot = prot;
+            m.vmas.get_mut(&cur).unwrap().prot = prot;
             if prot & PROT_EXEC != 0 && v.name == crate::cpu::STUB_VMA {
-                crate::cpu::register_stub_range(s, e);
+                crate::cpu::register_stub_range(cur, end);
             }
+            cur = end;
         }
         Ok(())
     }
@@ -734,7 +873,11 @@ impl GuestMemory {
         let mut cur = addr;
         while cur < hi {
             match m.vmas.range(..=cur).next_back() {
-                Some((_, v)) if v.end > cur && v.prot & prot == prot && v.prot != PROT_NONE => {
+                Some((_, v))
+                    if v.end > cur
+                        && v.page_prot() & prot == prot
+                        && v.page_prot() != PROT_NONE =>
+                {
                     cur = v.end
                 }
                 _ => return false,
@@ -747,8 +890,7 @@ impl GuestMemory {
     /// same offset in every process.
     pub fn shared_offset(&self, addr: u64) -> Option<u64> {
         let m = self.inner.lock().unwrap();
-        let (base, v) = m.views.range(..=addr).next_back()?;
-        (addr - base < v.size).then_some(v.offset + (addr - base))
+        m.view_at(addr).map(|(base, v)| v.offset + (addr - base))
     }
 
     pub fn vma_at(&self, addr: u64) -> Option<(u64, Vma)> {
@@ -816,142 +958,11 @@ impl GuestMemory {
         m.brk_cur
     }
 
-    /// mremap without MREMAP_MAYMOVE support for moving (in-place grow/shrink only),
-    /// or with MAYMOVE by copy.
-    pub fn remap(&self, old: u64, old_len: u64, new_len: u64, may_move: bool) -> Result<u64, i32> {
-        if old & (PAGE - 1) != 0 || new_len == 0 {
-            return Err(EINVAL);
-        }
-        let (old_len, new_len) = (page_up(old_len), page_up(new_len));
-        let (_, v) = self.vma_at(old).ok_or(EFAULT)?;
-        if !self.check_mapped(old, old_len) {
-            return Err(EFAULT);
-        }
-        if v.shared && new_len > old_len {
-            return Err(ENOMEM); // see module shortcut
-        }
-        if new_len <= old_len {
-            if new_len < old_len {
-                self.unmap(old + new_len, old_len - new_len)?;
-            }
-            return Ok(old);
-        }
-        let grow = new_len - old_len;
-        if self
-            .map(old + old_len, grow, v.prot, false, true, &v.name)
-            .is_ok()
-        {
-            return Ok(old);
-        }
-        if !may_move {
-            return Err(ENOMEM);
-        }
-        let new = self.map(0, new_len, PROT_READ | PROT_WRITE, false, false, &v.name)?;
-        // SAFETY: both ranges are mapped (checked above / just mapped), and do not overlap.
-        unsafe {
-            std::ptr::copy_nonoverlapping(old as *const u8, new as *mut u8, old_len as usize)
-        };
-        if v.prot != PROT_READ | PROT_WRITE {
-            self.protect(new, new_len, v.prot)?;
-        }
-        self.unmap(old, old_len)?;
-        Ok(new)
-    }
-
     /// Records the file behind the private file mapping that starts at `start`.
     pub fn set_backing(&self, start: u64, backing: Backing) {
         if let Some(v) = self.inner.lock().unwrap().vmas.get_mut(&start) {
             v.backing = Some(backing);
         }
-    }
-
-    /// madvise(MADV_DONTNEED / MADV_FREE) of private memory in [lo, hi) (page
-    /// aligned): anonymous pages read back as zero and their physical memory goes back
-    /// to Windows (decommit + recommit, nothing is touched). Private file pages are
-    /// re-read through `refill(dst, backing, file_offset)`; with `anon_only` (MADV_FREE)
-    /// they are skipped. Shared pages keep their contents. Err(ENOMEM) if part of the
-    /// range is unmapped; the mapped parts are still processed, as on Linux.
-    pub fn discard(
-        &self,
-        lo: u64,
-        hi: u64,
-        anon_only: bool,
-        refill: &mut dyn FnMut(&mut [u8], &Backing, u64),
-    ) -> Result<(), i32> {
-        let m = self.inner.lock().unwrap();
-        for (s, a, b, v) in m.pieces(lo, hi) {
-            // Code of file/ELF mappings was rewritten in place: re-reading it would bring
-            // back raw syscalls, so it (and files whose backing is unknown) keeps its bytes.
-            // shortcut: no backing after fork/mremap => contents kept, not re-read.
-            let file_like = v.backing.is_some() || v.name.starts_with('/') || v.name == "[image]";
-            let refile = v.backing.as_ref().filter(|_| v.prot & PROT_EXEC == 0);
-            if v.shared || (file_like && (anon_only || refile.is_none())) {
-                continue;
-            }
-            m.decommit(a, b)?;
-            if v.prot == PROT_NONE {
-                continue; // a later mprotect commits fresh zero pages
-            }
-            let Some(bk) = refile else {
-                m.commit(a, b, v.prot)?;
-                continue;
-            };
-            m.commit(a, b, PROT_READ | PROT_WRITE)?;
-            // SAFETY: [a, b) was just committed RW, and the lock keeps it mapped.
-            let dst = unsafe { std::slice::from_raw_parts_mut(a as *mut u8, (b - a) as usize) };
-            refill(dst, bk, bk.offset + (a - s));
-            if v.prot != PROT_READ | PROT_WRITE {
-                m.commit(a, b, v.prot)?;
-            }
-        }
-        if m.covered(lo, hi) {
-            Ok(())
-        } else {
-            Err(ENOMEM)
-        }
-    }
-
-    /// msync: flushes the shared views in [lo, hi) to their files (FlushViewOfFile
-    /// hands dirty pages to the file system). Err(ENOMEM) if part of the range is
-    /// unmapped; the mapped parts are still flushed, as on Linux.
-    /// shortcut: MS_SYNC does not FlushFileBuffers (no file handle in View); data
-    /// reaches the OS cache, not the disk, until a guest fsync. Store the file handle
-    /// when a durable mmapped DB needs it.
-    pub fn sync(&self, lo: u64, hi: u64) -> Result<(), i32> {
-        let m = self.inner.lock().unwrap();
-        for (_, a, b, v) in m.pieces(lo, hi) {
-            if v.shared {
-                // SAFETY: [a, b) lies in one of our mapped views (the lock keeps it).
-                // Fails harmlessly for pagefile-backed sections.
-                unsafe { FlushViewOfFile(a as _, (b - a) as usize) };
-            }
-        }
-        if m.covered(lo, hi) {
-            Ok(())
-        } else {
-            Err(ENOMEM)
-        }
-    }
-
-    /// mincore: one byte per page of [lo, hi), 1 if committed (resident as far as the
-    /// guest can tell), 0 if only reserved. Err(ENOMEM) if part of it is unmapped.
-    pub fn residency(&self, lo: u64, hi: u64) -> Result<Vec<u8>, i32> {
-        let m = self.inner.lock().unwrap();
-        if !m.covered(lo, hi) {
-            return Err(ENOMEM);
-        }
-        let mut out = Vec::with_capacity(((hi - lo) / PAGE) as usize);
-        let mut cur = lo;
-        while cur < hi {
-            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            // SAFETY: querying our own address range into a local struct.
-            unsafe { VirtualQuery(cur as _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
-            let end = (mbi.BaseAddress as u64 + mbi.RegionSize as u64).clamp(cur + PAGE, hi);
-            let r = (mbi.State == MEM_COMMIT) as u8;
-            out.resize(out.len() + ((end - cur) / PAGE) as usize, r);
-            cur = end;
-        }
-        Ok(out)
     }
 
     /// True if every byte of [addr, addr+len) is inside some VMA (any protection).
@@ -960,82 +971,14 @@ impl GuestMemory {
     }
 }
 
-fn map_view(base: u64, v: &View) -> Result<(), i32> {
-    // SAFETY: mapping a section we own at a free 64 KiB-aligned address of our window.
-    let p = unsafe {
-        MapViewOfFileEx(
-            v.section as _,
-            v.access,
-            (v.offset >> 32) as u32,
-            v.offset as u32,
-            v.size as usize,
-            base as _,
-        )
-    };
-    if p.Value as u64 == base {
-        return Ok(());
+/// Can the host read this page? (ReadProcessMemory probes without faulting.)
+fn readable(page: u64) -> bool {
+    let (mut byte, mut n) = (0u8, 0);
+    // SAFETY: reads one byte of our own process into a local.
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        ReadProcessMemory(-1isize as _, page as _, (&raw mut byte).cast(), 1, &mut n) != 0
     }
-    // A file section smaller than the view (LMDB, bolt map far beyond EOF, then grow the
-    // file): Windows maps it as an extendable view, for sections opened for writing.
-    let (mut at, mut offset, mut size) = (base as usize, v.offset as i64, v.size as usize);
-    // SAFETY: maps our section at the free address `base`; out-pointers are locals.
-    let st = unsafe {
-        NtMapViewOfSection(
-            v.section,
-            -1,
-            &mut at,
-            0,
-            0,
-            &mut offset,
-            &mut size,
-            2, // ViewUnmap: not inherited
-            MEM_RESERVE,
-            PAGE_READWRITE,
-        )
-    };
-    if st < 0 { Err(ENOMEM) } else { Ok(()) }
-}
-
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtMapViewOfSection(
-        section: usize,
-        process: isize,
-        base: *mut usize,
-        zero_bits: usize,
-        commit: usize,
-        offset: *mut i64,
-        size: *mut usize,
-        inherit: u32,
-        kind: u32,
-        protect: u32,
-    ) -> i32;
-    fn NtExtendSection(section: usize, size: *mut i64) -> i32;
-}
-
-/// Current length of the file mapped at `base`.
-fn mapped_file_len(base: u64) -> Option<u64> {
-    let mut b = [0u16; 1024];
-    // SAFETY: the buffer and its length match.
-    let n = unsafe { K32GetMappedFileNameW(-1isize as _, base as _, b.as_mut_ptr(), 1024) };
-    let name = String::from_utf16(&b[..n as usize])
-        .ok()
-        .filter(|n| !n.is_empty())?;
-    std::fs::metadata(format!(r"\\?\GLOBALROOT{name}"))
-        .ok()
-        .map(|m| m.len())
-}
-
-fn set_prot(at: u64, len: u64, prot: u32) -> Result<(), i32> {
-    if len == 0 {
-        return Ok(());
-    }
-    let mut old = 0;
-    // SAFETY: pages of one of our section views.
-    if unsafe { VirtualProtect(at as _, len as usize, win_prot(prot), &mut old) } == 0 {
-        return Err(EACCES);
-    }
-    Ok(())
 }
 
 impl Inner {
@@ -1069,7 +1012,9 @@ impl Inner {
         for _ in 0..256 {
             let v = &self.vmas[&start];
             // SAFETY: a private VMA that is not PROT_NONE is committed and host-readable.
-            if v.prot != PROT_NONE && unsafe { (start as *const [u8; 4]).read() } == *b"\x7fELF" {
+            if v.page_prot() != PROT_NONE
+                && unsafe { (start as *const [u8; 4]).read() } == *b"\x7fELF"
+            {
                 return true;
             }
             match self.vmas.range(..start).next_back() {

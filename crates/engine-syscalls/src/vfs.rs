@@ -509,7 +509,7 @@ pub struct ProcInfo {
     pub environ: Vec<u8>,
     pub hostname: Vec<u8>,
     pub fd_paths: Vec<(i32, Vec<u8>)>,
-    pub maps: String,
+    pub mem: Arc<engine_cpu::GuestMemory>,
     pub cwd: Vec<u8>,
     pub mounts: Vec<engine_vfs::overlay::Mounted>,
     /// This process's /proc/<pid>/stat|status row and its mapped size.
@@ -735,8 +735,7 @@ impl Vfs {
             if let Some(q) = &quota {
                 q.resize(file.metadata().map_or(0, |m| m.len()), 0)?;
             }
-            file.set_len(0)
-                .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+            file.set_len(0).map_err(|e| crate::memory::len_errno(&e))?;
         }
         let kind = FileKind::Host {
             file,
@@ -1018,6 +1017,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     ("cmdline", 8),
                     ("comm", 8),
                     ("maps", 8),
+                    ("smaps", 8),
                     ("stat", 8),
                     ("status", 8),
                     ("mounts", 8),
@@ -1034,7 +1034,8 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"cmdline"] => VNode::File(pi.cmdline.clone()),
                 [b"self", b"environ"] => VNode::File(pi.environ.clone()),
                 [b"self", b"limits"] => VNode::File(crate::rlimit::proc_limits().into_bytes()),
-                [b"self", b"maps"] => VNode::File(pi.maps.clone().into_bytes()),
+                [b"self", b"maps"] => VNode::File(crate::memory::maps(&pi.mem, false).into_bytes()),
+                [b"self", b"smaps"] => VNode::File(crate::memory::maps(&pi.mem, true).into_bytes()),
                 [b"self", b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
                 [b"self", b"stat"] => {
                     VNode::File(crate::proctab::stat_line(&pi.me, pi.vsize).into_bytes())

@@ -13,7 +13,8 @@ use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_cpu::ThreadCtx;
 use engine_cpu::cpu::XSAVE_SIZE;
-use engine_cpu::mem::PAGE;
+use engine_cpu::mem::{self, PAGE, Vma};
+use engine_cpu::section::{Object, View};
 use engine_vfs::Overlay;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
@@ -745,23 +746,29 @@ fn snapshot_memory<T: Write>(
     child_h: usize,
     (bb, bc): (u64, u64),
     arena: u64,
-    views: Vec<(u64, engine_cpu::mem::View)>,
-    vmas: Vec<(u64, engine_cpu::mem::Vma)>,
+    views: Vec<(u64, View)>,
+    vmas: Vec<(u64, Vma)>,
 ) -> std::io::Result<()> {
     o.u64(bb)?;
     o.u64(bc)?;
     o.u64(arena)?;
     // MAP_SHARED views: the child maps the same sections at the same bases.
-    o.u64(views.len() as u64)?;
-    for (base, v) in views {
+    let mut objs: Vec<&Arc<Object>> = Vec::new();
+    for (_, v) in &views {
+        if !objs.iter().any(|o| Arc::ptr_eq(o, &v.obj)) {
+            objs.push(&v.obj);
+        }
+    }
+    o.u64(objs.len() as u64)?;
+    for v in &objs {
         let mut h: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
-        // SAFETY: duplicating our own section handle into the (suspended-on-pipe) child.
+        // SAFETY: duplicating our own section or file handle into the (suspended-on-pipe) child.
         unsafe {
             use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
             use windows_sys::Win32::System::Threading::GetCurrentProcess;
             DuplicateHandle(
                 GetCurrentProcess(),
-                v.section as _,
+                v.handle as _,
                 child_h as _,
                 &mut h,
                 0,
@@ -769,7 +776,14 @@ fn snapshot_memory<T: Write>(
                 DUPLICATE_SAME_ACCESS,
             );
         }
-        for x in [base, v.size, v.offset, v.access as u64, h as u64] {
+        for x in [h as u64, v.ino, v.size, v.write as u64, v.exec as u64] {
+            o.u64(x)?;
+        }
+    }
+    o.u64(views.len() as u64)?;
+    for (base, v) in &views {
+        let i = objs.iter().position(|o| Arc::ptr_eq(o, &v.obj));
+        for x in [*base, v.size, v.offset, i.unwrap_or(0) as u64] {
             o.u64(x)?;
         }
     }
@@ -779,11 +793,13 @@ fn snapshot_memory<T: Write>(
         o.u64(v.end)?;
         o.u64(v.prot as u64)?;
         o.bytes(v.name.as_bytes())?;
+        o.u64((v.flags & !mem::LOCKED) as u64)?;
+        o.u64(v.shm as u64)?;
         o.u64(v.shared as u64)?;
         if v.shared {
             continue; // the child maps the view itself
         }
-        if v.prot == PROT_NONE {
+        if v.prot == PROT_NONE || v.flags & (mem::GUARD | mem::WIPEONFORK | mem::DONTFORK) != 0 {
             o.u64(0)?;
             continue;
         }
@@ -993,19 +1009,37 @@ pub fn child_main(
     }
     p.mem.set_brk_state(bb, bc);
     let n = i.u64().map_err(e)?;
+    let mut objs = Vec::new();
     for _ in 0..n {
         let mut x = [0u64; 5];
         for v in x.iter_mut() {
             *v = i.u64().map_err(e)?;
         }
-        let view = engine_cpu::mem::View {
+        objs.push(Arc::new(Object {
+            handle: x[0] as usize,
+            ino: x[1],
+            size: x[2],
+            write: x[3] != 0,
+            exec: x[4] != 0,
+        }));
+    }
+    let n = i.u64().map_err(e)?;
+    for _ in 0..n {
+        let mut x = [0u64; 4];
+        for v in x.iter_mut() {
+            *v = i.u64().map_err(e)?;
+        }
+        let view = View {
             size: x[1],
             offset: x[2],
-            access: x[3] as u32,
-            section: x[4] as usize,
+            obj: objs
+                .get(x[3] as usize)
+                .ok_or("fork: no such object")?
+                .clone(),
+            mapped: 0,
         };
         p.mem
-            .restore_view(x[0], view)
+            .restore_view(x[0], &view)
             .map_err(|en| format!("fork: map shared view {:#x}: errno {en}", x[0]))?;
     }
     let n = i.u64().map_err(e)?;
@@ -1017,10 +1051,20 @@ pub fn child_main(
         );
         let name = String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned();
         let len = end - start;
+        let (flags, shm) = (i.u64().map_err(e)? as u32, i.u64().map_err(e)? as i32);
         if i.u64().map_err(e)? != 0 {
+            let v = Vma {
+                end,
+                prot,
+                name,
+                shared: true,
+                shm,
+                ..Default::default()
+            };
             p.mem
-                .restore_shared_vma(start, end, prot, &name)
+                .restore_vma(start, v)
                 .map_err(|en| format!("fork: shared vma {start:#x}: errno {en}"))?;
+            p.mem.restore_flags(start, end, flags);
             continue;
         }
         let initial = if prot == PROT_NONE {
@@ -1045,6 +1089,9 @@ pub fn child_main(
             p.mem
                 .protect(start, len, prot)
                 .map_err(|en| format!("fork: protect: errno {en}"))?;
+        }
+        if flags != 0 {
+            p.mem.restore_flags(start, end, flags);
         }
         if prot & PROT_EXEC != 0 {
             // SAFETY: flushing our own freshly written code range.
