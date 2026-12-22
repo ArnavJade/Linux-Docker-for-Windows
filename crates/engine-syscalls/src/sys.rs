@@ -1345,12 +1345,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             loop {
                 if let Some(si) = p.take_pending(set) {
                     if a[1] != 0 {
-                        let mut b = [0u8; 128];
-                        b[0..4].copy_from_slice(&si.signo.to_le_bytes());
-                        b[8..12].copy_from_slice(&si.code.to_le_bytes());
-                        b[16..20].copy_from_slice(&si.pid.to_le_bytes());
-                        b[24..28].copy_from_slice(&si.status.to_le_bytes());
-                        write(m, a[1], &b)?;
+                        write(m, a[1], &si.bytes())?;
                     }
                     return ok(si.signo as u64);
                 }
@@ -1768,27 +1763,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let f = OpenFile::new(FileKind::PidFd(pf), O_RDWR | (a[1] as u32 & O_NONBLOCK));
             ok(p.fds.lock().unwrap().insert(f, true)? as u64)
         }
-        424 => {
-            // pidfd_send_signal(pidfd, sig, info, flags)
-            // shortcut: siginfo (a[2]) must be NULL, until rt_sigqueueinfo-style payloads (B-G15).
-            if a[2] != 0 || a[3] != 0 || a[1] > 64 {
-                return Err(EINVAL);
-            }
-            let f = p.fd(a[0])?;
-            let FileKind::PidFd(pf) = &f.kind else {
-                return Err(EBADF);
-            };
-            let (pid, sig) = (pf.pid, a[1] as u32);
-            if pid == p.pid {
-                if sig != 0 {
-                    p.raise(crate::signal::SigInfo::user(sig, p.pid));
-                }
-            } else {
-                crate::sigbox::send(p, pid, sig)
-                    .or_else(|e| crate::fork::kill_child(p, pid, sig as u64).map_err(|_| e))?;
-            }
-            ok(0)
-        }
+        424 => ok(crate::sigsend::pidfd_send_signal(
+            p, a[0], a[1], a[2], a[3],
+        )?),
         // shortcut: pidfd_getfd (needs a handle-level fd transfer between processes), until asked for.
         438 => Err(EPERM),
         22 | 293 => {
@@ -1840,6 +1817,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             use crate::fork::Sel;
             let sel = match a[0] as i32 {
+                i32::MIN => return Err(ESRCH),
                 -1 => Sel::Any,
                 0 => Sel::Pgrp(crate::proctab::my_ids(p).0),
                 n if n < 0 => Sel::Pgrp(n.unsigned_abs()),
@@ -1899,10 +1877,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                         (6i32, 18) // CLD_CONTINUED by SIGCONT
                     } else if status & 0xff == 0x7f {
                         (5, (status >> 8) & 0xff) // CLD_STOPPED
-                    } else if status & 0x7f == 0 {
-                        (1, (status >> 8) & 0xff)
                     } else {
-                        (2, status & 0x7f)
+                        crate::fork::chld_code(status)
                     };
                     si[0..4].copy_from_slice(&17i32.to_le_bytes());
                     si[8..12].copy_from_slice(&code.to_le_bytes());
@@ -1913,74 +1889,22 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(0)
         }
-        62 | 200 | 234 => {
-            let (pid, sig) = if nr == 234 {
-                (a[1] as i32, a[2])
-            } else {
-                (a[0] as i32, a[1])
-            };
-            if sig > 64 {
-                return Err(EINVAL);
-            }
-            let own_thread = nr != 62 && p.gthreads.lock().unwrap().contains_key(&(pid as u32));
-            let to_self = own_thread
-                || pid == p.pid as i32
-                || (nr != 62 && (pid as u32 == crate::current_tid() || pid == 1 && p.pid == 1));
-            // Linux pid-namespace rule: init only gets kill()s it has a handler for
-            // (or blocks: sigwait/signalfd).
-            let init_ignores = |s: u64| {
-                p.pid == 1
-                    && s != 0
-                    && crate::signal::mask() & crate::signal::bit(s as u32) == 0
-                    && p.sig.lock().unwrap().actions[s as usize].handler == 0
-            };
-            if to_self || (nr == 234 && a[0] as u32 == p.pid) {
-                if sig != 0 && !(nr == 62 && init_ignores(sig)) {
-                    if nr == 62 {
-                        p.raise(crate::signal::SigInfo::user(sig as u32, p.pid));
-                    } else {
-                        let tid = if nr == 234 { a[1] } else { a[0] } as u32;
-                        p.raise_tid(tid, sig as u32)?;
-                    }
-                }
-                return ok(0);
-            }
-            // Another process of the container: its mailbox; a just-forked child
-            // without one yet is terminated the old way.
-            let send = |pid: u32| {
-                crate::sigbox::send(p, pid, sig as u32)
-                    .or_else(|e| crate::fork::kill_child(p, pid, sig).map_err(|_| e))
-            };
-            if pid <= 0 {
-                // 0 = own group, -1 = every process but init and self, -N = group N.
-                let my_pgid = crate::proctab::my_ids(p).0;
-                let want = |i: &crate::proctab::Info| match pid {
-                    0 => i.pgid == my_pgid,
-                    -1 => i.pid != 1 && i.pid != p.pid,
-                    _ => i.pgid == pid.unsigned_abs(),
-                };
-                let targets: Vec<u32> = crate::proctab::list()
-                    .iter()
-                    .filter(|i| want(i))
-                    .map(|i| i.pid)
-                    .collect();
-                if targets.is_empty() && pid != -1 {
-                    return Err(ESRCH);
-                }
-                for t in targets {
-                    if t == p.pid {
-                        if sig != 0 && !init_ignores(sig) {
-                            p.raise(crate::signal::SigInfo::user(sig as u32, p.pid));
-                        }
-                    } else {
-                        let _ = send(t);
-                    }
-                }
-                return ok(0);
-            }
-            send(if nr == 234 { a[0] as u32 } else { pid as u32 })?;
-            ok(0)
-        }
+        62 => ok(crate::sigsend::kill(p, a[0] as i32, a[1])?),
+        200 => ok(crate::sigsend::tkill(p, None, a[0] as i32, a[1])?),
+        234 => ok(crate::sigsend::tkill(
+            p,
+            Some(a[0] as i32),
+            a[1] as i32,
+            a[2],
+        )?),
+        129 => ok(crate::sigsend::queue(p, a[0] as i32, None, a[1], a[2])?),
+        297 => ok(crate::sigsend::queue(
+            p,
+            a[0] as i32,
+            Some(a[1] as i32),
+            a[2],
+            a[3],
+        )?),
         63 => {
             let mut u = Utsname {
                 sysname: [0; 65],
@@ -2429,6 +2353,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if pid != p.pid && t.ppid != p.pid {
                 return Err(ESRCH);
             }
+            if pid != p.pid && t.state & crate::proctab::EXECED != 0 {
+                return Err(EACCES);
+            }
             if t.sid == pid || t.sid != my_sid {
                 return Err(EPERM);
             }
@@ -2587,8 +2514,18 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 write_val(m, a[1], &(p.pdeathsig.load(Ordering::SeqCst) as i32))?;
                 ok(0)
             }
-            4 | 36 => ok(0), // SET_DUMPABLE, CHILD_SUBREAPER
-            3 => ok(1),      // GET_DUMPABLE
+            4 => ok(0), // SET_DUMPABLE
+            36 => {
+                crate::proctab::set_state(crate::proctab::SUBREAPER, a[1] != 0);
+                ok(0)
+            }
+            37 => {
+                let on = crate::proctab::get(p.pid)
+                    .is_some_and(|i| i.state & crate::proctab::SUBREAPER != 0);
+                write_val(m, a[1], &(on as i32))?;
+                ok(0)
+            }
+            3 => ok(1), // GET_DUMPABLE
             7 => ok(p.cred.lock().unwrap().caps.keep as u64),
             8 if a[1] <= 1 => {
                 p.cred.lock().unwrap().caps.keep = a[1] == 1;

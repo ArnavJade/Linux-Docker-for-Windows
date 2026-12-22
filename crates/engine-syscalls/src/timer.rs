@@ -253,6 +253,7 @@ fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
                     status: t.overrun as i32,
                     addr: 0,
                     value: t.value,
+                    uid: 0,
                 });
             }
         }

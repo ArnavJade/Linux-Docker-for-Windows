@@ -26,6 +26,7 @@ pub mod seccomp;
 pub mod shm;
 pub mod sigbox;
 pub mod signal;
+pub mod sigsend;
 pub mod splice;
 pub mod sys;
 pub mod sysvipc;
@@ -405,6 +406,7 @@ impl Process {
         }
         let vsize = self.mem.vmas().iter().map(|(s, v)| v.end - s).sum();
         let (pgid, sid) = crate::proctab::my_ids(self);
+        let row = crate::proctab::get(self.pid).unwrap_or_default();
         let c = self.cred.lock().unwrap();
         let me = crate::proctab::Info {
             pid: self.pid,
@@ -415,11 +417,13 @@ impl Process {
             uid: c.uid[1],
             gid: c.gid[1],
             threads: self.threads.load(Ordering::SeqCst) as u32,
-            start_ns: crate::proctab::get(self.pid).map_or(0, |i| i.start_ns),
+            start_ns: row.start_ns,
             comm: self.comm.lock().unwrap().clone(),
             cmdline: Vec::new(),
-            job: 0, // a stopped process cannot read its own /proc
+            job: 0,   // a stopped process cannot read its own /proc
+            state: 0, // and one that reads is running
             cred: Some(c.clone()),
+            ..row
         };
         drop(c);
         ProcInfo {
@@ -637,6 +641,7 @@ impl Process {
             .copied()
             .collect();
         crate::proctab::update(self);
+        crate::proctab::set_state(crate::proctab::EXECED, true);
         let mut ctx = ThreadCtx::new();
         ctx.regs.rsp = rsp;
         ctx.regs.rip = interp.as_ref().unwrap_or(&main).entry;
@@ -684,7 +689,7 @@ impl Process {
         crate::proctab::register(self);
         crate::locks::init(&self.hostname, self.pid);
         match self.thread_loop(ctx) {
-            ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => e,
+            ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => self.ending(e),
             ThreadEnd::Group(e) => self.exit_now(e),
             ThreadEnd::Thread(code) | ThreadEnd::Zapped(code) => {
                 // Main thread called SYS_exit (or another thread exec'd): the process
@@ -693,9 +698,22 @@ impl Process {
                 while self.threads.load(Ordering::SeqCst) > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Exit::Code(code)
+                self.ending(Exit::Code(code))
             }
         }
+    }
+
+    /// The process is about to end with `e`: its row becomes a zombie that knows why, and
+    /// its children go to their new parent.
+    fn ending(&self, e: Exit) -> Exit {
+        if self.pid == 1 {
+            return e; // init: the container ends with it
+        }
+        if let Some(to) = proctab::orphan(self.pid) {
+            sigbox::notify_adopt(self, to);
+        }
+        proctab::set_exited(self.pid, e.win_code());
+        e
     }
 
     /// Ends the whole process from any thread (exit_group with other threads alive,
@@ -719,7 +737,7 @@ impl Process {
             drop(fds); // closesocket (graceful), pipe ends, lock release
             break;
         }
-        (self.hard_exit)(e)
+        (self.hard_exit)(self.ending(e))
     }
 
     /// Starts a guest thread (clone with CLONE_THREAD) on a new host thread.
@@ -801,6 +819,7 @@ impl Process {
                                 status: nr as i32,
                                 addr: ctx.regs.rip,
                                 value: data as u64,
+                                uid: 0,
                             };
                             // forced: blocked or ignored SIGSYS kills, as on Linux
                             if signal::mask() & signal::bit(31) == 0
@@ -902,6 +921,7 @@ impl Process {
                         status: 0,
                         addr,
                         value: 0,
+                        uid: 0,
                     };
                     if signal::mask() & signal::bit(sig) == 0
                         && self.deliver(&mut ctx, info) == signal::Delivery::Handler
