@@ -128,7 +128,7 @@ impl Futexes {
             patience = if slot.is_some() && !new { 1 } else { 0 };
             let look = cross.map(|_| now + look);
             let ev = slot.as_ref().map(|s| s.event());
-            crate::waiter::sleep(ev.as_slice(), deadline.into_iter().chain(look).min());
+            crate::waiter::sleep_or_look(ev.as_slice(), deadline, look);
         }
         if w.woken.load(Ordering::SeqCst) {
             return Ok(true);
