@@ -1649,11 +1649,25 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
     parent in another group of the same session), e.g. children of pid 1 without job
     control (`proctab::pgrp_orphaned`);
   - root (uid 0) is exempt from RLIMIT_NPROC, also without capabilities;
-  - after SECCOMP_RET_TRAP rax holds the syscall's number, not -ENOSYS (from kernel
-    knowledge, the CI fixture checks it from the next run on).
-  Test was wrong: the first pty is number 0 on Linux (1 here). CI setup was wrong:
+  - after SECCOMP_RET_TRAP rax holds the syscall's number, not -ENOSYS
+    (confirmed by run 50993543578);
+  - an fd opened as /dev/tty is named /dev/tty with device 5:0 (`Pty::ctty`), not
+    /dev/pts/N; seen as a hang of the `pty` fixture, cause found by reading (run 2).
+  Tests were wrong: the first pty is number 0 on Linux (1 here); `seccomp` passed the kernel's
+  struct sigaction to musl (other field order); CLONE_INTO_CGROUP on a bad fd is EBADF.
+  A fixture that waits forever shows only "exit 137" in CI. CI setup was wrong:
   Docker's own seccomp profile is on by default (PR_GET_SECCOMP = 2, clone3 = ENOSYS), so
   the workflow uses `--security-opt seccomp=unconfined`.
+* **F79** `s3-java` failed once in a gate: "fork: map 0x714000000+0xebe00000: errno 12", Java
+  "posix_spawn failed". HotSpot's heap (likewise a non-PIE program) is at a fixed low address,
+  where Windows may have put a heap or stack of the new child (about 1 fork in 1800). Now the
+  header names the parent's ranges outside the arena; the child takes them before anything
+  else (`mem::reserve_early`) and sets an event, or exits with 75 and the parent starts
+  another (`fork::new_child`, up to 10). Proof with 512 GiB (`-e GIB=512`): a single try
+  collides in 23 of 40 processes, 425 of 425 forks worked. Ranges are reserved with one call
+  instead of one per 64 KiB: a Java program starting a child went from 4.7 s to 0.28 s.
+  Not covered: the parent's own mmap at a fixed address (fails as if taken, HotSpot then
+  picks another).
 * **F64** compose `depends_on` does not wait for readiness: a client that connects
   at once gets ECONNREFUSED (as on Linux).
 
@@ -1907,7 +1921,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 ### Session 10 (2026-12-21/22)
 * Baseline first: gate `-Stage 5` at 9a2cba0 was ALL GREEN (115 steps).
 * CI: the Linux reference runs never finished (F74). With the fix the first run ended in 3
-  minutes and found 5 failing fixtures: 3 engine bugs, 1 wrong test, 1 setup mistake (F78). WinDbg (`cdbX64.exe`, 10.0.29708) works from the shell and found
+  minutes and found 5 failing fixtures; the second had 3 left, each at a later line. Together 4 engine
+  bugs, 3 wrong tests, 1 setup mistake (F78). WinDbg (`cdbX64.exe`, 10.0.29708) works from the shell and found
   why `CreateProcess` fails under the token (F72, F73).
 * S4-02/S4-03 sandbox: spike first (token, Winsock, process start), then
   sandbox.rs, broker.rs, supervise.rs (D113-D115, F70-F72). All 25 fixtures give the same
@@ -1931,7 +1946,9 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   steady network, run `--strace` on it.
 * Test race fixed: `mem_tests::residency_and_sync` failed about 1 run in 200 (another test
   mapped into the hole it had just made); 0 in 200 since the tests take turns.
-* Gate `-Stage 5` on the final code: ALL GREEN, same steps as the baseline.
+* A gate failure of `s3-java` was a real, rare bug and is fixed (F79); new gate step
+  `s3-forklow-fixture`.
+* Gate `-Stage 5` on the final code: ALL GREEN, the baseline's steps plus that one.
 
 ## 9. How to continue (instructions for the next agent)
 

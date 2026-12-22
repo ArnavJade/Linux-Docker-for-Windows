@@ -15,9 +15,9 @@ unsafe extern "C" {
 #[repr(C)]
 struct SigAction {
     handler: usize,
-    flags: u64,
+    mask: [u64; 16],
+    flags: i32,
     restorer: usize,
-    mask: u64,
 }
 
 #[repr(C)]
@@ -111,9 +111,9 @@ fn main() {
         assert_eq!(errno(), 42, "ERRNO action");
         let sa = SigAction {
             handler: on_sigsys as *const () as usize,
+            mask: [0; 16],
             flags: 4, // SA_SIGINFO (libc adds SA_RESTORER)
             restorer: 0,
-            mask: 0,
         };
         assert_eq!(sigaction(31, &sa, std::ptr::null_mut()), 0);
         let mut uts = [0u8; 390];

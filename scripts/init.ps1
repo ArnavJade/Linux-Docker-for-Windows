@@ -137,6 +137,8 @@ if ($Stage -ge 0) {
     # HotSpot JVM (temurin 21): single-file source launch compiles with javac in-process
     Invoke-Step 'pull-jdk' { & $wl pull eclipse-temurin:21-jdk-alpine }
     Invoke-Expect 's3-java' '^sum=3142690 child=child rc=0 ' { & $wl run -v ('{0}:/src:ro' -f (Join-Path $root 'tests/java')) eclipse-temurin:21-jdk-alpine java /src/H.java }
+    # fork with memory at a fixed low address, like HotSpot's heap (F79)
+    Invoke-Expect 's3-forklow-fixture' '^forklow OK$' { & $wl run --host-elf target/fixtures/forklow alpine:3.20 }
     # DAC permission checks (C1)
     # chroot(2): absolute paths, .. and symlinks stay inside; inherited by fork
     Invoke-Expect 's3-chroot-fixture' '^chroot OK$' { & $wl run --host-elf target/fixtures/chroot alpine:3.20 }

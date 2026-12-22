@@ -146,6 +146,8 @@ fn name(host: &[u8], n: u32, what: &str) -> Vec<u16> {
 pub struct Pty {
     pub n: u32,
     pub master: bool,
+    /// Opened as /dev/tty: the fd keeps that name and device number.
+    pub ctty: bool,
     host: Vec<u8>,
     sh: *mut Shared,
     sec: HANDLE,
@@ -333,6 +335,7 @@ impl Pty {
             Ok(Pty {
                 n,
                 master,
+                ctty: false,
                 host: host.to_vec(),
                 sh: v.Value as *mut Shared,
                 sec,

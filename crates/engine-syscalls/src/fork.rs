@@ -20,7 +20,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-const MAGIC: &[u8; 8] = b"WLFORK01";
+const MAGIC: &[u8; 8] = b"WLFORK02";
 pub const CLONE_PIDFD: u64 = 0x1000;
 pub const CLONE_VM: u64 = 0x100;
 pub const CLONE_THREAD: u64 = 0x10000;
@@ -213,6 +213,7 @@ fn encode_file<T: Write>(
             o.u64(15)?;
             o.u64(t.n as u64)?;
             o.u64(t.master as u64)?;
+            o.u64(t.ctty as u64)?;
         }
         FileKind::Netlink(_) => o.u64(99)?,
     }
@@ -381,9 +382,13 @@ fn decode_file<T: Read>(
         15 => {
             let n = i.u64().map_err(e)? as u32;
             let master = i.u64().map_err(e)? != 0;
+            let ctty = i.u64().map_err(e)? != 0;
             crate::pty::Pty::attach(&p.hostname, n, master, false)
                 .ok()
-                .map(|t| OpenFile::new(FileKind::Pty(t), flags))
+                .map(|mut t| {
+                    t.ctty = ctty;
+                    OpenFile::new(FileKind::Pty(t), flags)
+                })
         }
         99 => None,
         _ => return Err("bad file kind in snapshot".into()),
@@ -435,8 +440,9 @@ pub fn fork(
 ) -> R<u32> {
     crate::rlimit::check_nproc(p)?;
     let (ch, w) = match take_spare() {
-        Some(sp) => sp,
-        None => start_child(p)
+        // shortcut: what a range grew by since is taken when the child maps it, without a retry
+        Some(sp) if covers(&sp.0.low, &p.mem.outside()) => sp,
+        _ => new_child(p)
             .inspect_err(|e| eprintln!("winlinux: fork: {e}"))
             .map_err(|_| EAGAIN)?,
     };
@@ -446,7 +452,7 @@ pub fn fork(
         std::thread::spawn(move || {
             // a failed spare (e.g. job pids limit, ERROR_NOT_ENOUGH_QUOTA) is silent:
             // the next fork just spawns its own child and reports there
-            if let Ok(sp) = start_child(&p) {
+            if let Ok(sp) = new_child(&p) {
                 *SPARE.lock().unwrap() = Some(sp);
             }
         });
@@ -517,6 +523,28 @@ fn take_spare() -> Option<(Child, PipeW)> {
     running.then_some((c, w))
 }
 
+/// Every range of `now` starts where one of `sent` does.
+fn covers(sent: &[(u64, u64)], now: &[(u64, u64)]) -> bool {
+    now.iter().all(|n| sent.iter().any(|s| s.0 == n.0))
+}
+
+/// `start_child`, again if the host happens to have put its own memory where the guest
+/// has some at a fixed address (F79): each process gets another random layout.
+fn new_child(p: &Process) -> Result<(Child, PipeW), String> {
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+    for _ in 0..10 {
+        let (c, w) = start_child(p)?;
+        let Some(ready) = &c.ready else {
+            return Ok((c, w));
+        };
+        // SAFETY: two live handles owned by `c`; a child signals the first or exits.
+        if unsafe { WaitForMultipleObjects(2, [ready.0, c.h.0].as_ptr(), 0, INFINITE) } == 0 {
+            return Ok((c, w));
+        }
+    }
+    Err("no child could take the parent's fixed address ranges".into())
+}
+
 /// Spawns `winlinux.exe __fork <h>` and sends it the snapshot header.
 /// In a sandbox the supervisor does it for us (broker.rs).
 fn start_child(p: &Process) -> Result<(Child, PipeW), String> {
@@ -545,9 +573,21 @@ fn start_child(p: &Process) -> Result<(Child, PipeW), String> {
             .map_err(|e| format!("spawn failed: {e}"))?;
         (child.id(), child.into_raw_handle() as _)
     };
+    let low = p.mem.outside();
+    // SAFETY: unnamed manual-reset event; a null handle is found by the wait.
+    let ready = (!low.is_empty()).then(|| unsafe {
+        Handle(windows_sys::Win32::System::Threading::CreateEventW(
+            std::ptr::null(),
+            1,
+            0,
+            std::ptr::null(),
+        ))
+    });
     let child = Child {
         pid,
         h: Handle(h),
+        ready,
+        low,
         code: Default::default(),
         pgid: Default::default(),
         job_seen: Default::default(),
@@ -560,6 +600,14 @@ fn start_child(p: &Process) -> Result<(Child, PipeW), String> {
         o.u64(p.mount_args.len() as u64)?;
         for a in &p.mount_args {
             o.bytes(a.as_bytes())?;
+        }
+        o.u64(child.low.len() as u64)?;
+        for &(lo, hi) in &child.low {
+            o.u64(lo)?;
+            o.u64(hi)?;
+        }
+        if let Some(r) = &child.ready {
+            o.u64(dup_into(child.h.0 as usize, r.raw()))?;
         }
         Ok(())
     })();
@@ -792,6 +840,18 @@ pub fn child_main(
     let mut args = Vec::new();
     for _ in 0..n {
         args.push(String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned());
+    }
+    let mut low = Vec::new();
+    for _ in 0..i.u64().map_err(e)? {
+        low.push((i.u64().map_err(e)?, i.u64().map_err(e)?));
+    }
+    if !low.is_empty() {
+        let ready = Handle(i.u64().map_err(e)? as _);
+        if !engine_cpu::mem::reserve_early(&low) {
+            std::process::exit(75); // the parent starts another child
+        }
+        // SAFETY: an event handle the parent duplicated into this process.
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(ready.0) };
     }
     crate::timing("fork child: snapshot header read");
     let ov = mount(&args)?;
@@ -1040,6 +1100,9 @@ fn exit_win(e: Exit) -> ! {
 pub struct Child {
     pub pid: u32,
     pub(crate) h: Handle,
+    /// Set by the child once it has taken `low`, our ranges outside the arena (if any).
+    ready: Option<Handle>,
+    low: Vec<(u64, u64)>,
     /// Windows exit code, set (under the table lock) by the watcher at exit.
     code: std::sync::OnceLock<u32>,
     /// Last known process group, for wait(-pgid) after the child's row is gone.

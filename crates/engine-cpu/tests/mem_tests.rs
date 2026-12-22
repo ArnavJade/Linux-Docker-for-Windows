@@ -2,7 +2,7 @@
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_cpu::GuestMemory;
-use engine_cpu::mem::Backing;
+use engine_cpu::mem::{Backing, reserve_early};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use windows_sys::Win32::System::Memory::*;
 
@@ -237,4 +237,17 @@ fn copy_guest_survives_concurrent_unmap() {
         );
         assert!(copy_guest(buf.as_mut_ptr(), a as *const u8, 0));
     }
+}
+
+#[test]
+fn reserve_early_reports_a_taken_range() {
+    let m = mem();
+    let at = 0x7_1400_0000;
+    m.map(at, 0xebe0_0000, PROT_NONE, true, false, "").unwrap();
+    assert!(m.outside().contains(&(at, at + 0xebe0_0000)));
+    assert!(!reserve_early(&[(at + 0x1_0000, at + 0x2_0000)]));
+    // part of a reserved range commits like any other memory
+    m.map(at + 0x5000, 0x2000, PROT_READ | PROT_WRITE, true, false, "")
+        .unwrap();
+    bytes(at + 0x5000, 0x2000).fill(1);
 }

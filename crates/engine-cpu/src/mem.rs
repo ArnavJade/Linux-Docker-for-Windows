@@ -101,6 +101,27 @@ pub fn win_prot(prot: u32) -> u32 {
     }
 }
 
+/// Ranges `reserve_early` took for the GuestMemory made next.
+static EARLY: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+fn reserve(lo: u64, hi: u64) -> bool {
+    // SAFETY: reserving address space at a fixed address; fails cleanly if taken.
+    !unsafe { VirtualAlloc(lo as _, (hi - lo) as usize, MEM_RESERVE, PAGE_NOACCESS) }.is_null()
+}
+
+/// Forked child, as early as possible: takes the parent's ranges outside the arena.
+/// false = the host already has something of its own there (it places it at random).
+pub fn reserve_early(ranges: &[(u64, u64)]) -> bool {
+    let mut e = EARLY.lock().unwrap();
+    ranges.iter().all(|&(lo, hi)| {
+        let ok = reserve(lo, hi);
+        if ok {
+            e.insert(lo, hi);
+        }
+        ok
+    })
+}
+
 struct Inner {
     vmas: BTreeMap<u64, Vma>,
     /// On-demand reservations outside the arena: start -> end (64 KiB aligned).
@@ -218,6 +239,18 @@ impl Inner {
 
     /// Reserves any 64 KiB granules of [lo,hi) not yet reserved.
     fn ensure_reserved(&mut self, lo: u64, hi: u64) -> Result<(), i32> {
+        let (a, b) = (lo & !(GRAN - 1), (hi + GRAN - 1) & !(GRAN - 1));
+        if (b <= self.arena.0 || a >= self.arena.1)
+            && (self.extra.range(..b).next_back()).is_none_or(|(_, e)| *e <= a)
+        {
+            // nothing of it is ours yet: one call (HotSpot asks for gigabytes)
+            return if reserve(a, b) {
+                self.extra.insert(a, b);
+                Ok(())
+            } else {
+                Err(ENOMEM)
+            };
+        }
         let mut g = lo & !(GRAN - 1);
         while g < hi {
             let inside = (g >= self.arena.0 && g < self.arena.1)
@@ -227,9 +260,7 @@ impl Inner {
                     .next_back()
                     .is_some_and(|(_, e)| *e > g);
             if !inside {
-                // SAFETY: reserving address space at a fixed address; fails cleanly if taken.
-                let p = unsafe { VirtualAlloc(g as _, GRAN as usize, MEM_RESERVE, PAGE_NOACCESS) };
-                if p.is_null() {
+                if !reserve(g, g + GRAN) {
                     return Err(ENOMEM);
                 }
                 self.extra.insert(g, g + GRAN);
@@ -352,13 +383,25 @@ impl GuestMemory {
         Ok(GuestMemory {
             inner: Mutex::new(Inner {
                 vmas: BTreeMap::new(),
-                extra: BTreeMap::new(),
+                extra: std::mem::take(&mut *EARLY.lock().unwrap()),
                 arena: (a, a + ARENA_SIZE),
                 brk_base: 0,
                 brk_cur: 0,
                 views: BTreeMap::new(),
             }),
         })
+    }
+
+    /// Reserved ranges outside the arena, neighbours merged.
+    pub fn outside(&self) -> Vec<(u64, u64)> {
+        let mut v: Vec<(u64, u64)> = Vec::new();
+        for (&s, &e) in &self.inner.lock().unwrap().extra {
+            match v.last_mut() {
+                Some(l) if l.1 == s => l.1 = e,
+                _ => v.push((s, e)),
+            }
+        }
+        v
     }
 
     /// mmap(MAP_SHARED): maps `len` bytes of `section` from byte `offset` (page

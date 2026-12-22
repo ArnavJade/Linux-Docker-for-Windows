@@ -459,6 +459,7 @@ impl Process {
             FileKind::PidFd(_) => b"anon_inode:[pidfd]".to_vec(),
             FileKind::Inotify(_) => b"anon_inode:inotify".to_vec(),
             FileKind::Pty(t) if t.master => b"/dev/ptmx".to_vec(),
+            FileKind::Pty(t) if t.ctty => b"/dev/tty".to_vec(),
             FileKind::Pty(t) => format!("/dev/pts/{}", t.n).into_bytes(),
         }
     }

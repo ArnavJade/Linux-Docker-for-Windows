@@ -162,6 +162,7 @@ impl Process {
             FileKind::Dev(d) => virt_stat(&self.file_path(f), &VNode::Dev(*d)),
             // same ino/rdev as stat("/dev/pts/N"): ttyname() compares them
             FileKind::Pty(t) if t.master => virt_stat(&self.file_path(f), &VNode::Ptmx),
+            FileKind::Pty(t) if t.ctty => virt_stat(&self.file_path(f), &VNode::Dev(Dev::Tty)),
             FileKind::Pty(t) => virt_stat(&self.file_path(f), &VNode::Pts(t.n)),
             FileKind::Unix(_) | FileKind::Socket(_) | FileKind::Netlink(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
@@ -730,7 +731,11 @@ impl Process {
             // /dev/tty of a session whose controlling terminal is a pty
             VNode::Dev(Dev::Tty) if path == b"/dev/tty" => {
                 match ctty_of(&self.hostname, crate::proctab::my_ids(self).1) {
-                    Some(n) => Pty::attach(&self.hostname, n, false, false)?,
+                    Some(n) => {
+                        let mut t = Pty::attach(&self.hostname, n, false, false)?;
+                        t.ctty = true;
+                        t
+                    }
                     None => return self.vfs.open_virt(path, node, flags),
                 }
             }

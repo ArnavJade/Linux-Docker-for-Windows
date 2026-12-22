@@ -259,8 +259,10 @@ fn main() {
     // SAFETY: the kernel only reads the buffer.
     fails(unsafe { syscall(SYS_CLONE3, big.as_ptr(), 128usize) }, E2BIG);
     big[100] = 0;
-    big[0..8].copy_from_slice(&(0x1u64 << 33).to_le_bytes()); // CLONE_INTO_CGROUP: refused
+    big[0..8].copy_from_slice(&(0x1u64 << 33).to_le_bytes()); // CLONE_INTO_CGROUP, fd 0
     // SAFETY: as above.
-    fails(unsafe { syscall(SYS_CLONE3, big.as_ptr(), 128usize) }, EINVAL);
+    let r = unsafe { syscall(SYS_CLONE3, big.as_ptr(), 128usize) };
+    // Linux: fd 0 is no cgroup (EBADF); winlinux does not have the flag (EINVAL)
+    assert!(r == -1 && matches!(errno(), 9 | EINVAL), "{r} errno {}", errno());
     println!("pidfd OK");
 }

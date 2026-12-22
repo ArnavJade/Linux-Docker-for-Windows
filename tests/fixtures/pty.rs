@@ -199,7 +199,9 @@ fn main() {
             if c < 0 || t < 0 || tcgetpgrp(c) != getpid() {
                 return 10;
             }
-            if CStr::from_ptr(ttyname(t)).to_str().unwrap() != name {
+            // an fd of /dev/tty is named so, also in a forked child
+            let named = || (CStr::from_ptr(ttyname(t)) != c"/dev/tty") as i32;
+            if named() != 0 || wait(spawn(named)) != 0 {
                 return 11;
             }
             wr(c, b"ready\n");
