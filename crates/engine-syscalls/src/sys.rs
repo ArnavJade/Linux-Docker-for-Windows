@@ -8,6 +8,7 @@ use crate::perm::{MAY_EXEC, MAY_WRITE};
 use crate::vfs::{
     Dev, FdEntry, FileKind, OpenFile, Target, VNode, getrandom, join, stat_to_statx, virt_stat,
 };
+use crate::waiter::WaitSet;
 use crate::{CAP_LAST, CAP_SETPCAP, Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
@@ -42,14 +43,7 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
         let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
     }
     let r = call(p, ctx, nr, a);
-    // read/write/readv/writev/sendto/recvfrom/sendmsg/recvmsg/accept/accept4/connect:
-    // EAGAIN re-arms edge-triggered epoll interests in this file (events.rs).
-    if matches!(r, Err(EAGAIN) | Err(EINPROGRESS))
-        && matches!(nr, 0 | 1 | 19 | 20 | 42 | 43 | 44 | 45 | 46 | 47 | 288)
-        && let Ok(f) = p.fd(a[0])
-    {
-        f.eagain.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    edges(p, nr, &a, &r);
     if p.strace {
         let name = engine_abi::sysno::name(nr).unwrap_or("?");
         let ret = match &r {
@@ -998,56 +992,126 @@ impl Process {
     }
 }
 
-/// Re-evaluates `check` (number of ready fds) until it is non-zero or `timeout`
-/// (None = forever) expires. shortcut: 1-10 ms polling, not event-driven (S3-01).
-fn wait_ready(p: &Process, timeout: Option<Duration>, mut check: impl FnMut() -> R<u64>) -> R<u64> {
-    let start = std::time::Instant::now();
-    let mut nap = Duration::from_millis(1);
-    loop {
-        crate::net::wait_set_clear();
-        let n = check()?;
-        if n > 0 {
-            return Ok(n);
+/// Arms edge-triggered epoll interests again (events.rs): after any read, because programs
+/// take a short read for an empty file and wait at once; after a write only if the file was
+/// full, else every write would wake the event loop.
+fn edges(p: &Process, nr: u64, a: &[u64; 6], r: &R<Flow>) {
+    let edge = |fd: u64, side: usize| {
+        if let Ok(f) = p.fd(fd) {
+            f.edge(side);
         }
+    };
+    let n = match r {
+        Ok(Flow::Ret(n)) => Some(*n),
+        Err(EAGAIN | EINPROGRESS) => None,
+        _ => return,
+    };
+    let short = |all: R<usize>| all.is_ok_and(|all| n.is_none_or(|n| n < all as u64));
+    match nr {
+        // read readv accept accept4 recvfrom recvmsg recvmmsg
+        0 | 19 | 43 | 45 | 47 | 288 | 299 => edge(a[0], 0),
+        // write sendto
+        1 | 44 if short(Ok(a[2] as usize)) => edge(a[0], 1),
+        20 if short(crate::net::iov_total(p, a[1], a[2])) => edge(a[0], 1), // writev
+        46 => {
+            let iov = read_val::<[u64; 4]>(&p.mem, a[1]); // msghdr: iov, iovlen at 16, 24
+            if short(iov.and_then(|h| crate::net::iov_total(p, h[2], h[3]))) {
+                edge(a[0], 1) // sendmsg
+            }
+        }
+        40 if short(Ok(a[3] as usize)) => edge(a[0], 1), // sendfile
+        307 if short(Ok(a[2] as usize)) => edge(a[0], 1), // sendmmsg
+        275 => {
+            edge(a[0], 0);
+            if short(Ok(a[4] as usize)) {
+                edge(a[2], 1); // splice
+            }
+        }
+        // connect bind listen: other things can be ready from now on
+        42 | 49 | 50 => {
+            edge(a[0], 0);
+            edge(a[0], 1);
+        }
+        _ => {}
+    }
+}
+
+/// Calls `check` (number of ready fds) until it is not zero or `timeout` (None = forever)
+/// expires. Given a `WaitSet`, `check` fills in what to wait for.
+fn wait_ready(
+    p: &Process,
+    timeout: Option<Duration>,
+    mut check: impl FnMut(Option<&mut WaitSet>) -> R<u64>,
+) -> R<u64> {
+    let deadline = timeout.and_then(|t| std::time::Instant::now().checked_add(t));
+    let n = check(None)?; // mostly something is ready: no need to register for that
+    if n > 0 {
+        return Ok(n);
+    }
+    let mut pace = crate::waiter::Pace::default();
+    loop {
         if p.signal_pending() {
             return Err(EINTR);
         }
-        let left = match timeout {
-            Some(t) if start.elapsed() >= t => return Ok(0),
-            Some(t) => t - start.elapsed(),
-            None => Duration::MAX,
-        };
-        // Sockets seen by `check` wake us at once; other fds are polled with backoff.
-        crate::net::wait_set_poll(nap.min(left));
-        nap = (nap * 2).min(Duration::from_millis(10));
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Ok(0);
+        }
+        let mut set = WaitSet::default();
+        let n = check(Some(&mut set))?;
+        if n > 0 {
+            return Ok(n);
+        }
+        // a signal that came since the check above has set this thread's wake event
+        pace.wait(set, deadline);
     }
 }
 
 impl Process {
-    /// poll(2) revents for one fd (POLLNVAL 0x20 for a bad fd).
-    fn readiness(&self, fd: i32, events: i16) -> i16 {
-        match self.fd(fd as u64) {
-            Ok(f) => crate::events::readiness(&f, events as u16 as u32) as i16,
-            Err(_) => 0x20,
+    /// Readiness of `fds` (fd, events); 0x20 (POLLNVAL) for a bad fd, 0 for a negative one.
+    fn poll_fds(&self, fds: &[(i32, u32)], set: Option<&mut WaitSet>) -> Vec<u32> {
+        let mut out = vec![0; fds.len()];
+        let mut files = Vec::with_capacity(fds.len());
+        {
+            let t = self.fds.lock().unwrap();
+            for (i, &(fd, ev)) in fds.iter().enumerate() {
+                match t.get(fd) {
+                    Ok(f) => files.push((i, f, ev)),
+                    Err(_) if fd >= 0 => out[i] = 0x20,
+                    Err(_) => {}
+                }
+            }
         }
+        let mut set = set;
+        let it = files.iter().map(|(_, f, ev)| (f, *ev));
+        let r = crate::events::readiness_all(it, set.as_deref_mut());
+        for ((i, f, ev), r) in files.iter().zip(r) {
+            out[*i] = r;
+            if r == 0
+                && let Some(set) = set.as_deref_mut()
+            {
+                crate::events::arm(f, ev | crate::events::EPOLLHUP, set);
+            }
+        }
+        out
     }
 }
 
 /// nanosleep that returns EINTR (writing the remaining time to `rem`) on a signal.
 fn interruptible_sleep(p: &Process, d: Duration, rem: u64) -> R<Flow> {
-    let end = std::time::Instant::now() + d;
+    let start = std::time::Instant::now();
+    let end = start.checked_add(d);
     loop {
         let now = std::time::Instant::now();
-        if now >= end {
+        if end.is_some_and(|e| now >= e) {
             return ok(0);
         }
         if p.signal_pending() {
             if rem != 0 {
-                write_val(&p.mem, rem, &ts(end - now))?;
+                write_val(&p.mem, rem, &ts(d.saturating_sub(now - start)))?;
             }
             return Err(EINTR);
         }
-        std::thread::sleep((end - now).min(Duration::from_millis(10)));
+        crate::waiter::sleep(&[], end);
     }
 }
 
@@ -1155,18 +1219,21 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     return Err(EINVAL); // nfds above RLIMIT_NOFILE's hard limit
                 }
                 let nfds = a[1];
-                let mut fds = Vec::new();
+                let (mut fds, mut asked) = (Vec::new(), Vec::new());
                 for i in 0..nfds {
                     let pfd: [i16; 4] = read_val(m, a[0] + i * 8)?;
+                    // POLLRDNORM and POLLWRNORM mean the same as POLLIN and POLLOUT
+                    let ev = pfd[2] as u16 as u32;
+                    asked.push(ev | 0x38);
                     fds.push((
                         (pfd[0] as u16 as u32 | (pfd[1] as u16 as u32) << 16) as i32,
-                        pfd[2],
+                        ev | (ev >> 6 & 5),
                     ));
                 }
-                let n = wait_ready(p, timeout, || {
+                let n = wait_ready(p, timeout, |set| {
                     let mut n = 0;
-                    for (i, &(fd, ev)) in fds.iter().enumerate() {
-                        let rev = if fd < 0 { 0 } else { p.readiness(fd, ev) };
+                    for (i, r) in p.poll_fds(&fds, set).into_iter().enumerate() {
+                        let rev = ((r | (r & 5) << 6) & asked[i]) as i16;
                         write_val(m, a[0] + i as u64 * 8 + 6, &rev)?;
                         n += (rev != 0) as u64;
                     }
@@ -1264,7 +1331,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 if timeout.is_some_and(|t| start.elapsed() >= t) {
                     return Err(EAGAIN);
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                crate::waiter::sleep(&[], timeout.and_then(|t| start.checked_add(t)));
             }
         }
         130 => {
@@ -1273,7 +1340,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let old = crate::signal::mask();
             crate::signal::set_mask(tmp);
             while !p.signal_pending() {
-                std::thread::sleep(Duration::from_millis(2));
+                crate::waiter::sleep(&[], None);
             }
             crate::signal::set_suspend_restore(Some(old));
             Err(EINTR)
@@ -1360,18 +1427,31 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                         }
                     }
                 }
-                let n = wait_ready(p, timeout, || {
+                let has = |set: &[u64], fd: usize| {
+                    set.get(fd / 64).is_some_and(|w| w >> (fd % 64) & 1 != 0)
+                };
+                let fds: Vec<_> = (0..nfds)
+                    .map(|fd| {
+                        (
+                            fd as i32,
+                            has(&rin, fd) as u32 | (has(&win, fd) as u32) << 2,
+                        )
+                    })
+                    .filter(|(_, ev)| *ev != 0)
+                    .collect();
+                let n = wait_ready(p, timeout, |set| {
                     let mut n = 0;
                     let mut outs = Vec::new();
-                    for (set, inp, ev) in [(a[1], &rin, 1i16), (a[2], &win, 4i16)] {
+                    let ready = p.poll_fds(&fds, set);
+                    // HUP makes a file readable, ERR both
+                    for (set, ev, bits) in [(a[1], 1, 0x19), (a[2], 4, 0xc)] {
                         if set == 0 {
                             continue;
                         }
                         let mut out = vec![0u64; words];
-                        for fd in 0..nfds {
-                            if inp[fd / 64] >> (fd % 64) & 1 != 0 && p.readiness(fd as i32, ev) != 0
-                            {
-                                out[fd / 64] |= 1 << (fd % 64);
+                        for ((fd, want), r) in fds.iter().zip(&ready) {
+                            if want & ev != 0 && r & bits != 0 {
+                                out[*fd as usize / 64] |= 1 << (fd % 64);
                                 n += 1;
                             }
                         }
@@ -1461,7 +1541,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         34 => {
             while !p.signal_pending() {
-                std::thread::sleep(Duration::from_millis(2));
+                crate::waiter::sleep(&[], None);
             }
             Err(EINTR)
         }
@@ -1563,6 +1643,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             let (v, iv) = read_itimerspec(p, a[2])?;
             let old = t.set(a[1] & 1 != 0, v, iv);
+            f.edge(0); // threads that wait for it must take the new time
             if a[3] != 0 {
                 write_itimerspec(p, a[3], old)?;
             }
@@ -2613,7 +2694,27 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
                     crate::timer::mono()
                 }
-                CLOCK_PROCESS_CPUTIME_ID | CLOCK_THREAD_CPUTIME_ID => p.start.elapsed(),
+                CLOCK_PROCESS_CPUTIME_ID => crate::rusage::cpu_time(None),
+                CLOCK_THREAD_CPUTIME_ID => {
+                    // SAFETY: pseudo-handle of this thread.
+                    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+                    crate::rusage::cpu_time(Some(me))
+                }
+                // pthread_getcpuclockid, clock_getcpuclockid: ~id << 3 | (4 = thread) | kind
+                id if (id as i32) < 0 && id & 3 != 3 => {
+                    let who = !(id as i32 >> 3) as u32;
+                    if id & 4 == 0 {
+                        // shortcut: of this process only
+                        if who != 0 && who != p.pid {
+                            return Err(EINVAL);
+                        }
+                        crate::rusage::cpu_time(None)
+                    } else {
+                        let who = if who == 0 { crate::current_tid() } else { who };
+                        let g = p.gthreads.lock().unwrap();
+                        crate::rusage::cpu_time(Some(g.get(&who).ok_or(EINVAL)?.handle as _))
+                    }
+                }
                 _ => return Err(EINVAL),
             };
             write_val(m, a[1], &ts(d))?;
@@ -2722,30 +2823,23 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             {
                 return Err(EPERM);
             }
-            let mut m = e.interest.lock().unwrap();
             match op {
                 1 | 3 => {
                     let ev: [u32; 3] = read_val(&p.mem, a[3])?; // struct epoll_event is packed: u32 + u64
                     let data = ev[1] as u64 | (ev[2] as u64) << 32;
+                    let m = e.interest.lock().unwrap();
                     if op == 1 && m.get(&fd).is_some_and(|i| i.file.strong_count() > 0) {
                         return Err(EEXIST);
                     }
                     if op == 3 && !m.contains_key(&fd) {
                         return Err(ENOENT);
                     }
-                    m.insert(
-                        fd,
-                        crate::events::Interest {
-                            file: Arc::downgrade(&target),
-                            events: ev[0],
-                            data,
-                            last: 0,
-                            seen: target.eagain.load(std::sync::atomic::Ordering::Relaxed),
-                        },
-                    );
+                    drop(m);
+                    e.insert(fd, &target, ev[0], data);
                 }
                 2 => {
-                    m.remove(&fd).ok_or(ENOENT)?;
+                    let gone = e.interest.lock().unwrap().remove(&fd);
+                    gone.ok_or(ENOENT)?;
                 }
                 _ => return Err(EINVAL),
             }
@@ -2771,10 +2865,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     (a[3] as i32 >= 0).then(|| Duration::from_millis(a[3] as i32 as u64))
                 };
                 let mut ready = Vec::new();
-                wait_ready(p, timeout, || {
-                    ready = e.collect(max as usize);
+                wait_ready(p, timeout, |set| {
+                    ready = e.collect(max as usize, set);
                     Ok(ready.len() as u64)
                 })?;
+                if !ready.is_empty() {
+                    e.wake.set(); // the other threads that wait in it look for themselves
+                }
                 for (i, (ev, data)) in ready.iter().enumerate() {
                     let rec = [*ev, *data as u32, (*data >> 32) as u32];
                     write_val(m, evs + i as u64 * 12, &rec)?;
@@ -2788,7 +2885,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let fl = if nr == 290 { a[1] as u32 } else { 0 };
             let e = crate::events::EventFd {
                 count: std::sync::Mutex::new(a[0] as u32 as u64),
-                cv: Default::default(),
                 semaphore: fl & 1 != 0,
             };
             let f = OpenFile::new(FileKind::EventFd(e), O_RDWR | (fl & O_NONBLOCK));
@@ -3067,6 +3163,7 @@ thread_local! {
 }
 
 fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
+    use crate::futex::Cross;
     use std::sync::atomic::AtomicU32;
     let (addr, op, val) = (a[0], a[1] as u32, a[2] as u32);
     if addr & 3 != 0 {
@@ -3090,8 +3187,12 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         };
         Ok(Some(std::time::Instant::now() + t.saturating_sub(now)))
     };
-    // Shared mapping without FUTEX_PRIVATE_FLAG: wakers may live in other processes.
-    let shared = || op & 128 == 0 && p.mem.vma_at(addr).is_some_and(|(_, v)| v.shared);
+    // Shared mapping without FUTEX_PRIVATE_FLAG: waiters and wakers in other processes.
+    let shared = |addr: u64| -> Option<Cross> {
+        let offset = p.mem.shared_offset(addr).filter(|_| op & 128 == 0)?;
+        let table = crate::futex_shared::table(&p.hostname);
+        Some(Cross { table, offset })
+    };
     // Second futex word at a[4] (requeue, wake_op, requeue_pi), checked writable.
     let word2 = || -> R<&AtomicU32> {
         if a[4] & 3 != 0 {
@@ -3103,7 +3204,8 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
     };
     // PI owner check: a private futex's owner tid must be one of our threads.
     let alive = |t: u32| p.gthreads.lock().unwrap().contains_key(&t);
-    let owner_alive = |cross: bool| (!cross).then_some(&alive as &dyn Fn(u32) -> bool);
+    let owner_alive =
+        |cross: Option<Cross>| cross.is_none().then_some(&alive as &dyn Fn(u32) -> bool);
     match op & 0x7f {
         0 | 9 => {
             let bitset = if op & 0x7f == 9 { a[5] as u32 } else { !0 };
@@ -3119,24 +3221,35 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
                 deadline,
                 bitset,
                 &|| p.signal_pending(),
-                shared(),
+                shared(addr),
             )?;
             ok(0)
         }
-        1 => ok(p.futex.wake(addr, val, !0)),
-        10 => ok(p.futex.wake(addr, val, a[5] as u32)),
+        1 | 10 => {
+            let bitset = if op & 0x7f == 10 { a[5] as u32 } else { !0 };
+            let n = p.futex.wake(addr, val, bitset);
+            ok(Cross::wake_more(shared(addr), n, val))
+        }
         3 | 4 => {
             word2()?;
             let cmp = (op & 0x7f == 4).then_some(a[5] as u32);
-            ok(p.futex.requeue(addr, word, cmp, val, a[4], a[3] as u32)?)
+            let n = p.futex.requeue(addr, word, cmp, val, a[4], a[3] as u32)?;
+            // waiters in other processes are woken instead of moved
+            let all = val.saturating_add(a[3] as u32);
+            ok(Cross::wake_more(shared(addr), n, all))
         }
-        5 => ok(p
-            .futex
-            .wake_op(addr, val, a[4], word2()?, a[3] as u32, a[5] as u32)?),
+        5 => {
+            let n2 = a[3] as u32;
+            let n = p
+                .futex
+                .wake_op(addr, val, a[4], word2()?, n2, a[5] as u32)?;
+            let n = Cross::wake_more(shared(addr), n, val.saturating_add(n2));
+            ok(Cross::wake_more(shared(a[4]), n, val.saturating_add(n2)))
+        }
         // LOCK_PI (absolute CLOCK_REALTIME timeout), TRYLOCK_PI, LOCK_PI2 (clock per flag)
         6 | 8 | 13 => {
             let deadline = abs_deadline(op & 0x7f == 6 || realtime)?;
-            let cross = shared();
+            let cross = shared(addr);
             p.futex.lock_pi(
                 addr,
                 word,
@@ -3150,6 +3263,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         }
         7 => {
             p.futex.unlock_pi(addr, word)?;
+            Cross::wake_more(shared(addr), 0, 1);
             ok(0)
         }
         // FUTEX_WAIT_REQUEUE_PI: wait on the condvar word, then take the PI mutex.
@@ -3159,9 +3273,10 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
             }
             let w2 = word2()?;
             let deadline = abs_deadline(realtime)?;
-            let cross = shared();
+            let cross = shared(a[4]);
             let intr = || p.signal_pending();
-            p.futex.wait(addr, word, val, deadline, !0, &intr, cross)?;
+            p.futex
+                .wait(addr, word, val, deadline, !0, &intr, shared(addr))?;
             p.futex.lock_pi(
                 a[4],
                 w2,

@@ -350,7 +350,6 @@ fn decode_file<T: Read>(
             let semaphore = i.u64().map_err(e)? != 0;
             let ev = crate::events::EventFd {
                 count: std::sync::Mutex::new(count),
-                cv: Default::default(),
                 semaphore,
             };
             Some(OpenFile::new(FileKind::EventFd(ev), flags))
@@ -955,19 +954,11 @@ pub fn child_main(
             let FileKind::Epoll(e) = &ep.kind else {
                 continue;
             };
-            let mut m = e.interest.lock().unwrap();
             for (fd, events, data) in list {
                 let Some(Some(t)) = t.fds.get(fd as usize) else {
                     continue;
                 };
-                let interest = crate::events::Interest {
-                    file: Arc::downgrade(&t.file),
-                    events,
-                    data,
-                    last: 0,
-                    seen: t.file.eagain.load(Ordering::Relaxed),
-                };
-                m.insert(fd, interest);
+                e.insert(fd, &t.file, events, data);
             }
         }
     }
@@ -1126,19 +1117,18 @@ impl Child {
 }
 
 /// The children of this process: exited-but-unreaped entries are zombies. Waiters
-/// sleep on `cv` (never on a child handle while holding `m`), so any number of
-/// children can be waited for at once (no 64-handle limit).
+/// sleep on `w` (never on a child handle), so any number of children can be waited
+/// for at once (no 64-handle limit).
 #[derive(Default)]
 pub struct Children {
     m: std::sync::Mutex<std::collections::BTreeMap<u32, Arc<Child>>>,
-    cv: std::sync::Condvar,
+    w: Arc<crate::waiter::Waiters>,
 }
 
 impl Children {
     /// Wakes blocked waiters (a child stopped or continued).
     pub fn wake(&self) {
-        drop(self.m.lock().unwrap());
-        self.cv.notify_all();
+        self.w.notify();
     }
 
     pub fn get(&self, pid: u32) -> Option<Arc<Child>> {
@@ -1169,8 +1159,9 @@ pub fn wait(
     jobs: u64,
 ) -> R<(u32, i32)> {
     let c = &p.children;
-    let mut m = c.m.lock().unwrap();
+    let _reg = c.w.join();
     loop {
+        let mut m = c.m.lock().unwrap();
         let mut any = false;
         let mut done = None;
         for ch in m.values() {
@@ -1230,11 +1221,8 @@ pub fn wait(
         if p.signal_pending() {
             return Err(EINTR);
         }
-        // shortcut: signals are noticed within 50 ms (polling), until B5 wake events.
-        m =
-            c.cv.wait_timeout(m, std::time::Duration::from_millis(50))
-                .unwrap()
-                .0;
+        drop(m);
+        crate::waiter::sleep(&[], None);
     }
 }
 
@@ -1291,7 +1279,7 @@ fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
                 value: 0,
             });
             let _g = p.children.m.lock().unwrap();
-            p.children.cv.notify_all();
+            p.children.wake();
         });
 }
 

@@ -559,7 +559,7 @@ impl Inotify {
             if crate::signal::interrupted() {
                 return Err(EINTR);
             }
-            std::thread::sleep(Duration::from_millis(2));
+            crate::waiter::sleep(&[], Some(Instant::now() + Duration::from_millis(2)));
         }
     }
 }

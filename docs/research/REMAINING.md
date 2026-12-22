@@ -66,43 +66,14 @@ container" (`...-2-<hash of cid>`). Volumes and `plans/` are writable for "all c
 Exit: `supervise::tests::confined` extended with a foreign volume (denied), a foreign plan (denied) and
 the ENOSPC cases.
 
-## 2. Event-driven waiting (A1, B16, B5)
+## 2. Event-driven waiting: DONE (D124 to D126)
 
-Read: `A-io-ipc.md` "Shared building blocks" and "A1" (complete design, about 550 lines of code);
-`B-process-signals.md` "B16" and "B5". Code: `sys.rs::wait_ready`, `events.rs`, `net.rs` (`poll_now`,
-`wait_set_*`), `futex.rs`, `pipe.rs`, `sigbox.rs`, `timer.rs`, `pty.rs`, `inotify.rs`.
-
-Now: readiness is computed in a loop with 1 to 10 ms sleeps (WSAPoll shortens it for sockets, F17);
-signals are noticed in slices of 2 to 50 ms; futexes shared between processes are polled every 2 ms.
-
-Facts:
-- `\Device\Afd` with `IOCTL_AFD_POLL` (0x00012024) polls only Winsock sockets and has no edge-triggered
-  mode (orig). One request can carry many sockets and completes when any is ready; it reports once, so
-  issue it again after each wake. Use the base handle (`SIO_BASE_HANDLE`).
-- Edge triggering as in mio: deliver once, arm again only after a guest call got EAGAIN (orig). We already
-  emulate it this way (D34): keep it.
-- Pipes: a zero-byte overlapped `ReadFile` stays pending until data or end of file. A pending read makes
-  the writer's `WriteQuotaAvailable` drop to 0 for its size (ours, F35): check that a zero-byte read does
-  not.
-- Removing a socket: drop its interests before `closesocket`, or a stale entry reports for a reused handle
-  (orig; litebox issue 1443 is this bug).
-- NT functions come from `GetProcAddress(ntdll)`, not from raw-dylib.
-- Opening the AFD helper handle under the restricted token was not tried. Try it first.
-
-Plan:
-1. `waiter.rs`: one event per waiting thread, plus one signal event per process. Register, check, then
-   `WaitForMultipleObjects`, unregister. The check after registering is what prevents lost wake-ups.
-2. All sockets of a wait in one AFD request with an event; a zero-byte read per pipe; eventfd, timerfd,
-   unix sockets and signals set the thread's event. Kinds without a source keep today's 5 ms slice.
-   At most 64 handles per wait.
-3. Use the same events for futex, pipe, wait4 and sigtimedwait (B5).
-4. B16: a shared table keyed by (section id, offset) with a named event per waiter; about 400 lines.
-
-Exit: fixture `epoll-idle`: 2000 idle sockets for 3 s cost under 20 ms CPU, wake-up under 1 ms.
-`sem_post`/`sem_wait` between two processes: well under 2 ms.
-
-Goes with it: A2 (eventfd and timerfd shared across fork: counter in a section, waitable timer handle
-duplicated), A3 (epoll sent over SCM_RIGHTS is empty). Real programs rarely need them.
+Rest, only if a program needs it:
+- Looked at every 10 ms: pipes that are full, ptys, inotify, console, more than 61 pipes in one wait.
+- Two sections of a container can share a futex key (the offset), and all waiters of a word wake up for one
+  release: a lock with hundreds of waiting processes costs more than on Linux.
+- A2 (eventfd and timerfd shared across fork: counter in a section, waitable timer handle duplicated),
+  A3 (epoll sent over SCM_RIGHTS is empty).
 
 ## 3. Isolation between bridge networks (A16 rest)
 

@@ -159,12 +159,12 @@ pub(crate) fn io_intr(
         if op(&mut n, &mut o) == 0 && GetLastError() != ERROR_IO_PENDING {
             return Err(GetLastError());
         }
-        // 20 ms slices like the futex wait; WAIT_OBJECT_0 = 0 = completed.
-        while intr && WaitForSingleObject(o.hEvent, 20) != 0 {
+        while intr && WaitForSingleObject(o.hEvent, 0) != 0 {
             if crate::signal::interrupted() {
                 CancelIoEx(h, &o);
                 break;
             }
+            crate::waiter::sleep(&[o.hEvent], None);
         }
         if GetOverlappedResult(h, &o, &mut n, 1) == 0 {
             let e = GetLastError();

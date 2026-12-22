@@ -3,9 +3,10 @@
 //! and then calls wake() can never be missed.
 use engine_abi::errno::*;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// PI futex word bits (Linux uapi): owner tid in the low 30 bits.
 pub const FUTEX_WAITERS: u32 = 0x8000_0000;
@@ -13,14 +14,35 @@ pub const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
 pub const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
 
 struct Waiter {
-    woken: Mutex<bool>,
-    cv: Condvar,
+    woken: AtomicBool,
+    thread: Arc<crate::signal::ThreadSig>,
     bitset: u32,
     /// Address of the queue the waiter sits in now (requeue moves it, B-G8).
     /// Only read or written under the table lock.
     key: AtomicU64,
     /// Guest tid, for PI lock handover.
     tid: u32,
+}
+
+/// A word in shared memory: other processes wait for it and wake it too.
+#[derive(Clone, Copy)]
+pub struct Cross {
+    pub table: Option<&'static crate::futex_shared::Table>,
+    /// Offset of the word in its section.
+    pub offset: u64,
+}
+
+impl Cross {
+    /// Wakes the waiters in all processes if this one's were not enough (`woke` of `n`).
+    pub fn wake_more(cross: Option<Cross>, woke: u32, n: u32) -> u32 {
+        match cross {
+            Some(Cross {
+                table: Some(t),
+                offset,
+            }) if woke < n => woke + t.wake(offset).min(n - woke),
+            _ => woke,
+        }
+    }
 }
 
 type Queues = HashMap<u64, VecDeque<Arc<Waiter>>>;
@@ -32,8 +54,8 @@ pub struct Futexes {
 
 fn enqueue(q: &mut Queues, addr: u64, bitset: u32) -> Arc<Waiter> {
     let w = Arc::new(Waiter {
-        woken: Mutex::new(false),
-        cv: Condvar::new(),
+        woken: AtomicBool::new(false),
+        thread: crate::signal::thread_sig(),
         bitset,
         key: AtomicU64::new(addr),
         tid: crate::current_tid(),
@@ -43,8 +65,8 @@ fn enqueue(q: &mut Queues, addr: u64, bitset: u32) -> Arc<Waiter> {
 }
 
 fn wake_one(w: &Waiter) {
-    *w.woken.lock().unwrap() = true;
-    w.cv.notify_one();
+    w.woken.store(true, Ordering::SeqCst);
+    w.thread.wake.set();
 }
 
 /// Wakes up to `n` waiters of `addr` whose bitset intersects `bitset`.
@@ -69,20 +91,24 @@ fn wake_locked(q: &mut Queues, addr: u64, n: u32, bitset: u32) -> u32 {
 impl Futexes {
     /// Sleeps until `w` is woken (Ok(true)), the deadline passes (ETIMEDOUT),
     /// `interrupted()` (EINTR) or `changed()` (Ok(false), a permitted spurious
-    /// wakeup). `interrupted` and `changed` are polled: 20 ms, or 2 ms when
-    /// `changed` is given (cross-process word). A waiter that gives up dequeues
-    /// itself from the queue it sits in *now*; a wakeup that races it wins.
+    /// wakeup). What makes `interrupted` true must set the thread's wake event.
+    /// `cross`: the word is shared between processes, and `changed` tells that one of them
+    /// has written it. A waiter that gives up dequeues itself from the queue it sits in
+    /// *now*; a wakeup that races it wins.
     fn sleep(
         &self,
         w: &Arc<Waiter>,
         deadline: Option<Instant>,
         interrupted: &dyn Fn() -> bool,
-        changed: Option<&dyn Fn() -> bool>,
+        cross: Option<Cross>,
+        changed: &dyn Fn() -> bool,
     ) -> Result<bool, i32> {
-        let slice = std::time::Duration::from_millis(if changed.is_some() { 2 } else { 20 });
-        let mut woken = w.woken.lock().unwrap();
+        let slot = cross.and_then(|c| c.table?.enter(c.offset));
+        // A waker in another container (a file on a volume) does not see our slot, and
+        // without a slot nobody does: look at the word as well.
+        let look = Duration::from_millis(if slot.is_some() { 50 } else { 2 });
         let mut why = ETIMEDOUT;
-        while !*woken {
+        while !w.woken.load(Ordering::SeqCst) {
             let now = Instant::now();
             if deadline.is_some_and(|d| now >= d) {
                 break;
@@ -91,17 +117,17 @@ impl Futexes {
                 why = EINTR;
                 break;
             }
-            if changed.is_some_and(|c| c()) {
+            if slot.as_ref().is_some_and(|s| s.woken()) || cross.is_some() && changed() {
                 why = 0;
                 break;
             }
-            let nap = deadline.map_or(slice, |d| (d - now).min(slice));
-            woken = w.cv.wait_timeout(woken, nap).unwrap().0;
+            let look = cross.map(|_| now + look);
+            let ev = slot.as_ref().map(|s| s.event());
+            crate::waiter::sleep(ev.as_slice(), deadline.into_iter().chain(look).min());
         }
-        if *woken {
+        if w.woken.load(Ordering::SeqCst) {
             return Ok(true);
         }
-        drop(woken);
         let mut q = self.q.lock().unwrap();
         let key = w.key.load(Ordering::Relaxed);
         if let Some(v) = q.get_mut(&key)
@@ -117,10 +143,9 @@ impl Futexes {
     }
 
     /// FUTEX_WAIT[_BITSET]. `word` must point at the (checked, mapped) futex word.
-    /// `interrupted` is polled every 20 ms; when true the wait ends with EINTR.
-    /// `cross_process`: the word is in shared memory, where wakers in other processes
-    /// cannot reach this queue; the word is polled (2 ms) and a change ends the wait
-    /// like a (permitted) spurious wakeup.
+    /// When `interrupted` is true the wait ends with EINTR.
+    /// `cross`: the word is in shared memory. A wake-up from another process (or a change
+    /// of the word) ends the wait like a (permitted) spurious wakeup.
     #[allow(clippy::too_many_arguments)]
     pub fn wait(
         &self,
@@ -130,7 +155,7 @@ impl Futexes {
         deadline: Option<Instant>,
         bitset: u32,
         interrupted: &dyn Fn() -> bool,
-        cross_process: bool,
+        cross: Option<Cross>,
     ) -> Result<(), i32> {
         if bitset == 0 {
             return Err(EINVAL);
@@ -143,8 +168,8 @@ impl Futexes {
             enqueue(&mut q, addr, bitset)
         };
         let changed = || word.load(Ordering::SeqCst) != val;
-        let changed: Option<&dyn Fn() -> bool> = cross_process.then_some(&changed);
-        self.sleep(&w, deadline, interrupted, changed).map(|_| ())
+        self.sleep(&w, deadline, interrupted, cross, &changed)
+            .map(|_| ())
     }
 
     /// FUTEX_WAKE[_BITSET]: wakes up to `n` waiters; returns how many.
@@ -254,7 +279,7 @@ impl Futexes {
         try_only: bool,
         owner_alive: Option<&dyn Fn(u32) -> bool>,
         aborted: &dyn Fn() -> bool,
-        cross_process: bool,
+        cross: Option<Cross>,
     ) -> Result<(), i32> {
         let me = crate::current_tid();
         loop {
@@ -299,10 +324,9 @@ impl Futexes {
                 }
                 enqueue(&mut q, addr, !0)
             };
-            // An owner in another process unlocks without seeing our queue: poll for it.
+            // An owner in another process unlocks without seeing our queue.
             let free = || word.load(Ordering::SeqCst) & FUTEX_TID_MASK == 0;
-            let free: Option<&dyn Fn() -> bool> = cross_process.then_some(&free);
-            self.sleep(&w, deadline, aborted, free)?;
+            self.sleep(&w, deadline, aborted, cross, &free)?;
             if word.load(Ordering::SeqCst) & FUTEX_TID_MASK == me {
                 return Ok(()); // handed over by unlock_pi
             }
@@ -334,20 +358,19 @@ impl Futexes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn wait_wake_timeout() {
         let f = Arc::new(Futexes::default());
         let word = Arc::new(AtomicU32::new(0));
-        assert_eq!(f.wait(1, &word, 5, None, !0, &|| false, false), Err(EAGAIN));
+        assert_eq!(f.wait(1, &word, 5, None, !0, &|| false, None), Err(EAGAIN));
         let dl = Instant::now() + Duration::from_millis(20);
         assert_eq!(
-            f.wait(1, &word, 0, Some(dl), !0, &|| false, false),
+            f.wait(1, &word, 0, Some(dl), !0, &|| false, None),
             Err(ETIMEDOUT)
         );
         let (f2, w2) = (f.clone(), word.clone());
-        let t = std::thread::spawn(move || f2.wait(1, &w2, 0, None, !0, &|| false, false));
+        let t = std::thread::spawn(move || f2.wait(1, &w2, 0, None, !0, &|| false, None));
         while f.wake(1, 1, !0) == 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -363,7 +386,7 @@ mod tests {
         let (f2, w2) = (f.clone(), word.clone());
         let t = std::thread::spawn(move || {
             let dl = Instant::now() + Duration::from_millis(150);
-            f2.wait(1, &w2, 0, Some(dl), !0, &|| false, false)
+            f2.wait(1, &w2, 0, Some(dl), !0, &|| false, None)
         });
         while f.requeue(1, &word, None, 0, 2, 1).unwrap() == 0 {
             std::thread::sleep(Duration::from_millis(1));

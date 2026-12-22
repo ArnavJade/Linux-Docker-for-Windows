@@ -51,6 +51,8 @@ unsafe extern "C" {
     fn timerfd_settime(fd: i32, fl: i32, new: *const [Ts; 2], old: *mut [Ts; 2]) -> i32;
     fn timerfd_gettime(fd: i32, cur: *mut [Ts; 2]) -> i32;
     fn signalfd(fd: i32, mask: *const [u64; 16], fl: i32) -> i32;
+    fn pthread_getcpuclockid(t: usize, c: *mut i32) -> i32;
+    fn pthread_self() -> usize;
     fn clock_gettime(c: i32, t: *mut Ts) -> i32;
     #[link_name = "read"]
     fn sys_read(fd: i32, b: *mut u8, n: usize) -> isize;
@@ -188,6 +190,24 @@ fn main() {
         assert_eq!(alarm(5), 0);
         let left = alarm(0);
         assert!(left == 5 || left == 4, "alarm left {left}");
+
+        // CPU clocks count work, not time: of the process, the thread, and by thread id
+        let mut ids = [2, 3, 0];
+        assert_eq!(pthread_getcpuclockid(pthread_self(), &mut ids[2]), 0);
+        let cpu = |c| {
+            let mut t = Ts::default();
+            assert_eq!(clock_gettime(c, &mut t), 0, "clock {c}");
+            ms(t)
+        };
+        let before = ids.map(cpu);
+        usleep(200_000);
+        for (c, b) in ids.into_iter().zip(before) {
+            assert!(cpu(c) - b < 100, "clock {c} ran while asleep");
+            let end = ms(mono()) + 5000;
+            while cpu(c) - b < 50 {
+                assert!(ms(mono()) < end, "clock {c} does not run");
+            }
+        }
 
         // 2. setitimer: 20 ms interval fires repeatedly; getitimer sees the interval.
         let it = [0, 20_000, 0, 20_000];

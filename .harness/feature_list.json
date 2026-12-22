@@ -384,7 +384,7 @@
     "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
    ],
    "passes": true,
-   "verified_commit": null,
+   "verified_commit": "95db4e2",
    "notes": "broker (D115, D122), volume SIDs (D120), plans by the supervisor (D121), quotas (D123); tests supervise::tests::{confined,size_watcher}, fixture tmpfs"
   },
   {

@@ -8,7 +8,7 @@ use crate::signal::SigInfo;
 use crate::{Process, R};
 use engine_abi::errno::*;
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 pub const SI_TIMER: i32 = -2;
@@ -91,7 +91,7 @@ struct Inner {
 #[derive(Default)]
 struct Shared {
     m: Mutex<Inner>,
-    cv: Condvar,
+    w: Arc<crate::waiter::Waiters>,
 }
 
 /// Shared with the firing thread, which must not keep the Process alive.
@@ -230,13 +230,14 @@ impl Timers {
             let (sh, weak) = (self.0.clone(), Arc::downgrade(p));
             std::thread::spawn(move || fire_loop(sh, weak));
         }
-        self.0.cv.notify_all();
+        self.0.w.notify();
         Ok(old)
     }
 }
 
 /// Raises the signals of expired timers until the process is gone.
 fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
+    let _reg = sh.w.join();
     loop {
         let mut g = sh.m.lock().unwrap();
         let now = Instant::now();
@@ -255,12 +256,7 @@ fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
                 });
             }
         }
-        let wait = g
-            .map
-            .values()
-            .filter_map(|t| t.next)
-            .min()
-            .map_or(Duration::from_secs(1), |t| t.saturating_duration_since(now));
+        let next = g.map.values().filter_map(|t| t.next).min();
         drop(g);
         if !fire.is_empty() {
             let Some(p) = weak.upgrade() else { return };
@@ -271,12 +267,9 @@ fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
         if weak.strong_count() == 0 {
             return;
         }
-        let g = sh.m.lock().unwrap();
-        // Wake at the earliest deadline or when a timer is (re)armed.
-        let _ = sh
-            .cv
-            .wait_timeout(g, wait.min(Duration::from_secs(1)))
-            .unwrap();
+        // Wake at the earliest deadline, when a timer is (re)armed, or to see the process end.
+        let end = now + Duration::from_secs(1);
+        crate::waiter::sleep(&[], Some(next.map_or(end, |t| t.min(end))));
     }
 }
 
@@ -300,6 +293,11 @@ impl TimerFd {
         s.2 += expire(&mut next, iv, Instant::now());
         s.0 = next;
         s
+    }
+
+    /// When it expires next.
+    pub fn next(&self) -> Option<Instant> {
+        self.ticks().0
     }
 
     pub fn ready(&self) -> bool {
@@ -327,14 +325,15 @@ impl TimerFd {
     }
 
     /// read(2): the expiration count; blocks until one, EINTR on a signal.
-    pub fn read(&self, nonblock: bool) -> R<u64> {
+    pub fn read(&self, nonblock: bool, w: &Arc<crate::waiter::Waiters>) -> R<u64> {
+        let _reg = w.join();
         loop {
-            let wait = {
+            let next = {
                 let mut s = self.ticks();
                 if s.2 > 0 {
                     return Ok(std::mem::take(&mut s.2));
                 }
-                s.0.map(|t| t.saturating_duration_since(Instant::now()))
+                s.0
             };
             if nonblock {
                 return Err(EAGAIN);
@@ -342,7 +341,7 @@ impl TimerFd {
             if crate::signal::interrupted() {
                 return Err(EINTR);
             }
-            std::thread::sleep(wait.unwrap_or(Duration::MAX).min(Duration::from_millis(10)));
+            crate::waiter::sleep(&[], next);
         }
     }
 }
@@ -368,10 +367,10 @@ mod tests {
     fn timerfd_interval_and_disarm() {
         let t = TimerFd::new(1);
         t.set(false, Duration::from_millis(5), Duration::from_millis(5));
-        assert!(t.read(false).unwrap() >= 1);
+        assert!(t.read(false, &Default::default()).unwrap() >= 1);
         let (left, iv) = t.set(false, Duration::ZERO, Duration::ZERO);
         assert!(left > Duration::ZERO && iv == Duration::from_millis(5));
-        assert_eq!(t.read(true), Err(EAGAIN));
+        assert_eq!(t.read(true, &Default::default()), Err(EAGAIN));
         assert!(mono() > Duration::ZERO);
     }
 }

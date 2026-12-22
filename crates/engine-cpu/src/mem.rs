@@ -743,6 +743,14 @@ impl GuestMemory {
         true
     }
 
+    /// Offset of `addr` in its section, if it is MAP_SHARED memory. The same place has the
+    /// same offset in every process.
+    pub fn shared_offset(&self, addr: u64) -> Option<u64> {
+        let m = self.inner.lock().unwrap();
+        let (base, v) = m.views.range(..=addr).next_back()?;
+        (addr - base < v.size).then_some(v.offset + (addr - base))
+    }
+
     pub fn vma_at(&self, addr: u64) -> Option<(u64, Vma)> {
         let m = self.inner.lock().unwrap();
         m.vmas

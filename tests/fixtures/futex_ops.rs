@@ -1,4 +1,5 @@
 // futex fixture (B-G8/B-G9): requeue-then-timeout leaves no stale waiter, FUTEX_WAKE_OP,
+// waits and wakes between processes (their latency and the counts they return),
 // PI ops with Linux TID-word semantics (FUTEX_WAITERS, OWNER_DIED, EDEADLK, ESRCH,
 // EPERM, ETIMEDOUT, handover) and a contended musl PTHREAD_PRIO_INHERIT mutex.
 // Prints "futex_ops OK".
@@ -8,6 +9,10 @@ use std::time::Duration;
 unsafe extern "C" {
     fn syscall(n: i64, ...) -> i64;
     fn __errno_location() -> *mut i32;
+    fn mmap(a: *mut u8, n: usize, prot: i32, fl: i32, fd: i32, off: i64) -> *mut u8;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
+    fn _exit(c: i32) -> !;
     fn pthread_mutexattr_init(a: *mut [u32; 2]) -> i32;
     fn pthread_mutexattr_setprotocol(a: *mut [u32; 2], p: i32) -> i32;
     fn pthread_mutex_init(m: *mut [u64; 5], a: *const [u32; 2]) -> i32;
@@ -166,8 +171,83 @@ fn pi_mutex() {
     assert_eq!(N.load(SeqCst), 20000);
 }
 
+/// Futex on memory shared with forked children (no PRIVATE flag).
+fn shared(w: &AtomicU32, op: i64, val: u32, ts: *const Ts) -> i64 {
+    // SAFETY: raw futex syscall on a live word.
+    unsafe { syscall(SYS_FUTEX, w.as_ptr(), op, val, ts, NW, 0) }
+}
+
+fn between_processes() {
+    // SAFETY: fresh MAP_SHARED | MAP_ANONYMOUS page, used through atomics only.
+    let m: &'static [AtomicU32; 64] = unsafe {
+        let p = mmap(std::ptr::null_mut(), 4096, 3, 0x21, -1, 0);
+        &*(p as *const [AtomicU32; 64])
+    };
+    let spawn = |f: &dyn Fn()| {
+        // SAFETY: the child runs `f` and exits.
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            f();
+            unsafe { _exit(0) };
+        }
+        pid
+    };
+    let join = |pid| {
+        let mut st = -1;
+        // SAFETY: waits for our own child.
+        assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+        assert_eq!(st, 0);
+    };
+    // hand a word back and forth: each step needs a wake from the other process
+    const ROUNDS: u32 = 500;
+    let turn = |me: u32| {
+        for i in 0..ROUNDS {
+            let want = i * 2 + me;
+            loop {
+                let v = m[0].load(SeqCst);
+                if v == want {
+                    break;
+                }
+                shared(&m[0], WAIT, v, NT);
+            }
+            m[0].store(want + 1, SeqCst);
+            shared(&m[0], WAKE, 1, NT);
+        }
+    };
+    let c = spawn(&|| turn(1));
+    let t = std::time::Instant::now();
+    turn(0);
+    join(c);
+    let each = t.elapsed() / ROUNDS;
+    println!("round trip between processes: {each:?}");
+    assert!(each < Duration::from_millis(1), "{each:?}");
+
+    // three children wait: a wake tells how many it woke, and leaves nobody behind
+    let kids: Vec<_> = (0..3)
+        .map(|_| {
+            spawn(&|| {
+                m[2].fetch_add(1, SeqCst);
+                while m[1].load(SeqCst) == 0 {
+                    shared(&m[1], WAIT, 0, NT);
+                }
+            })
+        })
+        .collect();
+    until(|| m[2].load(SeqCst) == 3);
+    std::thread::sleep(Duration::from_millis(100));
+    m[1].store(1, SeqCst);
+    assert_eq!(shared(&m[1], WAKE, i32::MAX as u32, NT), 3);
+    kids.into_iter().for_each(join);
+    assert_eq!(shared(&m[1], WAKE, 1, NT), 0);
+    // a waiter that timed out is not counted
+    let ts = Ts { sec: 0, nsec: 20_000_000 };
+    assert_eq!(shared(&m[3], WAIT, 0, &ts), -1);
+    assert_eq!(shared(&m[3], WAKE, 1, NT), 0);
+}
+
 fn main() {
     requeue_timeout();
+    between_processes();
     wake_op();
     pi_ops();
     pi_mutex();

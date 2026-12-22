@@ -46,10 +46,21 @@ const SIGINFO_SIZE: u64 = 128;
 
 /// Per-thread signal state, shared with the process's thread registry so other
 /// threads can direct signals here (tgkill) and see the mask (async injection).
-#[derive(Default)]
 pub struct ThreadSig {
     pub pending: AtomicU64,
     pub mask: AtomicU64,
+    /// Ends the thread's `waiter::sleep`.
+    pub wake: Arc<crate::waiter::Wake>,
+}
+
+impl Default for ThreadSig {
+    fn default() -> ThreadSig {
+        ThreadSig {
+            pending: 0.into(),
+            mask: 0.into(),
+            wake: crate::waiter::Wake::thread(),
+        }
+    }
 }
 
 thread_local! {
@@ -425,6 +436,12 @@ impl Process {
     pub fn kick(&self, sig: u32, tid: Option<u32>) {
         use engine_cpu::cpu::{Kick, interrupt};
         let me = crate::current_tid();
+        // First those that sleep in a syscall, blocked signals too: sigwait and signalfd.
+        for (t, e) in self.gthreads.lock().unwrap().iter() {
+            if tid.is_none_or(|x| x == *t) {
+                e.sig.wake.set();
+            }
+        }
         for _ in 0..50 {
             let mut retry = false;
             {

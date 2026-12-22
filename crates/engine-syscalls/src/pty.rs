@@ -397,8 +397,9 @@ impl Pty {
     }
 
     /// Runs `step` under the lock until it returns Some; sleeps 1-10 ms between
-    /// tries (shortcut: polled like the rest of the readiness code, A1). `step`
-    /// gets `last` = the deadline passed and must then answer.
+    /// tries (shortcut: other processes change the state and nothing announces it, until
+    /// 10 ms per keystroke matter). `step` gets `last` = the deadline passed and must
+    /// then answer.
     fn wait<T>(
         &self,
         nonblock: bool,
@@ -417,7 +418,7 @@ impl Pty {
             if crate::signal::interrupted() {
                 return Err(EINTR);
             }
-            std::thread::sleep(nap);
+            crate::waiter::sleep(&[], Some(Instant::now() + nap)); // a signal ends it early
             nap = (nap * 2).min(Duration::from_millis(10));
         }
     }

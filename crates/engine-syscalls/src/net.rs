@@ -3,11 +3,13 @@
 //! listening on :80 listens on the host's :80, unless bridge.rs gives the container
 //! an address of its own. The Windows socket is always
 //! non-blocking; Linux blocking semantics (and SO_RCVTIMEO/SO_SNDTIMEO, EINTR) are
-//! emulated with WSAPoll so a blocked thread still notices signals.
+//! emulated (`block`, waiter.rs) so a blocked thread still notices signals.
 //! AF_UNIX sockets are in unix.rs; `call` routes them to `unix_call`.
 use crate::bridge::{ip_of, port_of, with_port};
+use crate::events::{EPOLLIN, EPOLLOUT};
 use crate::guest::{copy, fill, read_val, slice, slice_mut, write, write_val};
 use crate::vfs::{FileKind, OpenFile};
+use crate::waiter::*;
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
@@ -26,34 +28,54 @@ const MSG_WAITALL: u32 = 0x100;
 const WSAEACCES: i32 = 10013;
 const WSAEWOULDBLOCK: i32 = 10035;
 const WSAEADDRINUSE: i32 = 10048;
-const POLLRD: i16 = 0x100; // POLLRDNORM
-const POLLWR: i16 = 0x10; // POLLWRNORM
 
-thread_local! {
-    /// Sockets the current poll/select/epoll wait is interested in (see `wait_set_poll`).
-    static WAIT_SET: std::cell::RefCell<Vec<ws::WSAPOLLFD>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-pub fn wait_set_clear() {
-    WAIT_SET.with_borrow_mut(|w| w.clear());
-}
-
-/// Sleeps up to `d`, returning early when a socket recorded by `poll_now` since the
-/// last `wait_set_clear` becomes ready.
-pub fn wait_set_poll(d: Duration) {
-    let ms = d.as_millis().clamp(1, 1000) as i32;
-    WAIT_SET.with_borrow_mut(|w| {
-        if w.is_empty() {
-            std::thread::sleep(d);
-        } else {
-            // SAFETY: w is a valid WSAPOLLFD array.
-            unsafe { ws::WSAPoll(w.as_mut_ptr(), w.len() as u32, ms) };
+/// Readiness of `socks` in one call. HUP and ERR come unasked, as in Linux; a peer that only
+/// closed its sending side is IN and RDHUP, and HUP once we have closed ours too.
+pub fn poll_many(socks: &[(&Sock, u32)]) -> Vec<u32> {
+    if socks.is_empty() {
+        return Vec::new();
+    }
+    let mut fds: Vec<_> = socks
+        .iter()
+        .map(|(s, _)| ws::WSAPOLLFD {
+            fd: s.s,
+            // both, always: a failed connect shows only under WRNORM
+            events: ws::POLLRDNORM | ws::POLLWRNORM,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: a valid array of WSAPOLLFD.
+    if unsafe { ws::WSAPoll(fds.as_mut_ptr(), fds.len() as u32, 0) } <= 0 {
+        return vec![0; socks.len()];
+    }
+    let bits = |(fd, (s, events)): (&ws::WSAPOLLFD, &(&Sock, u32))| {
+        let (r, mut out) = (fd.revents, 0);
+        if r & ws::POLLRDNORM != 0 {
+            out |= 1;
         }
-    });
+        if r & ws::POLLWRNORM != 0 {
+            out |= 4;
+        }
+        if r & ws::POLLHUP != 0 {
+            out |= 1 | 0x2000;
+            if r & ws::POLLERR != 0 || s.shut_wr.load(Ordering::Relaxed) {
+                out |= 0x10;
+            }
+        }
+        if r & ws::POLLERR != 0 {
+            out |= 8;
+        }
+        out & (events | 8 | 0x10)
+    };
+    fds.iter().zip(socks).map(bits).collect()
 }
 
 pub struct Sock {
     pub s: ws::SOCKET,
+    /// See `base()`.
+    base: std::sync::OnceLock<usize>,
+    /// We closed our sending side.
+    shut_wr: std::sync::atomic::AtomicBool,
     /// Linux SOCK_STREAM(1) / SOCK_DGRAM(2) / SOCK_RAW(3)
     pub ty: u32,
     pub family: u16,
@@ -248,6 +270,8 @@ impl Sock {
         unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut on) };
         Sock {
             s,
+            base: Default::default(),
+            shut_wr: Default::default(),
             ty,
             family,
             rcvtimeo_ms: AtomicU64::new(0),
@@ -258,58 +282,74 @@ impl Sock {
         }
     }
 
-    /// Current readiness as Linux poll bits (EPOLLIN 1, EPOLLOUT 4, EPOLLERR 8, EPOLLHUP 0x10).
+    /// Current readiness as Linux poll bits (EPOLLIN 1, EPOLLOUT 4, EPOLLERR 8,
+    /// EPOLLHUP 0x10, EPOLLRDHUP 0x2000).
     pub fn poll_now(&self, events: u32) -> u32 {
-        let want = match (events & 1 != 0, events & 4 != 0) {
-            (_, false) => POLLRD, // also the only way to learn about HUP/ERR
-            (false, true) => POLLWR,
-            (true, true) => POLLRD | POLLWR,
-        };
-        let mut fd = ws::WSAPOLLFD {
-            fd: self.s,
-            events: want,
-            revents: 0,
-        };
-        // SAFETY: one valid WSAPOLLFD.
-        if unsafe { ws::WSAPoll(&mut fd, 1, 0) } <= 0 {
-            WAIT_SET.with_borrow_mut(|w| {
-                if w.len() < 1024 {
-                    w.push(ws::WSAPOLLFD {
-                        fd: self.s,
-                        events: want,
-                        revents: 0,
-                    });
-                }
-            });
-            return 0;
-        }
-        let r = fd.revents;
-        let mut out = 0;
-        if r & (POLLRD | ws::POLLHUP) != 0 {
-            out |= events & 1;
-        }
-        if r & POLLWR != 0 {
-            out |= events & 4;
-        }
-        if r & ws::POLLERR != 0 {
-            out |= 8;
-        }
-        if r & ws::POLLHUP != 0 {
-            out |= 0x10;
-        }
-        out
+        poll_many(&[(self, events)])[0]
     }
 
-    /// Runs `op` until it stops returning WSAEWOULDBLOCK (unless non-blocking),
-    /// waiting on `ev` with WSAPoll and giving up with EINTR on a pending signal.
+    /// The driver's events that announce `want` (see `poll_many` for the bits).
+    /// shortcut: HUP caused by our own shutdown() is seen by a thread that waits already
+    /// only at its next wake-up.
+    pub fn driver_events(&self, want: u32) -> u32 {
+        let mut ev = 0;
+        if want & (1 | 0x2000) != 0 {
+            ev |= AFD_RECEIVE | AFD_ACCEPT | AFD_DISCONNECT;
+        }
+        if want & 4 != 0 {
+            ev |= AFD_SEND;
+        }
+        if want & 0x10 != 0 && self.shut_wr.load(Ordering::Relaxed) {
+            ev |= AFD_DISCONNECT;
+        }
+        if want & (1 | 4 | 0x10) != 0 {
+            ev |= AFD_ABORT | AFD_CONNECT_FAIL;
+        }
+        ev
+    }
+
+    /// Adds what announces `want` to `set`.
+    pub fn arm(&self, want: u32, set: &mut WaitSet) {
+        let ev = self.driver_events(want);
+        if ev != 0 {
+            set.socket(self.base(), ev);
+        }
+    }
+
+    /// The driver's own handle, below any layered provider.
+    pub fn base(&self) -> usize {
+        *self.base.get_or_init(|| {
+            let (mut b, mut n) = (self.s, 0u32);
+            // SAFETY: valid socket; the output is one SOCKET.
+            unsafe {
+                ws::WSAIoctl(
+                    self.s,
+                    ws::SIO_BASE_HANDLE,
+                    std::ptr::null(),
+                    0,
+                    (&raw mut b).cast(),
+                    size_of_val(&b) as u32,
+                    &mut n,
+                    std::ptr::null_mut(),
+                    None,
+                )
+            };
+            b
+        })
+    }
+
+    /// Runs `op` until it stops returning WSAEWOULDBLOCK (unless non-blocking), waiting
+    /// for `ev` (EPOLLIN or EPOLLOUT) and giving up with EINTR on a pending signal.
     fn block<T>(
         &self,
         nonblock: bool,
-        ev: i16,
+        ev: u32,
         timeout_ms: u64,
         mut op: impl FnMut() -> Result<T, i32>,
     ) -> R<T> {
-        let start = Instant::now();
+        let deadline =
+            (timeout_ms != 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
+        let mut pace = crate::waiter::Pace::default();
         loop {
             match op() {
                 Ok(v) => return Ok(v),
@@ -319,16 +359,12 @@ impl Sock {
             if crate::signal::interrupted() {
                 return Err(EINTR);
             }
-            if timeout_ms != 0 && start.elapsed() >= Duration::from_millis(timeout_ms) {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Err(EAGAIN);
             }
-            let mut fd = ws::WSAPOLLFD {
-                fd: self.s,
-                events: ev,
-                revents: 0,
-            };
-            // SAFETY: one valid WSAPOLLFD.
-            unsafe { ws::WSAPoll(&mut fd, 1, 50) };
+            let mut set = WaitSet::default();
+            self.arm(ev, &mut set);
+            pace.wait(set, deadline);
         }
     }
 
@@ -358,25 +394,30 @@ impl Sock {
         let len = buf.len().min(i32::MAX as usize) as i32;
         let mut addr = [0u8; 128];
         let mut alen = 128i32;
-        let n = self.block(nb, POLLRD, self.rcvtimeo_ms.load(Ordering::Relaxed), || {
-            // SAFETY: buffers are valid for the given lengths.
-            let n = unsafe {
-                ws::recvfrom(
-                    self.s,
-                    buf.as_mut_ptr(),
-                    len,
-                    wflags,
-                    addr.as_mut_ptr() as _,
-                    &mut alen,
-                )
-            };
-            match (n, if n == -1 { last() } else { 0 }) {
-                (-1, 10040) if self.ty == 2 => Ok(len as usize), // WSAEMSGSIZE: datagram truncated
-                (-1, 10058) => Ok(0), // WSAESHUTDOWN after shutdown(SHUT_RD): Linux reads EOF
-                (-1, e) => Err(e),
-                (n, _) => Ok(n as usize),
-            }
-        })?;
+        let n = self.block(
+            nb,
+            EPOLLIN,
+            self.rcvtimeo_ms.load(Ordering::Relaxed),
+            || {
+                // SAFETY: buffers are valid for the given lengths.
+                let n = unsafe {
+                    ws::recvfrom(
+                        self.s,
+                        buf.as_mut_ptr(),
+                        len,
+                        wflags,
+                        addr.as_mut_ptr() as _,
+                        &mut alen,
+                    )
+                };
+                match (n, if n == -1 { last() } else { 0 }) {
+                    (-1, 10040) if self.ty == 2 => Ok(len as usize), // WSAEMSGSIZE: datagram truncated
+                    (-1, 10058) => Ok(0), // WSAESHUTDOWN after shutdown(SHUT_RD): Linux reads EOF
+                    (-1, e) => Err(e),
+                    (n, _) => Ok(n as usize),
+                }
+            },
+        )?;
         if let Some(f) = from {
             *f = from_win(crate::bridge::peer(
                 addr[..(alen.max(0) as usize).min(128)].to_vec(),
@@ -390,14 +431,19 @@ impl Sock {
         let nb = nonblock || flags & MSG_DONTWAIT != 0;
         let wflags = (flags & 1) as i32; // MSG_OOB; MSG_NOSIGNAL is implicit on Windows
         let len = buf.len().min(i32::MAX as usize) as i32;
-        self.block(nb, POLLWR, self.sndtimeo_ms.load(Ordering::Relaxed), || {
-            let (tp, tl) = to.map_or((std::ptr::null(), 0), |t| (t.as_ptr(), t.len() as i32));
-            // SAFETY: buffers are valid for the given lengths.
-            match unsafe { ws::sendto(self.s, buf.as_ptr(), len, wflags, tp as _, tl) } {
-                -1 => Err(last()),
-                n => Ok(n as usize),
-            }
-        })
+        self.block(
+            nb,
+            EPOLLOUT,
+            self.sndtimeo_ms.load(Ordering::Relaxed),
+            || {
+                let (tp, tl) = to.map_or((std::ptr::null(), 0), |t| (t.as_ptr(), t.len() as i32));
+                // SAFETY: buffers are valid for the given lengths.
+                match unsafe { ws::sendto(self.s, buf.as_ptr(), len, wflags, tp as _, tl) } {
+                    -1 => Err(last()),
+                    n => Ok(n as usize),
+                }
+            },
+        )
     }
 
     /// Bytes ready to read (FIONREAD).
@@ -756,7 +802,7 @@ fn scatter(p: &Process, iov: u64, cnt: u64, mut data: &[u8]) -> R<()> {
     Ok(())
 }
 
-fn iov_total(p: &Process, iov: u64, cnt: u64) -> R<usize> {
+pub(crate) fn iov_total(p: &Process, iov: u64, cnt: u64) -> R<usize> {
     let mut t = 0u64;
     for i in 0..cnt.min(1024) {
         t += read_val::<u64>(&p.mem, iov + i * 16 + 8)?;
@@ -917,7 +963,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             match last() {
                 WSAEWOULDBLOCK if f.nonblock() => Err(EINPROGRESS),
                 WSAEWOULDBLOCK => {
-                    s.block(false, POLLWR, 0, || match s.poll_now(4 | 1) {
+                    s.block(false, EPOLLOUT, 0, || match s.poll_now(4 | 1) {
                         0 => Err(WSAEWOULDBLOCK),
                         _ => Ok(()),
                     })?;
@@ -936,7 +982,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let mut addr = [0u8; 128];
             let mut alen = 128i32;
             let lock = s.accept_lock();
-            let ns = s.block(f.nonblock(), POLLRD, 0, || {
+            let ns = s.block(f.nonblock(), EPOLLIN, 0, || {
                 use windows_sys::Win32::System::Threading::{ReleaseMutex, WaitForSingleObject};
                 // SAFETY: lock is a mutex handle owned by `s` (or 0 = none); the
                 // socket and buffer are valid; the mutex is released before return.
@@ -1023,6 +1069,10 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                     // SAFETY: valid socket; SHUT_RD/WR/RDWR == SD_RECEIVE/SEND/BOTH.
                     if unsafe { ws::shutdown(s.s, a[1] as i32) } != 0 {
                         return Err(map_err(last()));
+                    }
+                    if a[1] != 0 {
+                        s.shut_wr.store(true, Ordering::Relaxed);
+                        f.waiters.notify(); // it may be HUP now
                     }
                     ok(0)
                 }
@@ -1335,7 +1385,7 @@ mod tests {
         let mut a = [0u8; 128];
         let mut al = 128;
         let srv = l
-            .block(false, POLLRD, 2000, || {
+            .block(false, EPOLLIN, 2000, || {
                 match unsafe { ws::accept(l.s, a.as_mut_ptr() as _, &mut al) } {
                     ws::INVALID_SOCKET => Err(last()),
                     n => Ok(n),

@@ -2023,3 +2023,35 @@ store's disk; `--shm-size` is ignored.
 
 **Checks**: `init.ps1 -Stage 5` ALL GREEN with the new steps `s4-tmpfs-fixture`, `s4-storage-opt`. Not
 tested: planted file symlinks (creating one needs a right this machine does not give).
+
+## Session 11, part 2: event-driven waiting (A1, B5, B16)
+
+**Decisions**
+* **D124** One module for all sleeping (`waiter.rs`): an auto-reset event per thread
+  (`ThreadSig.wake`), a list of waiters per open file, `WaitSet` for one blocking call. Rule: register,
+  check again, sleep; every wake-up may be spurious. Signals set the thread's event, so nothing waits in
+  slices any more. Sockets: AFD poll requests. Pipes: a pending zero-byte read. Timers: a high-resolution
+  waitable timer. Kinds without a source are looked at every 10 ms.
+* **D125** Each socket in an epoll instance has a request of its own that stays pending between calls
+  (`SockPoll`) and sets one event of the instance. One request for all sockets took 2.1 ms with 2000
+  sockets, WSAPoll 5 ms, now 0.3 to 0.6 ms and nothing per call.
+* **D126** Futexes between processes (`futex_shared.rs`): a named table per container with 4096 slots and a
+  named event per slot, key = offset of the word in its section. A wake takes all waiters of the key,
+  because two sections can share an offset. The word is still looked at every 50 ms, for wakers in other
+  containers (a file on a volume). Round trip between two processes: 13 us (was 2 ms and more).
+
+**Findings**
+* **F83** AFD poll works under the restricted token on a handle opened as `\Device\Afd\Winlinux`. A
+  zero-byte overlapped `ReadFile` on a pipe completes on data and on end of file, takes nothing, and
+  does not lower the writer's `WriteQuotaAvailable` (a read with a size does, F35).
+* **F84** CPU clocks (`CLOCK_PROCESS_CPUTIME_ID`, thread clocks, `pthread_getcpuclockid`) returned the time
+  of day clock. Now they count CPU time, in steps of 15.6 ms.
+* **F85** A FIN alone is EPOLLIN | EPOLLRDHUP, not HUP. HUP comes on a reset, or when both directions are
+  closed. The old code reported HUP too early.
+* **F86** Holding the `Arc<OpenFile>` of a pipe or socket during a wait delays its close, and the peer's EOF.
+
+**Known limits**: >61 pipes in one wait: every 10 ms; a write-only pipe notices a gone reader within
+200 ms; HUP from our own `shutdown()` reaches a thread that already waits only with its next wake-up; new
+data on top of unread data is no new edge for EPOLLET (except eventfd); clock ids of other processes: EINVAL.
+
+**Checks**: fixtures `epoll` (new), `futex_ops` and `timers` (extended), `init.ps1 -Stage 5`.

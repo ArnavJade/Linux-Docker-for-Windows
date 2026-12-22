@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D124, F83.
+> `docs/HANDOFF-archive.md`. Next free numbers: D128, F87.
 
 ## 1. Goal
 
@@ -31,13 +31,13 @@ Tickets S0-01 to S5-03 are done. Status per ticket:
 | Images, storage | pull (digest-checked, gzip/zstd), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit, blob collection (`winlinux prune`) |
 | CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, MAP_SHARED, memfd, SysV shm |
 | Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection, job control, sessions, /proc, rlimits, timers |
-| I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console |
+| I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console |
 | Network | TCP/UDP/IPv6, host and bridge networks, `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
 | Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, classic build) |
 
-Last checks (session 11): `init.ps1 -Stage 5` ALL GREEN; all 24 fixtures pass
-on real Linux (GitHub Actions); 41 images in `scripts/sweep.sh` work.
+Last checks (session 11): `init.ps1 -Stage 5` ALL GREEN; the first 24 of 26 fixtures
+pass on real Linux (GitHub Actions; `tmpfs` and `epoll` wait for the next push); 41 images in `scripts/sweep.sh` work.
 
 ## 3. Environment and toolchain (not obvious)
 
@@ -77,6 +77,10 @@ on real Linux (GitHub Actions); 41 images in `scripts/sweep.sh` work.
 - `fork` starts a new process and sends it a snapshot: new state per fd or process must be added to
   `encode`/`decode` in `fork.rs`. State shared between processes lives in named `Local\winlinux-*`
   sections; a mutex left by a dead process is normal, carry on.
+- Blocking calls sleep in `waiter.rs`: register, check again, sleep; every wake-up may be spurious.
+  Whatever makes a file ready must call `f.edge(side)` or `waiters.notify()`, and whatever must end a
+  thread's wait sets its `ThreadSig.wake` (D124). Do not hold the `Arc<OpenFile>` of a pipe or socket
+  while you sleep: it delays the close.
 - A helper thread must not keep an `Arc<Process>` (F24).
 - A passing fixture only shows that engine and test agree. Linux is the reference: read the CI
   result after each push (F78).
@@ -93,8 +97,9 @@ engine-cpu       mem (VMAs, arena), elf, cpu (enter/exit guest, VEH), rewrite, p
                  backend (CpuBackend trait)
 engine-syscalls  lib (Process, exec, run loop), sys (dispatch, most syscalls), vfs (fds, /dev),
                  procfs, cgroup, perm, seccomp, rlimit, rusage
-                 fork, proctab, pidfd, signal, sigbox (signals between processes), timer, futex
-                 events (poll/epoll), pipe, splice, inotify, locks, fpos, shm, sysvshm
+                 fork, proctab, pidfd, signal, sigbox (signals between processes), timer, futex,
+                 futex_shared (between processes)
+                 waiter (all sleeping, AFD, WaitSet), events (poll/epoll), pipe, splice, inotify, locks, fpos, shm, sysvshm
                  net, bridge, ports, netlink, unix, pty, tty (console), relay (-t without console)
 cli-runner       winlinux.exe: main, supervise (process outside the sandbox), runcfg, publish (-p)
 docker-api       winlinux-dockerd.exe: http, api, exec, extra, images, build, dockerfile, netvol, dns,
@@ -136,8 +141,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - Containers on different bridge networks can reach each other [3]
 
 **Speed**
-- A1 poll/epoll wake up by polling every 1 to 10 ms; B16 futexes between processes every 2 ms;
-  B5 signals can wait for the next syscall [2]
+- Still looked at every 10 ms: pipes that are full, ptys, inotify, the console (D124)
 - B1 fork + exec about 85 ms: apt/dpkg slow [4]; B14 `fs:` stubs 2.8 times slower; D6 no vDSO [9]
 
 **Correctness, larger**
@@ -168,10 +172,9 @@ only the section REMAINING.md names, and check the code before you believe an "o
 1. `git log --oneline -5`, `git status`. `.archify/` and `.harness/sweep/` are untracked on purpose:
    leave them. Run the quick gate; fix regressions first.
 2. Take the first open item, read its section in REMAINING.md:
-   1. event-driven waiting [2]
-   2. isolation between bridge networks [3]
-   3. conformance runs [5]: they will show which smaller gaps matter
-   4. containerd shim [6], then the rest
+   1. isolation between bridge networks [3]
+   2. conformance runs [5]: they will show which smaller gaps matter
+   3. containerd shim [6], then the rest
 3. Per ticket: fixture or test, quick gate (`-Stage 5` when the engine changed), commit, then update
    §2/§7, `.harness/feature_list.json` and the archive. Long logs to `.harness/logs/`. Push only when
    the user says so, then read the CI result.

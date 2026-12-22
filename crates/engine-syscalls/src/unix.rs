@@ -17,6 +17,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 use crate::pipe::{self, Handle};
 use crate::vfs::{FileKind, OpenFile, Target};
+use crate::waiter::{WaitSet, Waiters};
 use crate::{Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
@@ -119,7 +120,10 @@ enum Item {
 /// Serves a pipe name: queues connections (stream/seqpacket) or datagrams.
 struct Pump {
     q: Mutex<VecDeque<Item>>,
+    /// Wakes the pump's own thread (room in the backlog, stop).
     cv: Condvar,
+    /// Guest threads waiting for an item.
+    w: Arc<Waiters>,
     stop: AtomicBool,
 }
 
@@ -222,6 +226,7 @@ impl Pump {
         let pump = Arc::new(Pump {
             q: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
+            w: Default::default(),
             stop: AtomicBool::new(false),
         });
         let pm = pump.clone();
@@ -255,13 +260,13 @@ impl Pump {
                             }
                             if m.len() >= HDR && u32_at(&m, 0) == KIND_DATA {
                                 pr.q.lock().unwrap().push_back(Item::Dgram(m));
-                                pr.cv.notify_all();
+                                pr.w.notify();
                             }
                         }
                     });
                 } else {
                     pm.q.lock().unwrap().push_back(Item::Conn(h));
-                    pm.cv.notify_all();
+                    pm.w.notify();
                 }
             }
         });
@@ -270,9 +275,9 @@ impl Pump {
 
     /// Pops the next item, waiting unless `nonblock`; EINTR when `intr()` says so.
     fn pop(&self, nonblock: bool, intr: &dyn Fn() -> bool) -> R<Item> {
-        let mut q = self.q.lock().unwrap();
+        let _reg = self.w.join();
         loop {
-            if let Some(it) = q.pop_front() {
+            if let Some(it) = self.q.lock().unwrap().pop_front() {
                 self.cv.notify_all();
                 return Ok(it);
             }
@@ -282,11 +287,7 @@ impl Pump {
             if intr() {
                 return Err(EINTR);
             }
-            q = self
-                .cv
-                .wait_timeout(q, Duration::from_millis(50))
-                .unwrap()
-                .0;
+            crate::waiter::sleep(&[], None);
         }
     }
 }
@@ -820,6 +821,25 @@ impl Unix {
                 }
                 _ => return,
             }
+        }
+    }
+
+    /// Registers with what announces input: the queue of a bound or listening socket.
+    pub fn watch(&self, set: &mut WaitSet) {
+        if let Some(pump) = self.pump() {
+            set.on(&pump.w);
+        }
+    }
+
+    /// Waits for input on the connection, if there is one.
+    pub fn arm(&self, set: &mut WaitSet) {
+        let conn = self.st.lock().unwrap().conn.clone();
+        if let Some(h) = conn {
+            set.pipe(h.0);
+        }
+        if self.rx.try_lock().is_err() {
+            // another thread reads now and may leave part of a message for us
+            set.within(Duration::from_millis(5));
         }
     }
 

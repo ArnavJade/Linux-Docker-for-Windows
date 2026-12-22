@@ -124,9 +124,8 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                     Some(0) if inp.nonblock() || a[3] & SPLICE_F_NONBLOCK != 0 => {
                         return Err(EAGAIN);
                     }
-                    // shortcut: 1 ms polling while empty; an event-driven wait if tee gets hot.
                     Some(0) if crate::signal::interrupted() => return Err(EINTR),
-                    Some(0) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    Some(0) => crate::events::block_on(&inp, crate::events::EPOLLIN, None),
                     Some(n) => break n,
                 }
             };

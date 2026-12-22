@@ -111,9 +111,11 @@ pub struct OpenFile {
     /// O_ACCMODE | O_APPEND | O_NONBLOCK ...
     pub flags: AtomicU32,
     pub pos: crate::fpos::Pos,
-    /// Bumped whenever an I/O call on this file returns EAGAIN: re-arms EPOLLET
-    /// interests (an edge-triggered user only waits after draining to EAGAIN).
-    pub eagain: AtomicU32,
+    /// [read side, write side]: bumped when the guest consumed input or found the file
+    /// full, which arms EPOLLET interests again (see `edge`).
+    edges: [AtomicU32; 2],
+    /// Threads waiting for a change that only this process makes.
+    pub waiters: Arc<crate::waiter::Waiters>,
     /// Identity for OFD/flock locks (locks.rs).
     pub lock: crate::locks::Desc,
 }
@@ -146,9 +148,18 @@ impl OpenFile {
             kind,
             flags: AtomicU32::new(flags),
             pos: crate::fpos::Pos::new(0),
-            eagain: AtomicU32::new(0),
+            edges: Default::default(),
+            waiters: Default::default(),
             lock: Default::default(),
         })
+    }
+    pub fn edges(&self) -> [u32; 2] {
+        [0, 1].map(|i| self.edges[i].load(Ordering::SeqCst))
+    }
+    /// What comes next on the read (0) or write (1) side is a new edge for EPOLLET.
+    pub fn edge(&self, side: usize) {
+        self.edges[side].fetch_add(1, Ordering::SeqCst);
+        self.waiters.notify();
     }
     fn acc(&self) -> u32 {
         self.flags.load(Ordering::Relaxed) & O_ACCMODE
@@ -216,14 +227,14 @@ impl OpenFile {
                 if buf.len() < 8 {
                     return Err(EINVAL);
                 }
-                buf[..8].copy_from_slice(&e.read(self.nonblock())?.to_le_bytes());
+                buf[..8].copy_from_slice(&e.read(self.nonblock(), &self.waiters)?.to_le_bytes());
                 return Ok(8);
             }
             FileKind::TimerFd(t) => {
                 if buf.len() < 8 {
                     return Err(EINVAL);
                 }
-                buf[..8].copy_from_slice(&t.read(self.nonblock())?.to_le_bytes());
+                buf[..8].copy_from_slice(&t.read(self.nonblock(), &self.waiters)?.to_le_bytes());
                 return Ok(8);
             }
             FileKind::SignalFd(mask) => {
@@ -249,7 +260,7 @@ impl OpenFile {
                     if crate::signal::interrupted() {
                         return Err(EINTR);
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    crate::waiter::sleep(&[], None);
                 }
             }
             FileKind::Inotify(i) => return i.read(buf, self.nonblock()),
@@ -344,11 +355,16 @@ impl OpenFile {
             FileKind::Pipe(h) if self.nonblock() => crate::pipe::write_nonblock(h.0, buf, false)?,
             FileKind::Pipe(h) => crate::pipe::write(h.0, buf)?,
             FileKind::Unix(u) => u.send(None, buf, &[], None, self.nonblock())?,
-            FileKind::Netlink(n) => n.send(buf)?,
+            FileKind::Netlink(n) => {
+                let r = n.send(buf)?;
+                self.waiters.notify();
+                r
+            }
             FileKind::Pty(t) => t.write(buf, self.nonblock())?,
             FileKind::EventFd(e) => {
                 let v: [u8; 8] = buf.get(..8).and_then(|b| b.try_into().ok()).ok_or(EINVAL)?;
                 e.write(u64::from_le_bytes(v))?;
+                self.edge(0); // every write is an edge on Linux, read or not (mio's waker)
                 8
             }
             FileKind::Epoll(_)

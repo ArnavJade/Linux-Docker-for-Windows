@@ -6,6 +6,7 @@ pub mod events;
 pub mod fork;
 pub mod fpos;
 pub mod futex;
+pub mod futex_shared;
 pub mod guest;
 pub mod inotify;
 pub mod locks;
@@ -32,6 +33,7 @@ pub mod timer;
 pub mod tty;
 pub mod unix;
 pub mod vfs;
+pub mod waiter;
 
 use engine_abi::KSigaction;
 use engine_abi::errno::*;
@@ -653,6 +655,7 @@ impl Process {
             }
             for (t, e) in self.gthreads.lock().unwrap().iter() {
                 if *t != me {
+                    e.sig.wake.set();
                     // SAFETY: entries are removed (under this lock) before their thread
                     // exits or frees its ctx, so handle and ctx are live.
                     unsafe { engine_cpu::cpu::interrupt(e.handle as _, e.ctx as *mut ThreadCtx) };
@@ -660,8 +663,8 @@ impl Process {
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        // shortcut: a thread stuck in an uninterruptible host wait outlives exec (it
-        // still never re-enters guest code), until B5 per-thread wake events.
+        // shortcut: a thread stuck in a host call that no event ends outlives exec (it still
+        // never re-enters guest code).
         eprintln!("winlinux: execve: other threads did not stop within 2 s");
     }
 

@@ -119,6 +119,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-memadv-fixture' '^memadv OK$' { & $wl run --host-elf target/fixtures/memadv alpine:3.20 }
     # one [stack] line, no guard/MAP_STACK duplicates: musl Ruby reads the first (D94)
     Invoke-Expect 's3-maps-stack' '^1$' { & $wl run alpine:3.20 sh -c 'grep -c stack /proc/self/maps' }
+    Invoke-Expect 's3-epoll-fixture' '^epoll OK$' { & $wl run --host-elf target/fixtures/epoll alpine:3.20 }
     Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
     Invoke-Expect 's3-restart-fixture' '^restart OK$' { & $wl run --host-elf target/fixtures/restart alpine:3.20 }
     Invoke-Expect 's3-locks-fixture' '^locks OK$' { & $wl run --host-elf target/fixtures/locks alpine:3.20 }

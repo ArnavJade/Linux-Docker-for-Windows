@@ -111,11 +111,19 @@ pub fn rusage(who: i32) -> Option<Rusage> {
     Some(r)
 }
 
+/// CPU time (user + kernel) of this process, or of its thread with this handle.
+/// shortcut: in steps of the Windows clock tick (15.6 ms), until a program needs finer
+/// ones (QueryThreadCycleTime).
+pub fn cpu_time(thread: Option<HANDLE>) -> std::time::Duration {
+    // SAFETY: pseudo-handle of this process.
+    let h = thread.unwrap_or(unsafe { GetCurrentProcess() });
+    let (u, k) = cpu_times(h, thread.is_some());
+    std::time::Duration::from_nanos((u + k) * 100)
+}
+
 /// User + kernel CPU seconds of this process.
 pub fn cpu_secs() -> u64 {
-    // SAFETY: pseudo-handle of this process.
-    let (u, k) = cpu_times(unsafe { GetCurrentProcess() }, false);
-    (u + k) / 10_000_000
+    cpu_time(None).as_secs()
 }
 
 /// Records a reaped child (handle still open) in RUSAGE_CHILDREN and returns its own
