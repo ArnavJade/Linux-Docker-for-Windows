@@ -1,6 +1,6 @@
 # HANDOFF — winlinux (Linux containers on Windows, no VM)
 
-> **Next agent: read this file once, then start at §9.** It holds only what you need to
+> **Next agent: read this file once, then start at §9** (first the CI results, §10, then the merges, §11). It holds only what you need to
 > continue. Look the rest up when you need it, do not read it in full:
 >
 > | Need | Where |
@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D132, F96.
+> `docs/HANDOFF-archive.md`. Next free numbers: D132, F100.
 
 ## 1. Goal
 
@@ -36,9 +36,13 @@ Tickets S0-01 to S5-03 are done. Status per ticket:
 | Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, classic build) |
 
-Last checks (session 11): `init.ps1 -Stage 5` ALL GREEN on the committed code; 41 images in
-`scripts/sweep.sh` work (before parts 5 and 6). The fixtures passed on real Linux at `4dc8b88`; **not yet run there:** the
-new `sysvipc` and the changed `unix` and `children`. LTP: 550 of 967 (§10).
+About 70 % of the goal (estimate of session 12: common images 90 %, exact Linux behaviour 60 %, Docker integration 80 %,
+security 65 %, arm64 and self-modifying code 5 %; 22 of 26 tickets). **Nothing in §11 is in this table: it is not merged.**
+
+Last checks. Session 11: `init.ps1 -Stage 5` ALL GREEN, 41 images in `scripts/sweep.sh` work. Session 12, branch `s12`:
+quick gate ALL GREEN at the start (`fa307b8`); all fixtures passed on real Linux (`a162507`, `3dd11cb`); LTP 575 and 577
+of 967 in two CI rounds on the same engine code. After the signal fix `6f17dd9`: clippy and the tests of engine-cpu and
+engine-syscalls pass; **its CI result was not read, and `-Stage 5` was not run on it.**
 
 ## 3. Environment and toolchain (not obvious)
 
@@ -123,10 +127,7 @@ token → guest. Syscall: patched site → stub → `sys::dispatch` → result i
 - Only fails in the sandbox? Compare with `WINLINUX_NO_SANDBOX=1` (for `run` and `exec`). Who denied
   it: `cdbX64.exe -p PID -cf scripts/nt-denied.cdb < /dev/null` (F73).
 - Races: `scripts/stress.sh 10` (F90). A failure in 1 of 40 runs is a bug, not noise.
-- CI: workflow `conformance` runs LTP in Docker on Linux, then in winlinux on a Windows runner; the
-  annotations list what passes only on Linux. Expected passes: `tests/conformance/ltp.txt`.
-- CI: workflow `linux-reference` runs the fixtures on real Linux after each push. Failures without
-  login: `GET https://api.github.com/repos/ArnavJade/Linux-Docker-for-Windows/check-runs/<job id>/annotations`.
+- CI (LTP, fixtures on real Linux) and how to read its results: §10.
 
 ## 7. What remains
 
@@ -134,9 +135,11 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 `docs/research/REMAINING.md`, section in brackets.
 
 **Tickets**
-- S6-03 conformance runs: LTP runs in CI, 417 tests to look at (§10); gVisor not started [5]
-- S5-04 containerd shim and snapshotter [6]
-- S6-01 translating backend (DBT) for self-modifying code [7]; S6-02 linux/arm64 [8]
+- S6-03 conformance runs: LTP runs in CI, 392 tests fail, each with its reason (`docs/research/LTP-failures.txt`); gVisor
+  workflow written, no result seen (branch `s12-gvisor`) [5]
+- S5-04 containerd shim and snapshotter: written, not proven with a real containerd (branch `s12-containerd`) [6]
+- S6-01 self-modifying code: design only (branch `s12-rewriter`) [7]; S6-02 linux/arm64: not started [8]
+- Not started either: ptrace + kcmp + process_vm_* + pidfd_getfd, fork speed (B1), dockerd gaps, vDSO
 
 **Security, do not run images you do not trust** (D120 to D123)
 - A container can reach the host's loopback and LAN (needs a WFP filter, administrator rights).
@@ -173,52 +176,152 @@ only the section REMAINING.md names, and check the code before you believe an "o
 
 ## 9. Next steps
 
-1. `git log --oneline -5`, `git status`. `.archify/` and `.harness/sweep/` are untracked on purpose:
-   leave them. Run the quick gate; fix regressions first.
-2. Take the first open item, read its section in REMAINING.md:
-   1. the LTP failures, in parallel as §10 says
-   2. containerd shim [6], then the rest
-3. Per ticket: fixture or test, quick gate (`-Stage 5` when the engine changed), commit, then update
-   §2/§7, `.harness/feature_list.json` and the archive. Long logs to `.harness/logs/`. Push only when
-   the user says so, then read the CI result.
+The user stopped all development in the middle of session 12. Nothing runs, nothing is half edited in the main checkout.
 
-## 10. Open issues and what was tried (for the parallel session)
+1. `git switch s12`. `git log --oneline -8`, `git status`. `.archify/` and `.harness/sweep/` are untracked on purpose:
+   leave them. Run the quick gate.
+2. Read the three CI results that nobody has read yet (§10, table). Fix what they show on `s12` first.
+3. Merge the branches of §11 one after the other, in the order given there. After each merge: build, the fixtures of
+   that branch, quick gate. After every second or third: `init.ps1 -Stage 5`, and a push of `s12` for the LTP round
+   (the user allowed GitHub Actions for the Linux side; `main` was not touched and is changed only when the user says so).
+4. Per merge: put the tests that newly pass into `tests/conformance/ltp.txt` (only those that passed in two rounds),
+   update §2/§7, `.harness/feature_list.json` and the archive.
+5. Then the "not started" parts of §11 and §7, by area, from `docs/research/LTP-failures.txt`.
 
-The user plans several agents: research in parallel, then fixes. Nothing below is being worked on now.
+**Several agents at once** (worked in session 12): rules in `.harness/notes/agent-brief.md`; give each one its own area and
+`isolation: worktree`, and tell it to run `git merge --ff-only s12` first. Limits measured: 8 building agents bring this machine
+to 100 % CPU, a `git status` then takes minutes, and time-measuring tests lie. 4 or 5 are better. Merge each branch
+as soon as its first commit works: eight unmerged branches at the end are the price of not doing that.
+`init.ps1 -Stage 5` uses fixed names (port 23750, pipe `wl_gate`): only one at a time. Agents share one scratchpad folder:
+each needs a subfolder of its own. Stop processes with PowerShell `Stop-Process -Id`, not `taskkill /F` from Git Bash (F95).
 
-**First, one agent alone (all others need its result):** push (ask the user), wait for `conformance` (about 36
-minutes) and read the reasons: `GET .../commits/main/check-runs`, then `.../check-runs/<job id>/annotations?per_page=100`
-of the job `windows`. Without login GitHub allows 60 requests an hour: poll every 2 minutes at most. Put the tests that
-pass into `tests/conformance/ltp.txt`; group the failures by cause, not by name.
+## 10. CI on GitHub: how to read results and logs
 
-| Issue | Tried, and what came out | Open question or next step |
+There is **no GitHub login and no `gh`** on this machine. `git push` works. The repository is public: states and
+**annotations** can be read without a login, but log files and artifacts cannot (HTTP 403). So every workflow writes
+what matters into annotations. If a new workflow or step can fail, make it do the same, else its reason is lost.
+
+**The tool:** `scripts/ci-results.sh`
+
+```
+bash scripts/ci-results.sh COMMIT              # states of all jobs of that commit, 1 request
+bash scripts/ci-results.sh COMMIT .harness/ltp-NAME   # annotations of all jobs into NAME/<job>.txt, 1 request PER JOB
+```
+
+- **60 requests an hour** for this machine, all agents together. A full LTP fetch costs 14. Look at states every 3 to 4
+  minutes at most, fetch annotations once, when all jobs are `completed`. How many are left (this costs nothing):
+  `curl -s https://api.github.com/rate_limit`. When they are used up, the script prints a Python `JSONDecodeError`: that is
+  the limit, not a failed run.
+- Only a commit that was the tip of a push has runs. `completed success` of the LTP jobs only means that no pinned test
+  broke; the failures are in the annotations.
+- `.harness/ltp*/` is ignored by git. The folders `ltp` (`a162507`) and `ltp2` (`3dd11cb`) hold the two rounds of session 12.
+
+**Not read yet, start here:**
+
+| Commit | Workflow | What to look for |
 |---|---|---|
-| 417 LTP tests fail | One run in CI. Only names are known, 152 of them cut off; `docs/research/LTP-first-run.md` | Reasons (above). Then split by the areas A to I there |
-| A CI round takes 36 min | Measured: LTP build 2.5, run on Linux 3.5, build of winlinux 2.5, **run in winlinux 26** (3 at once, 967 containers); logs and artifacts need a login, so results come through annotations (4 KB each, 10 per level and step) | The Windows run is what to shorten: let the workflow take a list of tests, or split it over several jobs. Or run LTP here, which needs the LTP image on this machine (a download: ask the user) |
-| Rare hangs and races | One gate runs each fixture once and misses them. What works: `scripts/stress.sh 100 NAME`, `GOGC=1` for Go programs, then stackscan (F90, F94, F95). Fixed so far: pidfd, restart, SIGCHLD, AF_UNIX hello | Same pattern elsewhere: "look whether there is data, then a blocking read" without a lock. Pipes and AF_UNIX are done; stdin (`read_std`), ptys, inotify and netlink were not checked |
-| FIFO: one writer per reader, O_RDWR cannot write | Only read the code and note A6. A Windows pipe instance takes one client; if init keeps the handles, readers never see end of file | Needs counted readers and writers in a named section, and end of file from the count. `sysvipc::keep` can hold the handles |
-| POSIX queues (mqueue), Linux AIO | Not started (ENOSYS) | Queues can use the table and the waiting of `sysvipc.rs`, but need fds, poll and mq_notify |
-| Fork with much memory: 455 ms at 300 MB | Measured only (F91) | [4]; do not enlarge the pool of spares |
-| containerd shim | Not started | Needs containerd here: a download, ask the user [6] |
+| `6f17dd9` (`s12`) | `conformance`, `linux-reference` | `sigaltstack01` passes on every runner. The title `pass N on ...` names the CPU: `Intel64 Family 6 Model 143` or `207` has AMX and would confirm F96. The fixture `signals` on real Linux |
+| `16f07ea` (`wip/containerd`) | `containerd` | Does `ctr run` print `ok` with containerd 2.0.7 and 2.4.3? Check the two likely mistakes in the test script (§11) first |
+| `76282ba` (`wip/gvisor`) | `gvisor` | Does the Linux job finish (Bazel build, limit 180 min)? Annotation `build of the tests` holds the reason if not |
 
-**Working in parallel on this machine**
-- One git worktree and one `--target-dir` per agent that builds: a running winlinux.exe blocks the next build (F63).
-  Not tried yet whether Sophos accepts several copies of the exe (F56): test that with one agent first.
-- `init.ps1 -Stage 5` uses fixed names (port 23750, pipe `wl_gate`, `.harness/tmp`, the common store): only one at a time.
-  Give the others their own `WINLINUX_ROOT` and let them run unit tests and single fixtures.
-- 8 cores and 25 GB of commit are shared: tests that measure time (`epoll`) fail under load.
-- `sys.rs` (dispatch) and `init.ps1` are touched by nearly every fix: agents add their code in their own module, one
-  agent merges, then the full gate runs once.
-- Stop processes with PowerShell `Stop-Process -Id`, not `taskkill /F` from Git Bash (F95).
+**What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
+complaints; one block `===== notice pass N on CPU` with the names that passed; `these used to pass` = a pinned test broke
+(the job is red). All passing names of a round, and what changed between two rounds:
 
-## 11. Session 12, in progress (2026-12-23)
+```
+cat .harness/ltp-NAME/windows* | awk '/^===== notice pass/{p=1;next} /^=====/{p=0} p' | tr ' ' '\n' | grep -v '^$' | sort > .harness/ltp-NAME/pass.txt
+comm -3 .harness/ltp/pass.txt .harness/ltp-NAME/pass.txt
+```
 
-Integration branch `s12` (pushed; `main` untouched). Agents work in worktrees `.claude/worktrees/agent-*`, each on its own
-branch, by the rules in `.harness/notes/agent-brief.md`. If the session died: `git worktree list`, look at
-`git log s12..BRANCH` in each, merge what is finished, commit or finish the rest.
+A test that changes between two rounds on the same code is a real finding, not noise: this is how F96 and F97 were found.
+gVisor results are packed: `scripts/gvisor.sh unpack DIR` (on its branch) makes a table of them.
 
-- CI `conformance` is split over 10 runners (about 10 minutes); `scripts/ci-results.sh COMMIT OUT` fetches the results
-  without a login. LTP now: 575 of 967 pass, pinned in `tests/conformance/ltp.txt`; every failure has its reason.
-- Running: mqueue + AIO; FIFOs + polled waits; shared mappings + memory calls; LTP areas A (files), B (processes),
-  C (sockets, time, IPC); gVisor in CI (`wip/gvisor`); containerd shim (`wip/containerd`).
-- Not started: ptrace + kcmp + process_vm_*, D3 decoding + DBT, fork speed, arm64, dockerd gaps, B4, vDSO.
+**Full logs** need a login: the user can open https://github.com/ArnavJade/Linux-Docker-for-Windows/actions, choose the run and
+the job, and paste the part you name, or download the artifact `winlinux-results-N` (one log per failed test). Ask for that only
+if the annotations do not hold the reason. Never ask for a token or a password.
+
+**The workflows**
+
+| Workflow | Runs on | Does |
+|---|---|---|
+| `linux-reference` | every push | all fixtures on real Linux (Docker), about 2 min |
+| `conformance` | push that touches `crates/`, `tests/conformance/` or itself; not on `wip/**` | LTP on Linux (cached), then in winlinux on 10 runners, about 12 min |
+| `containerd`, `gvisor` | only on their branches so far | see §11. Before merging set both to `branches-ignore: ["wip/**"]` |
+
+A new push to the same branch cancels the LTP run in progress: wait for the results before you push again.
+
+## 11. Session 12: what the agents built (stopped by the user, not merged)
+
+Each track is one local branch `s12-NAME`, **not pushed** (only an earlier state of two is: `wip/containerd`, `wip/gvisor`).
+The worktrees `.claude/worktrees/agent-*` belong to them. Full reports, word for word: `docs/research/session-12-reports.md`,
+read the part of a branch before you merge it. **No LTP test ran on any of them.** They claim 142 of the 392 failing tests.
+Every branch merges into `s12` without a conflict; they conflict with each other as listed.
+
+**Order for merging:** containerd, mqueue, sockets, procs, files, pipes, memory. Not yet: rewriter, gvisor.
+
+| Branch | State | Before merging |
+|---|---|---|
+| `s12-containerd` | done locally, real containerd unknown | read its CI result; trigger `branches-ignore`; keep the pin tokio `=1.54.1` |
+| `s12-mqueue` | mqueue and AIO done, own fixtures pass | clippy, `cargo test`, `stress.sh 40 mqueue` and `aio` |
+| `s12-sockets` | sleeps and sockets done, rest not started | fmt, clippy, `cargo test`, bridge networks, sleep accuracy on an idle machine |
+| `s12-procs` | zombies, orphans, signals done; credentials, scheduling, prctl not started | clippy, `cargo test`; put `procctl.rs` `Attrs` into `fork.rs` encode/decode |
+| `s12-files` | many fixes, two fixtures fail | **`unix` hangs in `poll_while_receiving`** (cause unknown, not compared with `s12`); rebuild fixtures and rerun `fileops` (line 289) |
+| `s12-pipes` | pipes and FIFOs done, ptys written but untested, inotify and stdin not started | fixtures `pty`, `epoll`, `splice`, `inotify`, `unix`; `stress.sh`; `dd bs=1k` on a quiet machine (first runs were slower) |
+| `s12-memory` | core written, **fixture `mapping` fails at line 188** | find that cause; mprotect/mlock/mincore/advice checks; speed of fork; elixir and dotnet images |
+| `s12-rewriter` | only D3, never run; unit test does not compile | see below; do not merge |
+| `s12-gvisor` | workflow and script, no result seen | read its CI result; fill `tests/conformance/gvisor.txt` |
+
+Conflicts between branches (files of engine-syscalls): mqueue with procs (`sigbox.rs`, `lib.rs`), pipes (`sys.rs`, `waiter.rs`),
+files and memory (`sys.rs`); sockets with pipes (`waiter.rs`, `pty.rs`) and procs (`lib.rs`); pipes with files (`splice.rs`, `sys.rs`,
+`vfs.rs`) and procs (`fork.rs`, `proctab.rs`); memory with files and rewriter (`sys.rs`); most touch `scripts/init.ps1`.
+Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and two add a lowest-free-fd hint to `FdTable`
+(files: `low`, pipes: `full`): keep one of each.
+
+**Approaches and findings, per branch**
+
+- **mqueue** (`mqueue.rs`, `aio.rs`). A directory section per container and a section + mutex per queue; waiting through the futex
+  table, no polling; `mq_notify` with signal, none and thread (tested with glibc). AIO runs the operation at `io_submit`; the
+  context is a guest page with Linux's ring, so libaio can read events without a call. Found: `rt_sigtimedwait` lost `si_value`; a
+  blocking netlink `recv` gave EAGAIN; the AIO ring took more events than it holds; `io_destroy` did not wait for running
+  operations. Limits: no `read()` on a queue, no `/dev/mqueue`. New fd tag 16 in `fork.rs`.
+- **sockets** (`sockopt.rs`, `waiter.rs`). Sleeps: 0.5 ms Windows tick, timer 0.7 ms early, the rest spun; a finer tick alone still
+  overshot by 0.6 ms. Overshoot before 280 to 690 us, after 9 to 25 us in quiet moments under load; idle not measured, and the
+  CPU cost of the spin is not measured. Found: connect to 0.0.0.0 must become loopback (EADDRNOTAVAIL before); options were
+  ignored and lost on fork; accept on a socket that does not listen hung; MSG_MORE and TCP_CORK ignored; AF_UNIX autobind
+  missing. SO_REUSEPORT is given to Winsock only after a probe, so that a container cannot take a port of the host.
+  Not started: futex group, clock and timer errors (`clock_getres(-1)`), SysV corner cases, `/proc/PID/ns`, SIGIO.
+- **procs** (`proctab.rs`, `sigsend.rs`, `procctl.rs`). The process table keeps zombies with their status; orphans go to the nearest
+  subreaper or init, which hears it through its mailbox. `kill` had no permission check, `si_uid` was always 0, the core bit was
+  never set, `rt_sigqueueinfo` was missing: fixed. Known, not fixed: `CLONE_VM|CLONE_VFORK` runs as fork (clone05);
+  PARENT_SETTID is written after the snapshot (clone08); priorities, `sched_*`, ioprio, `setfsuid` are stubs; the `setreuid`
+  rules are wrong; Windows counts CPU time in steps of 15.6 ms. The slot layout changed: old and new builds must not share a
+  container. `sigerrs` may fail on real Linux if the host pipes core files.
+- **files** (`files.rs`). `fstat`/`fchmod`/`fchown` used the inode as it was at open: now the current one. A guest could panic the
+  engine with `writev` (sum of lengths overflowed). Also argument checks for pread/splice/dup3/close_range, `preadv2`, punch
+  hole, F_GETLK merging, sysfs, ustat, O_PATH. Known, not fixed: mknod of devices gives EPERM, xattr removal, rename EXCHANGE,
+  openat2, name_to_handle_at, leases and F_SETSIG. Always close fds with `FdTable::take`.
+- **pipes** (`ring.rs`). Guest pipes and FIFOs are a 1 MiB section with a mutex and two events instead of Windows pipes; whether
+  a reader or writer is left is a named object that each open end holds, so Windows counts it through fork and kill. Round trip
+  22 to 25 us (23 to 30 before); 64 KiB blocks as fast as before; 1 KiB blocks unclear. **F97** is fixed here. Known, not
+  fixed: eventfd is copied on fork (`eventfd.rs` is a draft); the epoll checks for loops, depth and size; EPOLLET rearm after a
+  read; EPOLLRDHUP after our own shutdown; inotify IN_ACCESS and wrong IN_ISDIR; `read_std` has the race of F94.
+- **memory** (`mem/`, `section.rs`, `memory.rs`). Placeholders work (S1, S2): any 4 KiB range can be cut out and replaced by a view;
+  no VirtualAlloc/VirtualFree call may cross a cut. An executable view costs 10 to 40 ms against 80 us, so execute rights are
+  asked for only with PROT_EXEC. Open: after `ftruncate` a child's write past the end gives no SIGBUS (suspect: the view of a
+  file that is shorter than its mapping can grow, `section.rs` `View::map`). Not started: shmat address and nattch (D7), memfd
+  seals (C10), membarrier, VmLck, dispatch of mseal; the plans for them are in the report.
+- **rewriter** (`elf::functions`, `plan::analyse`). Decodes from known function starts (`.eh_frame_hdr`, symbols, pclntab, relocations)
+  and follows the code. **Dangerous as it is:** a `0F 05` that is neither reached nor recognised stays unpatched and would enter the
+  NT kernel. Idea: keep its page non-executable and look at it on the execute fault, which is also the design for self-modifying
+  code (RWX pages are writable or executable on the host, never both). Suspected in today's code: a patch window that ends in a
+  `call` puts the return address into the stub (C++ unwinding, Go stack scans), and `call fs:[..]` runs with a wrong scratch register.
+- **containerd** (`crates/containerd-shim`, `docs/S5-containerd.md`). One shim per container that runs `winlinux run --keep`; TTRPC and
+  protobuf by hand, because the crate `containerd-shim` does not build here (raw-dylib) and tonic needs `protoc`. The snapshotter is
+  also the differ, since our layers are not directories; its store is separate from that of the CLI. Works with a test program that
+  plays containerd (6 of 6 runs). Likely mistakes in `scripts/containerd-test.sh`: `nothing-left` expects no snapshots while the
+  image exists, `delete-code` and `delete-killed` do not wait after `kill`. **F98** was found here.
+- **gvisor** (`scripts/gvisor.sh`, `.github/workflows/gvisor.yml`). One result per test case, not per program; when a program crashes or
+  hangs, its other cases still run. The agent was stopped before it reported.
+
+**Done by the lead on `s12`:** LTP split over 10 runners with a cached reference and the failure texts as annotations (36 to
+12 minutes), `scripts/ci-results.sh`, the pinned list, and F96 (signal frame).

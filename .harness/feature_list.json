@@ -462,7 +462,7 @@
    ],
    "verify_commands": [],
    "passes": false,
-   "verified_commit": null
+   "verified_commit": null, "notes": "written, not proven with a real containerd, branch s12-containerd; HANDOFF 11"
   },
   {
    "id": "S6-01",
@@ -479,7 +479,7 @@
    ],
    "verify_commands": [],
    "passes": false,
-   "verified_commit": null
+   "verified_commit": null, "notes": "design only, branch s12-rewriter, do not merge; HANDOFF 11"
   },
   {
    "id": "S6-02",
@@ -511,7 +511,7 @@
    ],
    "verify_commands": [],
    "passes": false,
-   "verified_commit": null
+   "verified_commit": null, "notes": "LTP runs in CI (575 of 967, pinned); gVisor workflow on branch s12-gvisor, no result read yet; HANDOFF 10/11"
   }
  ]
 }
