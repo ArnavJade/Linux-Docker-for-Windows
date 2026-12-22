@@ -2,12 +2,14 @@
 //! (sys.rs). No zero-copy: bytes go through a bounce buffer, the semantics
 //! (which fds are allowed, offset pointers, short counts) follow Linux.
 use crate::guest::{read_val, write_val};
-use crate::vfs::{FileKind, OpenFile};
+use crate::vfs::{Dev, FileKind, OpenFile};
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::O_APPEND;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Storage::FileSystem::{FileNameInfo, GetFileInformationByHandleEx};
 
 const SPLICE_F_NONBLOCK: u64 = 2;
 const CHUNK: usize = 1 << 20;
@@ -25,6 +27,45 @@ fn is_file(f: &OpenFile) -> bool {
 
 fn ret(n: usize) -> R<Flow> {
     Ok(Flow::Ret(n as u64))
+}
+
+/// Both ends of one pipe (or FIFO)?
+fn same_pipe(a: &OpenFile, b: &OpenFile) -> bool {
+    let (FileKind::Pipe(a), FileKind::Pipe(b)) = (&a.kind, &b.kind) else {
+        return false;
+    };
+    let name = pipe_name(a.0);
+    name.is_some() && name == pipe_name(b.0)
+}
+
+/// The host pipe's name, the same for both of its ends (byte length, then UTF-16).
+fn pipe_name(h: HANDLE) -> Option<[u32; 130]> {
+    let mut b = [0u32; 130];
+    // SAFETY: a FILE_NAME_INFO of the size passed, writable and aligned.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            h,
+            FileNameInfo,
+            b.as_mut_ptr().cast(),
+            size_of_val(&b) as u32,
+        )
+    };
+    (ok != 0).then_some(b)
+}
+
+/// What splice can read from (`out` false) or write to.
+fn spliceable(f: &OpenFile, out: bool) -> bool {
+    match f.kind {
+        FileKind::Host { .. }
+        | FileKind::Pipe(_)
+        | FileKind::Stdio(_)
+        | FileKind::Socket(_)
+        | FileKind::Unix(_)
+        | FileKind::Pty(_) => true,
+        FileKind::Empty { .. } | FileKind::Mem { .. } | FileKind::Dev(Dev::Zero) => !out,
+        FileKind::Dev(Dev::Null) => out,
+        _ => false,
+    }
 }
 
 /// Offset from a guest `loff_t *` (None = use the file position).
@@ -57,8 +98,16 @@ fn xfer(
     let start = oin.unwrap_or_else(|| *inp.pos.lock().unwrap());
     let n = if is_file(inp) {
         inp.read(&mut buf, Some(start))?
+    } else if let FileKind::Pipe(h) = &inp.kind
+        && inp.readable()
+    {
+        // all that is there, not only one read's worth
+        crate::files::drain_pipe(h.0, &mut buf, inp.nonblock())?
     } else {
-        inp.read(&mut buf, None)?
+        inp.read(&mut buf, None).map_err(|e| match e {
+            ENOTCONN => EINVAL, // an unconnected socket has nothing to splice
+            e => e,
+        })?
     };
     if n == 0 {
         return Ok(0);
@@ -96,7 +145,13 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             if !inp.readable() || !out.writable() {
                 return Err(EBADF);
             }
-            if !is_pipe(&inp) && !is_pipe(&out) {
+            if a[5] & !0xf != 0
+                || !is_pipe(&inp) && !is_pipe(&out)
+                || !spliceable(&inp, false)
+                || !spliceable(&out, true)
+                || same_pipe(&inp, &out)
+                || out.flags.load(Ordering::Relaxed) & O_APPEND != 0
+            {
                 return Err(EINVAL);
             }
             if let FileKind::Pipe(h) = &inp.kind
@@ -110,11 +165,14 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         // tee(fd_in, fd_out, len, flags): copy without consuming
         276 => {
             let (inp, out) = (p.fd(a[0])?, p.fd(a[1])?);
+            if !inp.readable() || !out.writable() {
+                return Err(EBADF);
+            }
             let (FileKind::Pipe(hi), FileKind::Pipe(_)) = (&inp.kind, &out.kind) else {
                 return Err(EINVAL);
             };
-            if !inp.readable() || !out.writable() {
-                return Err(EBADF);
+            if a[3] & !0xf != 0 || same_pipe(&inp, &out) {
+                return Err(EINVAL);
             }
             let mut buf = vec![0u8; (a[2] as usize).min(CHUNK)];
             let n = loop {
