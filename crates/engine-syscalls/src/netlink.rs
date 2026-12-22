@@ -48,6 +48,102 @@ pub struct Iface {
 
 /// Host adapters that are up: loopback as `lo` (index 1), others `eth0`, `eth1`...
 pub fn ifaces() -> Vec<Iface> {
+    let mut out = vec![Iface {
+        index: 1,
+        name: "lo".into(),
+        flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP,
+        mtu: 65536,
+        mac: vec![0; 6],
+        loopback: true,
+        addrs: vec![
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), 8),
+            (IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
+        ],
+        gw4: None,
+    }];
+    if let Some(n) = crate::bridge::net() {
+        if !n.none {
+            let [a, b, c, d] = n.ip.octets();
+            out.push(Iface {
+                index: 2,
+                name: "eth0".into(),
+                flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP,
+                mtu: 1500,
+                mac: vec![2, 0x42, a, b, c, d], // Docker's scheme
+                loopback: false,
+                addrs: vec![(IpAddr::V4(n.ip), 16)],
+                gw4: Some(n.gateway()),
+            });
+        }
+        return out;
+    }
+    out.extend(adapters());
+    out
+}
+
+/// The host's adapters that are up, whatever network this container is on.
+pub fn adapters() -> Vec<Iface> {
+    if !engine_vfs::sandbox::active() {
+        return host_ifaces();
+    }
+    let r = engine_vfs::broker::call(&[b"net".to_vec()]).unwrap_or_default();
+    r.iter()
+        .enumerate()
+        .filter_map(|(n, b)| from_wire(n, std::str::from_utf8(b).ok()?))
+        .collect()
+}
+
+/// `host_ifaces` for sandboxed processes (the broker's `net` request).
+pub fn wire_ifaces() -> Vec<Vec<u8>> {
+    host_ifaces().iter().map(to_wire).collect()
+}
+
+/// `MTU MAC GATEWAY [ADDRESS/PREFIX]...`; `-` for none.
+fn to_wire(i: &Iface) -> Vec<u8> {
+    let mac: String = i.mac.iter().map(|b| format!("{b:02x}")).collect();
+    let gw = i.gw4.map_or("-".into(), |g| g.to_string());
+    let mut s = format!("{} -{mac} {gw}", i.mtu);
+    for (a, n) in &i.addrs {
+        s += &format!(" {a}/{n}");
+    }
+    s.into_bytes()
+}
+
+fn from_wire(n: usize, s: &str) -> Option<Iface> {
+    let mut w = s.split(' ');
+    let mtu = w.next()?.parse().ok()?;
+    let mac = w.next()?.strip_prefix('-')?;
+    let mac = (0..mac.len() / 2).map(|i| u8::from_str_radix(mac.get(2 * i..2 * i + 2)?, 16).ok());
+    let mac = mac.collect::<Option<_>>()?;
+    let gw4 = w.next()?.parse().ok();
+    let addr = |a: &str| {
+        let (a, n) = a.split_once('/')?;
+        Some((a.parse().ok()?, n.parse().ok()?))
+    };
+    Some(adapter(n, mtu, mac, w.filter_map(addr).collect(), gw4))
+}
+
+/// The `n`th adapter.
+fn adapter(
+    n: usize,
+    mtu: u32,
+    mac: Vec<u8>,
+    addrs: Vec<(IpAddr, u8)>,
+    gw4: Option<Ipv4Addr>,
+) -> Iface {
+    Iface {
+        index: n as u32 + 2,
+        name: format!("eth{n}"),
+        flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP,
+        mtu,
+        mac,
+        loopback: false,
+        addrs,
+        gw4,
+    }
+}
+
+fn host_ifaces() -> Vec<Iface> {
     use windows_sys::Win32::NetworkManagement::IpHelper::*;
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
@@ -96,35 +192,7 @@ pub fn ifaces() -> Vec<Iface> {
             }
         }
     };
-    let mut out = vec![Iface {
-        index: 1,
-        name: "lo".into(),
-        flags: IFF_UP | IFF_LOOPBACK | IFF_RUNNING | IFF_LOWER_UP,
-        mtu: 65536,
-        mac: vec![0; 6],
-        loopback: true,
-        addrs: vec![
-            (IpAddr::V4(Ipv4Addr::LOCALHOST), 8),
-            (IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
-        ],
-        gw4: None,
-    }];
-    if let Some(n) = crate::bridge::net() {
-        if !n.none {
-            let [a, b, c, d] = n.ip.octets();
-            out.push(Iface {
-                index: 2,
-                name: "eth0".into(),
-                flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP,
-                mtu: 1500,
-                mac: vec![2, 0x42, a, b, c, d], // Docker's scheme
-                loopback: false,
-                addrs: vec![(IpAddr::V4(n.ip), 16)],
-                gw4: Some(n.gateway()),
-            });
-        }
-        return out;
-    }
+    let mut out = Vec::new();
     let mut cur = if buf.is_empty() {
         std::ptr::null()
     } else {
@@ -154,17 +222,8 @@ pub fn ifaces() -> Vec<Iface> {
                 }
                 g = (*g).Next;
             }
-            let n = out.len() - 1;
-            out.push(Iface {
-                index: n as u32 + 2,
-                name: format!("eth{n}"),
-                flags: IFF_UP | IFF_BROADCAST | IFF_RUNNING | IFF_MULTICAST | IFF_LOWER_UP,
-                mtu: a.Mtu,
-                mac: a.PhysicalAddress[..(a.PhysicalAddressLength as usize).min(8)].to_vec(),
-                loopback: false,
-                addrs,
-                gw4,
-            });
+            let mac = &a.PhysicalAddress[..(a.PhysicalAddressLength as usize).min(8)];
+            out.push(adapter(out.len(), a.Mtu, mac.to_vec(), addrs, gw4));
         }
     }
     out
@@ -588,6 +647,25 @@ mod tests {
             off += len.next_multiple_of(4);
         }
         v
+    }
+
+    #[test]
+    fn adapters_survive_the_broker() {
+        let a = [
+            ("fe80::1".parse().unwrap(), 64),
+            ("10.0.0.2".parse().unwrap(), 24),
+        ];
+        for (mac, gw) in [
+            (vec![2, 0x42, 255], Some(Ipv4Addr::new(10, 0, 0, 1))),
+            (vec![], None),
+        ] {
+            let i = adapter(3, 1300, mac, a.to_vec(), gw);
+            let b = to_wire(&i);
+            let j = from_wire(3, std::str::from_utf8(&b).unwrap()).unwrap();
+            assert_eq!(format!("{i:?}"), format!("{j:?}"));
+        }
+        assert!(from_wire(0, "1300 -0 -").is_some_and(|i| i.mac.is_empty()));
+        assert!(from_wire(0, "x").is_none());
     }
 
     #[test]

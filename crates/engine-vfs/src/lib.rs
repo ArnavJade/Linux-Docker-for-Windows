@@ -1,12 +1,15 @@
 //! Container filesystem: OCI image pull, content-addressed blob store, redb layer
 //! metadata and the overlay VFS (see DESIGN.md / HANDOFF.md).
+pub mod broker;
 mod gate;
+pub mod gc;
 pub mod hostfs;
 pub mod inode;
 pub mod layer;
 pub mod overlay;
 pub mod pack;
 pub mod registry;
+pub mod sandbox;
 pub mod store;
 
 pub use overlay::{Node, Overlay, Res, Resolved};
@@ -112,10 +115,8 @@ pub fn tag_image(store: &Store, rec: &Value, new: &str) -> io::Result<String> {
     Ok(name)
 }
 
-/// Deletes the record `name` and the layer DBs no remaining record uses. Layer blobs
-/// are content-addressed and shared with other layers, so they stay on disk.
-// shortcut: file blobs of the deleted layers are leaked, collect them with a GC pass that
-// scans every remaining layer DB when disk usage matters.
+/// Deletes the record `name` and the layer DBs no remaining record uses. Their file blobs
+/// may be shared: `gc::collect_blobs` finds out.
 pub fn remove_image(store: &Store, name: &str) -> io::Result<()> {
     let rec = load_image(store, name)?;
     let n = registry::ImageRef::parse(name).name();

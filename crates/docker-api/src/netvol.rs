@@ -549,6 +549,7 @@ pub fn net_create(d: &Daemon, req: &Req) -> io::Result<Resp> {
             // bridge.rs maps more address ranges to loopback. 172.30: plain `winlinux run`.
             let Some(n) = (18..=31u32)
                 .filter(|n| *n != 30)
+                .filter(|n| engine_syscalls::bridge::pool_free(*n as u8))
                 .find(|n| !used.iter().any(|u| overlap(*u, (172 << 24 | n << 16, 16))))
             else {
                 return err(

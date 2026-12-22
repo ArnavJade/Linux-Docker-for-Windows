@@ -695,15 +695,9 @@ impl Vfs {
         } else {
             node
         };
-        let Some(p) = self.ov.data_path(&node) else {
+        let Some(file) = self.ov.open_data(&node, write)? else {
             return Ok(OpenFile::new(FileKind::Empty { node, comps }, flags));
         };
-        // std opens with FILE_SHARE_READ|WRITE|DELETE, so unlink-while-open works.
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(write)
-            .open(&p)
-            .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
         if flags & O_TRUNC != 0 && acc != O_RDONLY {
             file.set_len(0)
                 .map_err(|e| engine_vfs::overlay::io_errno(&e))?;

@@ -67,7 +67,7 @@ fn put(name: &[u16], port: u16) -> Option<usize> {
     unsafe {
         let h = CreateFileMappingW(
             INVALID_HANDLE_VALUE,
-            std::ptr::null(),
+            engine_vfs::sandbox::shared(),
             PAGE_READWRITE,
             0,
             4,

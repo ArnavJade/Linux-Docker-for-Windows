@@ -4,7 +4,6 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 use engine_abi::errno::*;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
@@ -43,11 +42,8 @@ pub fn pipe() -> Result<(Handle, Handle), i32> {
         CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
     };
     static N: AtomicU32 = AtomicU32::new(0);
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: std::ptr::null_mut(),
-        bInheritHandle: 0, // fork duplicates explicitly (F30)
-    };
+    // not inheritable: fork duplicates explicitly (F30)
+    let sa = engine_vfs::sandbox::private();
     let name: Vec<u16> = format!(
         r"\\.\pipe\winlinux-{}-{}",
         std::process::id(),
@@ -66,7 +62,7 @@ pub fn pipe() -> Result<(Handle, Handle), i32> {
             1 << 16,
             1 << 16,
             0,
-            &sa,
+            sa,
         )
     };
     if r == INVALID_HANDLE_VALUE {
@@ -79,7 +75,7 @@ pub fn pipe() -> Result<(Handle, Handle), i32> {
             name.as_ptr(),
             GENERIC_WRITE,
             0,
-            &sa,
+            sa,
             OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED,
             std::ptr::null_mut(),
@@ -327,7 +323,7 @@ pub fn open_fifo(name: &str, write: bool, rdwr: bool, nonblock: bool) -> Result<
     let w: Vec<u16> = name.encode_utf16().chain([0]).collect();
     if write {
         loop {
-            // SAFETY: w is NUL-terminated; no security attributes (not inheritable).
+            // SAFETY: w is NUL-terminated; the attributes are static (not inheritable).
             let h = unsafe {
                 CreateFileW(
                     w.as_ptr(),
@@ -356,7 +352,7 @@ pub fn open_fifo(name: &str, write: bool, rdwr: bool, nonblock: bool) -> Result<
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
-    // SAFETY: w is NUL-terminated; no security attributes (not inheritable).
+    // SAFETY: w is NUL-terminated; the attributes are static (not inheritable).
     let h = unsafe {
         CreateNamedPipeW(
             w.as_ptr(),
@@ -366,7 +362,7 @@ pub fn open_fifo(name: &str, write: bool, rdwr: bool, nonblock: bool) -> Result<
             1 << 16,
             1 << 16,
             0,
-            std::ptr::null(),
+            engine_vfs::sandbox::private(),
         )
     };
     if h == INVALID_HANDLE_VALUE {

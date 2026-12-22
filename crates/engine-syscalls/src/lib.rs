@@ -502,10 +502,7 @@ impl Process {
                     return Err(EACCES);
                 }
                 self.may(&node.inode, crate::perm::MAY_EXEC)?;
-                let data = match self.vfs.ov.data_path(&node) {
-                    Some(p) => std::fs::read(p).map_err(|e| engine_vfs::overlay::io_errno(&e))?,
-                    None => Vec::new(),
-                };
+                let data = self.vfs.ov.read_data(&node)?;
                 Ok((data, join(&comps), node.inode.clone()))
             }
             Target::OvMissing { .. } => Err(ENOENT),

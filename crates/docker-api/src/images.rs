@@ -270,7 +270,7 @@ pub fn prune(d: &Daemon, req: &Req) -> io::Result<Resp> {
     let all = f
         .get("dangling")
         .is_some_and(|v| v.iter().any(|x| x == "false" || x == "0"));
-    let (mut out, mut freed) = (Vec::new(), 0);
+    let mut out = Vec::new();
     // what a build leaves behind when the daemon dies during it
     for rec in engine_vfs::image_records(&d.store)? {
         let n = rec["name"].as_str().unwrap_or("");
@@ -290,7 +290,6 @@ pub fn prune(d: &Daemon, req: &Req) -> io::Result<Resp> {
         if !seen.insert(id.clone()) || used || !(all || t.is_empty()) {
             continue;
         }
-        freed += size(d, &rec);
         for n in &t {
             engine_vfs::remove_image(&d.store, n)?;
             out.push(json!({"Untagged": n}));
@@ -300,8 +299,15 @@ pub fn prune(d: &Daemon, req: &Req) -> io::Result<Resp> {
     }
     Ok(Json(
         200,
-        json!({"ImagesDeleted": out, "SpaceReclaimed": freed}),
+        json!({"ImagesDeleted": out, "SpaceReclaimed": reclaim(d)?}),
     ))
+}
+
+/// Deletes the files that only removed images had; bytes freed (0 while anything runs: a
+/// later prune gets them).
+pub fn reclaim(d: &Daemon) -> io::Result<u64> {
+    let f = engine_vfs::gc::collect_blobs(&d.store)?;
+    Ok(f.map_or(0, |f| f.bytes))
 }
 
 /// `docker save`

@@ -16,7 +16,7 @@ use engine_cpu::cpu::XSAVE_SIZE;
 use engine_cpu::mem::PAGE;
 use engine_vfs::Overlay;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -434,7 +434,7 @@ pub fn fork(
     pidfd: u64,
 ) -> R<u32> {
     crate::rlimit::check_nproc(p)?;
-    let (child, w) = match take_spare() {
+    let (ch, w) = match take_spare() {
         Some(sp) => sp,
         None => start_child(p)
             .inspect_err(|e| eprintln!("winlinux: fork: {e}"))
@@ -452,14 +452,9 @@ pub fn fork(
         });
     }
     crate::timing("fork parent: child ready");
-    let pid = child.id();
-    let ch = Arc::new(Child {
-        pid,
-        h: Handle(std::os::windows::io::IntoRawHandle::into_raw_handle(child) as _),
-        code: Default::default(),
-        pgid: crate::proctab::my_ids(p).0.into(),
-        job_seen: Default::default(),
-    });
+    let pid = ch.pid;
+    ch.pgid.store(crate::proctab::my_ids(p).0, Ordering::SeqCst);
+    let ch = Arc::new(ch);
     let mut out = W(BufWriter::with_capacity(1 << 20, w));
     let child_h = ch.h.0 as usize;
     // The child's mailbox and proctab row exist before fork() returns (B-G11).
@@ -503,7 +498,7 @@ pub fn fork(
 /// mounted the container) and waits for the body. Process creation of
 /// winlinux.exe costs ~100 ms before `main`: a spare takes it off fork()'s path.
 /// One per process; it exits silently at EOF when this process ends unused.
-static SPARE: std::sync::Mutex<Option<(std::process::Child, PipeW)>> = std::sync::Mutex::new(None);
+static SPARE: std::sync::Mutex<Option<(Child, PipeW)>> = std::sync::Mutex::new(None);
 
 /// Spares are only kept by processes that fork (the first fork starts one).
 /// `WINLINUX_NO_SPARE=1` turns them off (debugging, tight --pids-limit).
@@ -512,29 +507,51 @@ fn spares_wanted() -> bool {
     *ON.get_or_init(|| std::env::var_os("WINLINUX_NO_SPARE").is_none_or(|v| v != "1"))
 }
 
-fn take_spare() -> Option<(std::process::Child, PipeW)> {
-    let (mut c, w) = SPARE.lock().unwrap().take()?;
-    matches!(c.try_wait(), Ok(None)).then_some((c, w))
+fn take_spare() -> Option<(Child, PipeW)> {
+    use windows_sys::Win32::{
+        Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject as wait,
+    };
+    let (c, w) = SPARE.lock().unwrap().take()?;
+    // SAFETY: live process handle owned by `c`.
+    let running = unsafe { wait(c.h.0, 0) } == WAIT_TIMEOUT;
+    running.then_some((c, w))
 }
 
 /// Spawns `winlinux.exe __fork <h>` and sends it the snapshot header.
-fn start_child(p: &Process) -> Result<(std::process::Child, PipeW), String> {
+/// In a sandbox the supervisor does it for us (broker.rs).
+fn start_child(p: &Process) -> Result<(Child, PipeW), String> {
     let (r, w) = pipe::pipe().map_err(|e| format!("pipe: errno {e}"))?;
-    // SAFETY: r is our own handle. It is the only guest-side handle the child
-    // inherits; every fd handle is duplicated into it explicitly (F30).
-    unsafe {
-        windows_sys::Win32::Foundation::SetHandleInformation(
-            r.0,
-            windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
-            windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
-        )
+    let (pid, h) = if engine_vfs::sandbox::active() {
+        use windows_sys::Win32::System::Console::*;
+        // SAFETY: trivially safe queries.
+        let std = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+            .map(|n| unsafe { GetStdHandle(n) });
+        engine_vfs::broker::fork(r.0, std).map_err(|e| format!("spawn failed: errno {e}"))?
+    } else {
+        // SAFETY: r is our own handle. It is the only guest-side handle the child
+        // inherits; every fd handle is duplicated into it explicitly (F30).
+        unsafe {
+            windows_sys::Win32::Foundation::SetHandleInformation(
+                r.0,
+                windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
+                windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
+            )
+        };
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let child = std::process::Command::new(exe)
+            .arg("__fork")
+            .arg(r.raw().to_string())
+            .spawn()
+            .map_err(|e| format!("spawn failed: {e}"))?;
+        (child.id(), child.into_raw_handle() as _)
     };
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let child = std::process::Command::new(exe)
-        .arg("__fork")
-        .arg(r.raw().to_string())
-        .spawn()
-        .map_err(|e| format!("spawn failed: {e}"))?;
+    let child = Child {
+        pid,
+        h: Handle(h),
+        code: Default::default(),
+        pgid: Default::default(),
+        job_seen: Default::default(),
+    };
     drop(r);
     let mut o = W(PipeW(w));
     let hdr = (|| -> std::io::Result<()> {
@@ -547,8 +564,7 @@ fn start_child(p: &Process) -> Result<(std::process::Child, PipeW), String> {
         Ok(())
     })();
     if hdr.is_err() {
-        let mut c = child;
-        let _ = c.kill();
+        child.terminate(1);
         return Err("child closed the snapshot pipe".into());
     }
     Ok((child, o.0))

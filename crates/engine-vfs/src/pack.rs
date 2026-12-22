@@ -161,6 +161,7 @@ pub fn new_layer(
     store: &Store,
     fill: impl FnOnce(&mut Writer) -> io::Result<()>,
 ) -> io::Result<String> {
+    let _using = store.using_blobs()?;
     let tmp = store.tmp_path("layer");
     let r = (|| {
         Layer::open_rw(&tmp, None)?.write(fill)?;
@@ -244,14 +245,17 @@ pub fn open_layers(store: &Store, layers: &[String]) -> io::Result<Overlay> {
 pub struct Unpacked {
     pub ov: Option<Overlay>,
     db: std::path::PathBuf,
+    /// Its database is in tmp/, where the blob collector does not look.
+    _using: File,
 }
 
 impl Unpacked {
     pub fn new(store: &Store, tar: File) -> io::Result<Unpacked> {
+        let _using = store.using_blobs()?;
         let db = store.tmp_path("ctx");
         extract_tar(store, decompress(tar)?, &db)?;
         let ov = Some(Overlay::new(store.clone(), Layer::open_ro(&db)?, vec![]));
-        Ok(Unpacked { ov, db })
+        Ok(Unpacked { ov, db, _using })
     }
     pub fn overlay(&self) -> &Overlay {
         self.ov.as_ref().expect("set until drop")

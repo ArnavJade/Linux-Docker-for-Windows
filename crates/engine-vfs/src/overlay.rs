@@ -525,6 +525,30 @@ impl Overlay {
         }
     }
 
+    /// Opens a regular file's bytes (None = empty file).
+    pub fn open_data(&self, n: &Node, write: bool) -> Res<Option<std::fs::File>> {
+        let p = self.data_path(n);
+        p.map(|p| {
+            if n.layer == HOST {
+                return hostfs::open(&p, write);
+            }
+            // std opens with FILE_SHARE_READ|WRITE|DELETE, so unlink-while-open works.
+            let mut o = std::fs::File::options();
+            o.read(true).write(write);
+            o.open(&p).map_err(|e| io_errno(&e))
+        })
+        .transpose()
+    }
+
+    /// A regular file's bytes.
+    pub fn read_data(&self, n: &Node) -> Res<Vec<u8>> {
+        let mut b = Vec::new();
+        if let Some(mut f) = self.open_data(n, false)? {
+            std::io::Read::read_to_end(&mut f, &mut b).map_err(|e| io_errno(&e))?;
+        }
+        Ok(b)
+    }
+
     fn upper_file(&self, ino: u64) -> PathBuf {
         self.layers[0]
             .data_file(ino)

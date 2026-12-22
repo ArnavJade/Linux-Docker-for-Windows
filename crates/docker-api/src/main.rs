@@ -141,16 +141,16 @@ fn contain_children() -> std::io::Result<()> {
 }
 
 fn main() {
-    let (mut host, mut pipe, mut state) = (
-        "127.0.0.1:2375".to_string(),
-        "winlinux_engine".to_string(),
-        None,
-    );
+    // No TCP unless asked for: containers reach the host's loopback, and whoever can use the
+    // API can mount any folder. Their token does not open the pipe.
+    let (mut host, mut pipe, mut state) = (None, "winlinux_engine".to_string(), None);
     let mut a = std::env::args().skip(1);
     while let Some(k) = a.next() {
         let v = a.next();
         match (k.as_str(), v) {
-            ("--host" | "-H", Some(v)) => host = v.strip_prefix("tcp://").unwrap_or(&v).to_string(),
+            ("--host" | "-H", Some(v)) => {
+                host = Some(v.strip_prefix("tcp://").unwrap_or(&v).to_string())
+            }
             ("--pipe", Some(v)) => pipe = v,
             ("--state-dir", Some(v)) => state = Some(PathBuf::from(v)),
             _ => {
@@ -178,6 +178,17 @@ fn main() {
         }
         let dir = state.unwrap_or_else(|| store.root.join("dockerd"));
         let d = Daemon::new(store, exe, dir).map_err(|e| e.to_string())?;
+        let policy = d.clone();
+        let Some(host) = host else {
+            if pipe.is_empty() {
+                return Err("nothing to listen on: give --host or --pipe".into());
+            }
+            println!("listening npipe:////./pipe/{pipe}");
+            let _ = std::io::stdout().flush();
+            std::thread::spawn(move || policy.start_by_policy());
+            pipe_listener(d, pipe.clone());
+            return Err(format!("cannot serve pipe {pipe}"));
+        };
         let l = TcpListener::bind(&host).map_err(|e| format!("{host}: {e}"))?;
         if !pipe.is_empty() {
             let (d, p) = (d.clone(), pipe.clone());
@@ -188,7 +199,9 @@ fn main() {
             l.local_addr().map_err(|e| e.to_string())?
         );
         let _ = std::io::stdout().flush();
-        let policy = d.clone();
+        eprintln!(
+            "winlinux-dockerd: warning: any program and container that reaches {host} controls the daemon"
+        );
         std::thread::spawn(move || policy.start_by_policy());
         for s in l.incoming().flatten() {
             let d = d.clone();

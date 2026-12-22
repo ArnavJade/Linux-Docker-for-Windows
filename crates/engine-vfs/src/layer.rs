@@ -115,6 +115,24 @@ impl Layer {
         Ok(r.and_then(|g| Inode::decode(g.value())))
     }
 
+    /// Adds every blob a file here refers to; an unreadable inode is an error.
+    pub fn blobs(
+        &self,
+        out: &mut std::collections::HashSet<crate::inode::Sha256>,
+    ) -> io::Result<()> {
+        let _g = self.gated()?; // declared first: dropped after the transaction
+        let t = self.rtx()?.open_table(INODES).map_err(dberr)?;
+        for r in t.iter().map_err(dberr)? {
+            let (k, v) = r.map_err(dberr)?;
+            let i = Inode::decode(v.value())
+                .ok_or_else(|| io::Error::other(format!("bad inode {}", k.value())))?;
+            if let Data::Blob(h) = i.data {
+                out.insert(h);
+            }
+        }
+        Ok(())
+    }
+
     /// Sum of the regular-file sizes (the layer's uncompressed size, docker's image `Size`).
     pub fn total_size(&self) -> io::Result<u64> {
         let _g = self.gated()?; // declared first: dropped after the transaction
@@ -392,6 +410,7 @@ fn mkdir_p(w: &mut Writer, comps: &[&[u8]]) -> io::Result<u64> {
 /// (written to a temp file then renamed, so a crash never leaves a half layer).
 /// Regular file payloads go to the content-addressed blob store.
 pub fn extract_tar(store: &Store, stream: impl Read, db_path: &Path) -> io::Result<ExtractStats> {
+    let _using = store.using_blobs()?;
     let tmp = store.tmp_path("layer");
     let layer = Layer::open_rw(&tmp, None)?;
     let stats = layer.write(|w| extract_into(store, stream, w))?;

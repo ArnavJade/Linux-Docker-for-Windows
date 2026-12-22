@@ -134,7 +134,7 @@ fn instance(name: &str, first: bool) -> Result<Handle, u32> {
     if first {
         open |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
-    // SAFETY: w is NUL-terminated; default security, not inheritable.
+    // SAFETY: w is NUL-terminated; static attributes, not inheritable.
     let h = unsafe {
         CreateNamedPipeW(
             w.as_ptr(),
@@ -146,7 +146,7 @@ fn instance(name: &str, first: bool) -> Result<Handle, u32> {
             1 << 18,
             1 << 18,
             0,
-            std::ptr::null(),
+            engine_vfs::sandbox::shared(), // a socket on a volume serves other containers
         )
     };
     if h == INVALID_HANDLE_VALUE {

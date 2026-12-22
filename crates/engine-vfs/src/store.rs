@@ -6,6 +6,7 @@
 //!   containers/<id>/           upper.redb + upper/<ino_hex> writable layer
 //!   plans/                     engine-cpu's syscall patch plans, by code hash
 //!   tmp/                       staging for downloads / blob writes
+//!   blobs.lock                 shared: blobs are being added or used; exclusive: gc.rs
 use crate::inode::Sha256;
 use sha2::{Digest, Sha256 as Hasher};
 use std::fs::{self, File};
@@ -33,6 +34,9 @@ pub fn parse_hex32(s: &str) -> Option<Sha256> {
     Some(out)
 }
 
+/// A container in use, until dropped (see `Store::claim_container`).
+pub struct Claimed(#[allow(dead_code)] File, #[allow(dead_code)] File);
+
 impl Store {
     pub fn open_default() -> io::Result<Store> {
         let root = match std::env::var_os("WINLINUX_ROOT") {
@@ -48,6 +52,9 @@ impl Store {
 
     pub fn new(root: impl Into<PathBuf>) -> io::Result<Store> {
         let root = root.into();
+        if crate::sandbox::active() {
+            return Ok(Store { root }); // the supervisor made it; we may not
+        }
         for d in [
             "blobs/sha256",
             "layers",
@@ -91,19 +98,49 @@ impl Store {
     /// Creates container `id`'s directory and marks it in use until the returned
     /// file is dropped (`owner.lock`, opened without sharing); `keep` also writes a
     /// `keep` marker. Drop the lock before deleting the directory.
-    pub fn claim_container(&self, id: &str, keep: bool) -> io::Result<File> {
+    pub fn claim_container(&self, id: &str, keep: bool) -> io::Result<Claimed> {
         use std::os::windows::fs::OpenOptionsExt;
+        let blobs = self.using_blobs()?;
         let dir = self.container_dir(id);
         fs::create_dir_all(&dir)?;
         if keep {
             File::create(dir.join("keep"))?;
         }
-        fs::OpenOptions::new()
+        let owner = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .share_mode(0)
-            .open(dir.join("owner.lock"))
+            .open(dir.join("owner.lock"))?;
+        Ok(Claimed(owner, blobs))
+    }
+
+    fn blobs_lock(&self) -> io::Result<File> {
+        let mut o = File::options();
+        let p = self.root.join("blobs.lock");
+        o.read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(p)
+    }
+
+    /// Keeps `gc::collect_blobs` away while the returned file is open: for whoever adds
+    /// blobs, until a layer in `layers/` refers to them, and for running containers.
+    pub fn using_blobs(&self) -> io::Result<File> {
+        let f = self.blobs_lock()?;
+        f.lock_shared()?;
+        Ok(f)
+    }
+
+    /// The opposite of `using_blobs`; None if anybody holds that.
+    pub fn blobs_alone(&self) -> io::Result<Option<File>> {
+        let f = self.blobs_lock()?;
+        match f.try_lock() {
+            Ok(()) => Ok(Some(f)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
     }
 
     /// Deletes container directories left behind by runs that died before their
@@ -201,7 +238,7 @@ pub fn exists(p: &Path) -> bool {
     p.try_exists().unwrap_or(false)
 }
 
-fn lock_held(lock: &Path) -> bool {
+pub(crate) fn lock_held(lock: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .write(true)

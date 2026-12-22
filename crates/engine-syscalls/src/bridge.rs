@@ -9,7 +9,9 @@
 //!   172.B'.C'.D'                  127.B'.C'.D'
 //!   172.B.0.1 (gateway)           127.0.0.1: services of the Windows host
 //!   127.0.0.11:53 (Docker's DNS)  127.(B+128).C.D:53, served by winlinux-dockerd
-//!   anything else                 unchanged (NAT-like, the host's own stack)
+//!   anything else                 unchanged (NAT-like, the host's own stack), also
+//!                                 172.B'.x.x outside our own /16 that no container has:
+//!                                 real networks use these addresses too
 //!
 //! shortcut: a listener on the container's 127.0.0.1 is reachable from other
 //! containers, and networks are not isolated from each other, until loopback gets
@@ -76,8 +78,11 @@ fn own(kind: &str, ip: Ipv4Addr) -> Option<Claim> {
         .collect();
     // SAFETY: creates a named mutex; GetLastError directly after it.
     let (h, exists) = unsafe {
-        let h =
-            windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        let h = windows_sys::Win32::System::Threading::CreateMutexW(
+            engine_vfs::sandbox::shared(),
+            0,
+            name.as_ptr(),
+        );
         (h, GetLastError() == ERROR_ALREADY_EXISTS)
     };
     let c = (!h.is_null()).then(|| Claim(h as usize))?;
@@ -96,10 +101,41 @@ pub fn reserve(ip: Ipv4Addr) -> Option<Claim> {
     own("ip", ip).map(|_| r)
 }
 
+/// Does a live container have `ip`?
+fn claimed(ip: Ipv4Addr) -> bool {
+    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    let name = engine_vfs::sandbox::wide(format!("Local\\winlinux-ip-{ip}"));
+    // SAFETY: NUL-terminated name; the handle is closed by the Claim.
+    let h = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
+    !h.is_null() && {
+        drop(Claim(h as usize));
+        true
+    }
+}
+
+/// Is 172.`b`.0.0/16 free of the host's own networks? Containers there could not reach
+/// those (a phone hotspot is 172.20.10.0/28).
+pub fn pool_free(b: u8) -> bool {
+    let host = crate::netlink::adapters();
+    let mut nets = host.iter().flat_map(|i| &i.addrs);
+    nets.all(|&(ip, prefix)| match ip {
+        std::net::IpAddr::V4(ip) => !overlaps(b, ip, prefix),
+        _ => true,
+    })
+}
+
+fn overlaps(b: u8, ip: Ipv4Addr, prefix: u8) -> bool {
+    let pool = u32::from(Ipv4Addr::new(172, b, 0, 0));
+    let mask = u32::MAX.checked_shl(32 - prefix.min(16) as u32);
+    (pool ^ u32::from(ip)) & mask.unwrap_or(0) == 0
+}
+
 /// A free address for a container started without winlinux-dockerd's address management.
 pub fn allocate() -> Option<Ipv4Addr> {
+    // 172.30, or from the top if the host is in there; dockerd's networks start at 18
+    let b = [30, 31, 29].into_iter().find(|&b| pool_free(b))?;
     (2..=254)
-        .map(|d| Ipv4Addr::new(172, 30, 0, d))
+        .map(|d| Ipv4Addr::new(172, b, 0, d))
         .find(|&ip| claim(ip))
 }
 
@@ -135,7 +171,7 @@ impl Net {
             return Err(ENETUNREACH);
         } else if ip == self.gateway() {
             Ipv4Addr::LOCALHOST
-        } else if is_internal(ip) {
+        } else if is_internal(ip) && (b == self.ip.octets()[1] || claimed(ip)) {
             Ipv4Addr::new(127, b, c, d)
         } else {
             ip
@@ -303,6 +339,16 @@ mod tests {
     }
 
     #[test]
+    fn pools_avoid_the_hosts_networks() {
+        let ip = |s: &str| s.parse().unwrap();
+        assert!(overlaps(20, ip("172.20.10.2"), 28));
+        assert!(!overlaps(21, ip("172.20.10.2"), 28));
+        assert!(overlaps(21, ip("172.16.5.1"), 12));
+        assert!(!overlaps(17, ip("192.168.1.2"), 24));
+        assert!(overlaps(17, ip("1.2.3.4"), 0));
+    }
+
+    #[test]
     fn addresses_map_both_ways() {
         let n = parse("172.18.3.4").unwrap();
         let out = |ip, port| dest_in(&n, v4(ip, port)).map(|a| ip_of(&a).unwrap().octets());
@@ -312,6 +358,11 @@ mod tests {
         assert_eq!(out([172, 18, 0, 1], 80), Ok([127, 0, 0, 1]));
         assert_eq!(out([127, 0, 0, 11], 53), Ok([127, 146, 3, 4]));
         assert_eq!(out([8, 8, 8, 8], 53), Ok([8, 8, 8, 8]));
+        // another pool: a container's address or one of the host's network
+        let other = Ipv4Addr::new(172, 31, 255, 247);
+        assert_eq!(out(other.octets(), 53), Ok(other.octets()));
+        assert!(claim(other));
+        assert_eq!(out(other.octets(), 53), Ok([127, 31, 255, 247]));
         for (host, guest) in [
             ([127, 18, 3, 4], [127, 0, 0, 1]),
             ([127, 0, 0, 1], [172, 18, 0, 1]),

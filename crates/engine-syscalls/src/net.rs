@@ -539,7 +539,7 @@ impl Sock {
                 .chain([0])
                 .collect();
             // SAFETY: NUL-terminated name, default security; kept for the socket's life.
-            unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) as usize }
+            unsafe { CreateMutexW(engine_vfs::sandbox::shared(), 0, name.as_ptr()) as usize }
         })
     }
 

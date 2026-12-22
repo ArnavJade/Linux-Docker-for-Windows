@@ -1,9 +1,11 @@
 mod crash;
 mod publish;
 mod runcfg;
+mod supervise;
 use clap::{Parser, Subcommand};
 use engine_syscalls::Process;
 use engine_vfs::overlay::{Resolved, split};
+use engine_vfs::sandbox::{self, Owned};
 use engine_vfs::{Store, load_image, mount_container};
 use serde_json::{Value, json};
 use std::process::ExitCode;
@@ -25,6 +27,8 @@ enum Cmd {
     Pull { image: String },
     /// List pulled images
     Images,
+    /// Delete the files of removed images and containers from the store
+    Prune,
     /// List a directory (or show a file) inside an image's merged filesystem
     InspectFs {
         image: String,
@@ -161,7 +165,8 @@ enum Mount {
 /// Parses a `-v` spec; a missing host directory is created (like `docker -v`).
 fn open_mount(store: &Store, spec: &str) -> Result<Mount, String> {
     let v = engine_vfs::hostfs::parse_volume(spec)?;
-    if !v.host.exists() {
+    let boxed = sandbox::active();
+    if !boxed && !v.host.exists() {
         std::fs::create_dir_all(&v.host).map_err(|e| format!("{spec}: {e}"))?;
     }
     if let Some(ov) =
@@ -169,8 +174,15 @@ fn open_mount(store: &Store, spec: &str) -> Result<Mount, String> {
     {
         return Ok(Mount::Volume(v.guest, ov, v.ro));
     }
-    let host = std::fs::canonicalize(&v.host).map_err(|e| format!("{spec}: {e}"))?;
-    let file = host.is_file();
+    let (host, file) = if boxed {
+        // resolved by the supervisor, which alone can reach it
+        let n = engine_vfs::hostfs::stat(&v.host).map_err(|e| format!("{spec}: errno {e}"))?;
+        (v.host, n.is_some_and(|n| n.inode.is_reg()))
+    } else {
+        let host = std::fs::canonicalize(&v.host).map_err(|e| format!("{spec}: {e}"))?;
+        let file = host.is_file();
+        (host, file)
+    };
     let m = engine_vfs::hostfs::HostMount {
         at: v.guest,
         host,
@@ -260,7 +272,7 @@ struct Network {
 impl Network {
     /// Joins this process to the network and publishes the ports. Returns the value
     /// `winlinux exec` configures itself with (None = host network).
-    fn join(&self, store: &Store) -> Result<Option<String>, String> {
+    fn join(&self, store: &Store, other: &Value) -> Result<Option<String>, String> {
         use engine_syscalls::bridge;
         let default = if self.publish.is_empty() && self.ip.is_none() {
             "host"
@@ -276,10 +288,11 @@ impl Network {
                 let Some(id) = m.strip_prefix("container:") else {
                     return Err(format!("network {m} not found"));
                 };
-                let f = store.container_dir(id).join("run.json");
-                let spec = std::fs::read(&f).map_err(|_| format!("No such container: {id}"))?;
-                let spec: Value = serde_json::from_slice(&spec).map_err(|e| e.to_string())?;
-                let net = spec["net"].as_str().map(String::from);
+                let net = if sandbox::active() {
+                    other.as_str().map(String::from) // its directory is closed to us
+                } else {
+                    network_of(store, id)?
+                };
                 net.as_deref().map(bridge::configure).transpose()?;
                 return Ok(net);
             }
@@ -317,6 +330,14 @@ impl Network {
         };
         Ok(s)
     }
+}
+
+/// The network of the running container `id`, for `bridge::configure`.
+fn network_of(store: &Store, id: &str) -> Result<Option<String>, String> {
+    let f = store.container_dir(id).join("run.json");
+    let spec = std::fs::read(&f).map_err(|_| format!("No such container: {id}"))?;
+    let spec: Value = serde_json::from_slice(&spec).map_err(|e| e.to_string())?;
+    Ok(spec["net"].as_str().map(String::from))
 }
 
 fn set_hostname(name: &str) {
@@ -383,18 +404,22 @@ fn join_job(id: &str) -> bool {
     }
 }
 
-/// Puts this process (and so every forked child) in a kill-on-close job: when the
-/// container's init exits, the rest of the container dies with it (docker semantics).
-/// The job also carries the `--memory/--cpus/--pids-limit` limits.
-fn contain_children(id: &str, lim: Limits) {
+/// The container's kill-on-close job, with the `--memory/--cpus/--pids-limit` limits:
+/// whatever is left of the container dies when the holder of the handle (its supervisor,
+/// or init without one) exits, as in docker.
+fn create_job(id: &str, lim: Limits) -> std::io::Result<Owned> {
     use windows_sys::Win32::System::JobObjects::*;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    // SAFETY: plain Win32 calls on a job we create; the handle is deliberately leaked
-    // so the job lives exactly as long as this process.
+    // SAFETY: plain Win32 calls on a job we create.
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), job_name(id).as_ptr());
+        let e = std::io::Error::last_os_error();
         if job.is_null() {
-            return;
+            return Err(e);
+        }
+        let job = Owned(job);
+        if e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS as i32) {
+            // somebody else's: its limits would not be ours
+            return Err(std::io::Error::other("the container's job exists already"));
         }
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -406,12 +431,15 @@ fn contain_children(id: &str, lim: Limits) {
             info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
             info.BasicLimitInformation.ActiveProcessLimit = p;
         }
-        SetInformationJobObject(
-            job,
+        if SetInformationJobObject(
+            job.0,
             JobObjectExtendedLimitInformation,
             &info as *const _ as _,
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
         if let Some(c) = lim.cpus {
             let ncpu = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
             let mut r: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = std::mem::zeroed();
@@ -419,15 +447,26 @@ fn contain_children(id: &str, lim: Limits) {
                 JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
             r.Anonymous.CpuRate = ((c / ncpu * 10000.0).round() as u32).clamp(1, 10000);
             SetInformationJobObject(
-                job,
+                job.0,
                 JobObjectCpuRateControlInformation,
                 &r as *const _ as _,
                 size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
             );
         }
-        if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
-            eprintln!("winlinux: warning: cannot create container job; children may outlive init");
+        Ok(job)
+    }
+}
+
+/// Without a supervisor: puts this process (and so every forked child) in the job.
+fn contain_children(id: &str, lim: Limits) {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    match create_job(id, lim) {
+        // SAFETY: valid handles; the job's is leaked so that it lives as long as we do.
+        Ok(j) if unsafe { AssignProcessToJobObject(j.0, GetCurrentProcess()) } != 0 => {
+            std::mem::forget(j)
         }
+        _ => eprintln!("winlinux: warning: cannot create container job; children may outlive init"),
     }
 }
 
@@ -473,8 +512,8 @@ fn launch(
             Ok(engine_syscalls::vfs::Target::Ov { node, .. }) => p
                 .vfs
                 .ov
-                .data_path(&node)
-                .and_then(|f| std::fs::read(f).ok())
+                .read_data(&node)
+                .ok()
                 .map(|b| String::from_utf8_lossy(&b).into_owned()),
             _ => None,
         }
@@ -550,6 +589,15 @@ fn launch(
     Ok((p, ctx))
 }
 
+fn valid_id(cid: &str) -> bool {
+    !cid.is_empty() && cid.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn new_id() -> String {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    format!("{:012x}", t.unwrap().as_nanos() & 0xffff_ffff_ffff)
+}
+
 /// `docker exec`: runs a command in the running container `cid`.
 fn exec_container(
     store: &Store,
@@ -561,7 +609,10 @@ fn exec_container(
     tty: bool,
     strace: bool,
 ) -> Result<i32, String> {
-    if !cid.bytes().all(|b| b.is_ascii_alphanumeric()) || !join_job(cid) {
+    if sandbox::wanted() {
+        return supervise::exec(store, cid, env);
+    }
+    if !sandbox::active() && !(valid_id(cid) && join_job(cid)) {
         return Err(format!("container {cid} is not running"));
     }
     let f = store.container_dir(cid).join("run.json");
@@ -606,38 +657,49 @@ fn run_container(
     user: Option<String>,
     entrypoint: Option<String>,
     tty: bool,
-    host_elf: Option<std::path::PathBuf>,
+    mut host_elf: Option<std::path::PathBuf>,
     strace: bool,
     keep: bool,
-    volumes: Vec<String>,
+    mut volumes: Vec<String>,
     tmpfs: Vec<String>,
     limits: Limits,
     cid: Option<String>,
     nw: Network,
 ) -> Result<i32, String> {
     let rec = load_image(store, image).map_err(|e| e.to_string())?;
-    let cfg = &rec["config"]["config"];
-    let id = cid.unwrap_or_else(|| {
-        format!(
-            "{:012x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-                & 0xffff_ffff_ffff
-        )
-    });
-    let owner = store
-        .claim_container(&id, keep)
-        .map_err(|e| e.to_string())?;
-    {
-        // Leftovers of killed runs (no --rm cleanup happened); off the start path.
-        let s = store.clone();
-        std::thread::spawn(move || s.sweep_containers(std::time::Duration::from_secs(60)));
+    if sandbox::wanted() {
+        return supervise::run(
+            store,
+            supervise::Run {
+                env,
+                volumes,
+                host_elf,
+                network: nw.mode,
+                limits,
+                keep,
+                cid,
+            },
+        );
     }
+    let cfg = &rec["config"]["config"];
+    let mut given = Value::Null; // by the supervisor
+    let mut owner = None;
+    let id = match sandbox::cid() {
+        Some(id) => {
+            given = engine_vfs::broker::settings().map_err(|e| format!("supervisor: errno {e}"))?;
+            volumes = strs(&given["volumes"]);
+            host_elf = given["host_elf"].as_str().map(Into::into);
+            id.to_string()
+        }
+        None => {
+            let id = cid.unwrap_or_else(new_id);
+            owner = Some(claim(store, &id, keep)?);
+            contain_children(&id, limits);
+            id
+        }
+    };
     let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
-    contain_children(&id, limits);
-    let net = nw.join(store)?;
+    let net = nw.join(store, &given["net"])?;
     let host = nw.hostname.clone().unwrap_or_else(|| id.clone());
     set_hostname(&host);
     let mut p = Process::new(ov, &id, strace)?;
@@ -677,7 +739,10 @@ fn run_container(
     // Like Docker: generated resolv.conf / hosts / hostname (host network namespace).
     let mut dns = nw.dns.clone();
     if dns.is_empty() {
-        dns = engine_syscalls::net::host_dns();
+        dns = match given.get("dns") {
+            Some(d) => strs(d),
+            None => engine_syscalls::net::host_dns(),
+        };
     }
     if dns.is_empty() {
         dns = vec!["8.8.8.8".into(), "8.8.4.4".into()]; // Docker's fallback
@@ -713,11 +778,22 @@ fn run_container(
     let (p, ctx) = launch(p, &spec, &[], &cmd, tty, true)
         .inspect_err(|_| engine_syscalls::tty::restore_console())?;
     let code = finish(p, ctx);
-    drop(owner); // the unshared lock file would block the delete
-    if !keep {
-        let _ = std::fs::remove_dir_all(store.container_dir(&id));
+    if let Some(o) = owner {
+        drop(o); // the unshared lock file would block the delete
+        if !keep {
+            let _ = std::fs::remove_dir_all(store.container_dir(&id));
+        }
     }
     Ok(code)
+}
+
+/// Marks the container as in use (see `claim_container`) and cleans up after others.
+fn claim(store: &Store, id: &str, keep: bool) -> Result<engine_vfs::store::Claimed, String> {
+    let owner = store.claim_container(id, keep).map_err(|e| e.to_string())?;
+    // Leftovers of killed runs (no --rm cleanup happened); off the start path.
+    let s = store.clone();
+    std::thread::spawn(move || s.sweep_containers(std::time::Duration::from_secs(60)));
+    Ok(owner)
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -740,6 +816,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("{i}");
             }
         }
+        Cmd::Prune => match engine_vfs::gc::collect_blobs(&store).map_err(|e| e.to_string())? {
+            Some(f) => println!("deleted {} files, {} MB", f.files, f.bytes >> 20),
+            None => return Err("a container, pull or build is running; try again later".into()),
+        },
         Cmd::InspectFs { image, path } => {
             let rec = load_image(&store, &image).map_err(|e| e.to_string())?;
             let o = mount_container(&store, &rec, "_inspect").map_err(|e| e.to_string())?;
@@ -864,6 +944,12 @@ fn fail_code(e: String) -> i32 {
 
 fn main() -> ExitCode {
     crash::install();
+    if sandbox::active()
+        && let Err(e) = sandbox::enter()
+    {
+        eprintln!("winlinux: {e}");
+        return ExitCode::from(125);
+    }
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

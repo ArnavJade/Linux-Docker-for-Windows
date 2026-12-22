@@ -10,8 +10,12 @@
 //! extension if a program needs 0644 files); symlinks are followed and cannot be
 //! created (EPERM); st_ino is a hash of the path; chown is ignored; chmod only maps
 //! "no write bits" to the read-only attribute.
+//! A sandboxed container cannot reach the host's files: each operation here then goes to
+//! the supervisor (broker.rs), where `serve` checks it against the mounts and does it.
+use crate::broker::{self, Msg};
 use crate::inode::{Data, Inode};
 use crate::overlay::{Comps, Node, Res, io_errno, sys_time, unix_time};
+use crate::sandbox;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use std::fs::Metadata;
@@ -104,8 +108,133 @@ fn host_path(n: &Node) -> Res<PathBuf> {
     }
 }
 
+fn bytes(p: &Path) -> Vec<u8> {
+    p.to_string_lossy().into_owned().into_bytes()
+}
+
+/// Asks the supervisor for operation `op`; the nodes in its answer.
+fn ask(op: &str, args: Vec<Vec<u8>>) -> Res<Vec<Node>> {
+    let mut m = vec![op.as_bytes().to_vec()];
+    m.extend(args);
+    let r = broker::call(&m)?;
+    r.iter().map(|b| from_wire(b)).collect()
+}
+
+fn ask1(op: &str, args: Vec<Vec<u8>>) -> Res<Node> {
+    ask(op, args)?.pop().ok_or(ENOENT)
+}
+
+/// A node on the wire: st_ino, then the inode (its data is the host path).
+fn to_wire(n: &Node) -> Vec<u8> {
+    [&n.ino.to_le_bytes()[..], &n.inode.encode()].concat()
+}
+
+fn from_wire(b: &[u8]) -> Res<Node> {
+    let (ino, inode) = b.split_first_chunk().ok_or(EIO)?;
+    Ok(Node {
+        layer: HOST,
+        ino: u64::from_le_bytes(*ino),
+        inode: Inode::decode(inode).ok_or(EIO)?,
+        dirs: Vec::new(),
+    })
+}
+
+/// The supervisor's side: runs request `m` if it stays inside `mounts`.
+pub fn serve(mounts: &[HostMount], m: &[Vec<u8>]) -> Res<Msg> {
+    let path = |i: usize, change: bool| -> Res<PathBuf> {
+        let s = std::str::from_utf8(m.get(i).ok_or(EINVAL)?).map_err(|_| EINVAL)?;
+        inside(mounts, Path::new(s), change)
+    };
+    let inode = |i: usize| m.get(i).and_then(|b| Inode::decode(b)).ok_or(EINVAL);
+    let flag = |i: usize| m.get(i).is_some_and(|b| b[..] == [1]);
+    let nodes = match &m[0][..] {
+        b"stat" => stat(&path(1, false)?)?.into_iter().collect(),
+        b"readdir" => {
+            let l = readdir_path(&path(1, false)?)?;
+            l.into_iter().map(|(_, n)| n).collect()
+        }
+        b"create" => vec![create(&path(1, true)?, &inode(2)?)?],
+        b"remove" => {
+            remove(&path(1, true)?, flag(2))?;
+            Vec::new()
+        }
+        b"rename" => {
+            rename(&path(1, true)?, &path(2, true)?, flag(3))?;
+            Vec::new()
+        }
+        b"link" => {
+            link(&path(1, true)?, &path(2, true)?)?;
+            Vec::new()
+        }
+        b"set_meta" => {
+            // the mount's root may be touched, but not replaced or removed
+            let p = path(1, false)?;
+            writable(mounts, &p)?;
+            vec![apply_meta(&p, &inode(2)?, &inode(3)?)?]
+        }
+        _ => return Err(EINVAL),
+    };
+    Ok(nodes.iter().map(to_wire).collect())
+}
+
+/// `p` if it is a plain path in one of `mounts`; `change`: it names an entry below the
+/// root of a writable one.
+fn inside(mounts: &[HostMount], p: &Path, change: bool) -> Res<PathBuf> {
+    let (m, rest) = mounts
+        .iter()
+        .find_map(|m| Some((m, p.strip_prefix(&m.host).ok()?)))
+        .ok_or(EACCES)?;
+    let mut out = m.host.clone();
+    for c in rest.components() {
+        let c = c.as_os_str().as_encoded_bytes();
+        out.push(name_ok(c).filter(|c| !c.contains('/')).ok_or(EACCES)?);
+    }
+    if change {
+        writable(mounts, &out)?;
+        if out == m.host {
+            return Err(EBUSY);
+        }
+    }
+    Ok(out)
+}
+
+/// EROFS unless a writable mount holds `p` (one directory can be mounted twice).
+fn writable(mounts: &[HostMount], p: &Path) -> Res<()> {
+    let ok = |m: &HostMount| !m.ro && p.starts_with(&m.host);
+    if mounts.iter().any(ok) {
+        Ok(())
+    } else {
+        Err(EROFS)
+    }
+}
+
+/// Supervisor's side of `open`.
+pub fn serve_open(mounts: &[HostMount], p: &[u8], write: bool) -> Res<std::fs::File> {
+    let p = std::str::from_utf8(p).map_err(|_| EINVAL)?;
+    let p = inside(mounts, Path::new(p), false)?;
+    if write {
+        writable(mounts, &p)?;
+    }
+    open(&p, write)
+}
+
+/// Opens the bytes of a host file (shared for everything, so unlink-while-open works).
+pub fn open(p: &Path, write: bool) -> Res<std::fs::File> {
+    if sandbox::active() {
+        return broker::open(&bytes(p), write);
+    }
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(write)
+        .open(p)
+        .map_err(|e| io_errno(&e))
+}
+
 /// The overlay node for host object `p` (None if it does not exist).
 pub fn stat(p: &Path) -> Res<Option<Node>> {
+    if sandbox::active() {
+        return Ok(ask("stat", vec![bytes(p)])?.pop());
+    }
     match std::fs::metadata(p) {
         Ok(md) => Ok(Some(node(p, &md))),
         Err(e) if matches!(io_errno(&e), ENOENT | ENOTDIR) => Ok(None),
@@ -152,8 +281,21 @@ pub fn lookup(dir: &Node, name: &[u8]) -> Res<Option<Node>> {
 }
 
 pub fn readdir(dir: &Node) -> Res<Vec<(Vec<u8>, Node)>> {
+    let p = host_path(dir)?;
+    if !sandbox::active() {
+        return readdir_path(&p);
+    }
+    let nodes = ask("readdir", vec![bytes(&p)])?;
+    let named = |n: Node| {
+        let name = host_path(&n)?.file_name().ok_or(EIO)?.to_owned();
+        Ok((name.into_string().map_err(|_| EIO)?.into_bytes(), n))
+    };
+    nodes.into_iter().map(named).collect()
+}
+
+fn readdir_path(dir: &Path) -> Res<Vec<(Vec<u8>, Node)>> {
     let mut out = Vec::new();
-    for e in std::fs::read_dir(host_path(dir)?).map_err(|e| io_errno(&e))? {
+    for e in std::fs::read_dir(dir).map_err(|e| io_errno(&e))? {
         let e = e.map_err(|e| io_errno(&e))?;
         let Ok(name) = e.file_name().into_string() else {
             continue; // unpaired surrogates have no UTF-8 name
@@ -184,6 +326,9 @@ pub fn size_times(n: &Node) -> (u64, [(i64, u32); 3]) {
 }
 
 pub fn create(p: &Path, inode: &Inode) -> Res<Node> {
+    if sandbox::active() {
+        return ask1("create", vec![bytes(p), inode.encode()]);
+    }
     let r = match inode.kind() {
         S_IFREG => std::fs::OpenOptions::new()
             .write(true)
@@ -198,6 +343,9 @@ pub fn create(p: &Path, inode: &Inode) -> Res<Node> {
 }
 
 pub fn remove(p: &Path, dir: bool) -> Res<()> {
+    if sandbox::active() {
+        return ask("remove", vec![bytes(p), vec![dir as u8]]).map(drop);
+    }
     let md = std::fs::metadata(p).map_err(|e| io_errno(&e))?;
     match (dir, md.is_dir()) {
         (true, false) => return Err(ENOTDIR),
@@ -214,6 +362,10 @@ pub fn remove(p: &Path, dir: bool) -> Res<()> {
 }
 
 pub fn rename(src: &Path, dst: &Path, noreplace: bool) -> Res<()> {
+    if sandbox::active() {
+        let args = vec![bytes(src), bytes(dst), vec![noreplace as u8]];
+        return ask("rename", args).map(drop);
+    }
     let s = std::fs::metadata(src).map_err(|e| io_errno(&e))?;
     if let Ok(d) = std::fs::metadata(dst) {
         if noreplace {
@@ -230,6 +382,9 @@ pub fn rename(src: &Path, dst: &Path, noreplace: bool) -> Res<()> {
 }
 
 pub fn link(src: &Path, dst: &Path) -> Res<()> {
+    if sandbox::active() {
+        return ask("link", vec![bytes(src), bytes(dst)]).map(drop);
+    }
     std::fs::hard_link(src, dst).map_err(|e| io_errno(&e))
 }
 
@@ -238,7 +393,14 @@ pub fn set_meta(p: &Path, f: impl FnOnce(&mut Inode)) -> Res<Node> {
     let n = stat(p)?.ok_or(ENOENT)?;
     let mut i = n.inode.clone();
     f(&mut i);
-    let (o, w) = (&n.inode, &i);
+    if sandbox::active() {
+        return ask1("set_meta", vec![bytes(p), n.inode.encode(), i.encode()]);
+    }
+    apply_meta(p, &n.inode, &i)
+}
+
+/// Brings the host object from `o` to `w`.
+fn apply_meta(p: &Path, o: &Inode, w: &Inode) -> Res<Node> {
     if (o.mtime, o.mtime_nsec, o.atime, o.atime_nsec)
         != (w.mtime, w.mtime_nsec, w.atime, w.atime_nsec)
     {
@@ -309,6 +471,37 @@ mod tests {
         ] {
             assert!(v(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn requests_stay_inside_the_mounts() {
+        let m = |host: &str, ro| HostMount {
+            at: vec![b"x".to_vec()],
+            host: host.into(),
+            ro,
+        };
+        let ms = [m(r"\\?\C:\rw", false), m(r"\\?\C:\ro", true)];
+        let ok = |p: &str, change| inside(&ms, Path::new(p), change).map(drop);
+        assert_eq!(ok(r"\\?\C:\rw\a\b", true), Ok(()));
+        assert_eq!(ok(r"\\?\C:\ro\a", false), Ok(()));
+        assert_eq!(ok(r"\\?\C:\ro\a", true), Err(EROFS));
+        assert_eq!(ok(r"\\?\C:\rw", false), Ok(()));
+        assert_eq!(ok(r"\\?\C:\rw", true), Err(EBUSY));
+        for bad in [
+            r"\\?\C:\rw\..\x",
+            r"\\?\C:\rw\a\..\..\x",
+            r"\\?\C:\rw/../x",
+            r"\\?\C:\rwx",
+            r"\\?\C:\",
+            r"C:\rw\a",
+            r"\\?\C:\rw\a:stream",
+            r"\\?\C:\rw\a/../../x",
+            "",
+        ] {
+            assert_eq!(ok(bad, false), Err(EACCES), "{bad}");
+        }
+        assert_eq!(serve(&ms, &[b"format".to_vec()]), Err(EINVAL));
+        assert_eq!(serve(&ms, &[b"stat".to_vec()]), Err(EINVAL));
     }
 
     #[test]

@@ -35,8 +35,8 @@ impl Gate {
             .encode_utf16()
             .chain([0])
             .collect();
-        // SAFETY: name is NUL-terminated; default security, not initially owned.
-        let m = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        // SAFETY: name is NUL-terminated; not initially owned.
+        let m = unsafe { CreateMutexW(crate::sandbox::shared(), 0, name.as_ptr()) };
         if m.is_null() {
             return Err(io::Error::last_os_error());
         }

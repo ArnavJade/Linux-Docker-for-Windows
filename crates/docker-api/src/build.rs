@@ -895,20 +895,19 @@ pub fn build(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
 pub fn prune(d: &Daemon) -> io::Result<Resp> {
     let recs = engine_vfs::image_records(&d.store)?;
     let used: Vec<String> = recs.iter().flat_map(|r| strs(&r["layers"])).collect();
-    let (mut gone, mut size) = (Vec::new(), 0);
+    let mut gone = Vec::new();
     let dir = fs::read_dir(d.store.root.join("buildcache"));
     for e in dir.into_iter().flatten().flatten() {
         let v: Value = serde_json::from_slice(&fs::read(e.path())?).unwrap_or_default();
         fs::remove_file(e.path())?;
         gone.push(e.file_name().to_string_lossy().into_owned());
         if let Some(l) = v["layer"].as_str().filter(|l| !used.iter().any(|u| u == l)) {
-            size += engine_vfs::layer_size(&d.store, l);
             let _ = fs::remove_file(d.store.layer_db_path(&l[7..]));
         }
     }
     Ok(Json(
         200,
-        json!({"CachesDeleted": gone, "SpaceReclaimed": size}),
+        json!({"CachesDeleted": gone, "SpaceReclaimed": crate::images::reclaim(d)?}),
     ))
 }
 

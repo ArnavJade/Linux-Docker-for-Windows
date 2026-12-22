@@ -348,7 +348,11 @@ impl Pty {
         let mut s = self.lock();
         s.locked = 0;
         (s.sid, s.fg) = (sid, sid);
-        s.relay = std::process::id();
+        // docker resize knows the supervisor's pid, not that of the process it confines
+        let outer = std::env::var(engine_vfs::sandbox::ENV_SUPERVISOR).ok();
+        s.relay = outer
+            .and_then(|p| p.parse().ok())
+            .unwrap_or_else(std::process::id);
     }
 
     /// Sets the window size; true if it changed.

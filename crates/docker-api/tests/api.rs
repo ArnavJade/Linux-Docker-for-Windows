@@ -1615,3 +1615,38 @@ fn restart_policy_health_stop_signal() {
     );
     assert_eq!(l.as_array().unwrap().len(), 1);
 }
+
+/// TCP is opt-in: containers can reach the host's loopback.
+#[test]
+fn serves_only_its_pipe_by_default() {
+    let name = format!("wl-test-{}", std::process::id());
+    let dir = std::env::temp_dir().join(&name);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_winlinux-dockerd"))
+        .args(["--pipe", &name, "--state-dir"])
+        .arg(&dir)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    out.read_line(&mut line).unwrap();
+    let path = format!(r"\\.\pipe\{name}");
+    let mut open = std::fs::File::options();
+    let open = open.read(true).write(true);
+    let mut p = (0..100)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            open.open(&path).ok()
+        })
+        .expect("pipe");
+    p.write_all(b"GET /_ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut b = [0; 15];
+    let r = p.read_exact(&mut b);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    r.unwrap();
+    assert_eq!(&b, b"HTTP/1.1 200 OK");
+    assert_eq!(line.trim(), format!("listening npipe:////./pipe/{name}"));
+}
