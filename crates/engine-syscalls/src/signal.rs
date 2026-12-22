@@ -326,9 +326,7 @@ impl Process {
         }
         self.sig_pending.fetch_and(!pend, Ordering::SeqCst);
         TSIG.with(|t| t.pending.fetch_and(!pend, Ordering::SeqCst));
-        if self.pid != 1 {
-            self.do_stop(pend.trailing_zeros() + 1);
-        }
+        self.do_stop(pend.trailing_zeros() + 1);
         true
     }
 
@@ -348,7 +346,11 @@ impl Process {
     /// next delivery point; spinning ones are kicked there) and tell the parent.
     /// shortcut: a thread the kick cannot reach within ~50 ms (inside a stub) keeps
     /// running guest code until its next syscall.
+    /// Init never stops; an orphaned process group stops for SIGSTOP only.
     fn do_stop(&self, sig: u32) {
+        if self.pid == 1 || (sig != SIGSTOP && crate::proctab::pgrp_orphaned(self)) {
+            return;
+        }
         *self.stop.sig.lock().unwrap() = sig;
         crate::proctab::set_job(crate::proctab::JOB_STOPPED, sig);
         self.notify_parent(5, sig); // CLD_STOPPED
@@ -535,12 +537,10 @@ impl Process {
         };
         match act.handler {
             1 => return Delivery::Ignored,
-            // SIGCHLD SIGCONT SIGURG SIGWINCH ignore; stop signals stop (init ignores).
+            // SIGCHLD SIGCONT SIGURG SIGWINCH ignore; stop signals stop (see do_stop).
             0 if matches!(sig, 17 | 18 | 23 | 28) => return Delivery::Ignored,
             0 if STOP_SET & bit(sig) != 0 => {
-                if self.pid != 1 {
-                    self.do_stop(sig);
-                }
+                self.do_stop(sig);
                 return Delivery::Ignored;
             }
             0 => return Delivery::Fatal,

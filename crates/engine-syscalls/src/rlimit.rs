@@ -128,14 +128,14 @@ pub fn check_fsize(end: u64) -> R<()> {
 }
 
 /// fork/clone: EAGAIN when the caller's real uid already runs >= RLIMIT_NPROC tasks,
-/// unless it holds CAP_SYS_ADMIN or CAP_SYS_RESOURCE.
+/// unless it is root or holds CAP_SYS_ADMIN or CAP_SYS_RESOURCE.
 pub fn check_nproc(p: &Process) -> R<()> {
     let lim = LIMITS.lock().unwrap()[NPROC].rlim_cur;
     let (uid, caps) = {
         let c = p.cred.lock().unwrap();
         (c.uid[1], c.caps.eff)
     };
-    if lim == INF || caps & (CAP_SYS_ADMIN | CAP_SYS_RESOURCE) != 0 {
+    if lim == INF || uid == 0 || caps & (CAP_SYS_ADMIN | CAP_SYS_RESOURCE) != 0 {
         return Ok(());
     }
     let n: u64 = crate::proctab::list()

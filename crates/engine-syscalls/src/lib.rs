@@ -784,7 +784,8 @@ impl Process {
                             continue;
                         }
                         seccomp::Verdict::Trap(data) => {
-                            ctx.regs.rax = (-(engine_abi::errno::ENOSYS as i64)) as u64;
+                            // the handler sees the call's number in rax (Chromium checks it)
+                            ctx.regs.rax = nr;
                             ctx.regs.r11 = ctx.regs.rflags;
                             let info = signal::SigInfo {
                                 signo: 31,

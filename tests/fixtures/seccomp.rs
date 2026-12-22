@@ -100,8 +100,9 @@ fn main() {
         assert_eq!(install(&prog), -1);
         assert_eq!(errno(), 13, "EACCES without no_new_privs (no CAP_SYS_ADMIN)");
         assert_eq!(syscall(157, 38i64, 1i64, 0i64, 0i64, 0i64), 0); // PR_SET_NO_NEW_PRIVS
-        assert_eq!(syscall(317, 2i64, 0i64, &0x7fc0_0000u32 as *const u32), -1);
-        assert_eq!(errno(), 95, "USER_NOTIF not available");
+        // USER_NOTIF: Linux has it, winlinux says EOPNOTSUPP
+        let r = syscall(317, 2i64, 0i64, &0x7fc0_0000u32 as *const u32);
+        assert!(r == 0 || errno() == 95, "USER_NOTIF: {r} errno {}", errno());
         assert_eq!(syscall(317, 2i64, 0i64, &0x0005_0000u32 as *const u32), 0);
         assert_eq!(install(&prog), 0);
         assert_eq!(syscall(157, 21i64), 2, "PR_GET_SECCOMP filter");
@@ -116,8 +117,8 @@ fn main() {
         };
         assert_eq!(sigaction(31, &sa, std::ptr::null_mut()), 0);
         let mut uts = [0u8; 390];
-        assert_eq!(syscall(63, uts.as_mut_ptr()), -1);
-        assert_eq!(errno(), 38, "TRAP skips the call with ENOSYS");
+        assert_eq!(syscall(63, uts.as_mut_ptr()), 63, "TRAP skips the call, rax = its number");
+        assert_eq!(uts, [0; 390]);
         assert_eq!(SYS_NR.load(Ordering::SeqCst), 63, "si_syscall");
         assert_eq!(SYS_ARCH.load(Ordering::SeqCst), ARCH, "si_arch");
         assert_eq!(SYS_ERRNO.load(Ordering::SeqCst), 7, "si_errno = RET_DATA");

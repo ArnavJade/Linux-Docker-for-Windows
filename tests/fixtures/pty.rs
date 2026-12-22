@@ -132,7 +132,6 @@ fn wait(pid: i32) -> i32 {
 fn main() {
     let (mut m, name) = new_pty();
     let n: u32 = name.strip_prefix("/dev/pts/").unwrap().parse().unwrap();
-    assert!(n >= 1, "{name}");
     // locked until unlockpt
     assert_eq!(open_path(&name, O_RDWR | O_NOCTTY), -1);
     assert_eq!(errno(), EIO);

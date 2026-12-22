@@ -20,6 +20,7 @@ unsafe extern "C" {
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn waitid(idtype: i32, id: u32, info: *mut [i32; 32], opt: i32) -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
+    fn setpgid(pid: i32, pgid: i32) -> i32;
     fn pipe(fds: *mut i32) -> i32;
     fn read(fd: i32, b: *mut std::ffi::c_void, n: usize) -> isize;
     fn write(fd: i32, b: *const std::ffi::c_void, n: usize) -> isize;
@@ -124,9 +125,18 @@ fn stop_cont_threads() {
     sleep_ms(200);
     let d: Vec<u64> = c.iter().map(|x| x.load(SeqCst)).collect();
     assert!(d.iter().zip(&b).all(|(d, b)| d > b), "threads did not resume: {b:?} {d:?}");
-    // waitid sees a second stop as CLD_STOPPED with si_status = SIGTSTP (default action)
+    // nobody outside our group in this session minds it (orphaned): SIGTSTP is ignored
     // SAFETY: plain kill.
     assert_eq!(unsafe { kill(pid, SIGTSTP) }, 0);
+    sleep_ms(300);
+    assert_eq!(wait(pid, WUNTRACED | WNOHANG).0, 0, "SIGTSTP stopped an orphaned group");
+    // in a group of its own the child has us; waitid sees the second stop as CLD_STOPPED
+    // with si_status = SIGTSTP (default action)
+    // SAFETY: plain calls on our child.
+    unsafe {
+        assert_eq!(setpgid(pid, pid), 0);
+        assert_eq!(kill(pid, SIGTSTP), 0);
+    }
     let mut si = [0i32; 32];
     // SAFETY: valid siginfo buffer; P_PID = 1, WSTOPPED = 2.
     while unsafe { waitid(1, pid as u32, &mut si, 2) } != 0 {

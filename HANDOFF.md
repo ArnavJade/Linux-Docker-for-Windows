@@ -826,7 +826,7 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   brk, mremap growth; DATA = private writable VMAs except the stack; a forked
   child applies limits only after its memory is restored), NPROC (fork and
   clone_thread: threads of the caller's euid in proctab >= soft -> EAGAIN
-  unless CAP_SYS_ADMIN/CAP_SYS_RESOURCE; Docker root is limited), CPU (a
+  unless uid 0 or CAP_SYS_ADMIN/CAP_SYS_RESOURCE; F78), CPU (a
   watcher thread per process when finite: SIGXCPU at soft and every second
   after, SIGKILL at hard; ~100 ms accuracy). Fixture `rlimits.rs`, gates
   `s3-rlimits-fixture`, `ef-rlimit-fsize` (`ulimit -f 1; dd` -> 153). Left:
@@ -1032,7 +1032,7 @@ SDK, no WSL, no Docker, no gcc/clang**. Only rustup/cargo (Rust 1.100).
   with the child's own token. Readers/writers poll 1->10 ms (like A1).
   shortcuts: no packet mode (TIOCPKT only 0), no IUTF8 multibyte erase, no
   VLNEXT/VREPRINT/VDISCARD, no IXON flow control, no TOSTOP/SIGTTOU/SIGTTIN
-  background checks, echo dropped when outq is full, no orphaned-pgrp rules,
+  background checks, echo dropped when outq is full, no EIO/SIGHUP for orphaned groups,
   a killed (not closed) last master sends no SIGHUP, /proc/<pid>/stat tty_nr is
   0, slave owner/gid not set (root, 0620), stale `sid` only cleared lazily.
   Checks: unit tests `pty::tests`, fixture `pty.rs` (EIO on a locked slave,
@@ -1643,6 +1643,17 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   randomly placed heaps, and the child had a heap there.
 * **F77** `stty size` printing an error on a fresh pty is BusyBox's own doing (0 rows count as
   an error there); GNU stty prints `0 0`. Not a bug.
+* **F78** First finished run on real Linux (run 50991610029: 18 of 23 fixtures passed). A
+  fixture that passes here only shows that engine and test agree. Engine was wrong:
+  - SIGTSTP/SIGTTIN/SIGTTOU do nothing in an orphaned process group (no member has a
+    parent in another group of the same session), e.g. children of pid 1 without job
+    control (`proctab::pgrp_orphaned`);
+  - root (uid 0) is exempt from RLIMIT_NPROC, also without capabilities;
+  - after SECCOMP_RET_TRAP rax holds the syscall's number, not -ENOSYS (from kernel
+    knowledge, the CI fixture checks it from the next run on).
+  Test was wrong: the first pty is number 0 on Linux (1 here). CI setup was wrong:
+  Docker's own seccomp profile is on by default (PR_GET_SECCOMP = 2, clone3 = ENOSYS), so
+  the workflow uses `--security-opt seccomp=unconfined`.
 * **F64** compose `depends_on` does not wait for readiness: a client that connects
   at once gets ECONNREFUSED (as on Linux).
 
@@ -1895,8 +1906,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 
 ### Session 10 (2026-12-21/22)
 * Baseline first: gate `-Stage 5` at 9a2cba0 was ALL GREEN (115 steps).
-* CI: the Linux reference runs never finished (F74); the workflow is fixed but has not run
-  yet: it needs a push. WinDbg (`cdbX64.exe`, 10.0.29708) works from the shell and found
+* CI: the Linux reference runs never finished (F74). With the fix the first run ended in 3
+  minutes and found 5 failing fixtures: 3 engine bugs, 1 wrong test, 1 setup mistake (F78). WinDbg (`cdbX64.exe`, 10.0.29708) works from the shell and found
   why `CreateProcess` fails under the token (F72, F73).
 * S4-02/S4-03 sandbox: spike first (token, Winsock, process start), then
   sandbox.rs, broker.rs, supervise.rs (D113-D115, F70-F72). All 25 fixtures give the same
@@ -1939,7 +1950,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 10): push and read the Linux CI result (F74);
+7. Recommended next order (after session 10): read the Linux CI result (F74, F78);
    the sandbox limits in §7 (volume SIDs, plans); A1 event-driven readiness; isolation
    between bridge networks; S6-03 conformance runs (LTP/gVisor); S5-04 containerd shim.
    Sandbox debugging: compare with `WINLINUX_NO_SANDBOX=1`; if only the sandbox fails, F73.

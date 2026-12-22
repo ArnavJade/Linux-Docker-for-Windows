@@ -355,6 +355,18 @@ pub fn my_ids(p: &Process) -> (u32, u32) {
     })
 }
 
+/// No member of this process's group has a parent in another group of the same session,
+/// so nobody could continue it: Linux ignores SIGTSTP/SIGTTIN/SIGTTOU there.
+pub fn pgrp_orphaned(p: &Process) -> bool {
+    let (pgid, sid) = my_ids(p);
+    let all = list();
+    let minder = |ppid| {
+        all.iter()
+            .any(|i| i.pid == ppid && i.pgid != pgid && i.sid == sid)
+    };
+    !all.iter().any(|i| i.pgid == pgid && minder(i.ppid))
+}
+
 /// setpgid(pid, pgid) after the caller checked permissions.
 pub fn set_pgid(pid: u32, pgid: u32) -> bool {
     let Some(t) = table() else { return false };

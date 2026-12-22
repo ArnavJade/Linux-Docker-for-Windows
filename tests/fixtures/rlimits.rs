@@ -1,6 +1,6 @@
 // Resource-limit fixture: RLIMIT_FSIZE (partial write, EFBIG + SIGXFSZ, ftruncate,
 // pipes exempt), RLIMIT_AS / RLIMIT_DATA (mmap and brk refused with ENOMEM),
-// RLIMIT_NPROC (fork -> EAGAIN), RLIMIT_CPU (SIGXCPU while spinning).
+// RLIMIT_NPROC (fork -> EAGAIN, root exempt), RLIMIT_CPU (SIGXCPU while spinning).
 // Prints "rlimits OK".
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
@@ -28,6 +28,9 @@ unsafe extern "C" {
     fn mmap(a: *mut u8, len: usize, prot: i32, fl: i32, fd: i32, off: i64) -> *mut u8;
     fn munmap(a: *mut u8, len: usize) -> i32;
     fn fork() -> i32;
+    fn setuid(uid: u32) -> i32;
+    fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
+    fn _exit(c: i32) -> !;
     fn syscall(n: i64, ...) -> i64;
     fn __errno_location() -> *mut i32;
 }
@@ -139,12 +142,24 @@ fn main() {
     // SAFETY: brk still works once the limit is gone.
     assert_eq!(unsafe { syscall(12, cur + 0x4000) }, cur + 0x4000);
 
-    // --- NPROC: a soft limit of 1 is at or below the live count, so fork fails
+    // --- NPROC: a soft limit of 1 is at or below the live count, so fork fails; not for root
     limit(6, 1, INF);
-    // SAFETY: the failing fork returns in the parent only.
-    let (f, e_f) = unsafe { (fork(), errno()) };
+    let mut st = 0;
+    // SAFETY: the children only call setuid, fork and _exit.
+    unsafe {
+        let pid = fork();
+        if pid == 0 {
+            if setuid(65534) != 0 {
+                _exit(2);
+            }
+            let f = fork();
+            _exit(if f == -1 && errno() == EAGAIN { 0 } else { 1 });
+        }
+        assert!(pid > 0, "root is exempt from RLIMIT_NPROC: errno {}", errno());
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+    }
     limit(6, INF, INF);
-    assert_eq!((f, e_f), (-1, EAGAIN));
+    assert_eq!(st, 0, "fork by uid 65534 over RLIMIT_NPROC");
 
     // --- CPU: 1 s soft limit, SIGXCPU reaches the spinning process
     limit(0, 1, INF);
