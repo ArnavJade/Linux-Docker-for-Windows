@@ -7,7 +7,7 @@ permissions:
 jobs:
   fixtures:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       RUSTUP_TOOLCHAIN: stable   # rust-toolchain.toml pins the Windows one
     steps:
@@ -21,19 +21,31 @@ jobs:
         run: |
           mkdir -p out
           printf 'FROM alpine:3.20\nRUN apk add --no-cache strace\n' | docker build -t ref -
-          fail=0
+          # A fixture is pid 1 and ignores the SIGTERM of a plain `timeout`: kill the container.
+          run() { # SECONDS LOG DOCKER-ARGS...
+            local t=$1 log=$2; shift 2
+            timeout -k 1 "$t" docker run --rm --name fx -v "$PWD/target/fixtures:/f:ro" -v "$PWD/out:/out" "$@" > "$log" 2>&1
+            local rc=$?
+            docker rm -f fx >/dev/null 2>&1
+            return $rc
+          }
+          fail=""
           for src in tests/fixtures/*.rs; do
             n=$(basename "$src" .rs)
             case $n in hello|sys_basic) continue;; esac   # no "NAME OK" line / needs arguments
-            run="docker run --rm -v $PWD/target/fixtures:/f:ro -v $PWD/out:/out"
-            timeout 60 $run ref /f/$n > out/$n.txt 2>&1 || true
+            rc=0; run 60 out/$n.txt ref /f/$n || rc=$?
             if grep -q "^$n OK" out/$n.txt; then echo "ok   $n"
-            else echo "FAIL $n"; tail -5 out/$n.txt; fail=1; fi
-            timeout 60 $run --cap-add SYS_PTRACE ref strace -f -o /out/$n.strace /f/$n >/dev/null 2>&1 || true
+            else
+              echo "FAIL $n (exit $rc)"; tail -5 out/$n.txt
+              fail="$fail%0A== $n (exit $rc)%0A$(tail -c 600 out/$n.txt | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"
+            fi
+            run 60 /dev/null --cap-add SYS_PTRACE ref strace -f -o /out/$n.strace /f/$n || true
           done
-          exit $fail
+          # Annotations can be read through the API without a login; logs cannot.
+          if [ -n "$fail" ]; then echo "::error title=fixtures that fail on Linux::$fail"; exit 1; fi
+          echo "::notice title=fixtures::all pass on Linux"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: linux-reference
-          path: out
+          path: out/
