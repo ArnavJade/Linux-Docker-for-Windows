@@ -210,3 +210,15 @@ pass into `tests/conformance/ltp.txt`; group the failures by cause, not by name.
 - `sys.rs` (dispatch) and `init.ps1` are touched by nearly every fix: agents add their code in their own module, one
   agent merges, then the full gate runs once.
 - Stop processes with PowerShell `Stop-Process -Id`, not `taskkill /F` from Git Bash (F95).
+
+## 11. Session 12, in progress (2026-12-23)
+
+Integration branch `s12` (pushed; `main` untouched). Agents work in worktrees `.claude/worktrees/agent-*`, each on its own
+branch, by the rules in `.harness/notes/agent-brief.md`. If the session died: `git worktree list`, look at
+`git log s12..BRANCH` in each, merge what is finished, commit or finish the rest.
+
+- CI `conformance` is split over 10 runners (about 10 minutes); `scripts/ci-results.sh COMMIT OUT` fetches the results
+  without a login. LTP now: 575 of 967 pass, pinned in `tests/conformance/ltp.txt`; every failure has its reason.
+- Running: mqueue + AIO; FIFOs + polled waits; shared mappings + memory calls; LTP areas A (files), B (processes),
+  C (sockets, time, IPC); gVisor in CI (`wip/gvisor`); containerd shim (`wip/containerd`).
+- Not started: ptrace + kcmp + process_vm_*, D3 decoding + DBT, fork speed, arm64, dockerd gaps, B4, vDSO.
