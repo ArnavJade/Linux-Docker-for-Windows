@@ -10,6 +10,7 @@ pub mod futex_shared;
 pub mod guest;
 pub mod inotify;
 pub mod locks;
+pub mod mqueue;
 pub mod net;
 pub mod netlink;
 pub mod perm;
@@ -463,6 +464,7 @@ impl Process {
             FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
             FileKind::PidFd(_) => b"anon_inode:[pidfd]".to_vec(),
             FileKind::Inotify(_) => b"anon_inode:inotify".to_vec(),
+            FileKind::Mq(m) => m.path(),
             FileKind::Pty(t) if t.master => b"/dev/ptmx".to_vec(),
             FileKind::Pty(t) if t.ctty => b"/dev/tty".to_vec(),
             FileKind::Pty(t) => format!("/dev/pts/{}", t.n).into_bytes(),

@@ -173,6 +173,11 @@ impl Process {
                 s.st_mode = 0o600;
                 s
             }
+            FileKind::Mq(m) => {
+                let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
+                m.stat(&mut s);
+                s
+            }
             FileKind::Pipe(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFIFO | 0o600;
@@ -1280,6 +1285,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             a[4],
         )?),
         71 => ok(crate::sysvipc::msgctl(p, a[0] as i32, a[1], a[2])?),
+        240..=245 => ok(crate::mqueue::call(p, nr, a)?),
         11 => {
             p.mem.unmap(a[0], a[1])?;
             p.cpu.on_code_invalidate(a[0], a[1]);
@@ -1345,12 +1351,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             loop {
                 if let Some(si) = p.take_pending(set) {
                     if a[1] != 0 {
-                        let mut b = [0u8; 128];
-                        b[0..4].copy_from_slice(&si.signo.to_le_bytes());
-                        b[8..12].copy_from_slice(&si.code.to_le_bytes());
-                        b[16..20].copy_from_slice(&si.pid.to_le_bytes());
-                        b[24..28].copy_from_slice(&si.status.to_le_bytes());
-                        write(m, a[1], &b)?;
+                        write(m, a[1], &si.bytes())?;
                     }
                     return ok(si.signo as u64);
                 }

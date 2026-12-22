@@ -148,6 +148,14 @@ impl Table {
         all.filter(|s| s.key.load(SeqCst) == offset + 4).count() as u64
     }
 
+    /// Whether a living process waits for `offset`.
+    pub fn waited(&self, offset: u64) -> bool {
+        let used = (self.sh.used.load(SeqCst) as usize).min(SLOTS);
+        self.sh.slots[..used]
+            .iter()
+            .any(|s| s.key.load(SeqCst) == offset + 4 && crate::proctab::alive(s.pid.load(SeqCst)))
+    }
+
     fn free_dead(&self) {
         for s in &self.sh.slots {
             let k = s.key.load(SeqCst);

@@ -120,6 +120,9 @@ impl SigInfo {
         if self.code == crate::timer::SI_TIMER {
             put(24, &self.pid.to_le_bytes()); // ssi_tid = timer id
             put(32, &(self.status as u32).to_le_bytes()); // ssi_overrun
+        } else if self.code == crate::mqueue::SI_MESGQ {
+            put(12, &self.pid.to_le_bytes());
+            put(16, &self.status.to_le_bytes()); // ssi_uid
         } else {
             put(12, &self.pid.to_le_bytes());
             put(40, &self.status.to_le_bytes());
@@ -139,6 +142,7 @@ pub fn set_restart(nr: u64, args: &[u64; 6]) {
         // sendmsg recvmsg wait4 fcntl(F_SETLKW) flock waitid accept4 preadv pwritev;
         // open openat openat2 (FIFO opens wait for a partner: ERESTARTSYS)
         0 | 1 | 2 | 16..=20 | 40 | 43..=47 | 61 | 73 | 247 | 257 | 288 | 295 | 296 | 437 => true,
+        242 | 243 => true, // mq_timedsend mq_timedreceive (their timeouts are absolute)
         72 => args[1] == 7 || args[1] == 38, // F_SETLKW, F_OFD_SETLKW
         // futex WAIT / WAIT_BITSET without a timeout (with one: EINTR, like Linux)
         202 => matches!(args[1] & 0x7f, 0 | 9) && args[3] == 0,
@@ -253,12 +257,17 @@ impl SigInfo {
             value: 0,
         } // SI_USER
     }
-    fn bytes(&self) -> [u8; SIGINFO_SIZE as usize] {
+    pub(crate) fn bytes(&self) -> [u8; SIGINFO_SIZE as usize] {
         let mut b = [0u8; SIGINFO_SIZE as usize];
         b[0..4].copy_from_slice(&self.signo.to_le_bytes());
         b[8..12].copy_from_slice(&self.code.to_le_bytes());
         if self.code == crate::timer::SI_TIMER {
             // si_tid, si_overrun, si_value
+            b[16..20].copy_from_slice(&self.pid.to_le_bytes());
+            b[20..24].copy_from_slice(&self.status.to_le_bytes());
+            b[24..32].copy_from_slice(&self.value.to_le_bytes());
+        } else if self.code == crate::mqueue::SI_MESGQ {
+            // si_pid, si_uid (kept in `status`), si_value
             b[16..20].copy_from_slice(&self.pid.to_le_bytes());
             b[20..24].copy_from_slice(&self.status.to_le_bytes());
             b[24..32].copy_from_slice(&self.value.to_le_bytes());
