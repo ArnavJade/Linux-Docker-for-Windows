@@ -4,6 +4,7 @@
 name: conformance
 on:
   push:
+    branches-ignore: ["wip/**"] # single branches of worker agents
     paths: ["crates/**", "tests/conformance/**", "scripts/conformance.sh", ".github/workflows/conformance.yml"]
   workflow_dispatch:
 permissions:
