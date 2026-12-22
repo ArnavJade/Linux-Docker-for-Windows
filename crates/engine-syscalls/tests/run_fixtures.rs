@@ -65,4 +65,5 @@ fn fixtures_run() {
     assert_eq!(run("sys_basic", &["arg1"], &["SB_VAR=x=1"]), 7);
     assert_eq!(run("sys_basic_nopie", &["arg1"], &["SB_VAR=x=1"]), 7);
     assert_eq!(run("sleeps", &[], &[]), 0);
+    assert_eq!(run("sockets", &[], &[]), 0);
 }
