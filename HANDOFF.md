@@ -123,8 +123,7 @@ Verified real-world results so far:
 
 ## 2a. Work in progress
 
-**Session 10** (see §8): everything is committed on main (not pushed unless the log
-says so). Nothing is in progress.
+**Session 10** (see §8): everything is committed on main (pushed up to 4428a95). Nothing is in progress.
 
 **Session 9** (see §8): everything is committed and merged into main.
 
@@ -1652,7 +1651,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
   - after SECCOMP_RET_TRAP rax holds the syscall's number, not -ENOSYS
     (confirmed by run 50993543578);
   - an fd opened as /dev/tty is named /dev/tty with device 5:0 (`Pty::ctty`), not
-    /dev/pts/N; seen as a hang of the `pty` fixture, cause found by reading (run 2).
+    /dev/pts/N; seen as a hang of the `pty` fixture in run 2, confirmed by run 3.
   Tests were wrong: the first pty is number 0 on Linux (1 here); `seccomp` passed the kernel's
   struct sigaction to musl (other field order); CLONE_INTO_CGROUP on a bad fd is EBADF.
   A fixture that waits forever shows only "exit 137" in CI. CI setup was wrong:
@@ -1922,7 +1921,8 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
 * Baseline first: gate `-Stage 5` at 9a2cba0 was ALL GREEN (115 steps).
 * CI: the Linux reference runs never finished (F74). With the fix the first run ended in 3
   minutes and found 5 failing fixtures; the second had 3 left, each at a later line. Together 4 engine
-  bugs, 3 wrong tests, 1 setup mistake (F78). WinDbg (`cdbX64.exe`, 10.0.29708) works from the shell and found
+  bugs, 3 wrong tests, 1 setup mistake (F78). Run 50997223649 (4428a95): all 24 fixtures
+  pass on Linux, so every fixture now gives the same result there and here. WinDbg (`cdbX64.exe`, 10.0.29708) works from the shell and found
   why `CreateProcess` fails under the token (F72, F73).
 * S4-02/S4-03 sandbox: spike first (token, Winsock, process start), then
   sandbox.rs, broker.rs, supervise.rs (D113-D115, F70-F72). All 25 fixtures give the same
@@ -1967,7 +1967,7 @@ vendor/windows-link    raw-dylib-free windows-link replacement (§3)
    + offset of both the fault address and RIP (map the offset with
    `llvm-objdump -d` from `rustup component add llvm-tools`, binary under
    `%USERPROFILE%\.rustup\toolchains\*\lib\rustlib\*\bin`).
-7. Recommended next order (after session 10): read the Linux CI result (F74, F78);
+7. Recommended next order (after session 10): look at the Linux CI run after each push (F74, F78);
    the sandbox limits in §7 (volume SIDs, plans); A1 event-driven readiness; isolation
    between bridge networks; S6-03 conformance runs (LTP/gVisor); S5-04 containerd shim.
    Sandbox debugging: compare with `WINLINUX_NO_SANDBOX=1`; if only the sandbox fails, F73.
