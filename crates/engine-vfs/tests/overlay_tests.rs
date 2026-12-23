@@ -653,6 +653,10 @@ fn timestamps_follow_changes() {
     assert!(read[0] > t1[0] && read[2] == t1[2], "{t1:?} {read:?}");
     o.accessed(&found(&o, "/d/f").unwrap());
     assert_eq!(times("/d/f")[0], read[0], "relatime");
+    let stored = |o: &Overlay| found(o, "/d/f").unwrap().inode.atime_nsec;
+    assert_ne!(stored(&o), read[0].1, "not yet stored");
+    o.save_atimes();
+    assert_eq!((stored(&o), times("/d/f")[0]), (read[0].1, read[0]));
     std::thread::sleep(std::time::Duration::from_millis(20));
     o.set_meta(&comps("d/f"), |i| i.mode = S_IFREG | 0o600)
         .unwrap();

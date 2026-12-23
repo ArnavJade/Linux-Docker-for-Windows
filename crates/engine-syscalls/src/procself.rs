@@ -127,7 +127,7 @@ pub fn mem_of(path: &[u8]) -> Option<u32> {
 /// numbers are 0, as for everyone without CAP_SYS_ADMIN.
 /// shortcut: of the own process only.
 pub fn pagemap(p: &Process, path: &[u8], at: u64, buf: &mut [u8]) -> R<usize> {
-    if at % 8 != 0 || buf.len() % 8 != 0 {
+    if !at.is_multiple_of(8) || !buf.len().is_multiple_of(8) {
         return Err(EINVAL);
     }
     if owner_of(path) != Some(p.pid) {

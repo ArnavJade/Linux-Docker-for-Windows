@@ -961,6 +961,7 @@ impl Process {
         {
             e = Exit::Signal(s | 0x80); // WCOREDUMP for whoever waits
         }
+        self.vfs.ov.save_atimes();
         if self.pid == 1 {
             return e; // init: the container ends with it
         }

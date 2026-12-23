@@ -7,11 +7,11 @@ use crate::quota::Quota;
 use crate::store::Store;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub type Res<T> = Result<T, i32>;
@@ -148,6 +148,9 @@ pub struct Overlay {
     /// Host bind mounts (hostfs.rs).
     mounts: Vec<HostMount>,
     vols: Vec<Vol>,
+    /// Upper objects read since `save_atimes`: a commit for each would double the time of
+    /// the first read of a new file. shortcut: other processes see them once we end.
+    atimes: Mutex<HashMap<u64, (i64, u32)>>,
 }
 
 pub const MAX_SYMLINK_HOPS: u32 = 40;
@@ -162,6 +165,7 @@ impl Overlay {
             layers,
             mounts: Vec::new(),
             vols: Vec::new(),
+            atimes: Default::default(),
         }
     }
 
@@ -714,7 +718,29 @@ impl Overlay {
                 c = c.max(m);
             }
         }
-        (size, [(i.atime, i.atime_nsec), m, c])
+        // a later change of the record has decided about it
+        let read = self.atimes.lock().unwrap().get(&n.ino).copied();
+        let a = read.filter(|t| n.layer == 0 && *t >= (i.ctime, i.ctime_nsec));
+        (size, [a.unwrap_or((i.atime, i.atime_nsec)), m, c])
+    }
+
+    /// Stores the atimes of `accessed`; before the process ends.
+    pub fn save_atimes(&self) {
+        self.vols.iter().for_each(|v| v.ov.save_atimes());
+        let all = std::mem::take(&mut *self.atimes.lock().unwrap());
+        if all.is_empty() {
+            return;
+        }
+        let _ = self.layers[0].write(|w| {
+            for (&ino, &t) in &all {
+                if let Some(mut i) = w.inode(ino)?.filter(|i| t >= (i.ctime, i.ctime_nsec)) {
+                    // not `set_upper`: reading changes no ctime
+                    (i.atime, i.atime_nsec) = t;
+                    w.put_inode(ino, &i)?;
+                }
+            }
+            Ok(())
+        });
     }
 
     /// `n` was read or listed: atime moves as with relatime (after a change, or once a
@@ -740,14 +766,14 @@ impl Overlay {
         if a > m && a > c && t.0 - a.0 < 86400 {
             return;
         }
-        // not `set_upper`: reading changes no ctime
-        let _ = self.layers[0].write(|w| {
-            if let Some(mut i) = w.inode(n.ino)? {
-                (i.atime, i.atime_nsec) = t;
-                w.put_inode(n.ino, &i)?;
-            }
-            Ok(())
-        });
+        let many = {
+            let mut l = self.atimes.lock().unwrap();
+            l.insert(n.ino, t);
+            l.len() >= 4096
+        };
+        if many {
+            self.save_atimes();
+        }
     }
 
     /// Ensures the object at `comps` lives in the upper layer with its own data file
@@ -1447,6 +1473,7 @@ impl Overlay {
     }
 
     fn set_upper(&self, ino: u64, f: impl FnOnce(&mut Inode)) -> Res<Inode> {
+        let read = self.atimes.lock().unwrap().remove(&ino);
         self.layers[0]
             .write(|w| {
                 let Some(mut i) = w.inode(ino)? else {
@@ -1458,6 +1485,9 @@ impl Overlay {
                     && let Ok(t) = std::fs::metadata(p).and_then(|m| m.modified())
                 {
                     (i.mtime, i.mtime_nsec) = unix_time(t);
+                }
+                if let Some(t) = read.filter(|t| *t >= (i.ctime, i.ctime_nsec)) {
+                    (i.atime, i.atime_nsec) = t;
                 }
                 let before = (i.mtime, i.mtime_nsec);
                 f(&mut i);
