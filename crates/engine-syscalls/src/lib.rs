@@ -82,7 +82,10 @@ pub struct Caps {
     pub perm: u64,
     pub inh: u64,
     pub bnd: u64,
-    pub keep: bool,
+    /// The ambient set.
+    pub amb: u64,
+    /// Securebits: `SEC_*` and their locks (the bit above each).
+    pub sec: u32,
     pub nnp: bool,
 }
 
@@ -94,11 +97,17 @@ impl Default for Caps {
             perm: c,
             inh: 0,
             bnd: c,
-            keep: false,
+            amb: 0,
+            sec: 0,
             nnp: false,
         }
     }
 }
+
+pub const SEC_NOROOT: u32 = 1;
+pub const SEC_NO_SETUID_FIXUP: u32 = 1 << 2;
+pub const SEC_KEEP_CAPS: u32 = 1 << 4;
+pub const SEC_NO_AMBIENT_RAISE: u32 = 1 << 6;
 
 /// [real, effective, saved] uid and gid + supplementary groups.
 #[derive(Default, Clone, Debug)]
@@ -194,8 +203,14 @@ impl Cred {
     /// capabilities(7) "Effect of user ID changes on capabilities".
     fn uid_changed(&mut self, old: [u32; 3]) {
         let c = &mut self.caps;
-        if old.contains(&0) && !self.uid.contains(&0) && !c.keep {
-            c.perm = 0;
+        if c.sec & SEC_NO_SETUID_FIXUP != 0 {
+            return;
+        }
+        if old.contains(&0) && !self.uid.contains(&0) {
+            c.amb = 0;
+            if c.sec & SEC_KEEP_CAPS == 0 {
+                (c.perm, c.eff) = (0, 0);
+            }
         }
         if old[1] == 0 && self.uid[1] != 0 {
             c.eff = 0;
@@ -208,14 +223,19 @@ impl Cred {
     /// (no file caps, see Caps); keepcaps is cleared.
     pub fn exec(&mut self) {
         let c = &mut self.caps;
-        if self.uid[0] == 0 || self.uid[1] == 0 {
-            c.perm = c.inh | c.bnd;
-            c.eff = if self.uid[1] == 0 { c.perm } else { 0 };
-        } else {
-            c.perm = 0;
-            c.eff = 0;
+        // a set-user/group-ID program gets no ambient capabilities
+        if self.uid[1] != self.uid[0] || self.gid[1] != self.gid[0] {
+            c.amb = 0;
         }
-        c.keep = false;
+        let root = c.sec & SEC_NOROOT == 0;
+        if root && (self.uid[0] == 0 || self.uid[1] == 0) {
+            c.perm = c.inh | c.bnd;
+            c.eff = if self.uid[1] == 0 { c.perm } else { c.amb };
+        } else {
+            c.perm = c.amb;
+            c.eff = c.amb;
+        }
+        c.sec &= !SEC_KEEP_CAPS;
         self.fs = [None; 2];
     }
 }
@@ -262,7 +282,7 @@ pub struct Process {
     pub hard_exit: fn(Exit) -> !,
     /// Process-directed pending signals (bit sig-1) and their siginfo.
     pub sig_pending: std::sync::atomic::AtomicU64,
-    pub sig_info: Mutex<[Option<signal::SigInfo>; 65]>,
+    pub sig_info: Mutex<signal::Queue>,
     pub timers: timer::Timers,
     /// Live guest threads by tid (signal targeting, async injection).
     pub gthreads: Mutex<std::collections::BTreeMap<u32, signal::GThread>>,
@@ -359,7 +379,7 @@ impl Process {
             next_tid: AtomicU32::new(1_000_000),
             hard_exit: exit_docker,
             sig_pending: Default::default(),
-            sig_info: Mutex::new([None; 65]),
+            sig_info: Default::default(),
             timers: Default::default(),
             gthreads: Default::default(),
             epoch: AtomicU32::new(0),

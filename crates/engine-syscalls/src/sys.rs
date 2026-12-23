@@ -8,7 +8,7 @@ use crate::vfs::{
     Dev, FdEntry, FileKind, OpenFile, Target, VNode, getrandom, join, stat_to_statx, virt_stat,
 };
 use crate::waiter::WaitSet;
-use crate::{CAP_LAST, CAP_SETPCAP, Flow, Process, R};
+use crate::{CAP_LAST, CAP_SETPCAP, Flow, Process, R, SEC_KEEP_CAPS, SEC_NO_AMBIENT_RAISE};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_abi::*;
@@ -635,6 +635,19 @@ impl Process {
             return r.map(Flow::Ret);
         }
         let tty = f.is_tty();
+        // FIOSETOWN, SIOCSPGRP, FIOGETOWN, SIOCGPGRP
+        if (0x8901..=0x8904).contains(&req)
+            && matches!(f.kind, FileKind::Socket(_) | FileKind::Unix(_))
+        {
+            if req <= 0x8902 {
+                let id: i32 = read_val(&self.mem, arg)?;
+                return self.fcntl(fd, 8, id as i64 as u64);
+            }
+            if let Flow::Ret(id) = self.fcntl(fd, 9, 0)? {
+                write_val(&self.mem, arg, &(id as i32))?;
+            }
+            return ok(0);
+        }
         if (0x8910..=0x8950).contains(&req)
             && matches!(
                 f.kind,
@@ -848,8 +861,7 @@ impl Process {
                 if v == i32::MIN {
                     return Err(EINVAL);
                 }
-                f.sigio.kind.store(1 + (v < 0) as u32, Ordering::SeqCst);
-                f.sigio.id.store(v.unsigned_abs(), Ordering::SeqCst);
+                f.sigio.own(self, 1 + (v < 0) as u32, v.unsigned_abs())?;
                 ok(0)
             }
             // F_GETOWN
@@ -873,8 +885,7 @@ impl Process {
                 if kind > 2 {
                     return Err(EINVAL);
                 }
-                f.sigio.kind.store(kind, Ordering::SeqCst);
-                f.sigio.id.store(id, Ordering::SeqCst);
+                f.sigio.own(self, kind, id)?;
                 ok(0)
             }
             16 => {
@@ -1132,7 +1143,7 @@ pub(crate) fn console_size() -> (u16, u16) {
 
 /// prlimit64/getrlimit/setrlimit on this process; `pid` 0 = self.
 /// clock_gettime of clock `id`.
-fn clock_time(p: &Process, id: u32) -> R<std::time::Duration> {
+pub(crate) fn clock_time(p: &Process, id: u32) -> R<std::time::Duration> {
     Ok(match id {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE | 8 | 11 => now(), // _ALARM, TAI
         CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME | 9 => {
@@ -1344,7 +1355,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             None => Flow::Resume,
         }),
         127 => {
-            write_val(m, a[0], &(p.pending_set() & crate::signal::mask()))?;
+            if a[1] > 8 {
+                return Err(EINVAL);
+            }
+            let set = (p.pending_set() & crate::signal::mask()).to_le_bytes();
+            write(m, a[0], &set[..a[1] as usize])?;
             ok(0)
         }
         128 => {
@@ -1386,7 +1401,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         16 => {
             let r = p.ioctl(a[0], a[1] as u32, a[2])?;
             if a[1] as u32 == 0x5452 {
-                crate::sigsend::watch_async(p, &p.fd(a[0])?);
+                crate::sigsend::watch_async(p, &p.fd(a[0])?, a[0] as u32);
             }
             Ok(r)
         }
@@ -1582,31 +1597,36 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         222 => {
-            // timer_create(clock, sigevent*, *id): SIGEV_SIGNAL 0, NONE 1, THREAD_ID 4
-            if a[0] as u32 > 11 {
-                return Err(EINVAL);
+            // timer_create(clock, sigevent*, *id): SIGEV_SIGNAL 0, NONE 1, THREAD 2 (what
+            // is behind it is the C library's), THREAD_ID 4
+            match a[0] as u32 {
+                4..=6 => return Err(EOPNOTSUPP),
+                c => _ = clock_time(p, c)?,
             }
-            let (sig, value) = if a[1] == 0 {
-                (14, None)
+            let (sig, value, tid) = if a[1] == 0 {
+                (14, None, None)
             } else {
                 let ev: [u64; 2] = read_val(m, a[1])?;
                 let (signo, notify) = (ev[1] as u32, (ev[1] >> 32) as u32);
+                let good = (1..=64).contains(&signo);
                 match notify {
-                    1 => (0, Some(ev[0])),
-                    4 if !p
-                        .gthreads
-                        .lock()
-                        .unwrap()
-                        .contains_key(&read_val(m, a[1] + 16)?) =>
-                    {
-                        return Err(EINVAL);
+                    1 => (0, Some(ev[0]), None),
+                    0 | 2 if good => (signo, Some(ev[0]), None),
+                    4 if good => {
+                        let tid: u32 = read_val(m, a[1] + 16)?;
+                        if !p.gthreads.lock().unwrap().contains_key(&tid) {
+                            return Err(EINVAL);
+                        }
+                        (signo, Some(ev[0]), Some(tid))
                     }
-                    0 | 4 if (1..=64).contains(&signo) => (signo, Some(ev[0])),
                     _ => return Err(EINVAL),
                 }
             };
-            let id = p.timers.create(a[0] as u32, sig, value)?;
-            write_val(m, a[2], &id)?;
+            let id = p.timers.create(a[0] as u32, sig, value, tid)?;
+            if let Err(e) = write_val(m, a[2], &id) {
+                _ = p.timers.delete(id);
+                return Err(e);
+            }
             ok(0)
         }
         // the interval timers have negative numbers in `Timers`
@@ -1927,7 +1947,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         72 => {
             let r = p.fcntl(a[0], a[1] as u32, a[2])?;
             if a[1] as u32 == 4 {
-                crate::sigsend::watch_async(p, &p.fd(a[0])?);
+                crate::sigsend::watch_async(p, &p.fd(a[0])?, a[0] as u32);
             }
             Ok(r)
         }
@@ -2169,6 +2189,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 (a[0], a[1], a[2])
             };
             let target = p.path_arg(target)?;
+            if target.is_empty() {
+                return Err(ENOENT);
+            }
             let (parent, name, exists) = p.new_parent_of(d, np)?;
             if exists {
                 return Err(EEXIST);
@@ -2600,9 +2623,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 ok(0)
             }
             3 => ok(p.attrs.dumpable.load(Ordering::SeqCst)),
-            7 => ok(p.cred.lock().unwrap().caps.keep as u64),
+            7 => ok((p.cred.lock().unwrap().caps.sec & SEC_KEEP_CAPS != 0) as u64),
             8 if a[1] <= 1 => {
-                p.cred.lock().unwrap().caps.keep = a[1] == 1;
+                let k = &mut p.cred.lock().unwrap().caps;
+                if k.sec & SEC_KEEP_CAPS << 1 != 0 {
+                    return Err(EPERM); // locked
+                }
+                k.sec = k.sec & !SEC_KEEP_CAPS | a[1] as u32 * SEC_KEEP_CAPS;
                 ok(0)
             }
             23 if a[1] <= CAP_LAST => ok((p.cred.lock().unwrap().caps.bnd >> a[1]) & 1),
@@ -2625,14 +2652,20 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 2 => seccomp_filter(p, 0, a[2]),
                 _ => Err(EINVAL),
             },
-            // GET/SET_SECUREBITS (libcap-ng needs it). shortcut: only SECBIT_KEEP_CAPS exists.
-            27 => ok((p.cred.lock().unwrap().caps.keep as u64) << 4),
+            // GET/SET_SECUREBITS: bits are followed by their locks, which stay
+            27 => ok(p.cred.lock().unwrap().caps.sec as u64),
             28 => {
+                const LOCKS: u32 = 0xaa;
                 let k = &mut p.cred.lock().unwrap().caps;
-                if k.eff & CAP_SETPCAP == 0 || a[1] & !0x10 != 0 {
+                let new = a[1] as u32;
+                if k.eff & CAP_SETPCAP == 0
+                    || a[1] > 0xff
+                    || (k.sec & LOCKS) >> 1 & (k.sec ^ new) != 0
+                    || k.sec & LOCKS & !new != 0
+                {
                     return Err(EPERM);
                 }
-                k.keep = a[1] != 0;
+                k.sec = new;
                 ok(0)
             }
             // SET, GET_TIMERSLACK (ns; 0 = the default). shortcut: kept, not used, and per
@@ -2657,17 +2690,29 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 ok(0)
             }
             42 if a[1..5] == [0; 4] => ok(p.attrs.no_thp.load(SeqCst) as u64),
-            // PR_CAP_AMBIENT: shortcut: no ambient set; RAISE fails, the rest are empty.
-            47 => match a[1] {
-                1..=3 if a[2] > CAP_LAST || a[3] != 0 || a[4] != 0 => Err(EINVAL),
-                4 if a[2..5] != [0; 3] => Err(EINVAL),
-                1 | 3 | 4 => ok(0),
-                2 => Err(EPERM),
-                _ => Err(EINVAL),
-            },
+            // PR_CAP_AMBIENT: IS_SET, RAISE, LOWER, CLEAR_ALL
+            47 => {
+                let k = &mut p.cred.lock().unwrap().caps;
+                let one = 1u64.checked_shl(a[2] as u32).unwrap_or(0);
+                match a[1] {
+                    1..=3 if a[2] > CAP_LAST || a[3] != 0 || a[4] != 0 => return Err(EINVAL),
+                    4 if a[2..5] != [0; 3] => return Err(EINVAL),
+                    1 => return ok((k.amb & one != 0) as u64),
+                    2 if k.perm & k.inh & one == 0 || k.sec & SEC_NO_AMBIENT_RAISE != 0 => {
+                        return Err(EPERM);
+                    }
+                    2 => k.amb |= one,
+                    3 => k.amb &= !one,
+                    4 => k.amb = 0,
+                    _ => return Err(EINVAL),
+                }
+                ok(0)
+            }
             _ => Err(EINVAL),
         },
         158 => match a[0] {
+            // not in the lower half: no address of a program
+            ARCH_SET_FS | ARCH_SET_GS if a[1] >= (1 << 47) - 4096 => Err(EPERM),
             ARCH_SET_FS => {
                 ctx.regs.fs_base = a[1];
                 ok(0)
@@ -2689,8 +2734,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             _ => Err(EINVAL),
         },
         191..=193 => {
-            let name = cstr(m, a[1], 255)?;
+            let name = crate::xattr::name(m, a[1])?;
             let node = xattr_node(p, nr - 191, a[0])?.1;
+            if name.starts_with(b"user.") {
+                p.may(&node.inode, crate::perm::MAY_READ)?;
+            }
             let v = node
                 .inode
                 .xattrs
@@ -2722,6 +2770,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(list.len())
         }
+        // mbind(addr, len, mode, nodes, max, flags), set_mempolicy(mode, nodes, max),
+        // get_mempolicy(*mode, nodes, max, addr, flags)
+        237..=239 => memory::mempolicy(p, nr, a),
         310 | 311 => crate::procself::vm_rw(p, a, nr == 311),
         188..=190 | 197..=199 => crate::xattr::change(p, nr, a),
         201 => {
@@ -3006,6 +3057,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 return Err(EPERM);
             }
             (k.eff, k.perm, k.inh) = (eff, perm, inh);
+            k.amb &= perm & inh;
             ok(0)
         }
         285 => crate::files::fallocate(p, a),
@@ -3391,7 +3443,6 @@ pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
             crate::inotify::event_at(crate::inotify::IN_MODIFY, comps, node.st_ino(), false);
             ok(0)
         }
-        FileKind::Dir { .. } => Err(EISDIR),
         _ => Err(EINVAL),
     }
 }

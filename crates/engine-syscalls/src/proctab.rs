@@ -752,7 +752,7 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
          VmPTE:\t       0 kB\nVmSwap:\t       0 kB\n\
          Threads:\t{}\nSigQ:\t0/63438\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n\
          SigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n\
-         CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\n\
+         CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\n\
          NoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed_list:\t0-{}\n\
          voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         String::from_utf8_lossy(&i.comm)
@@ -784,6 +784,7 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
         k.perm,
         k.eff,
         k.bnd,
+        k.amb,
         k.nnp as u8,
         std::thread::available_parallelism().map_or(0, |n| n.get() - 1),
         pid = i.pid,

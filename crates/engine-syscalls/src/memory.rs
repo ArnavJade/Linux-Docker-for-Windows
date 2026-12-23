@@ -248,7 +248,92 @@ pub fn mprotect(p: &Process, addr: u64, len: u64, prot: u32) -> R<Flow> {
     ok()
 }
 
+/// The memory policy of the one node there is, node 0. Every policy that Linux accepts
+/// means the same here. shortcut: get_mempolicy always answers MPOL_DEFAULT.
+pub fn mempolicy(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let nodes = |at: u64, max: u64| -> R<u64> {
+        let max = max.saturating_sub(1); // the kernel ignores the last bit
+        if at == 0 || max == 0 {
+            return Ok(0);
+        }
+        if max > 8 * 4096 {
+            return Err(EINVAL);
+        }
+        let mut set = 0;
+        for w in 0..max.div_ceil(64) {
+            let mut v: u64 = crate::guest::read_val(m, at + w * 8)?;
+            if w == max / 64 {
+                v &= (1 << (max % 64)) - 1;
+            }
+            if w > 0 && v != 0 {
+                return Err(EINVAL);
+            }
+            set |= v;
+        }
+        Ok(set)
+    };
+    // DEFAULT, PREFERRED, BIND, INTERLEAVE, LOCAL, PREFERRED_MANY, WEIGHTED_INTERLEAVE
+    let check = |mode: u32, set: u64| {
+        let flags = mode & 0xe000; // STATIC_NODES, RELATIVE_NODES, NUMA_BALANCING
+        let both = flags & 0xc000 == 0xc000;
+        match mode & !flags {
+            _ if both || set & !1 != 0 => Err(EINVAL),
+            0 | 4 if set != 0 || flags != 0 => Err(EINVAL),
+            0 | 1 | 4 => Ok(()),
+            2 | 3 | 5 | 6 if set != 0 => Ok(()),
+            _ => Err(EINVAL),
+        }
+    };
+    if nr == 238 {
+        check(a[0] as u32, nodes(a[1], a[2])?)?;
+        return ok();
+    }
+    if nr == 237 {
+        let end = a[0].checked_add(page_up(a[1])).ok_or(EINVAL)?;
+        if a[0] & 0xfff != 0 || a[5] & !7 != 0 {
+            return Err(EINVAL);
+        }
+        if a[5] & 4 != 0 {
+            return Err(EPERM); // MPOL_MF_MOVE_ALL needs CAP_SYS_NICE
+        }
+        check(a[2] as u32, nodes(a[3], a[4])?)?;
+        if end > a[0] {
+            p.mem.residency(a[0], end).map_err(|_| EFAULT)?;
+        }
+        return ok();
+    }
+    // MPOL_F_NODE 1, F_ADDR 2, F_MEMS_ALLOWED 4
+    let flags = a[4];
+    if flags & !7 != 0
+        || flags & 4 != 0 && flags & 3 != 0
+        || a[1] != 0 && a[2] < 1
+        || flags & 2 == 0 && a[3] != 0
+        || flags == 1
+    // the next node of an interleaving that was not asked for
+    {
+        return Err(EINVAL);
+    }
+    if flags & 2 != 0 && p.mem.vma_at(a[3]).is_none() {
+        return Err(EFAULT);
+    }
+    if a[0] != 0 && flags & 4 == 0 {
+        crate::guest::write_val(m, a[0], &0u32)?; // the policy, or the node
+    }
+    if a[1] != 0 {
+        let words = a[2].saturating_sub(1).div_ceil(64).min(512);
+        for w in 0..words {
+            let v = (w == 0 && flags & 4 != 0) as u64;
+            crate::guest::write_val(m, a[1] + w * 8, &v)?;
+        }
+    }
+    ok()
+}
+
 pub fn munmap(p: &Process, addr: u64, len: u64) -> R<Flow> {
+    if len != 0 && page_up(len) == 0 {
+        return Err(EINVAL); // so long that it wraps around
+    }
     p.mem.unmap(addr, len)?;
     p.cpu.on_code_invalidate(addr, len);
     crate::sysvshm::sync(p);
@@ -290,6 +375,9 @@ pub fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R<Flow> {
 pub fn mincore(p: &Process, addr: u64, len: u64, vec: u64) -> R<Flow> {
     if addr & 0xfff != 0 {
         return Err(EINVAL);
+    }
+    if len != 0 && page_up(len) == 0 {
+        return Err(ENOMEM);
     }
     let end = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
     let v = p.mem.residency(addr, end)?;

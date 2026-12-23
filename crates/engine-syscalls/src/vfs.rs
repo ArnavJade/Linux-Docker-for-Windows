@@ -281,6 +281,7 @@ impl OpenFile {
                     return Err(EINVAL);
                 }
                 buf[..8].copy_from_slice(&e.read(self.nonblock())?.to_le_bytes());
+                self.edge(1); // as every write, for those who wait for room
                 return Ok(8);
             }
             FileKind::TimerFd(t) => {
