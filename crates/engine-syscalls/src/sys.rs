@@ -410,6 +410,16 @@ impl Process {
     }
 
     fn openat(&self, dirfd: u64, pathp: u64, flags: u32, mode: u32, resolve: u64) -> R<Flow> {
+        for _ in 0..200 {
+            match self.open_once(dirfd, pathp, flags, mode, resolve) {
+                Err(REPLACED) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                r => return r,
+            }
+        }
+        Err(EIO)
+    }
+
+    fn open_once(&self, dirfd: u64, pathp: u64, flags: u32, mode: u32, resolve: u64) -> R<Flow> {
         let path = self.path_arg(pathp)?;
         // O_PATH ignores every other flag but these
         let flags = match flags & O_PATH {
@@ -445,7 +455,13 @@ impl Process {
                 if flags & O_NOATIME != 0 {
                     self.may_own(&node.inode)?;
                 }
-                memory::open_node(self, comps, node, flags)?
+                let ours = node.layer != engine_vfs::hostfs::HOST;
+                match memory::open_node(self, comps, node, flags) {
+                    // Replaced or unlinked since the lookup: the name says what it is now.
+                    // We may do as we like to files of ours, so EACCES is no answer.
+                    Err(ENOENT | EACCES) if ours => return Err(REPLACED),
+                    r => r?,
+                }
             }
             Target::OvMissing { parent, name } => {
                 if !creat {
@@ -3594,6 +3610,9 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         _ => Err(ENOSYS),
     }
 }
+
+/// Not a Linux errno: the file was replaced while it was opened (`openat`).
+const REPLACED: i32 = -1225;
 
 pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
     if (len as i64) < 0 {

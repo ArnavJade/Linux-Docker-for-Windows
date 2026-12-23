@@ -493,6 +493,36 @@ fn stats() {
     close(dir);
 }
 
+/// Files that are replaced by rename are always there, and whole.
+fn replaced() {
+    std::fs::write("/tmp/fsem-r", "000").unwrap();
+    let bad = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for t in 0..2 {
+            s.spawn(move || {
+                for i in 0..40usize {
+                    let new = format!("/tmp/fsem-r{t}");
+                    // below and above the size that is kept in the database
+                    let text = format!("{i:03}").repeat([1, 1000, 7000][i % 3]);
+                    std::fs::write(&new, text).unwrap();
+                    std::fs::rename(&new, "/tmp/fsem-r").unwrap();
+                }
+            });
+        }
+        for _ in 0..3 {
+            s.spawn(|| {
+                for _ in 0..80 {
+                    let whole = std::fs::read("/tmp/fsem-r")
+                        .is_ok_and(|b| !b.is_empty() && b.chunks(3).all(|c| c == &b[..3]));
+                    bad.fetch_add(!whole as usize, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    check!(bad.into_inner(), 0);
+    std::fs::remove_file("/tmp/fsem-r").unwrap();
+}
+
 fn paths() {
     make("/tmp/fsem-p", b"x");
     check!(linkat("/tmp/fsem-p", "/tmp/fsem-new/", 0), ENOENT);
@@ -624,6 +654,7 @@ fn main() {
     setid();
     stats();
     paths();
+    replaced();
     renames();
     leases();
     let n = FAILED.load(Ordering::Relaxed);
