@@ -702,6 +702,9 @@ fn run_container(
     nw: Network,
 ) -> Result<i32, String> {
     let rec = load_image(store, image).map_err(|e| e.to_string())?;
+    if !sandbox::active() {
+        engine_vfs::upgrade(store, &rec);
+    }
     if sandbox::wanted() {
         return supervise::run(
             store,

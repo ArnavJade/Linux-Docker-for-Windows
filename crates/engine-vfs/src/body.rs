@@ -119,7 +119,7 @@ impl Body {
         })
     }
 
-    pub fn len(&self) -> u64 {
+    pub fn size(&self) -> u64 {
         if let Ok(Some(n)) = self.small(|b| b.len() as u64) {
             return n;
         }

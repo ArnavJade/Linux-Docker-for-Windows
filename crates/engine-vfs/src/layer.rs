@@ -592,6 +592,57 @@ pub fn extract_tar(store: &Store, stream: impl Read, db_path: &Path) -> io::Resu
     Ok(stats)
 }
 
+/// Gives the layer `db` of an older version its copies of small files, once (1 s for 5000).
+/// `say` hears how many before.
+pub fn add_small(store: &Store, db: &Path, say: impl FnOnce(usize)) -> io::Result<()> {
+    let old = Layer::open_ro(db)?;
+    let tx = old.rtx()?;
+    if tx.open_table(SMALL_FILES).is_ok() {
+        return Ok(());
+    }
+    let _using = store.using_blobs()?;
+    let mut todo = Vec::new();
+    for r in tx
+        .open_table(INODES)
+        .map_err(dberr)?
+        .iter()
+        .map_err(dberr)?
+    {
+        let (k, v) = r.map_err(dberr)?;
+        if let Some(i) = Inode::decode(v.value()).filter(|i| i.size <= crate::body::MAX as u64)
+            && let Data::Blob(h) = i.data
+        {
+            todo.push((k.value(), h));
+        }
+    }
+    drop(tx);
+    say(todo.len());
+    // a copy: running containers have the layer open
+    let tmp = store.tmp_path("layer");
+    std::fs::copy(db, &tmp)?;
+    let r = Layer::open_rw(&tmp, None).and_then(|new| {
+        new.write(|w| {
+            std::thread::scope(|s| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(64);
+                for part in todo.chunks(todo.len().div_ceil(WRITERS).max(1)) {
+                    let tx = tx.clone();
+                    s.spawn(move || {
+                        let read =
+                            |(ino, h): &(u64, Sha256)| (*ino, std::fs::read(store.blob_path(h)));
+                        part.iter().map(read).all(|r| tx.send(r).is_ok())
+                    });
+                }
+                drop(tx);
+                rx.into_iter()
+                    .try_for_each(|(ino, b)| w.keep_small(ino, &b?))
+            })
+        })
+    });
+    drop(old);
+    r.and_then(|()| std::fs::rename(&tmp, db))
+        .inspect_err(|_| drop(std::fs::remove_file(&tmp)))
+}
+
 /// Files up to this size are written by helper threads: making a file takes longer than
 /// everything else that is done for a small one.
 const SMALL: u64 = 1 << 20;

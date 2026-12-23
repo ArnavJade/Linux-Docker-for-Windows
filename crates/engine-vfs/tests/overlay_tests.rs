@@ -1028,6 +1028,33 @@ fn planted_links_are_refused() {
     assert!(secret.join(name.file_name().unwrap()).exists());
 }
 
+/// A layer of a version without copies of small files gets them, also while it is in use.
+#[test]
+fn old_layers_get_small_files() {
+    let s = tmp_store();
+    let db = s.tmp_path("old");
+    let tar = tar_bytes(&[E::Dir("d"), E::File("d/a", b"abc"), E::File("d/b", b"")]);
+    extract_tar(&s, &tar[..], &db).unwrap();
+    {
+        let raw = redb::Database::open(&db).unwrap();
+        let w = raw.begin_write().unwrap();
+        let small = redb::TableDefinition::<u64, &[u8]>::new("small");
+        assert!(w.delete_table(small).unwrap());
+        w.commit().unwrap();
+    }
+    let running = Layer::open_ro(&db).unwrap();
+    engine_vfs::layer::add_small(&s, &db, |n| assert_eq!(n, 1)).unwrap();
+    let ino = running.lookup(1, b"d").unwrap().unwrap();
+    let a = running.lookup(ino, b"a").unwrap().unwrap();
+    let up = Layer::open_rw(&s.tmp_path("u"), Some(s.tmp_path("ud"))).unwrap();
+    let o = Overlay::new(s.clone(), up, vec![Layer::open_ro(&db).unwrap()]);
+    let n = found(&o, "/d/a").unwrap();
+    assert_eq!(n.ino, a);
+    std::fs::remove_file(o.data_path(&n).unwrap()).unwrap();
+    let b = o.open_body(&n, false).unwrap().unwrap();
+    assert_eq!(b.small(<[u8]>::to_vec).unwrap().unwrap(), b"abc");
+}
+
 /// An unlinked file that is still open keeps its record and data until `release`.
 #[test]
 fn unlinked_open_file_stays_until_its_last_close() {
@@ -1070,11 +1097,11 @@ fn small_file_moves_to_disk() {
     assert!(a.opened().is_some() && bytes(&b).is_none());
     let now = o.refresh(&comps("d/f"), &n).unwrap();
     assert_eq!(o.read_data(&now).unwrap(), b"34onetwo");
-    assert_eq!((b.resize(3), b.len()), (Ok(false), 8));
+    assert_eq!((b.resize(3), b.size()), (Ok(false), 8));
     let (n2, c, _d) = make(b"g");
     let big = vec![7; engine_vfs::body::MAX + 1];
     assert_eq!(
-        (c.write_at(&big, 0), c.len()),
+        (c.write_at(&big, 0), c.size()),
         (Ok(big.len()), big.len() as u64)
     );
     // unlinked while open, small or not: kept until the last close

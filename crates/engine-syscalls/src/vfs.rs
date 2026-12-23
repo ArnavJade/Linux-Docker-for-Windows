@@ -402,13 +402,13 @@ impl OpenFile {
                 };
                 let mut buf = buf;
                 if let Some(s) = &self.seals {
-                    let size = file.len();
+                    let size = file.size();
                     let from = if append { size } else { at };
                     buf = &buf[..s.clip(from, buf.len(), size)?];
                 }
                 if crate::rlimit::fsize() != u64::MAX {
                     // regular files only: write what fits, EFBIG + SIGXFSZ when nothing does
-                    let end = if at == u64::MAX { file.len() } else { at };
+                    let end = if at == u64::MAX { file.size() } else { at };
                     let room = crate::rlimit::fsize().saturating_sub(end);
                     if room == 0 && !buf.is_empty() {
                         crate::rlimit::check_fsize(u64::MAX)?;
@@ -418,7 +418,7 @@ impl OpenFile {
                 if let Some(q) = quota
                     && !buf.is_empty()
                 {
-                    let len = file.len();
+                    let len = file.size();
                     let from = if append { len } else { at };
                     let n = q.write(len, from, buf.len() as u64)?;
                     buf = &buf[..n as usize];
@@ -442,7 +442,7 @@ impl OpenFile {
                     file.write_at(buf, at)?
                 };
                 if append && off.is_none() {
-                    *pos = file.len();
+                    *pos = file.size();
                 } else if off.is_none() {
                     *pos = at + n as u64;
                 }
@@ -515,7 +515,7 @@ impl OpenFile {
 
     pub fn size(&self) -> u64 {
         match &self.kind {
-            FileKind::Host { file, .. } => file.len(),
+            FileKind::Host { file, .. } => file.size(),
             FileKind::Mem { data, .. } => data.len() as u64,
             FileKind::Pipe(h) => h.len() as u64,
             FileKind::Unix(u) => u.available(),
@@ -942,7 +942,7 @@ impl Vfs {
         let quota = self.ov.quota(&node).cloned();
         if flags & O_TRUNC != 0 {
             if let Some(q) = &quota {
-                q.resize(file.len(), 0)?;
+                q.resize(file.size(), 0)?;
             }
             if !file.resize(0)? {
                 let file = file.file()?;

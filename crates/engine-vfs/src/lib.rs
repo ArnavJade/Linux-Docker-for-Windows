@@ -33,6 +33,31 @@ pub fn load_image(store: &Store, image: &str) -> io::Result<Value> {
     serde_json::from_slice(&b).map_err(io::Error::other)
 }
 
+/// Brings the layers of the image `rec` up to date, once; the record remembers it.
+/// Without that the image works too, only slower.
+pub fn upgrade(store: &Store, rec: &Value) {
+    if rec["small"] == true {
+        return;
+    }
+    let layers = rec["layers"].as_array().into_iter().flatten();
+    let mut done = layers.filter_map(|l| l.as_str()?.strip_prefix("sha256:"));
+    let done: io::Result<()> = done.try_for_each(|h| {
+        layer::add_small(store, &store.layer_db_path(h), |n| {
+            if n > 5000 {
+                eprintln!(
+                    "winlinux: copying {n} small files into layer {}, once",
+                    &h[..12]
+                );
+            }
+        })
+    });
+    if done.is_ok() {
+        let mut rec = rec.clone();
+        rec["small"] = Value::Bool(true);
+        let _ = write_record(store, &rec);
+    }
+}
+
 /// Repeats a file operation that Windows refuses while another process replaces or
 /// deletes the same file.
 fn patient<T>(f: impl Fn() -> io::Result<T>) -> io::Result<T> {
