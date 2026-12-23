@@ -18,23 +18,16 @@ pub struct LoadedElf {
     pub interp: Option<String>,
 }
 
-/// ENOEXEC for what `load_elf` cannot load, while execve can still fail: also segments that
-/// would lead it out of the file or out of their own memory. Returns the interpreter's path.
+/// ENOEXEC for what is no program of ours, while execve can still fail. Bad segments are
+/// found too late for that on Linux too (`load_elf`). Returns the interpreter's path.
 pub fn check(data: &[u8]) -> Result<Option<Vec<u8>>, i32> {
     let elf = Elf::parse(data).map_err(|_| ENOEXEC)?;
-    let (h, size) = (&elf.header, data.len() as u64);
-    let mut loads = (elf.program_headers.iter())
-        .filter(|p| p.p_type == ph::PT_LOAD)
-        .peekable();
+    let h = &elf.header;
+    let mut loads = (elf.program_headers.iter()).filter(|p| p.p_type == ph::PT_LOAD);
     if !elf.is_64
         || h.e_machine != header::EM_X86_64
         || !matches!(h.e_type, header::ET_DYN | header::ET_EXEC)
-        || loads.peek().is_none()
-        || loads.any(|p| {
-            p.p_filesz > p.p_memsz
-                || p.p_offset.checked_add(p.p_filesz).is_none_or(|e| e > size)
-                || (p.p_vaddr.checked_add(p.p_memsz)).is_none_or(|e| e >= 1 << 47)
-        })
+        || loads.next().is_none()
     {
         return Err(ENOEXEC);
     }
@@ -42,8 +35,29 @@ pub fn check(data: &[u8]) -> Result<Option<Vec<u8>>, i32> {
     Ok(path.map(|s| s.as_bytes().to_vec()))
 }
 
+/// The PT_LOAD segments by address; EINVAL for one that would lead out of its own memory or
+/// the address space.
+fn segments<'a>(elf: &'a Elf) -> Result<Vec<&'a goblin::elf::ProgramHeader>, i32> {
+    let mut loads: Vec<_> = elf
+        .program_headers
+        .iter()
+        .filter(|p| p.p_type == ph::PT_LOAD)
+        .collect();
+    if loads.iter().any(|p| {
+        p.p_filesz > p.p_memsz
+            || p.p_offset.checked_add(p.p_filesz).is_none()
+            || (p.p_vaddr.checked_add(p.p_memsz)).is_none_or(|e| e >= 1 << 47)
+            || p.p_vaddr.wrapping_sub(p.p_offset) & 0xfff != 0
+    }) {
+        return Err(EINVAL);
+    }
+    loads.sort_by_key(|p| p.p_vaddr);
+    Ok(loads)
+}
+
 /// Maps an ELF64 x86-64 image that `check` accepted. `main` = PIE main executable (placed bottom-up so the
-/// brk heap can follow it); other ET_DYN images (the interpreter) go top-down.
+/// brk heap can follow it); other ET_DYN images (the interpreter) go top-down. What the file does not have
+/// reads as zeroes.
 pub fn load_elf(
     mem: &GuestMemory,
     cpu: &dyn CpuBackend,
@@ -52,12 +66,7 @@ pub fn load_elf(
 ) -> Result<LoadedElf, i32> {
     let elf = Elf::parse(data).map_err(|_| ENOEXEC)?;
     let is_dyn = elf.header.e_type == header::ET_DYN;
-    let mut loads: Vec<_> = elf
-        .program_headers
-        .iter()
-        .filter(|p| p.p_type == ph::PT_LOAD)
-        .collect();
-    loads.sort_by_key(|p| p.p_vaddr);
+    let loads = segments(&elf)?;
     let min = page_down(loads.iter().map(|p| p.p_vaddr).min().ok_or(ENOEXEC)?);
     let max = page_up(
         loads
@@ -101,11 +110,10 @@ pub fn load_elf(
             mapped_to = e;
         }
         let (off, n) = (p.p_offset as usize, p.p_filesz as usize);
-        let src = data
-            .get(off..off.checked_add(n).ok_or(ENOEXEC)?)
-            .ok_or(ENOEXEC)?;
+        let src = &data[off.min(data.len())..(off + n).min(data.len())];
+        let to = (bias + p.p_vaddr) as *mut u8;
         // SAFETY: [bias+vaddr, +filesz) lies inside the RW pages mapped just above.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), (bias + p.p_vaddr) as *mut u8, n) };
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), to, src.len()) };
     }
     // Known function entry points stay patch-window boundaries for the rewriter.
     let mut funcs = HashSet::new();
@@ -423,7 +431,7 @@ mod code_ranges_tests {
 mod tests {
     use super::*;
     #[test]
-    fn check_refuses_segments_outside() {
+    fn segments_stay_in_their_memory() {
         // ELF header and one PT_LOAD: (offset, vaddr, filesz, memsz)
         let elf = |off: u64, at: u64, file: u64, mem: u64| {
             let mut d = vec![0u8; 256];
@@ -435,17 +443,19 @@ mod tests {
             for (i, v) in [(72, off), (80, at), (96, file), (104, mem)] {
                 d[i..i + 8].copy_from_slice(&v.to_le_bytes());
             }
-            check(&d)
+            assert_eq!(check(&d), Ok(None));
+            segments(&Elf::parse(&d).unwrap()).map(|l| l.len())
         };
-        assert_eq!(elf(0, 0x1000, 256, 256), Ok(None));
+        assert_eq!(elf(0, 0x1000, 256, 256), Ok(1));
+        assert_eq!(elf(0x7000, 0x1000, 256, 256), Ok(1)); // not in the file: zeroes
         for (off, at, file, mem) in [
             (0, 0x1000, 256, 255),
             (1, 0x1000, 256, 256),
-            (u64::MAX, 0x1000, 256, 256),
-            (0, u64::MAX - 9, 256, 256),
+            (u64::MAX - 0xfff, 0x1000, 0x1000, 0x1000),
+            (0, u64::MAX - 0xfff, 0x1000, 0x1000),
             (0, 0x1000, 256, 1 << 47),
         ] {
-            assert_eq!(elf(off, at, file, mem), Err(ENOEXEC));
+            assert_eq!(elf(off, at, file, mem), Err(EINVAL));
         }
     }
 }

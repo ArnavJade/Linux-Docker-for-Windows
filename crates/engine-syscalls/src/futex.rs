@@ -1,4 +1,5 @@
-//! Process-private futexes: one global wait-queue table keyed by guest address.
+//! Process-private futexes: one global wait-queue table keyed by guest address, plus 1 for
+//! FUTEX_PRIVATE_FLAG (`key`): a private wake does not reach a shared waiter, nor the reverse.
 //! The futex word is read under the table lock, so a waker that changes the word
 //! and then calls wake() can never be missed.
 use engine_abi::errno::*;
@@ -22,6 +23,13 @@ struct Waiter {
     key: AtomicU64,
     /// Guest tid, for PI lock handover.
     tid: u32,
+    /// Waits for a PI lock: only `unlock_pi` may wake it.
+    pi: bool,
+}
+
+/// The queue of the futex at `addr` (4-byte aligned).
+pub fn key(addr: u64, private: bool) -> u64 {
+    addr | private as u64
 }
 
 /// A word in shared memory: other processes wait for it and wake it too.
@@ -52,13 +60,14 @@ pub struct Futexes {
     q: Mutex<Queues>,
 }
 
-fn enqueue(q: &mut Queues, addr: u64, bitset: u32) -> Arc<Waiter> {
+fn enqueue(q: &mut Queues, addr: u64, bitset: u32, pi: bool) -> Arc<Waiter> {
     let w = Arc::new(Waiter {
         woken: AtomicBool::new(false),
         thread: crate::signal::thread_sig(),
         bitset,
         key: AtomicU64::new(addr),
         tid: crate::current_tid(),
+        pi,
     });
     q.entry(addr).or_default().push_back(w.clone());
     w
@@ -69,9 +78,16 @@ fn wake_one(w: &Waiter) {
     w.thread.wake.set();
 }
 
-/// Wakes up to `n` waiters of `addr` whose bitset intersects `bitset`.
-fn wake_locked(q: &mut Queues, addr: u64, n: u32, bitset: u32) -> u32 {
-    let Some(v) = q.get_mut(&addr) else { return 0 };
+/// Wakes up to `n` waiters of `addr` whose bitset intersects `bitset` (one for `n` = 0, as
+/// Linux). EINVAL if they wait for a PI lock.
+fn wake_locked(q: &mut Queues, addr: u64, n: u32, bitset: u32) -> Result<u32, i32> {
+    let Some(v) = q.get_mut(&addr) else {
+        return Ok(0);
+    };
+    if v[0].pi {
+        return Err(EINVAL);
+    }
+    let n = n.max(1);
     let mut woke = 0;
     let mut i = 0;
     while i < v.len() && woke < n {
@@ -85,7 +101,7 @@ fn wake_locked(q: &mut Queues, addr: u64, n: u32, bitset: u32) -> u32 {
     if v.is_empty() {
         q.remove(&addr);
     }
-    woke
+    Ok(woke)
 }
 
 impl Futexes {
@@ -170,7 +186,7 @@ impl Futexes {
             if word.load(Ordering::SeqCst) != val {
                 return Err(EAGAIN);
             }
-            enqueue(&mut q, addr, bitset)
+            enqueue(&mut q, addr, bitset, false)
         };
         let changed = || word.load(Ordering::SeqCst) != val;
         self.sleep(&w, deadline, interrupted, cross, &changed)
@@ -178,25 +194,40 @@ impl Futexes {
     }
 
     /// FUTEX_WAKE[_BITSET]: wakes up to `n` waiters; returns how many.
-    pub fn wake(&self, addr: u64, n: u32, bitset: u32) -> u32 {
+    pub fn wake(&self, addr: u64, n: u32, bitset: u32) -> Result<u32, i32> {
         wake_locked(&mut self.q.lock().unwrap(), addr, n, bitset)
+    }
+
+    /// The owner of the lock at `addr` died: a waiter of any kind has to look at the word.
+    pub fn owner_died(&self, addr: u64) {
+        let mut q = self.q.lock().unwrap();
+        for k in [key(addr, false), key(addr, true)] {
+            if let Some(v) = q.get_mut(&k) {
+                wake_one(&v.pop_front().unwrap()); // queues are never empty
+                if v.is_empty() {
+                    q.remove(&k);
+                }
+            }
+        }
     }
 
     /// FUTEX_[CMP_]REQUEUE: wake `n`, move up to `n2` remaining waiters to `addr2`.
     pub fn requeue(
         &self,
         addr: u64,
-        word: &AtomicU32,
-        cmp: Option<u32>,
+        cmp: Option<(&AtomicU32, u32)>,
         n: u32,
         addr2: u64,
         n2: u32,
     ) -> Result<u32, i32> {
         let mut q = self.q.lock().unwrap();
-        if let Some(c) = cmp
+        if let Some((word, c)) = cmp
             && word.load(Ordering::SeqCst) != c
         {
             return Err(EAGAIN);
+        }
+        if q.get(&addr).is_some_and(|v| v[0].pi) {
+            return Err(EINVAL);
         }
         let Some(mut v) = q.remove(&addr) else {
             return Ok(0);
@@ -216,7 +247,7 @@ impl Futexes {
             q.entry(addr2).or_default().extend(moved);
         }
         if !v.is_empty() {
-            q.insert(addr, v);
+            q.entry(addr).or_default().extend(v); // `addr2` may be `addr`
         }
         Ok(done)
     }
@@ -253,7 +284,7 @@ impl Futexes {
                 })
             })
             .unwrap() as i32;
-        let mut woke = wake_locked(&mut q, addr, n, !0);
+        let mut woke = wake_locked(&mut q, addr, n, !0)?;
         let hit = match cmp {
             0 => old == cmparg,
             1 => old != cmparg,
@@ -263,7 +294,7 @@ impl Futexes {
             _ => old >= cmparg,
         };
         if hit {
-            woke += wake_locked(&mut q, addr2, n2, !0);
+            woke += wake_locked(&mut q, addr2, n2, !0)?;
         }
         Ok(woke)
     }
@@ -293,6 +324,12 @@ impl Futexes {
                 loop {
                     let v = word.load(Ordering::SeqCst);
                     let owner = v & FUTEX_TID_MASK;
+                    if owner == me {
+                        return Err(EDEADLK);
+                    }
+                    if q.get(&addr).is_some_and(|v| !v[0].pi) {
+                        return Err(EINVAL);
+                    }
                     if owner == 0 {
                         let queued = q.get(&addr).is_some_and(|v| !v.is_empty());
                         let new =
@@ -304,9 +341,6 @@ impl Futexes {
                             return Ok(());
                         }
                         continue;
-                    }
-                    if owner == me {
-                        return Err(EDEADLK);
                     }
                     if owner_alive.is_some_and(|f| !f(owner)) {
                         return Err(ESRCH);
@@ -327,7 +361,7 @@ impl Futexes {
                         break;
                     }
                 }
-                enqueue(&mut q, addr, !0)
+                enqueue(&mut q, addr, !0, true)
             };
             // An owner in another process unlocks without seeing our queue.
             let free = || word.load(Ordering::SeqCst) & FUTEX_TID_MASK == 0;
@@ -344,6 +378,9 @@ impl Futexes {
         let mut q = self.q.lock().unwrap();
         if word.load(Ordering::SeqCst) & FUTEX_TID_MASK != crate::current_tid() {
             return Err(EPERM);
+        }
+        if q.get(&addr).is_some_and(|v| !v[0].pi) {
+            return Err(EINVAL);
         }
         let next = q.get_mut(&addr).and_then(|v| v.pop_front());
         if q.get(&addr).is_some_and(|v| v.is_empty()) {
@@ -376,11 +413,11 @@ mod tests {
         );
         let (f2, w2) = (f.clone(), word.clone());
         let t = std::thread::spawn(move || f2.wait(1, &w2, 0, None, !0, &|| false, None));
-        while f.wake(1, 1, !0) == 0 {
+        while f.wake(1, 1, !0) == Ok(0) {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(t.join().unwrap(), Ok(()));
-        assert_eq!(f.wake(1, 1, !0), 0);
+        assert_eq!(f.wake(1, 1, !0), Ok(0));
     }
 
     /// B-G8: a requeued waiter that times out leaves no corpse in the new queue.
@@ -393,13 +430,13 @@ mod tests {
             let dl = Instant::now() + Duration::from_millis(150);
             f2.wait(1, &w2, 0, Some(dl), !0, &|| false, None)
         });
-        while f.requeue(1, &word, None, 0, 2, 1).unwrap() == 0 {
+        while f.requeue(1, None, 0, 2, 1).unwrap() == 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(t.join().unwrap(), Err(ETIMEDOUT));
         assert_eq!(
             f.wake(2, 1, !0),
-            0,
+            Ok(0),
             "stale waiter left in the requeued queue"
         );
     }

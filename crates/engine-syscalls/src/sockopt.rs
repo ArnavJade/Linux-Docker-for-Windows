@@ -22,6 +22,27 @@ const TIMES: u32 = u32::MAX - 1;
 const STATE: u32 = u32::MAX - 2;
 const WMEM_MAX: u32 = 212_992;
 
+/// A timeout of a negative tv_sec: do not block.
+pub(crate) const NOWAIT: u64 = u64::MAX;
+
+/// The timeval of SO_RCVTIMEO / SO_SNDTIMEO as Linux's sock_set_timeout reads it:
+/// microseconds, 0 = wait for ever, or NOWAIT.
+pub(crate) fn timeout(val: &[u8]) -> R<u64> {
+    let t: &[u8; 16] = val.get(..16).ok_or(EINVAL)?.try_into().unwrap();
+    let sec = i64::from_le_bytes(t[..8].try_into().unwrap());
+    let usec = i64::from_le_bytes(t[8..].try_into().unwrap());
+    if !(0..1_000_000).contains(&usec) {
+        return Err(EDOM);
+    }
+    Ok(match u64::try_from(sec) {
+        Ok(s) => s
+            .saturating_mul(1_000_000)
+            .saturating_add(usec as u64)
+            .min(NOWAIT - 1),
+        Err(_) => NOWAIT,
+    })
+}
+
 pub type Opts = BTreeMap<(u32, u32), Vec<u8>>;
 
 /// Options that read back as 0 or 1.
@@ -163,15 +184,16 @@ impl Sock {
         let part = |from: usize, n: usize| val.get(from..from + n).ok_or(EINVAL);
         match (level, name) {
             (SOL_SOCKET, 20 | 21) => {
-                // struct timeval
-                let sec = i64::from_le_bytes(part(0, 8)?.try_into().unwrap()).max(0) as u64;
-                let usec = i64::from_le_bytes(part(8, 8)?.try_into().unwrap()).max(0) as u64;
+                let ms = match timeout(val)? {
+                    NOWAIT => NOWAIT,
+                    us => us.div_ceil(1000),
+                };
                 let t = if name == 20 {
                     &self.rcvtimeo_ms
                 } else {
                     &self.sndtimeo_ms
                 };
-                t.store(sec * 1000 + usec.div_ceil(1000), Relaxed);
+                t.store(ms, Relaxed);
                 return Ok(());
             }
             (SOL_SOCKET, 13) => {
@@ -401,6 +423,7 @@ impl Sock {
                     &self.sndtimeo_ms
                 }
                 .load(Relaxed);
+                let ms = if ms == NOWAIT { 0 } else { ms };
                 return Ok([
                     ((ms / 1000) as i64).to_le_bytes(),
                     (((ms % 1000) * 1000) as i64).to_le_bytes(),

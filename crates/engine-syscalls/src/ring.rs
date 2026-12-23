@@ -474,6 +474,9 @@ impl Pipe {
             {
                 let g = o.lock();
                 if self.core.gone(h, RD) {
+                    if done > 0 {
+                        crate::signal::raise_thread(13); // as with the EPIPE of the next write
+                    }
                     return some(done, EPIPE);
                 }
                 let (cap, len) = (h.cap.load(SeqCst) as usize, h.len.load(SeqCst) as usize);

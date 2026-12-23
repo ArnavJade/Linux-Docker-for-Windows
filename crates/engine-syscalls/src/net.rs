@@ -434,6 +434,7 @@ impl Sock {
         timeout_ms: u64,
         mut op: impl FnMut() -> Result<T, i32>,
     ) -> R<T> {
+        let nonblock = nonblock || timeout_ms == crate::sockopt::NOWAIT;
         let limit = (timeout_ms != 0).then(|| Duration::from_millis(timeout_ms));
         let deadline = crate::signal::deadline(limit);
         let mut pace = crate::waiter::Pace::default();
@@ -1466,7 +1467,7 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
             ok(0)
         }
         50 => {
-            u.listen(a[1] as usize)?;
+            u.listen(p, a[1] as usize)?;
             ok(0)
         }
         51 | 52 => {
