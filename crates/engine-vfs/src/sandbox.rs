@@ -754,7 +754,13 @@ pub fn prepare_store(store: &crate::Store) -> io::Result<()> {
 /// Opens `rel` in `dir` for the outside (dockerd, the supervisor), where `dir` is ours but
 /// what is in it may come from a hostile container: a link there, which would be followed
 /// with the user's rights, is an error. Inside the sandbox this is a plain open.
-pub fn open_in(dir: &Path, rel: &Path, options: &std::fs::OpenOptions) -> io::Result<File> {
+/// `through`: writes reach the disk before they return.
+pub fn open_in(
+    dir: &Path,
+    rel: &Path,
+    options: &std::fs::OpenOptions,
+    through: bool,
+) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -762,10 +768,11 @@ pub fn open_in(dir: &Path, rel: &Path, options: &std::fs::OpenOptions) -> io::Re
     };
     let path = dir.join(rel);
     let mut o = options.clone();
+    let through = if through { FILE_FLAG_WRITE_THROUGH } else { 0 };
     if active() {
-        return o.custom_flags(FILE_FLAG_WRITE_THROUGH).open(path);
+        return o.custom_flags(through).open(path);
     }
-    let flags = FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OPEN_REPARSE_POINT;
+    let flags = through | FILE_FLAG_OPEN_REPARSE_POINT;
     let f = o.custom_flags(flags).open(&path)?;
     let mut real = vec![0u16; 1 << 15];
     // SAFETY: an open file; the buffer's length is passed along.

@@ -184,7 +184,8 @@ pub fn open_volume(store: &Store, dir: &std::path::Path, ro: bool) -> io::Result
 pub fn mount_container(store: &Store, image: &Value, id: &str) -> io::Result<Overlay> {
     let dir = store.container_dir(id);
     std::fs::create_dir_all(&dir)?;
-    let upper = Layer::open_rw(&dir.join("upper.redb"), Some(dir.join("upper")))?;
+    let scratch = !dir.join("keep").exists(); // `claim_container`
+    let upper = Layer::open_upper(&dir.join("upper.redb"), Some(dir.join("upper")), scratch)?;
     let mut lower = Vec::new();
     for d in image["layers"]
         .as_array()

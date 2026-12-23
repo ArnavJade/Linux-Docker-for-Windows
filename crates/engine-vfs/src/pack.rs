@@ -318,7 +318,8 @@ fn container_layer(store: &Store, cid: &str, w: &mut Writer) -> io::Result<()> {
             n.origin = 0;
             if n.data == Data::Upper {
                 let rel = format!("upper/{ino:016x}").replace('/', "\\");
-                let mut f = sandbox::open_in(&dir, rel.as_ref(), File::options().read(true))?;
+                let mut f =
+                    sandbox::open_in(&dir, rel.as_ref(), File::options().read(true), false)?;
                 let (h, len) = store.put_blob(&mut f)?;
                 n.size = len;
                 n.data = if len > 0 { Data::Blob(h) } else { Data::None };
