@@ -1609,6 +1609,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             write_val(m, a[2], &id)?;
             ok(0)
         }
+        // the interval timers have negative numbers in `Timers`
+        223..=226 if (a[0] as i32) < 0 => Err(EINVAL),
         223 => {
             let (v, iv) = read_itimerspec(p, a[2])?;
             let old = p.timers.settime(p, a[0] as i32, a[1] & 1 != 0, v, iv)?;
@@ -1647,6 +1649,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             if nr == 287 {
                 return write_itimerspec(p, a[1], t.get());
+            }
+            if a[1] & !3 != 0 {
+                return Err(EINVAL);
             }
             let (v, iv) = read_itimerspec(p, a[2])?;
             let old = t.set(a[1] & 1 != 0, v, iv);
@@ -1741,7 +1746,25 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             p, a[0], a[1], a[2], a[3],
         )?),
         // shortcut: pidfd_getfd (needs a handle-level fd transfer between processes), until asked for.
-        438 => Err(EPERM),
+        // pidfd_getfd. shortcut: only from ourselves; from another process it needs
+        // that process to hand the file over, as SCM_RIGHTS does
+        438 => {
+            let f = p.fd(a[0])?;
+            let FileKind::PidFd(q) = &f.kind else {
+                return Err(EBADF);
+            };
+            if a[2] != 0 {
+                return Err(EINVAL);
+            }
+            if q.exited() {
+                return Err(ESRCH);
+            }
+            if q.pid != p.pid {
+                return Err(EPERM);
+            }
+            let file = p.fd(a[1])?;
+            ok(p.fds.lock().unwrap().insert(file, true)?)
+        }
         22 | 293 => {
             let flags = if nr == 293 { a[1] as u32 } else { 0 };
             if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT) != 0 {
@@ -2054,9 +2077,16 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let kind = match mode & S_IFMT {
                 0 => S_IFREG,
                 k @ (S_IFREG | S_IFIFO | S_IFSOCK) => k,
-                S_IFCHR | S_IFBLK => return Err(EPERM), // shortcut: no device nodes
+                k @ (S_IFCHR | S_IFBLK) => {
+                    if !p.cred.lock().unwrap().cap(crate::perm::CAP_MKNOD) {
+                        return Err(EPERM);
+                    }
+                    k
+                }
+                S_IFDIR => return Err(EPERM),
                 _ => return Err(EINVAL),
             };
+            let dev = if nr == 133 { a[2] } else { a[3] };
             p.create(
                 &parent,
                 &name,
@@ -2064,11 +2094,22 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     mode: kind | (mode & 0o7777 & !p.umask.load(Ordering::Relaxed)),
                     nlink: 1,
                     mtime: crate::vfs::now_secs(),
+                    rdev: if kind == S_IFCHR || kind == S_IFBLK {
+                        dev as u32 as u64
+                    } else {
+                        0
+                    },
                     ..Default::default()
                 },
             )?;
             ok(0)
         }
+        // Docker's overlay cannot name files by handle, and grants no CAP_DAC_READ_SEARCH
+        303 => {
+            p.stat_at(a[0], a[1], AT_SYMLINK_NOFOLLOW)?;
+            Err(EOPNOTSUPP)
+        }
+        304 => Err(EPERM),
         319 => crate::memfd::create(p, a),
         84 | 87 | 263 => {
             let (d, pp, dir) = match nr {
@@ -2229,7 +2270,51 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     },
                 )?;
             }
+            if a[1] != 0 {
+                write_val(m, a[1], &[0u32; 2])?; // struct timezone: UTC
+            }
             ok(0)
+        }
+        // settimeofday: Docker grants no CAP_SYS_TIME
+        164 => {
+            if a[0] != 0 {
+                let tv: Timeval = read_val(m, a[0])?;
+                if !(0..=1_000_000).contains(&tv.tv_usec) || tv.tv_sec < 0 {
+                    return Err(EINVAL);
+                }
+            }
+            if a[1] != 0 {
+                read_val::<[u32; 2]>(m, a[1])?;
+            }
+            Err(EPERM)
+        }
+        // adjtimex, clock_adjtime(CLOCK_REALTIME): only looking is allowed
+        159 | 305 => {
+            let at = if nr == 159 { a[0] } else { a[1] };
+            let modes: u32 = read_val(m, at)?;
+            if nr == 305 && a[0] != 0 {
+                return Err(if (a[0] as i32) < 0 || a[0] > 11 {
+                    EINVAL
+                } else {
+                    EOPNOTSUPP
+                });
+            }
+            const ADJTIME: u32 = 0x8000;
+            const READONLY: u32 = 0x2000;
+            if modes & ADJTIME != 0 && modes & 1 == 0 {
+                return Err(EINVAL);
+            }
+            if modes != 0 && modes & (ADJTIME | READONLY) != ADJTIME | READONLY {
+                return Err(EPERM);
+            }
+            let n = now();
+            // struct timex: status STA_UNSYNC, no offset, an unknown error, USER_HZ ticks
+            let mut t = [0u64; 26];
+            (t[0], t[3], t[4]) = (modes as u64, 16_000_000, 16_000_000);
+            (t[5], t[6], t[7], t[8]) = (0x40, 2, 1, 32_768_000);
+            (t[9], t[10], t[11]) = (n.as_secs(), n.subsec_micros() as u64, 10_000);
+            write_val(m, at, &t)?;
+            ok(5) // TIME_ERROR: not synchronised
         }
         97 => prlimit(p, 0, a[0], 0, a[1]),
         160 => prlimit(p, 0, a[0], a[1], 0),
@@ -2291,13 +2376,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         113 | 114 => {
             // setreuid/setregid: saved id follows the new effective id when real changes
             let mut c = p.cred.lock().unwrap();
-            let (r, e) = (a[0] as u32, a[1] as u32);
-            let s = if r != u32::MAX || e != u32::MAX {
-                if e != u32::MAX { e } else { u32::MAX }
-            } else {
-                u32::MAX
-            };
-            c.set(nr == 114, [r, e, s])?;
+            c.set_re(nr == 114, a[0] as u32, a[1] as u32)?;
             drop(c);
             crate::proctab::update(p);
             ok(0)
@@ -2337,8 +2416,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(n)
         }
-        122 => ok(p.cred.lock().unwrap().uid[1]), // setfsuid: returns old fsuid (= euid)
-        123 => ok(p.cred.lock().unwrap().gid[1]),
+        122 | 123 => ok(p.cred.lock().unwrap().set_fs(nr == 123, a[0] as u32)),
         109 => {
             // setpgid(pid, pgid): self or a child, not a session leader.
             let pid = if a[0] == 0 { p.pid } else { a[0] as u32 };
@@ -2536,11 +2614,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 k.bnd &= !(1 << a[1]);
                 ok(0)
             }
-            38 if a[1] == 1 => {
+            38 if a[1] == 1 && a[2..5] == [0; 3] => {
                 p.cred.lock().unwrap().caps.nnp = true; // one-way, kept over fork/exec
                 ok(0)
             }
-            39 => ok(p.cred.lock().unwrap().caps.nnp as u64),
+            39 if a[1..5] == [0; 4] => ok(p.cred.lock().unwrap().caps.nnp as u64),
             21 => ok(crate::seccomp::mode() as u64),
             22 => match a[1] {
                 1 => crate::seccomp::strict().map(|_| Flow::Ret(0)),
@@ -2557,10 +2635,32 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 k.keep = a[1] != 0;
                 ok(0)
             }
-            29 => ok(0),     // SET_TIMERSLACK
-            30 => ok(50000), // GET_TIMERSLACK (ns)
+            // SET, GET_TIMERSLACK (ns; 0 = the default). shortcut: kept, not used, and per
+            // process
+            29 => {
+                let v = if a[1] == 0 { 50_000 } else { a[1] };
+                p.attrs.slack.store(v, SeqCst);
+                ok(0)
+            }
+            30 => ok(p.attrs.slack.load(SeqCst)),
+            // GET, SET_TSC: rdtsc always works
+            25 => {
+                write_val(m, a[1], &1u32)?;
+                ok(0)
+            }
+            26 if a[1] == 1 => ok(0),
+            // MCE_KILL to the default, MCE_KILL_GET, SET and GET_THP_DISABLE
+            33 if a[1..5] == [0; 4] => ok(0),
+            34 if a[1..5] == [0; 4] => ok(2),
+            41 if a[2..5] == [0; 3] => {
+                p.attrs.no_thp.store(a[1] != 0, SeqCst);
+                ok(0)
+            }
+            42 if a[1..5] == [0; 4] => ok(p.attrs.no_thp.load(SeqCst) as u64),
             // PR_CAP_AMBIENT: shortcut: no ambient set; RAISE fails, the rest are empty.
             47 => match a[1] {
+                1..=3 if a[2] > CAP_LAST || a[3] != 0 || a[4] != 0 => Err(EINVAL),
+                4 if a[2..5] != [0; 3] => Err(EINVAL),
                 1 | 3 | 4 => ok(0),
                 2 => Err(EPERM),
                 _ => Err(EINVAL),
@@ -2584,6 +2684,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 write_val(m, a[1], &ctx.regs.gs_base)?;
                 ok(0)
             }
+            0x1011 => ok(1),       // ARCH_GET_CPUID: cpuid works
+            0x1012 => Err(ENODEV), // ARCH_SET_CPUID: and cannot be made to fault
             _ => Err(EINVAL),
         },
         191..=193 => {
@@ -2913,9 +3015,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         153 => Err(EPERM), // vhangup: Docker grants no CAP_SYS_TTY_CONFIG
         302 => prlimit(p, a[0] as u32, a[1], a[2], a[3]),
         309 => {
-            for at in [a[0], a[1]] {
+            for (at, v) in [(a[0], crate::sched::cpu(p)), (a[1], 0)] {
                 if at != 0 {
-                    write_val(m, at, &0u32)?;
+                    write_val(m, at, &v)?;
                 }
             }
             ok(0)
@@ -2934,6 +3036,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             _ => Err(EINVAL),
         },
+        // GRND_NONBLOCK 1, GRND_RANDOM 2, GRND_INSECURE 4
+        318 if a[2] & !7 != 0 || a[2] & 6 == 6 => Err(EINVAL),
         318 => {
             let n = a[1].min(1 << 25) as usize;
             ok(fill(m, a[0], n, false, |b| {
@@ -3379,15 +3483,15 @@ fn seccomp_filter(p: &Process, flags: u64, uprog: u64) -> R<Flow> {
     if flags & !(1 | 2 | 4 | 16) != 0 {
         return Err(EINVAL);
     }
-    let caps = p.cred.lock().unwrap().caps;
-    if !caps.nnp && caps.eff & (1 << 21) == 0 {
-        return Err(EACCES);
-    }
     let m = &p.mem;
     let len = read_val::<u16>(m, uprog)? as usize;
     let ptr = read_val::<u64>(m, uprog + 8)?;
     if len == 0 || len > 4096 {
         return Err(EINVAL);
+    }
+    let caps = p.cred.lock().unwrap().caps;
+    if !caps.nnp && caps.eff & (1 << 21) == 0 {
+        return Err(EACCES);
     }
     let prog = crate::guest::copy(m, ptr, len * 8)?;
     crate::seccomp::install(&prog)?;

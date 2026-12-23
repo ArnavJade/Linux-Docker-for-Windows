@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 const CAP_SYS_ADMIN: u32 = crate::perm::CAP_SYS_ADMIN;
 const CAP_SYS_NICE: u32 = 23;
 
+/// `ioprio` once it was set to IOPRIO_CLASS_NONE; 0 = never set.
+const NO_CLASS: u32 = u32::MAX;
+
 type Slot = (&'static AtomicU32, &'static AtomicU64, &'static AtomicU32);
 
 /// The values of process (or thread of ours) `pid`; 0 = the caller.
@@ -78,6 +81,16 @@ fn set_nice(p: &Process, s: &AtomicU32, nice: i32) -> R<()> {
     Ok(())
 }
 
+/// getcpu: the processor we are on, or one of those the process has asked to stay on.
+pub fn cpu(p: &Process) -> u32 {
+    // SAFETY: no arguments, no memory.
+    let now = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcessorNumber() };
+    match slot(p, 0).map_or(0, |s| s.1.load(SeqCst)) {
+        mask if mask != 0 && mask >> (now & 63) & 1 == 0 => mask.trailing_zeros(),
+        _ => now,
+    }
+}
+
 pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<u64> {
     let m = &p.mem;
     let cpus = || {
@@ -110,6 +123,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<u64> {
                 return Err(EINVAL);
             }
             let s = slot(p, a[0])?.0;
+            mine(p, a[0] as u32)?;
             let old = s.load(SeqCst);
             // SCHED_RESET_ON_FORK masked
             let policy = if nr == 144 {
@@ -172,7 +186,11 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<u64> {
             if nr == 252 {
                 let s = slot(p, found[0] as u64)?.2.load(SeqCst);
                 // never set: best effort 4, as the kernel derives it from nice 0
-                return Ok(if s == 0 { 2 << 13 | 4 } else { s as u64 });
+                return Ok(match s {
+                    0 => 2 << 13 | 4,
+                    NO_CLASS => 0,
+                    s => s as u64,
+                });
             }
             let (class, data) = (a[2] as u32 >> 13, a[2] as u32 & 0x1fff);
             match class {
@@ -187,9 +205,14 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<u64> {
                 3 => {}
                 _ => return Err(EINVAL),
             }
+            let v = if a[2] as u32 == 0 {
+                NO_CLASS
+            } else {
+                a[2] as u32
+            };
             for t in found {
                 mine(p, t)?;
-                slot(p, t as u64)?.2.store(a[2] as u32, SeqCst);
+                slot(p, t as u64)?.2.store(v, SeqCst);
             }
             0
         }

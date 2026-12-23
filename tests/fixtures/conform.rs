@@ -34,6 +34,7 @@ const EBADF: i32 = 9;
 const ECHILD: i32 = 10;
 const EAGAIN: i32 = 11;
 const EACCES: i32 = 13;
+const ENOMSG: i32 = 42;
 const ENOTDIR: i32 = 20;
 const EISDIR: i32 = 21;
 const EINVAL: i32 = 22;
@@ -519,6 +520,98 @@ fn procfs() {
     assert_eq!(sc(310, &args(1)), Err(ESRCH));
 }
 
+/// One look each at calls whose checks or answers were wrong once.
+fn small() {
+    let bad = usize::MAX;
+    let mut b = [0u64; 32];
+    let at = b.as_mut_ptr() as usize;
+    // file ids: set and answered one behind; -1 only asks
+    let st = child(|| {
+        assert_eq!(sc(122, &[1000]), Ok(0));
+        assert_eq!(sc(122, &[bad]), Ok(1000));
+        std::fs::write("/tmp/c/byfs", "").unwrap_err(); // the directory is root's
+        assert_eq!(sc(122, &[0]), Ok(1000));
+        std::fs::write("/tmp/c/byfs", "").unwrap();
+        assert_eq!(sc(123, &[7]), Ok(0));
+        assert_eq!(sc(123, &[bad]), Ok(7));
+        // setreuid: the saved id follows, and what it allows
+        assert_eq!(sc(114, &[bad, 5]), Ok(0));
+        assert_eq!(sc(120, &[at, at + 4, at + 8]), Ok(0));
+        // SAFETY: three u32 were written there.
+        assert_eq!(unsafe { std::ptr::read_volatile(at as *const [u32; 3]) }, [0, 5, 5]);
+        assert_eq!(sc(113, &[1000, 2000]), Ok(0));
+        assert_eq!(sc(113, &[2000, 1000]), Ok(0));
+        assert_eq!(sc(113, &[bad, 0]), Err(EPERM));
+        0
+    });
+    assert_eq!(st, 0);
+    // time: only looked at
+    assert_eq!(sc(96, &[at, bad - 4095]), Err(EFAULT));
+    assert_eq!(sc(164, &[at, 0]), Err(EPERM), "settimeofday");
+    b[1] = 2_000_000;
+    assert_eq!(sc(164, &[at, 0]), Err(EINVAL));
+    b = [0; 32];
+    assert!(sc(159, &[at]).is_ok(), "adjtimex");
+    b[0] = 0x8000;
+    assert_eq!(sc(159, &[at]), Err(EINVAL));
+    b[0] = 1;
+    assert_eq!(sc(159, &[at]), Err(EPERM));
+    // timers
+    assert_eq!(sc(224, &[bad, at]), Err(EINVAL), "timer_gettime(-1)");
+    b = [0; 32];
+    let t = sc(283, &[1, 0]).unwrap() as usize;
+    assert_eq!(sc(286, &[t, 8, at, 0]), Err(EINVAL), "timerfd_settime flags");
+    assert_eq!(sc(3, &[t]), Ok(0));
+    // devices
+    let null = c"/tmp/c/null".as_ptr() as usize;
+    sc(87, &[null]).ok();
+    assert_eq!(sc(133, &[null, 0o020666, 0x103]), Ok(0), "mknod");
+    std::fs::write("/tmp/c/null", "gone").unwrap();
+    assert_eq!(std::fs::read("/tmp/c/null").unwrap(), b"");
+    // getrandom, prctl, arch_prctl
+    assert_eq!(sc(318, &[at, 8, 8]), Err(EINVAL));
+    assert_eq!(sc(318, &[at, 8, 6]), Err(EINVAL));
+    assert_eq!(sc(157, &[39, 1, 0, 0, 0]), Err(EINVAL));
+    assert_eq!(sc(157, &[47, 1, 99, 0, 0]), Err(EINVAL));
+    assert_eq!(sc(157, &[29, 1234, 0, 0, 0]), Ok(0));
+    assert_eq!(sc(157, &[30, 0, 0, 0, 0]), Ok(1234));
+    assert_eq!(sc(158, &[0x1011, 0]), Ok(1));
+    // epoll instances in epoll instances: five are too many
+    let mut last = sc(291, &[0]).unwrap() as usize;
+    for k in 0..5 {
+        let outer = sc(291, &[0]).unwrap() as usize;
+        let r = sc(233, &[outer, 1, last, at]);
+        assert_eq!(r, if k < 4 { Ok(0) } else { Err(ELOOP) }, "{k}");
+        last = outer;
+    }
+    // pidfd_getfd of ourselves
+    let f = File::open("/etc/passwd").unwrap();
+    let me = sc(434, &[std::process::id() as usize, 0]).unwrap() as usize;
+    assert_eq!(sc(438, &[me, 999, 0]), Err(EBADF));
+    assert_eq!(sc(438, &[f.as_raw_fd() as usize, 0, 0]), Err(EBADF));
+    let twin = sc(438, &[me, f.as_raw_fd() as usize, 0]).unwrap() as usize;
+    assert_eq!(sc(72, &[twin, 1, 0]), Ok(1), "close-on-exec");
+    // a copy of a queued message leaves it there
+    let q = sc(68, &[0, 0o1600]).unwrap() as usize;
+    b[0] = 3;
+    b[1] = 0x41;
+    assert_eq!(sc(69, &[q, at, 1, 0]), Ok(0));
+    assert_eq!(sc(70, &[q, at, 1, 0, 0o40000]), Err(EINVAL));
+    assert_eq!(sc(70, &[q, at, 1, 1, 0o44000]), Err(ENOMSG));
+    assert_eq!(sc(70, &[q, at, 1, 0, 0o44000]), Ok(1));
+    assert_eq!(sc(70, &[q, at, 1, 0, 0o4000]), Ok(1));
+    assert_eq!(sc(71, &[q, 0, 0]), Ok(0));
+    // a program started without arguments gets an empty name
+    let st = child(|| {
+        let argv = [0usize];
+        let e = sc(59, &[c"/bin/true".as_ptr() as usize, argv.as_ptr() as usize, argv.as_ptr() as usize]);
+        e.unwrap_err()
+    });
+    assert!(st == 0 || st == 127 << 8, "busybox needs a name, coreutils does not: {st}");
+    let sum: u64 = b.iter().sum();
+    std::hint::black_box(sum);
+}
+
 fn main() {
     std::fs::create_dir_all("/tmp/c/d").unwrap();
     let only = std::env::var("ONLY").unwrap_or_default();
@@ -531,6 +624,7 @@ fn main() {
         ("maps", maps),
         ("faults", faults),
         ("procfs", procfs),
+        ("small", small),
     ] {
         if only.is_empty() || only == name {
             f();

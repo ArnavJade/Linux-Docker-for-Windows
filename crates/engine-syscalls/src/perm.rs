@@ -20,6 +20,7 @@ pub const CAP_FSETID: u32 = 4;
 pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;
 pub const CAP_SYS_ADMIN: u32 = 21;
+pub const CAP_MKNOD: u32 = 27;
 pub const CAP_SYS_CHROOT: u32 = 18;
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -38,17 +39,17 @@ impl Cred {
     }
 
     pub fn in_group(&self, g: u32) -> bool {
-        self.gid[1] == g || self.groups.contains(&g)
+        self.fs_id(true) == g || self.groups.contains(&g)
     }
 
     pub fn owns(&self, i: &Inode) -> bool {
-        disabled() || self.uid[1] == i.uid
+        disabled() || self.fs_id(false) == i.uid
     }
 
     /// `generic_permission`: one class (owner, group, other) decides, then caps.
     pub fn may(&self, i: &Inode, mask: u32) -> R<()> {
         let mode = i.mode;
-        let bits = if self.uid[1] == i.uid {
+        let bits = if self.fs_id(false) == i.uid {
             mode >> 6
         } else if self.in_group(i.gid) {
             mode >> 3
@@ -77,6 +78,7 @@ impl Cred {
         let mut c = self.clone();
         c.uid[1] = c.uid[0];
         c.gid[1] = c.gid[0];
+        c.fs = [None; 2];
         c.caps.eff = if c.uid[0] == 0 { c.caps.perm } else { 0 };
         c
     }

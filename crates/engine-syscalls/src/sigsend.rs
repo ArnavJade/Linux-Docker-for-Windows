@@ -47,7 +47,9 @@ fn to_self(p: &Process, info: SigInfo) {
 
 /// To process `pid` (signal 0 only checks).
 fn to_process(p: &Process, pid: u32, info: SigInfo) -> R<()> {
-    if pid == p.pid {
+    // the number of a thread stands for its process here
+    // shortcut: only for our own threads, others' are not in the process table
+    if pid == p.pid || p.gthreads.lock().unwrap().contains_key(&pid) {
         to_self(p, info);
         return Ok(());
     }

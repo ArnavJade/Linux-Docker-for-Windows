@@ -851,7 +851,21 @@ impl Vfs {
         }
         if !node.inode.is_reg() {
             return match node.inode.kind() {
-                S_IFCHR => Ok(OpenFile::new(FileKind::Dev(Dev::Null), flags)),
+                S_IFCHR => {
+                    let (major, minor) = (node.inode.rdev >> 8 & 0xfff, node.inode.rdev & 0xff);
+                    let d = match (major, minor) {
+                        (1, 3) => Dev::Null,
+                        (1, 5) => Dev::Zero,
+                        (1, 7) => Dev::Full,
+                        (1, 8 | 9) => Dev::Random,
+                        (5, 0) if crate::tty::on_console() => Dev::Tty,
+                        (5, 0) => return Err(ENXIO),
+                        // Docker's device cgroup refuses all others
+                        _ => return Err(EPERM),
+                    };
+                    Ok(OpenFile::new(FileKind::Dev(d), flags))
+                }
+                S_IFBLK => Err(EPERM),
                 S_IFIFO => {
                     let (vol, ino) = self.ov.identity(&node);
                     let side = [acc != O_WRONLY, acc != O_RDONLY];

@@ -114,10 +114,14 @@ fn sysctl(key: &str, hostname: &[u8]) -> Option<String> {
             "kernel/overflowuid" | "kernel/overflowgid" => "65534".into(),
             "kernel/shmmax" | "kernel/shmall" => crate::sysvshm::MAX.to_string(),
             "kernel/shmmni" => crate::sysvshm::SEGS.to_string(),
-            "kernel/sem" => "32000\t1024000000\t500\t32000".into(),
+            "kernel/sem" => format!(
+                "32000\t{}\t500\t{}",
+                crate::sysvipc::SEMS,
+                crate::sysvipc::SETS
+            ),
             "kernel/msgmax" => "8192".into(),
             "kernel/msgmnb" => "16384".into(),
-            "kernel/msgmni" => "32000".into(),
+            "kernel/msgmni" => crate::sysvipc::QUEUES.to_string(),
             "kernel/printk" => "4\t4\t1\t7".into(),
             "kernel/tainted" | "kernel/panic" => "0".into(),
             "kernel/core_pattern" => "core".into(),

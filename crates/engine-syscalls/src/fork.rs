@@ -752,6 +752,9 @@ fn write_snapshot<T: Write>(
         for v in [k.eff, k.perm, k.inh, k.bnd, k.keep as u64, k.nnp as u64] {
             o.u64(v)?;
         }
+        for v in c.fs {
+            o.u64(v.map_or(u64::MAX, u64::from))?;
+        }
     }
     o.bytes(&crate::rlimit::save())?;
     o.bytes(&crate::seccomp::save())?;
@@ -1119,6 +1122,9 @@ pub fn child_main(
             keep: keep != 0,
             nnp: nnp != 0,
         };
+        for f in &mut c.fs {
+            *f = u32::try_from(i.u64().map_err(e)?).ok();
+        }
     }
     crate::rlimit::load(&i.bytes().map_err(e)?);
     crate::seccomp::load(&i.bytes().map_err(e)?);
