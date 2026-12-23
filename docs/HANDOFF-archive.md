@@ -2161,3 +2161,39 @@ The lead changed the CI (LTP on 10 runners, reference cached, failure texts as a
 **Checks:** quick gate ALL GREEN on `fa307b8`; on `6f17dd9` clippy and the tests of engine-cpu and engine-syscalls. Fixtures on real
 Linux all pass at `a162507` and `3dd11cb`. LTP: 575 and 577 of 967. `sysinfo01` (uptime one second behind) and `umask01` (timeout)
 also changed between the rounds; causes not looked at. Not run: `-Stage 5`, the CI results of `6f17dd9`, `16f07ea`, `76282ba`.
+
+## Session 13 (2026-12-23): merging session 12, then on
+
+The lead merged and fixed containerd, gvisor and memory; agent A mqueue, sockets, procs; agent B files and pipes.
+
+* **D132** (memory, S6-03) Shared mappings are views at any 4 KiB page (placeholders), private memory stays as it was. Views are
+  never made extendable (`NtMapViewOfSectionEx` could do that): on small files Windows left the pages behind the end of the
+  file readable and writable, so a write past EOF gave no SIGBUS and was lost. The part behind EOF is a placeholder;
+  `fault_in` maps it when the file has grown. `MREMAP_DONTUNMAP` of private file mappings gives EINVAL, as before Linux 5.13:
+  V8 (deno) uses it for its embedded code and compares the bytes afterwards, and we cannot keep the source readable
+  with the rewritten code in both places.
+* **D133** (D7) SysV shared memory lives in the locked tables of `sysvipc.rs` (4096 segments). `rows` says which process has what
+  attached: written by shmat, shmdt, munmap, mmap(MAP_FIXED) and exec (`sync`), by the parent for a forked child, removed by the
+  parent's watcher at exit, and for orphans by the next caller (`prune`). IPC_RMID marks the segment (`SHM_DEST`) and the last
+  detach destroys it. nattch counts attachments; Linux counts VMAs, so a partial munmap differs. `/proc/sysvipc/{shm,sem,msg}`.
+* **D134** exec checks the program and its interpreter (`elf::check`) before the old image is gone: a broken file gives ENOEXEC (a broken
+  interpreter ELIBBAD) to the caller, where it killed the process before. PT_LOAD segments may be in any order.
+* **D135** (rewriter) A direct `call` at the end of a patch window pushes its real return address (`push imm32; mov [rsp+4], imm32;
+  jmp`), not one in the stub: C++ exceptions, Go's stack scans and backtraces look it up. An indirect call is never moved, and
+  `call/jmp fs:[..]` is left to the exception path, since the scratch register was restored too late there.
+* **D136** (containerd) The snapshotter's pipe is `\\.\pipe\winlinux@snapshotter`. Go's gRPC sends the address percent-encoded as
+  `:authority`, and the `http` crate allows `%` only before an `@`; without it every call failed with PROTOCOL_ERROR.
+* **F98 fixed**: reproduced (`-v C:\h:/etc/hosts` replaced the user's file by our text). `put_file` now leaves everything below a
+  host mount alone, so the container sees the user's file, as with Docker. Gate step `s3-bind-hosts`.
+* **F96 confirmed**: `sigaltstack01` passed in round 3 (`6f17dd9`), also on the runner with AMX (Model 207).
+* **F100** Linux runners have 5-level page tables: `1 << 47` is a valid address there. Use `1 << 60` in fixtures for "invalid".
+* **F101** iced calls `syscall` a `FlowControl::Call`; ask `is_call_near()` before `near_branch_target()`, which panics else.
+* **F102** The `unix` fixture hung once in `poll_while_receiving` on `s12` + memory, without the files branch: an old race, not theirs.
+* **F103** An AIO poll that had to wait reports the whole wake-up mask (POLLIN | POLLRDNORM) on Linux; one that was ready at once only
+  what was asked for.
+
+**LTP rounds** (tests that pass, of 967): `a162507` 575, `3dd11cb` 577, `6f17dd9` 576 (tgkill01 and umask01 timed out),
+`787b153` 598, nothing lost. New: madvise02 madvise10 mincore02 mincore03 mlock05 mlock201 mlock203 mmap03 mmap04 mmap06 mmap08
+mmap09 mmap20 mprotect01 mremap01 mremap03 mremap05 mremap06 mseal01 mseal02 munlockall01 tgkill01.
+**First gVisor round** (`76282ba`, engine of session 11): 4549 PASS, 3792 FAIL, 161 HANG, 21 CRASH, 625 SKIP, 4265 not run.
+**containerd** 2.0.7 and 2.4.3 on GitHub: `scripts/containerd-test.sh` passes (`3dca77f`, `787b153`).
