@@ -21,6 +21,8 @@ const STAT: i64 = 2;
 const ENOENT: i64 = 2;
 const E2BIG: i64 = 7;
 const EAGAIN: i64 = 11;
+const EPERM: i64 = 1;
+const EACCES: i64 = 13;
 const EEXIST: i64 = 17;
 const EINVAL: i64 = 22;
 const EFBIG: i64 = 27;
@@ -33,7 +35,11 @@ fn sys(nr: i64, a: [i64; 5]) -> i64 {
     // SAFETY: every caller passes valid buffers for the call.
     unsafe {
         let r = syscall(nr, a[0], a[1], a[2], a[3], a[4]);
-        if r < 0 { -(*__errno_location() as i64) } else { r }
+        if r < 0 {
+            -(*__errno_location() as i64)
+        } else {
+            r
+        }
     }
 }
 fn semget(key: i64, n: i64, flags: i64) -> i64 {
@@ -113,7 +119,10 @@ fn semaphores() {
     assert_eq!(semop(id, &[(0, -2, 0), (1, -1, nb)]), -EAGAIN);
     assert_eq!(semop(id, &[(0, -2, 0), (0, -4, nb)]), -EAGAIN);
     assert_eq!(val(id, 0), 5);
-    assert_eq!(semop(id, &[(0, -2, 0), (0, -3, 0), (0, 0, 0), (1, 1, 0)]), 0);
+    assert_eq!(
+        semop(id, &[(0, -2, 0), (0, -3, 0), (0, 0, 0), (1, 1, 0)]),
+        0
+    );
     assert_eq!((val(id, 0), val(id, 1)), (0, 1));
     assert_eq!(semop(id, &[(3, 1, 0)]), -EFBIG);
     assert_eq!(semop(id, &[(2, 32767, 0)]), -ERANGE);
@@ -122,7 +131,11 @@ fn semaphores() {
     let (t, ts, op) = (Instant::now(), [0i64, 50_000_000], [0i16, -1, 0]);
     let r = sys(220, [id, op.as_ptr() as i64, 1, ts.as_ptr() as i64, 0]);
     assert_eq!(r, -EAGAIN);
-    assert!(t.elapsed() >= Duration::from_millis(45), "{:?}", t.elapsed());
+    assert!(
+        t.elapsed() >= Duration::from_millis(45),
+        "{:?}",
+        t.elapsed()
+    );
 
     // a child waits until we post; another one until the value is zero
     let c = child(|| assert_eq!(semop(id, &[(0, -1, 0)]), 0));
@@ -136,7 +149,10 @@ fn semaphores() {
 
     // SEM_UNDO: at exit, and when the holder is killed while another process waits
     assert_eq!(semctl(id, 0, 16, 1), 0);
-    assert_eq!(join(child(|| assert_eq!(semop(id, &[(0, -1, UNDO)]), 0))), 0);
+    assert_eq!(
+        join(child(|| assert_eq!(semop(id, &[(0, -1, UNDO)]), 0))),
+        0
+    );
     assert_eq!(val(id, 0), 1, "undo at exit");
     let holder = child(|| {
         assert_eq!(semop(id, &[(0, -1, UNDO)]), 0);
@@ -241,7 +257,114 @@ fn outlive() {
     assert_eq!(semctl(semget(0x72, 1, 0), 0, RMID, 0), 0);
 }
 
+/// (mode, segsz, lpid, nattch) of IPC_STAT.
+fn shm_stat(id: i64) -> Result<(u32, u64, u32, u64), i64> {
+    let mut d = [0u64; 14];
+    match sys(31, [id, STAT, d.as_mut_ptr() as i64, 0, 0]) {
+        0 => Ok(((d[2] >> 32) as u32, d[6], (d[10] >> 32) as u32, d[11])),
+        e => Err(e),
+    }
+}
+
+fn nattch(id: i64) -> u64 {
+    shm_stat(id).expect("IPC_STAT").3
+}
+
+fn shared_memory() {
+    const PAGE: i64 = 4096;
+    const RDONLY: i64 = 0o10000;
+    const RND: i64 = 0o20000;
+    const REMAP: i64 = 0o40000;
+    let id = sys(29, [0, 5000, CREAT | 0o600, 0, 0]);
+    assert!(id >= 0, "shmget {id}");
+    let at = |addr: i64, flags: i64| sys(30, [id, addr, flags, 0, 0]);
+    let dt = |addr: i64| sys(67, [addr, 0, 0, 0, 0]);
+    assert_eq!(shm_stat(id), Ok((0o600, 5000, 0, 0)));
+    let a = at(0, 0);
+    assert!(a > 0, "shmat {a}");
+    // SAFETY: the segment just attached (two pages).
+    let word = |a: i64| unsafe { &mut *(a as *mut u64) };
+    *word(a + PAGE) = 77;
+    // where the caller says
+    assert_eq!(at(a, 0), -EINVAL);
+    assert_eq!(at(a + 1, 0), -EINVAL);
+    assert_eq!(at(0, REMAP), -EINVAL);
+    assert_eq!(nattch(id), 1);
+    let b = at(0, RDONLY);
+    assert!(b > 0 && b != a, "second shmat {b}");
+    assert_eq!((nattch(id), *word(b + PAGE)), (2, 77));
+    assert_eq!(dt(b), 0);
+    assert_eq!(dt(b), -EINVAL);
+    assert_eq!(at(b + 123, RND), b);
+    assert_eq!(at(b, REMAP), b);
+    assert_eq!(nattch(id), 2);
+    // munmap(2) counts too
+    assert_eq!(sys(11, [b, 2 * PAGE, 0, 0, 0]), 0);
+    assert_eq!(nattch(id), 1);
+
+    // a child has it attached until it detaches or ends
+    let c = child(|| {
+        assert_eq!(nattch(id), 2);
+        *word(a) = 5;
+        assert_eq!(dt(a), 0);
+        assert_eq!(nattch(id), 1);
+        assert_eq!(dt(a), -EINVAL);
+        assert!(at(0, 0) > 0);
+        assert_eq!(nattch(id), 2);
+    });
+    let pid = c;
+    assert_eq!(join(c), 0);
+    assert_eq!(*word(a), 5);
+    assert_eq!(shm_stat(id), Ok((0o600, 5000, pid as u32, 1)));
+    // SAFETY: a child that waits for its signal.
+    let c = child(|| unsafe {
+        pause();
+    });
+    assert_eq!(nattch(id), 2);
+    // SAFETY: our own child.
+    unsafe { kill(c, 9) };
+    join(c);
+    assert_eq!(nattch(id), 1);
+    // exec detaches
+    let me = std::env::current_exe().unwrap();
+    let s = std::process::Command::new(me).arg(id.to_string()).status();
+    assert_eq!(s.unwrap().code(), Some(1));
+
+    let list = std::fs::read_to_string("/proc/sysvipc/shm").unwrap();
+    let id_text = id.to_string();
+    let row = (list.lines())
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|r| r[1] == id_text)
+        .expect("a line in /proc/sysvipc/shm");
+    assert_eq!((row[2], row[3], row[6]), ("600", "5000", "1"));
+
+    // other users: no
+    let c = child(|| {
+        assert_eq!(sys(105, [1000, 0, 0, 0, 0]), 0);
+        assert_eq!(at(0, 0), -EACCES);
+        assert_eq!(shm_stat(id), Err(-EACCES));
+        assert_eq!(sys(31, [id, RMID, 0, 0, 0]), -EPERM);
+    });
+    assert_eq!(join(c), 0);
+
+    // a removed segment stays until the last process has detached it
+    assert_eq!(sys(31, [id, RMID, 0, 0, 0]), 0);
+    assert_eq!(shm_stat(id).unwrap().0, 0o1600);
+    let c = child(|| {
+        let b = at(0, 0);
+        assert!(b > 0, "shmat after IPC_RMID {b}");
+        assert_eq!((*word(b + PAGE), nattch(id)), (77, 3));
+    });
+    assert_eq!(join(c), 0);
+    assert_eq!(dt(a), 0);
+    assert_eq!(shm_stat(id), Err(-EINVAL));
+}
+
 fn main() {
+    if let Some(id) = std::env::args().nth(1) {
+        std::process::exit(nattch(id.parse().unwrap()) as i32);
+    }
+    shared_memory();
     // in a child too: the objects then belong to a process that is not init
     semaphores();
     messages();
@@ -250,6 +373,7 @@ fn main() {
         semaphores();
         messages();
         outlive();
+        shared_memory();
     });
     assert_eq!(join(c), 0);
     println!("sysvipc OK");

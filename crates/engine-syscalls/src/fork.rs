@@ -481,6 +481,7 @@ pub fn fork(
     // The child's mailbox and proctab row exist before fork() returns (B-G11).
     crate::sigbox::precreate(p, pid, child_h);
     crate::proctab::register_child(p, pid);
+    crate::sysvshm::forked(p, pid);
     if let Err(e) = write_snapshot(p, ctx, &mut out, (pid, child_h), flags, newsp, ctid, tls) {
         // The child died while reading: say how (exit code / NTSTATUS) for diagnosis.
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1114,6 +1115,7 @@ pub fn child_main(
             };
         }
     }
+    crate::sysvshm::inherited(&p);
     if ctid != 0 {
         let _ = crate::guest::write_val(&p.mem, ctid, &p.pid);
     }

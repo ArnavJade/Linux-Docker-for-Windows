@@ -1005,6 +1005,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                         ("filesystems", 8),
                         ("mounts", 10),
                         ("sys", 4),
+                        ("sysvipc", 4),
                         ("loadavg", 8),
                         ("net", 4),
                         ("cgroups", 8),
@@ -1083,6 +1084,12 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     )
                 }
                 [b"cpuinfo"] => VNode::File(crate::procfs::cpuinfo()),
+                [b"sysvipc"] => dir(&[("msg", 8), ("sem", 8), ("shm", 8)]),
+                [b"sysvipc", w] => VNode::File(
+                    crate::sysvipc::proc(w, &pi.hostname)
+                        .ok_or(ENOENT)?
+                        .into_bytes(),
+                ),
                 [b"cgroups"] => VNode::File(crate::procfs::CGROUPS.as_bytes().to_vec()),
                 [b"sys", tail @ ..] => crate::procfs::sys(tail, &pi.hostname).ok_or(ENOENT)?,
                 [b"meminfo"] => VNode::File(meminfo()),

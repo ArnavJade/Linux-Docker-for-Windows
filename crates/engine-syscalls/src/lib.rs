@@ -565,6 +565,7 @@ impl Process {
             self.cpu.on_code_invalidate(s, v.end - s);
         }
         self.mem.clear();
+        sysvshm::sync(self);
         timing("exec: files read");
         let main = load_elf(&self.mem, &*self.cpu, &data, true)?;
         timing("exec: main ELF loaded + rewritten");

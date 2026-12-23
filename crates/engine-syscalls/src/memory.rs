@@ -90,6 +90,9 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
         None => map_zero(p, at, len, prot, true, "/dev/zero (deleted)")?,
         Some(f) => map_file(p, at, len, prot, shared, f, off)?,
     };
+    if flags & MAP_FIXED != 0 {
+        crate::sysvshm::sync(p); // it may have been put over a segment
+    }
     if flags & MAP_POPULATE != 0 {
         p.mem.populate(start, start + page_up(len));
     }
@@ -212,6 +215,7 @@ pub fn mprotect(p: &Process, addr: u64, len: u64, prot: u32) -> R<Flow> {
 pub fn munmap(p: &Process, addr: u64, len: u64) -> R<Flow> {
     p.mem.unmap(addr, len)?;
     p.cpu.on_code_invalidate(addr, len);
+    crate::sysvshm::sync(p);
     ok()
 }
 
@@ -318,7 +322,7 @@ pub fn madvise(p: &Process, addr: u64, len: u64, advice: i32) -> R<Flow> {
 }
 
 /// RLIMIT_MEMLOCK as it holds for the caller; EPERM if it may lock nothing.
-fn lock_limit(p: &Process) -> R<u64> {
+pub(crate) fn lock_limit(p: &Process) -> R<u64> {
     const CAP_IPC_LOCK: u32 = 14;
     const MEMLOCK: u64 = 8;
     if p.cred.lock().unwrap().cap(CAP_IPC_LOCK) {

@@ -5,6 +5,7 @@
 //! shortcuts: 128 semaphore sets with 8192 semaphores in all, 128 queues of at most 64 KiB
 //! with headers, until a program needs more; msgrcv has no MSG_COPY.
 use crate::guest::{copy, read_val, write, write_val};
+use crate::sysvshm::{ROWS, Row, SEGS, Seg};
 
 use crate::{Cred, Process, R};
 use engine_abi::errno::*;
@@ -34,14 +35,14 @@ const MSG_EXCEPT: u64 = 0o20000;
 /// struct ipc_perm; `id` 0 = a free entry.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Perm {
-    id: i32,
-    key: i32,
-    uid: u32,
-    gid: u32,
-    cuid: u32,
-    cgid: u32,
-    mode: u32,
+pub(crate) struct Perm {
+    pub(crate) id: i32,
+    pub(crate) key: i32,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) cuid: u32,
+    pub(crate) cgid: u32,
+    pub(crate) mode: u32,
 }
 
 #[repr(C)]
@@ -89,12 +90,14 @@ struct Queue {
 }
 
 #[repr(C)]
-struct Tables {
+pub(crate) struct Tables {
     generation: u32,
     sets: [Set; SETS],
     sems: [Sem; SEMS],
     undo: [Undo; UNDOS],
     queues: [Queue; QUEUES],
+    pub(crate) segs: [Seg; SEGS],
+    pub(crate) rows: [Row; ROWS],
 }
 
 /// Start of the message regions in the section (64 KiB pages are committed one by one).
@@ -209,16 +212,20 @@ pub(crate) fn open(host: &[u8], what: &str, size: usize, commit: usize) -> Optio
 }
 
 /// The tables, locked across processes until drop.
-struct G {
-    t: &'static mut Tables,
+pub(crate) struct G {
+    pub(crate) t: &'static mut Tables,
     s: &'static Shared,
     _locked: Locked,
 }
 
-fn lock(p: &Process) -> R<G> {
+pub(crate) fn lock(p: &Process) -> R<G> {
+    lock_host(&p.hostname)
+}
+
+pub(crate) fn lock_host(host: &[u8]) -> R<G> {
     let size = DATA + QUEUES * REGION;
     let s = SH
-        .get_or_init(|| open(&p.hostname, "sysvipc", size, DATA))
+        .get_or_init(|| open(host, "sysvipc", size, DATA))
         .as_ref()
         .ok_or(ENOMEM)?;
     let _locked = s.lock();
@@ -227,7 +234,7 @@ fn lock(p: &Process) -> R<G> {
     Ok(G { t, s, _locked })
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     crate::vfs::now_secs() as u64
 }
 
@@ -248,7 +255,7 @@ pub(crate) fn wake(p: &Process, keys: impl IntoIterator<Item = u64>) {
 }
 
 impl Perm {
-    fn new(id: i32, key: i32, flags: u64, p: &Process) -> Perm {
+    pub(crate) fn new(id: i32, key: i32, flags: u64, p: &Process) -> Perm {
         let (uid, gid) = p.owner();
         Perm {
             id,
@@ -262,7 +269,7 @@ impl Perm {
     }
 
     /// `want`: 4 read, 2 alter.
-    fn may(&self, c: &Cred, want: u32) -> R<()> {
+    pub(crate) fn may(&self, c: &Cred, want: u32) -> R<()> {
         let bits = if c.uid[1] == self.uid || c.uid[1] == self.cuid {
             self.mode >> 6
         } else if c.in_group(self.gid) || c.in_group(self.cgid) {
@@ -277,7 +284,7 @@ impl Perm {
     }
 
     /// For IPC_SET and IPC_RMID.
-    fn owned(&self, c: &Cred) -> R<()> {
+    pub(crate) fn owned(&self, c: &Cred) -> R<()> {
         const CAP_SYS_ADMIN: u32 = 21;
         (c.uid[1] == self.uid || c.uid[1] == self.cuid || c.cap(CAP_SYS_ADMIN))
             .then_some(())
@@ -285,7 +292,7 @@ impl Perm {
     }
 
     /// struct ipc64_perm (48 bytes) at the start of `d`.
-    fn put(&self, d: &mut [u8]) {
+    pub(crate) fn put(&self, d: &mut [u8]) {
         let v = [
             self.key as u32,
             self.uid,
@@ -301,22 +308,25 @@ impl Perm {
     }
 
     /// IPC_SET: uid, gid and mode of the ipc64_perm at `buf`.
-    fn set(&mut self, p: &Process, buf: u64) -> R<()> {
+    pub(crate) fn set(&mut self, p: &Process, buf: u64) -> R<()> {
         let d: [u32; 6] = read_val(&p.mem, buf)?;
-        (self.uid, self.gid, self.mode) = (d[1], d[2], d[5] & 0o777);
+        (self.uid, self.gid) = (d[1], d[2]);
+        self.mode = self.mode & !0o777 | d[5] & 0o777;
         Ok(())
     }
 }
 
 /// The access that the mode bits of a get call ask for.
-fn asked(flags: u64) -> u32 {
+pub(crate) fn asked(flags: u64) -> u32 {
     ((flags >> 6 | flags >> 3 | flags) & 7) as u32
 }
 
 impl G {
-    fn new_id(&mut self, idx: usize) -> i32 {
-        self.t.generation = self.t.generation % 0xff_ffff + 1;
-        (self.t.generation << 7 | idx as u32) as i32
+    /// An id for entry `idx` of a table of `n`.
+    pub(crate) fn new_id(&mut self, idx: usize, n: usize) -> i32 {
+        self.t.generation = self.t.generation.wrapping_add(1);
+        let times = i32::MAX as usize / n; // the id stays positive
+        ((self.t.generation as usize % times + 1) * n + idx) as i32
     }
 
     fn set(&self, id: i32) -> R<usize> {
@@ -460,7 +470,10 @@ pub fn gone(p: &Process, winpid: u32) {
             CloseHandle(h);
         }
     }
-    let keys = lock(p).map(|mut g| g.undo(|w| w == winpid));
+    let keys = lock(p).map(|mut g| {
+        g.attach(winpid, winpid, &[]);
+        g.undo(|w| w == winpid)
+    });
     wake(p, keys.unwrap_or_default());
 }
 
@@ -528,7 +541,7 @@ pub fn semget(p: &Process, key: i32, n: i32, flags: u64) -> R<u64> {
     let i = g.t.sets.iter().position(|s| s.p.id == 0).ok_or(ENOSPC)?;
     let off = g.room(n as usize).ok_or(ENOSPC)?;
     g.t.sems[off..off + n as usize].fill(Sem { val: 0, pid: 0 });
-    let id = g.new_id(i);
+    let id = g.new_id(i, SETS);
     g.t.sets[i] = Set {
         p: Perm::new(id, key, flags, p),
         off: off as u32,
@@ -719,7 +732,7 @@ pub fn msgget(p: &Process, key: i32, flags: u64) -> R<u64> {
     if unsafe { VirtualAlloc(at as _, REGION, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
         return Err(ENOMEM);
     }
-    let id = g.new_id(i);
+    let id = g.new_id(i, QUEUES);
     g.t.queues[i] = Queue {
         p: Perm::new(id, key, flags, p),
         used: 0,
@@ -898,4 +911,46 @@ pub fn msgctl(p: &Process, id: i32, cmd: u64, buf: u64) -> R<u64> {
     drop(g);
     wake(p, [false, true].map(|s| msg_key(id, s))); // removed, or more room
     Ok(0)
+}
+
+/// /proc/sysvipc/{msg,sem,shm}
+pub(crate) fn proc(what: &[u8], host: &[u8]) -> Option<String> {
+    let mut o = match what {
+        b"shm" => return Some(crate::sysvshm::proc_shm(host)),
+        b"msg" => String::from(
+            "       key      msqid perms      cbytes       qnum lspid lrpid   uid   gid  cuid  \
+             cgid      stime      rtime      ctime\n",
+        ),
+        b"sem" => String::from(
+            "       key      semid perms      nsems   uid   gid  cuid  cgid      otime      ctime\n",
+        ),
+        _ => return None,
+    };
+    let Ok(g) = lock_host(host) else {
+        return Some(o);
+    };
+    let who = |p: &Perm| format!("{:5} {:5} {:5} {:5}", p.uid, p.gid, p.cuid, p.cgid);
+    let start = |p: &Perm| format!("{:10} {:10}  {:4o}", p.key, p.id, p.mode);
+    if what == b"msg" {
+        for q in g.t.queues.iter().filter(|q| q.p.id != 0) {
+            o += &format!(
+                "{}  {:10} {:10} {:5} {:5} {} {:10} {:10} {:10}\n",
+                start(&q.p),
+                q.cbytes,
+                q.qnum,
+                q.lspid,
+                q.lrpid,
+                who(&q.p),
+                q.stime,
+                q.rtime,
+                q.ctime
+            );
+        }
+    } else {
+        for s in g.t.sets.iter().filter(|s| s.p.id != 0) {
+            let (a, b) = (start(&s.p), who(&s.p));
+            o += &format!("{a} {:10} {b} {:10} {:10}\n", s.n, s.otime, s.ctime);
+        }
+    }
+    Some(o)
 }

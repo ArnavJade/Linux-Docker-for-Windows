@@ -342,10 +342,14 @@ impl GuestMemory {
         Ok(Some(id))
     }
 
-    /// The SysV segments of this process: one id for each attachment.
-    pub fn attached(&self) -> Vec<i32> {
+    /// The SysV segments of this process (`forked`: of a child it forks now): one id for
+    /// each attachment.
+    pub fn attached(&self, forked: bool) -> Vec<i32> {
         let m = self.inner.lock().unwrap();
-        let mut all: Vec<_> = m.attachments().iter().map(|a| (a.0, a.1)).collect();
+        let mut all: Vec<_> = (m.attachments().iter())
+            .filter(|a| !forked || m.vmas[&a.2].flags & DONTFORK == 0)
+            .map(|a| (a.0, a.1))
+            .collect();
         all.sort();
         all.dedup();
         all.iter().map(|a| a.0).collect()
