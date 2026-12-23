@@ -109,7 +109,37 @@ fn nothing_is_dropped(file: i64) {
     assert_eq!(rd(ar, 4), b"kept");
 }
 
+/// A socket gives up only what the pipe takes.
+fn socket_keeps_its_data() {
+    let splice = |from: i32, to: i32| unsafe {
+        syscall(SPLICE, from as i64, 0i64, to as i64, 0i64, 100i64, 0i64)
+    };
+    let tcp = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (c, l.accept().unwrap().0)
+    };
+    let unix = std::os::unix::net::UnixStream::pair().unwrap();
+    for (from, to) in [
+        (tcp.0.as_raw_fd(), tcp.1.as_raw_fd()),
+        (unix.0.as_raw_fd(), unix.1.as_raw_fd()),
+    ] {
+        wr(from, b"from a socket");
+        let (r, w) = mkpipe();
+        unsafe { close(r) };
+        assert_eq!((splice(to, w), errno()), (-1, 32)); // EPIPE: nobody reads the pipe
+        unsafe { close(w) };
+        let (r, w) = mkpipe();
+        let n = splice(to, w);
+        assert!(n > 0, "splice from a socket: {n}");
+        assert_eq!(rd(r, n as usize), &b"from a socket"[..n as usize]);
+        assert_eq!(rd(to, 13 - n as usize), &b"from a socket"[n as usize..]);
+        unsafe { (close(r), close(w)) };
+    }
+}
+
 fn main() {
+    socket_keeps_its_data();
     let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
     std::fs::write("/tmp/sp-a", &data).unwrap();
     let a = File::open("/tmp/sp-a").unwrap();
