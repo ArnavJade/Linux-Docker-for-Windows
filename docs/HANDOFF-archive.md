@@ -2197,3 +2197,79 @@ The lead merged and fixed containerd, gvisor and memory; agent A mqueue, sockets
 mmap09 mmap20 mprotect01 mremap01 mremap03 mremap05 mremap06 mseal01 mseal02 munlockall01 tgkill01.
 **First gVisor round** (`76282ba`, engine of session 11): 4549 PASS, 3792 FAIL, 161 HANG, 21 CRASH, 625 SKIP, 4265 not run.
 **containerd** 2.0.7 and 2.4.3 on GitHub: `scripts/containerd-test.sh` passes (`3dca77f`, `787b153`).
+
+## HANDOFF §11 as it was after session 12 (branches before the merges)
+
+Each track is one local branch `s12-NAME`, **not pushed** (only an earlier state of two is: `wip/containerd`, `wip/gvisor`).
+The worktrees `.claude/worktrees/agent-*` belong to them. Full reports, word for word: `docs/research/session-12-reports.md`,
+read the part of a branch before you merge it. **No LTP test ran on any of them.** They claim 142 of the 392 failing tests.
+Every branch merges into `s12` without a conflict; they conflict with each other as listed.
+
+**Order for merging:** containerd, mqueue, sockets, procs, files, pipes, memory. Not yet: rewriter, gvisor.
+
+| Branch | State | Before merging |
+|---|---|---|
+| `s12-containerd` | done locally, real containerd unknown | read its CI result; trigger `branches-ignore`; keep the pin tokio `=1.54.1` |
+| `s12-mqueue` | mqueue and AIO done, own fixtures pass | clippy, `cargo test`, `stress.sh 40 mqueue` and `aio` |
+| `s12-sockets` | sleeps and sockets done, rest not started | fmt, clippy, `cargo test`, bridge networks, sleep accuracy on an idle machine |
+| `s12-procs` | zombies, orphans, signals done; credentials, scheduling, prctl not started | clippy, `cargo test`; put `procctl.rs` `Attrs` into `fork.rs` encode/decode |
+| `s12-files` | many fixes, two fixtures fail | **`unix` hangs in `poll_while_receiving`** (cause unknown, not compared with `s12`); rebuild fixtures and rerun `fileops` (line 289) |
+| `s12-pipes` | pipes and FIFOs done, ptys written but untested, inotify and stdin not started | fixtures `pty`, `epoll`, `splice`, `inotify`, `unix`; `stress.sh`; `dd bs=1k` on a quiet machine (first runs were slower) |
+| `s12-memory` | core written, **fixture `mapping` fails at line 188** | find that cause; mprotect/mlock/mincore/advice checks; speed of fork; elixir and dotnet images |
+| `s12-rewriter` | only D3, never run; unit test does not compile | see below; do not merge |
+| `s12-gvisor` | workflow and script, no result seen | read its CI result; fill `tests/conformance/gvisor.txt` |
+
+Conflicts between branches (files of engine-syscalls): mqueue with procs (`sigbox.rs`, `lib.rs`), pipes (`sys.rs`, `waiter.rs`),
+files and memory (`sys.rs`); sockets with pipes (`waiter.rs`, `pty.rs`) and procs (`lib.rs`); pipes with files (`splice.rs`, `sys.rs`,
+`vfs.rs`) and procs (`fork.rs`, `proctab.rs`); memory with files and rewriter (`sys.rs`); most touch `scripts/init.ps1`.
+Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and two add a lowest-free-fd hint to `FdTable`
+(files: `low`, pipes: `full`): keep one of each.
+
+**Approaches and findings, per branch**
+
+- **mqueue** (`mqueue.rs`, `aio.rs`). A directory section per container and a section + mutex per queue; waiting through the futex
+  table, no polling; `mq_notify` with signal, none and thread (tested with glibc). AIO runs the operation at `io_submit`; the
+  context is a guest page with Linux's ring, so libaio can read events without a call. Found: `rt_sigtimedwait` lost `si_value`; a
+  blocking netlink `recv` gave EAGAIN; the AIO ring took more events than it holds; `io_destroy` did not wait for running
+  operations. Limits: no `read()` on a queue, no `/dev/mqueue`. New fd tag 16 in `fork.rs`.
+- **sockets** (`sockopt.rs`, `waiter.rs`). Sleeps: 0.5 ms Windows tick, timer 0.7 ms early, the rest spun; a finer tick alone still
+  overshot by 0.6 ms. Overshoot before 280 to 690 us, after 9 to 25 us in quiet moments under load; idle not measured, and the
+  CPU cost of the spin is not measured. Found: connect to 0.0.0.0 must become loopback (EADDRNOTAVAIL before); options were
+  ignored and lost on fork; accept on a socket that does not listen hung; MSG_MORE and TCP_CORK ignored; AF_UNIX autobind
+  missing. SO_REUSEPORT is given to Winsock only after a probe, so that a container cannot take a port of the host.
+  Not started: futex group, clock and timer errors (`clock_getres(-1)`), SysV corner cases, `/proc/PID/ns`, SIGIO.
+- **procs** (`proctab.rs`, `sigsend.rs`, `procctl.rs`). The process table keeps zombies with their status; orphans go to the nearest
+  subreaper or init, which hears it through its mailbox. `kill` had no permission check, `si_uid` was always 0, the core bit was
+  never set, `rt_sigqueueinfo` was missing: fixed. Known, not fixed: `CLONE_VM|CLONE_VFORK` runs as fork (clone05);
+  PARENT_SETTID is written after the snapshot (clone08); priorities, `sched_*`, ioprio, `setfsuid` are stubs; the `setreuid`
+  rules are wrong; Windows counts CPU time in steps of 15.6 ms. The slot layout changed: old and new builds must not share a
+  container. `sigerrs` may fail on real Linux if the host pipes core files.
+- **files** (`files.rs`). `fstat`/`fchmod`/`fchown` used the inode as it was at open: now the current one. A guest could panic the
+  engine with `writev` (sum of lengths overflowed). Also argument checks for pread/splice/dup3/close_range, `preadv2`, punch
+  hole, F_GETLK merging, sysfs, ustat, O_PATH. Known, not fixed: mknod of devices gives EPERM, xattr removal, rename EXCHANGE,
+  openat2, name_to_handle_at, leases and F_SETSIG. Always close fds with `FdTable::take`.
+- **pipes** (`ring.rs`). Guest pipes and FIFOs are a 1 MiB section with a mutex and two events instead of Windows pipes; whether
+  a reader or writer is left is a named object that each open end holds, so Windows counts it through fork and kill. Round trip
+  22 to 25 us (23 to 30 before); 64 KiB blocks as fast as before; 1 KiB blocks unclear. **F97** is fixed here. Known, not
+  fixed: eventfd is copied on fork (`eventfd.rs` is a draft); the epoll checks for loops, depth and size; EPOLLET rearm after a
+  read; EPOLLRDHUP after our own shutdown; inotify IN_ACCESS and wrong IN_ISDIR; `read_std` has the race of F94.
+- **memory** (`mem/`, `section.rs`, `memory.rs`). Placeholders work (S1, S2): any 4 KiB range can be cut out and replaced by a view;
+  no VirtualAlloc/VirtualFree call may cross a cut. An executable view costs 10 to 40 ms against 80 us, so execute rights are
+  asked for only with PROT_EXEC. Open: after `ftruncate` a child's write past the end gives no SIGBUS (suspect: the view of a
+  file that is shorter than its mapping can grow, `section.rs` `View::map`). Not started: shmat address and nattch (D7), memfd
+  seals (C10), membarrier, VmLck, dispatch of mseal; the plans for them are in the report.
+- **rewriter** (`elf::functions`, `plan::analyse`). Decodes from known function starts (`.eh_frame_hdr`, symbols, pclntab, relocations)
+  and follows the code. **Dangerous as it is:** a `0F 05` that is neither reached nor recognised stays unpatched and would enter the
+  NT kernel. Idea: keep its page non-executable and look at it on the execute fault, which is also the design for self-modifying
+  code (RWX pages are writable or executable on the host, never both). Suspected in today's code: a patch window that ends in a
+  `call` puts the return address into the stub (C++ unwinding, Go stack scans), and `call fs:[..]` runs with a wrong scratch register.
+- **containerd** (`crates/containerd-shim`, `docs/S5-containerd.md`). One shim per container that runs `winlinux run --keep`; TTRPC and
+  protobuf by hand, because the crate `containerd-shim` does not build here (raw-dylib) and tonic needs `protoc`. The snapshotter is
+  also the differ, since our layers are not directories; its store is separate from that of the CLI. Works with a test program that
+  plays containerd (6 of 6 runs). Likely mistakes in `scripts/containerd-test.sh`: `nothing-left` expects no snapshots while the
+  image exists, `delete-code` and `delete-killed` do not wait after `kill`. **F98** was found here.
+- **gvisor** (`scripts/gvisor.sh`, `.github/workflows/gvisor.yml`). One result per test case, not per program; when a program crashes or
+  hangs, its other cases still run. The agent was stopped before it reported.
+
+**Done by the lead on `s12`:** LTP split over 10 runners with a cached reference and the failure texts as annotations (36 to
+12 minutes), `scripts/ci-results.sh`, the pinned list, and F96 (signal frame).
