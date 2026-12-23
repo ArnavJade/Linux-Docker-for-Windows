@@ -129,9 +129,10 @@ impl Epoll {
             }
             let i = m.get_mut(k).unwrap();
             if ev & EPOLLET != 0 {
-                i.last &= r;
-                r &= !i.last;
-                i.last |= r;
+                // an edge of any bit reports all that is ready (Linux polls the file then)
+                if r & !std::mem::replace(&mut i.last, r) == 0 {
+                    r = 0;
+                }
             }
             if r != 0 {
                 out.push((r, i.data));
