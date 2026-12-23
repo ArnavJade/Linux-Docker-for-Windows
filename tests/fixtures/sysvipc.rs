@@ -226,7 +226,7 @@ fn messages() {
     std::thread::sleep(Duration::from_millis(30));
     let mut ds = [0u64; 15];
     assert_eq!(sys(71, [id, STAT, ds.as_mut_ptr() as i64, 0, 0]), 0);
-    let stat = |cmd| sys(71, [id, cmd, ds.as_mut_ptr() as i64, 0, 0]);
+    let mut stat = |cmd| sys(71, [id, cmd, ds.as_mut_ptr() as i64, 0, 0]);
     assert_eq!((stat(11), stat(13)), (id, id)); // MSG_STAT, MSG_STAT_ANY
     assert_eq!((ds[9], ds[10], ds[11]), (16005, 3, 16384), "{ds:?}");
     assert_eq!(rcv(id, 8192, 1, 0), Ok((1, big.to_vec())));
