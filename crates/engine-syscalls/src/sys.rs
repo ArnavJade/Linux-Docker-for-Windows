@@ -322,7 +322,44 @@ impl Process {
             .map_err(|e| if e == EPERM { EEXIST } else { e })
     }
 
-    fn openat(&self, dirfd: u64, pathp: u64, flags: u32, mode: u32) -> R<Flow> {
+    /// openat2(dirfd, path, struct open_how {flags, mode, resolve}, size).
+    fn openat2(&self, dirfd: u64, pathp: u64, how: u64, size: u64) -> R<Flow> {
+        const VALID_FLAGS: u64 = 0x7f_ffc3;
+        const TMPFILE: u64 = 0o20000000;
+        const RESOLVE_CACHED: u64 = 0x20;
+        if size < 24 {
+            return Err(EINVAL);
+        }
+        if size > 4096 {
+            return Err(E2BIG);
+        }
+        let [flags, mode, resolve]: [u64; 3] = read_val(&self.mem, how)?;
+        // a longer struct of a newer kernel is fine as long as we miss nothing
+        if crate::guest::copy(&self.mem, how + 24, size as usize - 24)?
+            .iter()
+            .any(|&b| b != 0)
+        {
+            return Err(E2BIG);
+        }
+        let has = |f: u32| flags & f as u64 != 0;
+        let creat = has(O_CREAT) || flags & TMPFILE != 0;
+        let path_flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+        if flags & !VALID_FLAGS != 0
+            || resolve & !0x3f != 0
+            || resolve & 0x18 == 0x18
+            || mode & !if creat { 0o7777 } else { 0 } != 0
+            || has(O_PATH) && flags & !(path_flags as u64) != 0
+            || has(O_CREAT) && has(O_DIRECTORY)
+        {
+            return Err(EINVAL);
+        }
+        if resolve & RESOLVE_CACHED != 0 && (creat || has(O_TRUNC)) {
+            return Err(EAGAIN);
+        }
+        self.openat(dirfd, pathp, flags as u32, mode as u32, resolve)
+    }
+
+    fn openat(&self, dirfd: u64, pathp: u64, flags: u32, mode: u32, resolve: u64) -> R<Flow> {
         let path = self.path_arg(pathp)?;
         // O_PATH ignores every other flag but these
         let flags = match flags & O_PATH {
@@ -334,7 +371,8 @@ impl Process {
         }
         let creat = flags & O_CREAT != 0;
         let excl = creat && flags & O_EXCL != 0;
-        let file = match self.lookup(dirfd as i32, &path, flags & O_NOFOLLOW == 0 && !excl)? {
+        let follow = flags & O_NOFOLLOW == 0 && !excl;
+        let file = match self.lookup_resolve(dirfd as i32, &path, follow, resolve)? {
             Target::Ov { comps, node } => {
                 if excl {
                     return Err(EEXIST);
@@ -359,7 +397,7 @@ impl Process {
                 let m = mode & !self.umask.load(Ordering::Relaxed);
                 let node = match self.vfs.create_file(&parent, &name, m, self.owner()) {
                     // another process created it since the lookup: plain O_CREAT opens it
-                    Err(EEXIST) if !excl => return self.openat(dirfd, pathp, flags, mode),
+                    Err(EEXIST) if !excl => return self.openat(dirfd, pathp, flags, mode, resolve),
                     r => r?,
                 };
                 let mut comps = parent;
@@ -1000,13 +1038,14 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
     let m = &p.mem;
     match nr {
         0 | 1 | 17 | 18 => crate::files::rw(p, nr, a),
-        2 => p.openat(AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32),
+        2 => p.openat(AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32, 0),
         // creat(path, mode) = open(path, O_CREAT | O_WRONLY | O_TRUNC, mode)
         85 => p.openat(
             AT_FDCWD as u64,
             a[0],
             O_CREAT | O_WRONLY | O_TRUNC,
             a[1] as u32,
+            0,
         ),
         3 => ok(p.fds.lock().unwrap().close(a[0] as i32).map(|_| 0)?),
         4 | 6 => {
@@ -2463,7 +2502,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             interruptible_sleep(p, d, if a[1] & 1 != 0 { 0 } else { a[3] })
         }
-        257 => p.openat(a[0], a[1], a[2] as u32, a[3] as u32),
+        257 => p.openat(a[0], a[1], a[2] as u32, a[3] as u32, 0),
+        437 => p.openat2(a[0], a[1], a[2], a[3]),
         262 => {
             // NOFOLLOW, NO_AUTOMOUNT, EMPTY_PATH, the statx sync types
             if a[3] as u32 & !(AT_SYMLINK_NOFOLLOW | 0x800 | AT_EMPTY_PATH | 0x6000) != 0 {

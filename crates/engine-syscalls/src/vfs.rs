@@ -615,7 +615,7 @@ impl Vfs {
         follow: bool,
         pi: &dyn Fn() -> ProcInfo,
     ) -> R<Target> {
-        self.resolve_as(&[], base, path, follow, pi, &|_| Ok(()))
+        self.resolve_as(&[], base, path, follow, pi, &|_| Ok(()), 0)
     }
 
     /// `resolve` below the chroot `root`, with a search-permission check on every
@@ -628,15 +628,33 @@ impl Vfs {
         follow: bool,
         pi: &dyn Fn() -> ProcInfo,
         search: &dyn Fn(&engine_vfs::inode::Inode) -> R<()>,
+        resolve: u64,
     ) -> R<Target> {
+        use engine_vfs::overlay::{
+            RESOLVE_BENEATH, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS,
+        };
+        let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
+        // every link of a virtual mount counts as a magic link
+        let virt_link = if resolve & (RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS) != 0 {
+            Err(ELOOP)
+        } else if scoped {
+            Err(EXDEV)
+        } else {
+            Ok(())
+        };
         let mut path = path.to_vec();
         let mut base = base.to_vec();
         let mut root = root;
         for _ in 0..8 {
-            match self
-                .ov
-                .resolve_as(root, &base, &path, follow, &Self::is_mount, search)?
-            {
+            match self.ov.resolve_as(
+                root,
+                &base,
+                &path,
+                follow,
+                &Self::is_mount,
+                search,
+                resolve,
+            )? {
                 Resolved::Found { comps, node } => return Ok(Target::Ov { comps, node }),
                 Resolved::Missing { parent, name, .. } => {
                     return Ok(Target::OvMissing { parent, name });
@@ -644,6 +662,9 @@ impl Vfs {
                 Resolved::Mount { at, rest } => {
                     let full: Vec<u8> = join(&[at.clone(), rest.clone()].concat());
                     let inner = [&at[1..], &rest[..]].concat();
+                    if scoped && rest.iter().any(|c| c == b"..") {
+                        return Err(EXDEV);
+                    }
                     let info = pi();
                     let node = virt_lookup(&at[0], &inner, &info);
                     // A symlink on the way (/dev/fd/63, /proc/self/cwd/x) is followed first.
@@ -655,6 +676,7 @@ impl Vfs {
                             }
                         })
                     {
+                        virt_link?;
                         path = [&t, &b"/"[..], &inner[k..].join(&b'/')].concat();
                         base = Vec::new();
                         root = &[];
@@ -664,11 +686,15 @@ impl Vfs {
                         // Symlinks inside virtual mounts (/proc/self/exe, /dev/stdout) restart
                         // resolution from the root when followed.
                         VNode::Symlink(t) if follow => {
+                            virt_link?;
                             path = t;
                             base = Vec::new();
                             root = &[]; // these targets are container-wide paths
                         }
                         n => {
+                            if follow && matches!(n, VNode::FdLink(..)) {
+                                virt_link?;
+                            }
                             return Ok(Target::Virt {
                                 path: full,
                                 node: n,

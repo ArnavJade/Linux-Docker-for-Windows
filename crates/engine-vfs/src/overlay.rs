@@ -71,6 +71,13 @@ impl Node {
     }
 }
 
+/// openat2(2) `resolve` bits.
+pub const RESOLVE_NO_XDEV: u64 = 1;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 2;
+pub const RESOLVE_NO_SYMLINKS: u64 = 4;
+pub const RESOLVE_BENEATH: u64 = 8;
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+
 #[derive(Debug)]
 pub enum Resolved {
     Found {
@@ -359,7 +366,7 @@ impl Overlay {
         follow_last: bool,
         is_mount: &dyn Fn(&[Vec<u8>]) -> bool,
     ) -> Res<Resolved> {
-        self.resolve_as(&[], cwd, path, follow_last, is_mount, &|_| Ok(()))
+        self.resolve_as(&[], cwd, path, follow_last, is_mount, &|_| Ok(()), 0)
     }
 
     /// `resolve` that calls `search(dir)` before looking a name up in each directory
@@ -375,9 +382,15 @@ impl Overlay {
         follow_last: bool,
         is_mount: &dyn Fn(&[Vec<u8>]) -> bool,
         search: &dyn Fn(&Inode) -> Res<()>,
+        resolve: u64,
     ) -> Res<Resolved> {
         if path.is_empty() {
             return Err(ENOENT);
+        }
+        // openat2: the caller passes the start directory as `root` when the walk is scoped
+        let has = |bit| resolve & bit != 0;
+        if has(RESOLVE_BENEATH) && path[0] == b'/' {
+            return Err(EXDEV);
         }
         let must_dir = path.ends_with(b"/");
         let follow_last = follow_last || must_dir;
@@ -398,8 +411,15 @@ impl Overlay {
             }
             if c == b".." {
                 if !comps.is_empty() && comps != root {
+                    if has(RESOLVE_NO_XDEV)
+                        && (is_mount(&comps) || self.mount_root(&comps).is_some())
+                    {
+                        return Err(EXDEV);
+                    }
                     comps.pop();
                     nodes.pop();
+                } else if has(RESOLVE_BENEATH) {
+                    return Err(EXDEV);
                 }
                 continue;
             }
@@ -416,7 +436,11 @@ impl Overlay {
             }
             // Mount points need not exist in the overlay (virtual entries under a real dir).
             comps.push(c.clone());
+            let crossing = checked && has(RESOLVE_NO_XDEV);
             if is_mount(&comps) {
+                if crossing {
+                    return Err(EXDEV);
+                }
                 return Ok(Resolved::Mount {
                     at: comps,
                     rest: queue.into(),
@@ -425,6 +449,7 @@ impl Overlay {
             comps.pop();
             let found =
                 match self.mount_root(&[comps.as_slice(), std::slice::from_ref(&c)].concat()) {
+                    Some(_) if crossing => return Err(EXDEV),
                     Some(r) => Some(r?),
                     None => self.lookup(dir, &c)?,
                 };
@@ -440,11 +465,14 @@ impl Overlay {
             };
             if n.inode.is_symlink() && (!last || follow_last) {
                 hops += 1;
-                if hops > MAX_SYMLINK_HOPS {
+                if hops > MAX_SYMLINK_HOPS || has(RESOLVE_NO_SYMLINKS) {
                     return Err(ELOOP);
                 }
                 let target = self.read_link(&n)?;
                 if target.first() == Some(&b'/') {
+                    if has(RESOLVE_BENEATH) {
+                        return Err(EXDEV);
+                    }
                     comps.clear();
                     nodes.truncate(1);
                 }
