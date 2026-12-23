@@ -10,6 +10,7 @@ unsafe extern "C" {
     fn setuid(u: u32) -> i32;
     fn setgid(g: u32) -> i32;
     fn setgroups(n: usize, g: *const u32) -> i32;
+    fn fork() -> i32;
     fn getuid() -> u32;
     fn geteuid() -> u32;
     fn chown(p: *const i8, u: u32, g: u32) -> i32;
@@ -44,6 +45,77 @@ fn io<T>(r: std::io::Result<T>) -> i32 {
 
 fn mode(p: &str, m: u32) {
     fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+}
+
+/// Credentials belong to the thread: a raw system call changes the caller only, the C
+/// library's setuid changes all.
+fn per_thread() {
+    use std::sync::mpsc::channel;
+    // SAFETY: raw calls on ids and one capability header.
+    let euid = || unsafe { syscall(107) };
+    let seteuid = |u: i64| unsafe { syscall(117, -1i64, u, -1i64) };
+    let cap_eff = || unsafe {
+        let (hdr, mut caps) = ([0x2008_0522u32, 0], [0u32; 6]);
+        assert_eq!(syscall(125, &hdr, &mut caps), 0);
+        caps[0]
+    };
+    let (go, gone) = channel::<()>();
+    let (report, reports) = channel::<(i64, bool)>();
+    // there before the change: it keeps its own
+    let bystander = std::thread::spawn(move || {
+        while gone.recv().is_ok() {
+            report.send((euid(), fs::read("/tmp/p/secret").is_ok())).unwrap();
+        }
+    });
+    let ask = || {
+        go.send(()).unwrap();
+        reports.recv().unwrap()
+    };
+    let (changed, wait_changed) = channel::<()>();
+    let (checked, wait_checked) = channel::<()>();
+    let other = std::thread::spawn(move || {
+        assert_eq!(seteuid(1000), 0);
+        assert_eq!((euid(), cap_eff()), (1000, 0));
+        assert_eq!(io(fs::read("/tmp/p/secret")), EACCES);
+        // the process's ids are the main thread's
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        assert!(status.contains("Uid:\t0\t0\t0\t0"), "{status}");
+        // a thread and a process started from here take after this thread
+        std::thread::spawn(move || {
+            assert_eq!(euid(), 1000);
+            fs::write("/tmp/sticky/by-thread", b"x").unwrap();
+        })
+        .join()
+        .unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata("/tmp/sticky/by-thread").unwrap().uid(), 1000);
+        // SAFETY: the child only reads its id and exits.
+        unsafe {
+            let pid = syscall(57);
+            if pid == 0 {
+                syscall(231, (euid() != 1000) as i64);
+            }
+            let mut st = -1i32;
+            assert_eq!((syscall(61, pid, &mut st, 0, 0), st), (pid, 0));
+        }
+        changed.send(()).unwrap();
+        wait_checked.recv().unwrap();
+        assert_eq!(seteuid(0), 0);
+        assert_eq!(io(fs::read("/tmp/p/secret")), 0);
+    });
+    wait_changed.recv().unwrap();
+    assert_eq!(euid(), 0);
+    assert_ne!(cap_eff(), 0);
+    assert_eq!(io(fs::read("/tmp/p/secret")), 0);
+    assert_eq!(ask(), (0, true));
+    checked.send(()).unwrap();
+    other.join().unwrap();
+    fs::remove_file("/tmp/sticky/by-thread").unwrap();
+    // SAFETY: the C library's broadcast to every thread.
+    assert_eq!(unsafe { setuid(1000) }, 0);
+    assert_eq!((euid(), ask()), (1000, (1000, false)));
+    drop(go);
+    bystander.join().unwrap();
 }
 
 fn main() {
@@ -105,6 +177,18 @@ fn main() {
         }
         let mut st = 1i32;
         assert_eq!((syscall(61, pid, &mut st, 0, 0), st), (pid, 0));
+    }
+
+    // in a child, which keeps its changes of ids to itself (fork, not the raw call: the C
+    // library has to know that it is another thread)
+    unsafe {
+        let pid = fork();
+        if pid == 0 {
+            per_thread();
+            std::process::exit(0);
+        }
+        let mut st = 1i32;
+        assert_eq!((syscall(61, pid, &mut st, 0, 0), st as i64), (pid as i64, 0));
     }
 
     // --- drop to uid/gid 1000 ---

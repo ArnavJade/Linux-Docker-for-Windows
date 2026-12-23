@@ -4,6 +4,7 @@ pub mod aio;
 pub mod arm64;
 pub mod bridge;
 pub mod cgroup;
+mod cred;
 mod dest;
 mod eventfd;
 pub mod events;
@@ -116,7 +117,7 @@ pub const SEC_KEEP_CAPS: u32 = 1 << 4;
 pub const SEC_NO_AMBIENT_RAISE: u32 = 1 << 6;
 
 /// [real, effective, saved] uid and gid + supplementary groups.
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Cred {
     pub uid: [u32; 3],
     pub gid: [u32; 3],
@@ -266,7 +267,7 @@ pub struct Process {
     pub umask: AtomicU32,
     /// Credentials. shortcut: tracked and reported only; file permission checks are
     /// not enforced (every process acts as root on the overlay).
-    pub cred: Mutex<Cred>,
+    pub cred: cred::Creds,
     pub sig: Mutex<Signals>,
     pub hostname: Vec<u8>,
     /// prctl(PR_SET_PDEATHSIG) signal (0 = none); not inherited by fork.
@@ -369,7 +370,7 @@ impl Process {
             comm: Mutex::new(Vec::new()),
             environ: Mutex::new(Vec::new()),
             umask: AtomicU32::new(0o022),
-            cred: Mutex::new(Cred::default()),
+            cred: Default::default(),
             sig: Mutex::new(Signals {
                 actions: [KSigaction::default(); 65],
             }),
@@ -533,7 +534,7 @@ impl Process {
             }
         }
         sigs[0] = tids.get(&self.pid).map_or(0, |t| t.blocked);
-        let c = self.cred.lock().unwrap();
+        let c = self.cred.leader();
         let me = crate::proctab::Info {
             pid: self.pid,
             winpid: std::process::id(),
@@ -552,7 +553,6 @@ impl Process {
             sigs,
             ..row
         };
-        drop(c);
         ProcInfo {
             me,
             vsize,
@@ -810,6 +810,7 @@ impl Process {
         // Point of no return: end the other threads (Linux de_thread), then tear
         // down the old image they could still be running in.
         self.zap_other_threads();
+        self.cred.exec();
         *self.loan.lock().unwrap() = None; // the parent goes on
         for (s, v) in self.mem.vmas() {
             self.cpu().on_code_invalidate(s, v.end - s);
@@ -950,6 +951,7 @@ impl Process {
     /// Runs the guest's main thread until the process exits; returns how it ended.
     pub fn run(self: &Arc<Self>, ctx: Box<ThreadCtx>) -> Exit {
         TID.set(self.pid);
+        self.cred.set_leader(self.pid);
         self.threads.fetch_add(1, Ordering::SeqCst);
         crate::tty::attach(self);
         crate::sigbox::listen(self);
@@ -1092,6 +1094,7 @@ impl Process {
         let comm = self.comm_of(current_tid());
         let epoch = EPOCH.get();
         self.threads.fetch_add(1, Ordering::SeqCst);
+        self.cred.born(tid);
         std::thread::Builder::new()
             .name(format!("guest-{tid}"))
             .stack_size(1 << 20)
@@ -1110,6 +1113,7 @@ impl Process {
             .map(|_| ())
             .map_err(|_| {
                 self.threads.fetch_sub(1, Ordering::SeqCst);
+                self.cred.gone(tid);
                 EAGAIN
             })
     }
@@ -1129,6 +1133,7 @@ impl Process {
         if ct != 0 && guest::write_val(&self.mem, ct, &0u32).is_ok() {
             let _ = self.futex.wake(ct, 1, !0);
         }
+        self.cred.gone(TID.get());
         self.threads.fetch_sub(1, Ordering::SeqCst);
     }
 

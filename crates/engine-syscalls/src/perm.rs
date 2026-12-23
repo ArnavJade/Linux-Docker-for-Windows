@@ -103,7 +103,7 @@ pub fn open_mask(flags: u32) -> u32 {
 }
 
 impl Process {
-    fn creds(&self) -> std::sync::MutexGuard<'_, Cred> {
+    fn creds(&self) -> crate::cred::Guard<'_> {
         self.cred.lock().unwrap()
     }
 
