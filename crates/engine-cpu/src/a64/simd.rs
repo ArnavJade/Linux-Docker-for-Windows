@@ -1,8 +1,9 @@
 //! AdvSIMD (NEON) instructions and structure loads/stores. A V register is a u128; lanes are
 //! `es` bits wide. Scalar forms are the vector ones with a single lane.
-//! Not here (and not announced in HWCAP): AES, SHA, 64-bit PMULL, dot products, half
-//! precision arithmetic, FRECPE/FRSQRTE/URECPE (SIGILL names them).
+//! Not here (and not announced in HWCAP): SHA-512, SHA-3, dot products, half precision
+//! arithmetic, FRECPE/FRSQRTE/URECPE (SIGILL names them).
 use super::Regs;
+use super::crypto;
 use super::decode::{Insn, ones};
 use super::fp::{self, Bin, QC};
 use super::mem::{self, Fault};
@@ -234,6 +235,7 @@ pub fn exec(c: &mut Regs, i: &Insn) -> bool {
                 (0, _) => different(c, &f),
                 (2, 0b10000) => misc(c, &f),
                 (2, 0b11000) => across(c, &f),
+                (2, 0b10100) => crypto_two(c, &f),
                 _ => false,
             }
         } else if bit(10) && !bit(15) && f.size == 0 {
@@ -244,6 +246,8 @@ pub fn exec(c: &mut Regs, i: &Insn) -> bool {
             ext(c, &f)
         } else if !f.scalar && !f.u && !bit(15) && f.bits(10, 2) == 0 && f.size == 0 {
             table(c, &f)
+        } else if f.scalar && !f.u && !bit(15) && f.bits(10, 2) == 0 && f.size == 0 {
+            sha_three(c, &f)
         } else {
             false
         }
@@ -335,8 +339,43 @@ fn same(c: &mut Regs, f: &F) -> bool {
     true
 }
 
+/// AESE, AESD, AESMC, AESIMC and, as scalars, SHA1H, SHA1SU1, SHA256SU0.
+fn crypto_two(c: &mut Regs, f: &F) -> bool {
+    let (n, d) = (c.v[f.rn], c.v[f.rd]);
+    c.v[f.rd] = match (f.scalar, f.u, f.size, f.bits(12, 5)) {
+        (false, false, 0, 4) => crypto::aese(d, n),
+        (false, false, 0, 5) => crypto::aesd(d, n),
+        (false, false, 0, 6) => crypto::aesmc(n),
+        (false, false, 0, 7) => crypto::aesimc(n),
+        (true, false, 0, 0) => (n as u32).rotate_left(30) as u128,
+        (true, false, 0, 1) => crypto::sha1su1(d, n),
+        (true, false, 0, 2) => crypto::sha256su0(d, n),
+        _ => return false,
+    };
+    true
+}
+
+fn sha_three(c: &mut Regs, f: &F) -> bool {
+    let (n, m, d) = (c.v[f.rn], c.v[f.rm], c.v[f.rd]);
+    c.v[f.rd] = match f.bits(12, 3) {
+        op @ 0..=2 => crypto::sha1(op, d, n as u32, m),
+        3 => crypto::sha1su0(d, n, m),
+        4 => crypto::sha256(d, n, m).0,
+        5 => crypto::sha256(n, d, m).1,
+        6 => crypto::sha256su1(d, n, m),
+        _ => return false,
+    };
+    true
+}
+
 fn different(c: &mut Regs, f: &F) -> bool {
     let opc = f.bits(12, 4);
+    if f.size == 3 && opc == 14 && !f.u && !f.scalar {
+        // PMULL, PMULL2 to one 128-bit lane
+        let part = f.q as u32;
+        c.v[f.rd] = crypto::pmull64(get(c.v[f.rn], part, 64), get(c.v[f.rm], part, 64));
+        return true;
+    }
     if f.size == 3 || f.scalar && !matches!(opc, 9 | 11 | 13) {
         return false;
     }

@@ -445,3 +445,227 @@ fn simd_load_store() {
     step(&mut r, 0xfd000420); // str d0, [x1, #8]
     assert_eq!(mem[8..16], [1, 0, 0, 0, 2, 0, 0, 0]);
 }
+
+/// One instruction with v0, v1, v2 as operands; the new v0.
+fn op(word: u32, d: u128, n: u128, m: u128) -> u128 {
+    let mut r = Regs::default();
+    r.v[..3].copy_from_slice(&[d, n, m]);
+    step(&mut r, word);
+    r.v[0]
+}
+
+const AESE: u32 = 0x4e28_4820;
+const AESD: u32 = 0x4e28_5820;
+const AESMC: u32 = 0x4e28_6800;
+const AESIMC: u32 = 0x4e28_7800;
+
+/// AES-128 round keys, SubWord done by AESE (ShiftRows leaves equal columns alone).
+fn round_keys(key: u128) -> [u128; 11] {
+    let mut w = [0u32; 44];
+    for i in 0..4 {
+        w[i] = (key >> (32 * i)) as u32;
+    }
+    let mut rcon = 1u32;
+    for i in 4..44 {
+        let mut t = w[i - 1];
+        if i % 4 == 0 {
+            let four = t.rotate_right(8) as u128 * 0x1_00000001_00000001_00000001;
+            t = op(AESE, four, 0, 0) as u32 ^ rcon;
+            rcon = (rcon << 1) ^ if rcon & 0x80 != 0 { 0x11b } else { 0 };
+        }
+        w[i] = w[i - 4] ^ t;
+    }
+    std::array::from_fn(|r| (0..4).fold(0, |v, k| v | (w[4 * r + k] as u128) << (32 * k)))
+}
+
+fn encrypt(key: u128, block: u128) -> u128 {
+    let k = round_keys(key);
+    let mut s = block;
+    for r in 0..9 {
+        // AESMC v0, v0 takes what op() passes as v0
+        s = op(AESMC, op(AESE, s, k[r], 0), 0, 0);
+    }
+    op(AESE, s, k[9], 0) ^ k[10]
+}
+
+/// FIPS 197 appendix C.1, both directions.
+#[test]
+fn aes_fips197() {
+    // as written in the standard, first byte first
+    let b = |v: u128| v.swap_bytes();
+    let key = b(0x00010203_04050607_08090a0b_0c0d0e0f);
+    let plain = b(0x00112233_44556677_8899aabb_ccddeeff);
+    let cipher = b(0x69c4e0d8_6a7b0430_d8cdb780_70b4c55a);
+    assert_eq!(encrypt(key, plain), cipher);
+    // the equivalent inverse cipher
+    let k = round_keys(key);
+    let mut s = cipher;
+    for r in (1..11).rev() {
+        let rk = if r == 10 {
+            k[10]
+        } else {
+            op(AESIMC, k[r], 0, 0)
+        };
+        s = op(AESD, s, rk, 0);
+        if r > 1 {
+            s = op(AESIMC, s, 0, 0);
+        }
+    }
+    assert_eq!(s ^ k[0], plain);
+}
+
+fn padded(msg: &[u8]) -> Vec<[u128; 4]> {
+    let mut m = msg.to_vec();
+    m.push(0x80);
+    while m.len() % 64 != 56 {
+        m.push(0);
+    }
+    m.extend((msg.len() as u64 * 8).to_be_bytes());
+    m.chunks(64)
+        .map(|block| {
+            std::array::from_fn(|g| {
+                // lane k holds big-endian word k of the group
+                (0..4).fold(0, |v, k| {
+                    let w = &block[16 * g + 4 * k..][..4];
+                    v | (u32::from_be_bytes(w.try_into().unwrap()) as u128) << (32 * k)
+                })
+            })
+        })
+        .collect()
+}
+
+fn add4(a: u128, b: u128) -> u128 {
+    s4(std::array::from_fn(|k| {
+        ((a >> (32 * k)) as u32).wrapping_add((b >> (32 * k)) as u32)
+    }))
+}
+
+fn sha1(msg: &[u8]) -> Vec<u32> {
+    let mut abcd = s4([0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476]);
+    let mut e = 0xc3d2e1f0u32 as u128;
+    for block in padded(msg) {
+        let (abcd0, e0) = (abcd, e);
+        let mut w = block.to_vec();
+        for g in 4..20 {
+            let part = op(0x5e02_3020, w[g - 4], w[g - 3], w[g - 2]); // sha1su0
+            w.push(op(0x5e28_1820, part, w[g - 1], 0)); // sha1su1
+        }
+        for g in 0..20 {
+            // sha1c, sha1p, sha1m, sha1p
+            let word = [0x5e02_0020, 0x5e02_1020, 0x5e02_2020, 0x5e02_1020][g / 5];
+            let k = [0x5a827999u32, 0x6ed9eba1, 0x8f1bbcdc, 0xca62c1d6][g / 5];
+            let next = op(0x5e28_0820, 0, abcd, 0); // sha1h
+            abcd = op(word, abcd, e, add4(w[g], s4([k; 4])));
+            e = next;
+        }
+        (abcd, e) = (add4(abcd, abcd0), add4(e, e0));
+    }
+    let mut out: Vec<u32> = (0..4).map(|k| (abcd >> (32 * k)) as u32).collect();
+    out.push(e as u32);
+    out
+}
+
+/// floor of the cube root.
+fn cbrt(v: u128) -> u128 {
+    let (mut lo, mut hi) = (0u128, 1u128 << 40);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if mid * mid * mid <= v {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+fn sha256(msg: &[u8]) -> Vec<u32> {
+    // the constants as the standard defines them: the cube roots of the first 64 primes
+    let k: Vec<u32> = (2u32..)
+        .filter(|n| (2..*n).all(|d| n % d != 0))
+        .take(64)
+        .map(|p| cbrt((p as u128) << 96) as u32)
+        .collect();
+    let mut abcd = s4([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a]);
+    let mut efgh = s4([0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+    for block in padded(msg) {
+        let (a0, e0) = (abcd, efgh);
+        let mut w = block.to_vec();
+        for g in 4..16 {
+            let part = op(0x5e28_2820, w[g - 4], w[g - 3], 0); // sha256su0
+            w.push(op(0x5e02_6020, part, w[g - 2], w[g - 1])); // sha256su1
+        }
+        for g in 0..16 {
+            let wk = add4(w[g], s4(k[4 * g..][..4].try_into().unwrap()));
+            let old = abcd;
+            abcd = op(0x5e02_4020, abcd, efgh, wk); // sha256h
+            efgh = op(0x5e02_5020, efgh, old, wk); // sha256h2
+        }
+        (abcd, efgh) = (add4(abcd, a0), add4(efgh, e0));
+    }
+    [abcd, efgh]
+        .iter()
+        .flat_map(|v| (0..4).map(move |k| (v >> (32 * k)) as u32))
+        .collect()
+}
+
+/// The examples of FIPS 180-4 ("abc" and the 448-bit message).
+#[test]
+fn sha_fips180() {
+    let long = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    assert_eq!(
+        sha1(b"abc"),
+        [0xa9993e36, 0x4706816a, 0xba3e2571, 0x7850c26c, 0x9cd0d89d]
+    );
+    assert_eq!(
+        sha1(long),
+        [0x84983e44, 0x1c3bd26e, 0xbaae4aa1, 0xf95129e5, 0xe54670f1]
+    );
+    assert_eq!(
+        sha256(b"abc"),
+        [
+            0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c, 0xb410ff61,
+            0xf20015ad
+        ]
+    );
+    assert_eq!(
+        sha256(long),
+        [
+            0x248d6a61, 0xd20638b8, 0xe5c02693, 0x0c3e6039, 0xa33ce459, 0x64ff2167, 0xf6ecedd4,
+            0x19db06c1
+        ]
+    );
+}
+
+/// The GCM specification's test case 2: GHASH by PMULL and PMULL2, the tag with AES.
+#[test]
+fn gcm_test_case_2() {
+    // a field element: bit i is the coefficient of x^i (GCM writes them from the top bit)
+    let elem = |block: u128| block.reverse_bits();
+    let mul = |a: u128, b: u128| {
+        let swapped = b.rotate_left(64);
+        let (lo, hi) = (op(0x0ee2_e020, 0, a, b), op(0x4ee2_e020, 0, a, b));
+        let mid = op(0x0ee2_e020, 0, a, swapped) ^ op(0x4ee2_e020, 0, a, swapped);
+        let (mut low, t) = (lo ^ mid << 64, hi ^ mid >> 64);
+        // x^128 = x^7 + x^2 + x + 1, twice
+        let over = t >> 127 ^ t >> 126 ^ t >> 121;
+        for v in [t, over] {
+            low ^= v ^ v << 1 ^ v << 2 ^ v << 7;
+        }
+        low
+    };
+    let h = encrypt(0, 0).swap_bytes();
+    assert_eq!(h, 0x66e94bd4_ef8a2c3b_884cfa59_ca342b2e);
+    let c = 0x0388dace_60b6a392_f328c2b9_71b2fe78_u128;
+    let mut y = 0;
+    for block in [c, 128] {
+        y = mul(y ^ elem(block), elem(h));
+    }
+    let ghash = y.reverse_bits();
+    assert_eq!(ghash, 0xf38cbb1a_d69223dc_c3457ae5_b6b0f885);
+    let j0 = 1u128.swap_bytes();
+    assert_eq!(
+        ghash ^ encrypt(0, j0).swap_bytes(),
+        0xab6e47d4_2cec13bd_f53a67b2_1257bddf
+    );
+}

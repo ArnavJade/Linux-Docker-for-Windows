@@ -763,7 +763,7 @@ pub fn cpuinfo() -> Vec<u8> {
             .map(|k| {
                 format!(
                     "processor\t: {k}\nBogoMIPS\t: 2000.00\n\
-                     Features\t: fp asimd crc32 atomics cpuid\nCPU implementer\t: 0x41\n\
+                     Features\t: fp asimd aes pmull sha1 sha2 crc32 atomics cpuid\nCPU implementer\t: 0x41\n\
                      CPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd03\n\
                      CPU revision\t: 4\n\n"
                 )
