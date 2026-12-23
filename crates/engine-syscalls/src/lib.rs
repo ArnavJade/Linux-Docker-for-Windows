@@ -41,7 +41,7 @@ use engine_abi::KSigaction;
 use engine_abi::errno::*;
 use engine_abi::flags::{PROT_EXEC, PROT_READ, PROT_WRITE};
 pub use engine_cpu::ThreadCtx;
-use engine_cpu::elf::{brk_base_after, build_stack, load_elf};
+use engine_cpu::elf::{self, brk_base_after, build_stack, load_elf};
 use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend};
 use engine_vfs::Overlay;
 use engine_vfs::overlay::Comps;
@@ -544,11 +544,12 @@ impl Process {
         if !data.starts_with(b"\x7fELF") {
             return Err(ENOEXEC);
         }
-        let interp_data = match goblin::elf::Elf::parse(&data)
-            .ok()
-            .and_then(|e| e.interpreter.map(|s| s.as_bytes().to_vec()))
-        {
-            Some(ip) => Some(self.read_whole(&ip)?.0),
+        let interp_data = match elf::check(&data)? {
+            Some(ip) => {
+                let d = self.read_whole(&ip)?.0;
+                elf::check(&d).map_err(|_| ELIBBAD)?;
+                Some(d)
+            }
             None => None,
         };
         // Point of no return: end the other threads (Linux de_thread), then tear

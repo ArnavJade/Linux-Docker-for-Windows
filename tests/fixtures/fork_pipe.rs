@@ -60,6 +60,7 @@ fn main() {
 
     // exec failure is reported to the parent
     assert!(Command::new("/no/such/binary").status().is_err());
+    broken_programs();
 
     // kill
     let mut c = Command::new("/bin/sleep").arg("10").spawn().unwrap();
@@ -92,4 +93,44 @@ fn main() {
     }
 
     println!("fork_pipe OK");
+}
+
+/// execve refuses a program it cannot load and leaves the caller alone.
+fn broken_programs() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let put = |path: &str, data: &[u8]| {
+        let _ = std::fs::remove_file(path);
+        let mut o = std::fs::OpenOptions::new();
+        let f = o.write(true).create(true).mode(0o755).open(path);
+        f.unwrap().write_all(data).unwrap();
+    };
+    let run = |data: &[u8]| {
+        put("/tmp/prog", data);
+        let r = Command::new("/tmp/prog").arg0("true").status();
+        r.map(|s| s.code()).map_err(|e| e.raw_os_error().unwrap())
+    };
+    use std::os::unix::process::CommandExt;
+    const ENOEXEC: i32 = 8;
+    let good = std::fs::read("/bin/busybox").unwrap();
+    let with = |at: usize, new: &[u8]| {
+        let mut d = good.clone();
+        d[at..at + new.len()].copy_from_slice(new);
+        d
+    };
+    assert_eq!(run(&good), Ok(Some(0)));
+    assert_eq!(run(&good[..40]), Err(ENOEXEC));
+    assert_eq!(run(&with(0x38, &[0, 0])), Err(ENOEXEC)); // e_phnum
+    let arm = with(0x12, &[0x28, 0]); // e_machine
+    assert_eq!(run(&arm), Err(ENOEXEC));
+    // e_phoff behind the end of the file: EIO on some kernels
+    let r = run(&with(0x20, &(1u64 << 40).to_le_bytes()));
+    assert!(matches!(r, Err(ENOEXEC | 5)), "{r:?}");
+    // the interpreter: missing, and of another machine (ELIBBAD)
+    let name = b"/lib/ld-musl-x86_64.so.1\0";
+    let at = good.windows(name.len()).position(|w| w == name).unwrap();
+    let other = with(at, b"/tmp/ld\0");
+    let _ = std::fs::remove_file("/tmp/ld");
+    assert_eq!(run(&other), Err(2));
+    put("/tmp/ld", &arm);
+    assert_eq!(run(&other), Err(80));
 }
