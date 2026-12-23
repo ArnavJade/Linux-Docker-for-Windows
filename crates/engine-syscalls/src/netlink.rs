@@ -453,12 +453,11 @@ impl Netlink {
             }
             dg.extend_from_slice(&m);
         }
-        let done = msg(NLMSG_DONE, NLM_F_MULTI, seq, port, &0i32.to_le_bytes());
-        if !dg.is_empty() && dg.len() + done.len() > DGRAM_MAX {
-            q.push_back(std::mem::take(&mut dg));
+        // NLMSG_DONE is its own datagram, as Linux's rtnetlink dumps end
+        if !dg.is_empty() {
+            q.push_back(dg);
         }
-        dg.extend_from_slice(&done);
-        q.push_back(dg);
+        q.push_back(msg(NLMSG_DONE, NLM_F_MULTI, seq, port, &0i32.to_le_bytes()));
     }
 
     /// recv: one datagram -> (bytes copied, full length). Empty queue => EAGAIN.

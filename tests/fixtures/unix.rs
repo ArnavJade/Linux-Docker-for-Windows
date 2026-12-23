@@ -44,6 +44,9 @@ unsafe extern "C" {
     fn getsockopt_(fd: i32, l: i32, o: i32, v: *mut u8, len: *mut u32) -> i32;
 }
 
+const EDOM: i32 = 33;
+const EMSGSIZE: i32 = 90;
+const DONTWAIT: i32 = 0x40;
 const EPERM: i32 = 1;
 const EAGAIN: i32 = 11;
 const EINVAL: i32 = 22;
@@ -537,6 +540,131 @@ fn unreceived_fds() {
     unsafe { (close(a), close(p[0])) };
 }
 
+/// A negative tv_sec means "do not block", {0,0} "wait for ever", a bad tv_usec is EDOM.
+fn timeouts() {
+    let tv = |sec: i64, usec: i64| [sec.to_le_bytes(), usec.to_le_bytes()].concat();
+    let [a, b] = pair(1);
+    let [d, e] = pair(2);
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    for fd in [a, d, udp.as_raw_fd()] {
+        for name in [20, 21] {
+            for usec in [-1, 2_000_000] {
+                let v = tv(0, usec);
+                // SAFETY: valid buffer of that length.
+                let r = unsafe { setsockopt(fd, 1, name, v.as_ptr(), 16) };
+                assert_eq!((r, errno()), (-1, EDOM), "tv_usec {usec}");
+            }
+            set(fd, name, &tv(-1, 0));
+            assert_eq!(opt(fd, 1, name).unwrap(), tv(0, 0), "read back of a negative timeout");
+        }
+        let mut buf = [0u8; 4];
+        // SAFETY: valid buffer.
+        let n = unsafe { recv(fd, buf.as_mut_ptr().cast(), 4, 0) };
+        assert_eq!((n, errno()), (-1, EAGAIN), "recv does not block");
+        // SAFETY: valid buffer.
+        let n = unsafe { read(fd, buf.as_mut_ptr().cast(), 4) };
+        assert_eq!((n, errno()), (-1, EAGAIN), "read does not block");
+    }
+    // a send that has no room does not wait either
+    let data = vec![0u8; 1 << 16];
+    // SAFETY: valid buffer.
+    while unsafe { send(a, data.as_ptr().cast(), data.len(), 0) } > 0 {}
+    assert_eq!(errno(), EAGAIN, "send does not block");
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b), close(d), close(e)) };
+}
+
+const NONBLOCK: i32 = 0x800;
+
+fn set_int(fd: i32, name: i32, v: i32) {
+    set(fd, name, &v.to_le_bytes());
+}
+
+/// SO_SNDBUF limits what is on the way to the peer; a sender that waits for room goes on
+/// when there is some, and no message is ever cut in pieces.
+fn send_buffer() {
+    // data queued above a smaller new limit stops further sends
+    let [a, b] = pair(1);
+    let buf = vec![0u8; 16384];
+    let dontwait = |fd: i32, b: &[u8]| {
+        // SAFETY: valid buffer.
+        let n = unsafe { send(fd, b.as_ptr().cast(), b.len(), DONTWAIT) };
+        if n < 0 { Err(errno()) } else { Ok(n as usize) }
+    };
+    assert_eq!(dontwait(a, &buf), Ok(16384));
+    set_int(a, 7, 4096);
+    assert_eq!(dontwait(a, &buf), Err(EAGAIN), "over the new SO_SNDBUF");
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b)) };
+    // a bigger limit lets a full socket send again
+    for ty in [1, 2, 5] {
+        let [a, b] = pair(ty | NONBLOCK);
+        let size = int(a, 7);
+        let buf = vec![0u8; size as usize / 4];
+        while dontwait(a, &buf).is_ok() {}
+        assert_eq!(errno(), EAGAIN, "type {ty}");
+        assert_eq!(revents(a, OUT, 0), 0, "type {ty}: full, so not writable");
+        set_int(a, 7, size * 2);
+        assert_eq!(dontwait(a, &buf), Ok(buf.len()), "type {ty}: after SO_SNDBUF grew");
+        // drained, it is writable again
+        let mut into = vec![0u8; size as usize];
+        // SAFETY: valid buffer.
+        while unsafe { recv(b, into.as_mut_ptr().cast(), into.len(), 0) } > 0 {}
+        assert_eq!(revents(a, OUT, 0), OUT, "type {ty}: drained");
+        // SAFETY: our fds.
+        unsafe { (close(a), close(b)) };
+    }
+    // a datagram must fit the send buffer
+    for ty in [2, 5] {
+        let [a, b] = pair(ty);
+        let size = int(a, 7) as usize;
+        let mut buf = vec![7u8; 3 * size];
+        assert_eq!(dontwait(a, &buf), Err(EMSGSIZE), "type {ty}");
+        assert_eq!(dontwait(a, &buf[..size - 31]), Err(EMSGSIZE), "type {ty}: one too big");
+        assert_eq!(dontwait(a, &buf[..size - 32]), Ok(size - 32), "type {ty}: the biggest");
+        // SAFETY: valid buffer.
+        let n = unsafe { recv(b, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        assert_eq!(n as usize, size - 32, "type {ty}");
+        // SAFETY: our fds.
+        unsafe { (close(a), close(b)) };
+    }
+    // a stream takes any length, in pieces, whatever is still unread when it starts
+    let [a, b] = pair(1);
+    let data: Vec<u8> = (0..700_000u32).map(|i| i.wrapping_mul(7) as u8).collect();
+    let want: Vec<u8> = [&data[..1000], &data[..100_000], &data[..]].concat();
+    let t = std::thread::spawn(move || {
+        for part in [&data[..1000], &data[..100_000], &data[..]] {
+            // SAFETY: valid buffer.
+            let n = unsafe { send(a, part.as_ptr().cast(), part.len(), 0) };
+            assert_eq!(n as usize, part.len(), "blocking send");
+        }
+        a
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut got = vec![0u8; want.len()];
+    let mut n = 0;
+    while n < want.len() {
+        // SAFETY: valid buffer.
+        let r = unsafe { recv(b, got[n..].as_mut_ptr().cast(), 30_000.min(want.len() - n), 0) };
+        assert!(r > 0, "recv at {n}: {r}");
+        n += r as usize;
+    }
+    assert!(got == want, "the bytes of the stream arrive in order and whole");
+    let a = t.join().unwrap();
+    // a sender waiting in poll() is woken by the reader
+    set_int(a, 7, 4096);
+    while dontwait(a, &buf).is_ok() {}
+    let t = later(move || {
+        let mut into = vec![0u8; 1 << 16];
+        // SAFETY: valid buffer.
+        while unsafe { recv(b, into.as_mut_ptr().cast(), into.len(), DONTWAIT) } > 0 {}
+    });
+    assert_eq!(revents(a, OUT, 5000), OUT, "woken when there is room");
+    t.join().unwrap();
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b)) };
+}
+
 /// A server that listens and leaves accepting to the workers it forks (nginx, postgres).
 fn prefork() {
     use std::io::{Read, Write};
@@ -583,6 +711,8 @@ fn prefork() {
 }
 
 fn main() {
+    timeouts();
+    send_buffer();
     prefork();
     unreceived_fds();
     partial_write();

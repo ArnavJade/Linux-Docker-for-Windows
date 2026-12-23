@@ -180,6 +180,7 @@ fn edges_of(f: &OpenFile) -> [u32; 2] {
     match &f.kind {
         FileKind::Pipe(h) => h.edges(),
         FileKind::EventFd(e) => [e.writes(), f.edges()[1]],
+        FileKind::Unix(u) => [f.edges()[0].wrapping_add(u.arrivals()), f.edges()[1]],
         _ => f.edges(),
     }
 }
@@ -325,7 +326,7 @@ pub fn arm(f: &Arc<OpenFile>, want: u32, set: &mut WaitSet) {
         FileKind::Socket(s) => s.arm(want, set),
         FileKind::Pipe(h) => h.arm(want, set),
         FileKind::Pty(t) => t.arm(want, f, set),
-        FileKind::Unix(u) => u.arm(input, set),
+        FileKind::Unix(u) => u.arm(input, want & EPOLLOUT != 0, set),
         FileKind::TimerFd(t) if input => {
             if let Some(t) = t.next() {
                 set.by(t);

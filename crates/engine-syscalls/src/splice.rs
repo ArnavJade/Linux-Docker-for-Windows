@@ -41,6 +41,7 @@ fn spliceable(f: &OpenFile, out: bool) -> bool {
         | FileKind::Socket(_)
         | FileKind::Unix(_)
         | FileKind::Pty(_) => true,
+        FileKind::Netlink(_) => out,
         FileKind::Empty { .. } | FileKind::Mem { .. } | FileKind::Dev(Dev::Zero) => !out,
         FileKind::Dev(Dev::Null) => out,
         _ => false,

@@ -17,6 +17,7 @@
 // HANDLEs are opaque kernel values typed as pointers; they are never dereferenced.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 use crate::pipe::{self, Handle};
+use crate::sockopt::NOWAIT;
 use crate::vfs::{FileKind, OpenFile, Target};
 use crate::waiter::{WaitSet, Waiters};
 use crate::{Process, R};
@@ -27,7 +28,7 @@ use engine_vfs::named::{CreateEventW as NamedEvent, CreateFileMappingW, CreateMu
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -55,6 +56,7 @@ const SHUT_WR: u32 = 2;
 const UNREAD: u32 = 4;
 /// Largest datagram (Linux default wmem_max-ish); stream writes are chunked to this.
 const MAX_MSG: usize = 212_992;
+const PIPE_ROOM: u32 = 1 << 19;
 const SCM_RIGHTS: i32 = 1;
 const SCM_CREDENTIALS: i32 = 2;
 /// Header flag: the credentials of this message go to the receiver even if it enabled
@@ -91,14 +93,32 @@ struct Msg {
 }
 
 /// What the two ends of a connection know of each other beyond the pipe: a shared section
-/// with each end's bits. The client names it in its hello.
+/// with a `Shared`. The client names it in its hello.
 struct Link {
     name: String,
     _map: Handle,
-    at: *const [AtomicU32; 2],
+    at: *const Shared,
     /// 0 = the client's end, 1 = the server's.
     side: usize,
+    /// Per side: set when that side's send buffer has room again (auto reset).
+    room: [OnceLock<Handle>; 2],
 }
+
+/// Every field per side.
+#[repr(C)]
+struct Shared {
+    /// SHUT_ bits and UNREAD.
+    bits: [AtomicU32; 2],
+    /// Sent and not yet taken by the peer: what SO_SNDBUF limits.
+    queued: [AtomicU32; 2],
+    /// Not 0: a sender waits, to be woken once `queued` is below this.
+    want: [AtomicU32; 2],
+    /// Messages sent: each is a new edge for the peer's epoll.
+    sent: [AtomicU32; 2],
+}
+
+/// What a queued message costs the send buffer besides its bytes (Linux counts the skb).
+const SKB: usize = 512;
 
 // SAFETY: the view lives as long as the Link and holds only atomics.
 unsafe impl Send for Link {}
@@ -108,35 +128,79 @@ unsafe impl Sync for Link {}
 impl Link {
     fn open(name: String, side: usize) -> Option<Arc<Link>> {
         let w = wide(&name);
-        // SAFETY: a pagefile section of 8 bytes (one page), mapped until `drop`.
+        let size = size_of::<Shared>();
+        // SAFETY: a pagefile section of `size` bytes (one page), mapped until `drop`.
         unsafe {
             let h = CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 engine_vfs::sandbox::shared(),
                 PAGE_READWRITE,
                 0,
-                8,
+                size as u32,
                 w.as_ptr(),
             );
             if h.is_null() {
                 return None;
             }
             let _map = Handle(h);
-            let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 8);
+            let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
             (!v.Value.is_null()).then(|| {
                 Arc::new(Link {
                     name,
                     _map,
                     at: v.Value.cast(),
                     side,
+                    room: Default::default(),
                 })
             })
         }
     }
 
-    fn end(&self, other: bool) -> &AtomicU32 {
+    fn shared(&self) -> &Shared {
         // SAFETY: mapped and aligned, see `open`.
-        unsafe { &(*self.at)[self.side ^ other as usize] }
+        unsafe { &*self.at }
+    }
+
+    fn end(&self, other: bool) -> &AtomicU32 {
+        &self.shared().bits[self.side ^ other as usize]
+    }
+
+    /// What we have on the way to the peer.
+    fn queued(&self) -> usize {
+        self.shared().queued[self.side].load(Ordering::SeqCst) as usize
+    }
+
+    /// The event that says `side` has room again.
+    fn room(&self, side: usize) -> HANDLE {
+        let h = self.room[side].get_or_init(|| {
+            let name = wide(&format!("{}-room{side}", self.name));
+            // SAFETY: a NUL-terminated name.
+            Handle(unsafe { NamedEvent(engine_vfs::sandbox::shared(), 0, 0, name.as_ptr()) })
+        });
+        h.0
+    }
+
+    /// We are about to wait for room: the event, which the peer sets once a quarter of
+    /// `sndbuf` or less is in use (as Linux wakes its writers, not for every message).
+    fn want_room(&self, sndbuf: usize) -> HANDLE {
+        let h = self.room(self.side);
+        self.shared().want[self.side].store(sndbuf as u32 / 4 + 1, Ordering::SeqCst);
+        h
+    }
+
+    /// We took a message of `len` bytes that the peer sent.
+    fn took(&self, len: usize) {
+        let peer = self.side ^ 1;
+        let cost = (len + SKB) as u32;
+        let less = |q: u32| Some(q.saturating_sub(cost));
+        let was = self.shared().queued[peer].try_update(Ordering::SeqCst, Ordering::SeqCst, less);
+        let left = was.map_or(0, |q| q.saturating_sub(cost));
+        if left < self.shared().want[peer].load(Ordering::SeqCst)
+            && self.shared().want[peer].swap(0, Ordering::SeqCst) != 0
+        {
+            // SAFETY: our event.
+            unsafe { SetEvent(self.room(peer)) };
+        }
     }
 }
 
@@ -349,7 +413,7 @@ pub struct Unix {
     /// Serializes readers and holds a partly read (stream) or peeked message.
     rx: Mutex<Rx>,
     passcred: AtomicBool,
-    /// SO_RCVTIMEO and SO_SNDTIMEO in microseconds; 0 = none.
+    /// SO_RCVTIMEO and SO_SNDTIMEO in microseconds; 0 = none, or `sockopt::NOWAIT`.
     timeo: [AtomicU64; 2],
     /// Credentials of the owning process, for sends that come without a Process (write()).
     me: Mutex<Cred>,
@@ -437,10 +501,9 @@ fn instance(name: &str, first: bool) -> Result<Handle, u32> {
             open,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_UNLIMITED_INSTANCES,
-            // >= MAX_MSG + HDR: a write blocks once the peer's buffer quota is full,
-            // and Linux buffers ~208 KiB per socket before it blocks.
-            1 << 18,
-            1 << 18,
+            // above the largest SO_SNDBUF: that is what limits a sender, not the pipe
+            PIPE_ROOM,
+            PIPE_ROOM,
             0,
             engine_vfs::sandbox::shared(), // a socket on a volume serves other containers
         )
@@ -765,13 +828,12 @@ fn read_msg(h: HANDLE, nonblock: bool) -> R<Option<Vec<u8>>> {
     Ok(Some(buf))
 }
 
-/// Header + from + fds + data as one pipe message.
-/// One whole frame; with `nonblock` EAGAIN instead of waiting for room.
+/// One whole frame as one pipe message; with `nonblock` EAGAIN instead of waiting for room.
 fn put(h: HANDLE, m: &[u8], nonblock: bool) -> R<usize> {
     if nonblock {
         pipe::write_nonblock(h, m, true)
     } else {
-        pipe::write(h, m)
+        pipe::write_message(h, m)
     }
 }
 
@@ -1000,6 +1062,7 @@ impl Unix {
     }
 
     pub fn connect(&self, p: &Process, addr: &[u8], nonblock: bool) -> R<()> {
+        let nonblock = nonblock || self.nowait(1);
         let name = resolve(p, addr, self.ty)?;
         if self.st.lock().unwrap().conn.is_some() && self.ty != DGRAM {
             return Err(EISCONN);
@@ -1021,6 +1084,7 @@ impl Unix {
     }
 
     pub fn accept(&self, p: &Process, nonblock: bool) -> R<Unix> {
+        let nonblock = nonblock || self.nowait(0);
         let pump = self.pump().ok_or(EINVAL)?;
         let shut = || self.st.lock().unwrap().shut & SHUT_RD != 0;
         if shut() {
@@ -1099,7 +1163,14 @@ impl Unix {
     /// When a blocking receive (0) or send (1) gives up.
     fn deadline(&self, which: usize) -> Option<Instant> {
         let us = self.timeo[which].load(Ordering::Relaxed);
-        (us != 0).then(|| Instant::now() + Duration::from_micros(us))
+        Instant::now()
+            .checked_add(Duration::from_micros(us))
+            .filter(|_| us != 0 && !self.nowait(which))
+    }
+
+    /// A negative SO_RCVTIMEO (0) / SO_SNDTIMEO (1): as if O_NONBLOCK.
+    fn nowait(&self, which: usize) -> bool {
+        self.timeo[which].load(Ordering::Relaxed) == NOWAIT
     }
 
     /// One whole frame to `h`; SO_SNDTIMEO bounds the wait for room.
@@ -1144,6 +1215,7 @@ impl Unix {
         to: Option<&[u8]>,
         nonblock: bool,
     ) -> R<usize> {
+        let nonblock = nonblock || self.nowait(1);
         let me = match p {
             Some(p) => {
                 let c = cred_of(p);
@@ -1171,7 +1243,9 @@ impl Unix {
             m
         };
         let from = self.st.lock().unwrap().local.clone();
-        if self.ty != STREAM && data.len() > MAX_MSG {
+        let sndbuf = self.buffer(7) as usize;
+        let longest = sndbuf.saturating_sub(32).min(PIPE_ROOM as usize - 4096);
+        if self.ty != STREAM && data.len() > longest {
             return Err(EMSGSIZE);
         }
         let h = match to {
@@ -1210,20 +1284,97 @@ impl Unix {
         if self.ty == STREAM && data.is_empty() {
             return Ok(0); // Linux sends nothing (an empty frame would read as EOF)
         }
+        let link = self.st.lock().unwrap().link.clone();
+        let link = link.as_ref();
         if self.ty != STREAM {
-            self.put_timed(h.0, &msg(&from, fds, data), nonblock)?;
+            self.put_queued(
+                link,
+                h.0,
+                sndbuf,
+                data.len(),
+                &msg(&from, fds, data),
+                nonblock,
+            )?;
             return Ok(data.len());
         }
         let mut done = 0;
-        for (i, c) in data.chunks(MAX_MSG).enumerate() {
+        let piece = (sndbuf / 2).saturating_sub(64).clamp(1, MAX_MSG);
+        for (i, c) in data.chunks(piece).enumerate() {
             let f = if i == 0 { fds } else { &[] };
-            match self.put_timed(h.0, &msg(&from, f, c), nonblock) {
+            match self.put_queued(link, h.0, sndbuf, c.len(), &msg(&from, f, c), nonblock) {
                 Ok(_) => done += c.len(),
                 Err(_) if done > 0 => break,
                 Err(e) => return Err(e),
             }
         }
         Ok(done)
+    }
+
+    /// `put_timed` of `len` payload bytes once the send buffer has room for them.
+    fn put_queued(
+        &self,
+        link: Option<&Arc<Link>>,
+        h: HANDLE,
+        sndbuf: usize,
+        len: usize,
+        m: &[u8],
+        nonblock: bool,
+    ) -> R<()> {
+        let Some(l) = link else {
+            return self.put_timed(h, m, nonblock).map(drop);
+        };
+        let by = self.deadline(1);
+        // a peer that is gone takes nothing: the write says so
+        while l.queued() >= sndbuf && pipe::write_quota(h).is_some() {
+            if self.over().1 {
+                return Err(EPIPE);
+            }
+            if nonblock || by.is_some_and(|t| Instant::now() >= t) {
+                return Err(EAGAIN);
+            }
+            if crate::signal::interrupted() {
+                return Err(EINTR);
+            }
+            let room = l.want_room(sndbuf);
+            if l.queued() < sndbuf {
+                break;
+            }
+            // nothing announces the peer's close or a new SO_SNDBUF here
+            let look = Instant::now() + Duration::from_millis(10);
+            crate::waiter::sleep_or_look(&[room], by, Some(look));
+        }
+        let cost = (len + SKB) as u32;
+        let side = l.side;
+        l.shared().queued[side].fetch_add(cost, Ordering::SeqCst);
+        match self.put_timed(h, m, nonblock) {
+            Ok(_) => {
+                l.shared().sent[side].fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => {
+                l.shared().queued[side].fetch_sub(cost, Ordering::SeqCst);
+                Err(e)
+            }
+        }
+    }
+
+    /// SO_SNDBUF (7) or SO_RCVBUF (8).
+    fn buffer(&self, opt: u64) -> u32 {
+        let v = self.option(opt, BUF_MAX.to_le_bytes().to_vec());
+        u32::from_le_bytes(v[..4].try_into().unwrap())
+    }
+
+    /// Room in the send buffer, as Linux's poll sees it: a quarter of it or less is in use.
+    fn writable(&self, l: &Link) -> bool {
+        l.queued() * 4 <= self.buffer(7) as usize
+    }
+
+    /// Messages the peer has sent: a new edge for EPOLLET each.
+    pub fn arrivals(&self) -> u32 {
+        let st = self.st.lock().unwrap();
+        st.link
+            .as_ref()
+            .map_or(0, |l| l.shared().sent[l.side ^ 1].load(Ordering::SeqCst))
     }
 
     /// Next message from the connection or the pump; None = EOF.
@@ -1288,6 +1439,9 @@ impl Unix {
                 (false, None) => Vec::new(),
             };
             let data = m[HDR + flen + dlen..].to_vec();
+            if let Some(l) = &self.st.lock().unwrap().link {
+                l.took(data.len());
+            }
             let flagged = u32_at(&m, HDR - 4) & F_CRED != 0;
             return Ok(Some(Msg {
                 data,
@@ -1302,7 +1456,7 @@ impl Unix {
 
     /// recv: fills `buf`; returns (bytes, full message length, fds, sender addr, cred).
     pub fn recv(&self, p: Option<&Process>, buf: &mut [u8], flags: u32, nonblock: bool) -> R<Recv> {
-        let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+        let nonblock = nonblock || flags & MSG_DONTWAIT != 0 || self.nowait(0);
         let mut rx = self.rx.lock().unwrap();
         let mut out = Recv::default();
         let waitall = flags & MSG_WAITALL != 0 && !nonblock;
@@ -1471,8 +1625,20 @@ impl Unix {
     }
 
     /// Waits for input or a hangup on the connection, if there is one.
-    pub fn arm(&self, input: bool, set: &mut WaitSet) {
-        let conn = self.st.lock().unwrap().conn.clone();
+    pub fn arm(&self, input: bool, output: bool, set: &mut WaitSet) {
+        let (conn, link) = {
+            let st = self.st.lock().unwrap();
+            (st.conn.clone(), st.link.clone())
+        };
+        if output
+            && let Some(l) = link
+            && !self.writable(&l)
+        {
+            let room = l.want_room(self.buffer(7) as usize);
+            set.object(l, room);
+            // the event wakes one of those who wait
+            set.within(Duration::from_millis(10));
+        }
         if let Some(h) = conn {
             // unread data would end a wait for the hangup alone at once, every time
             if !input && pipe::available(h.0).is_some_and(|n| n > 0) {
@@ -1494,16 +1660,19 @@ impl Unix {
             Ok(rx) => rx.pending.is_some() || rx.raw.is_some() || rx.eof,
             Err(_) => false,
         };
-        let (conn, bound_dgram, listening) = {
+        let (conn, bound_dgram, listening, link) = {
             let st = self.st.lock().unwrap();
             (
                 st.conn.clone(),
                 self.ty == DGRAM && st.name.is_some(),
                 st.backlog.is_some(),
+                st.link.clone(),
             )
         };
         let (mut rcv, mut snd) = self.over();
-        let mut r = events & 4;
+        // shortcut: datagrams sent without a connection pair are always writable
+        let full = link.is_some_and(|l| !self.writable(&l));
+        let mut r = if full { 0 } else { events & 4 };
         if rx_ready {
             r |= events & 1;
         }
@@ -1584,6 +1753,7 @@ impl Unix {
             18 | 19 => Ok(self.option(opt, 1i32.to_le_bytes().to_vec())), // SO_*LOWAT
             20 | 21 => {
                 let us = self.timeo[opt as usize - 20].load(Ordering::Relaxed);
+                let us = if us == NOWAIT { 0 } else { us };
                 Ok([us / 1_000_000, us % 1_000_000]
                     .iter()
                     .flat_map(|v| v.to_le_bytes())
@@ -1670,10 +1840,7 @@ impl Unix {
                 .to_vec(),
             ),
             20 | 21 => {
-                let t: &[u8; 16] = val.get(..16).ok_or(EINVAL)?.try_into().unwrap();
-                let sec = i64::from_le_bytes(t[..8].try_into().unwrap()).max(0) as u64;
-                let usec = i64::from_le_bytes(t[8..].try_into().unwrap()).max(0) as u64;
-                let us = sec.saturating_mul(1_000_000).saturating_add(usec);
+                let us = crate::sockopt::timeout(val)?;
                 self.timeo[opt as usize - 20].store(us, Ordering::Relaxed);
                 Ok(())
             }
