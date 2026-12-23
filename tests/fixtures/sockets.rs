@@ -406,7 +406,48 @@ fn netlink() {
     unsafe { (close(fd), close(p[0]), close(p[1])) };
 }
 
+/// recvmsg() and recvfrom() of a datagram larger than the buffer.
+fn truncated_datagrams() {
+    const TRUNC: i32 = 0x20;
+    const PEEK: i32 = 2;
+    let r = ok(unsafe { socket(INET, DGRAM, 0) }) as i32;
+    let mut a = sa(&[127, 0, 0, 1], 0);
+    let mut len = a.len() as u32;
+    // SAFETY: a valid sockaddr_in of `len` bytes.
+    unsafe {
+        ok(bind(r, a.as_ptr(), len));
+        ok(getsockname(r, a.as_mut_ptr(), &mut len));
+    }
+    // (result, msg_flags) with `room` bytes of buffer
+    let msg = |room: usize, fl: i32| {
+        let mut buf = [0u8; 16];
+        let mut iov = [buf.as_mut_ptr() as usize, room];
+        // struct msghdr: name, namelen, iov, iovlen, control, controllen, flags
+        let mut m = [0u64, 0, iov.as_mut_ptr() as u64, 1, 0, 0, u64::MAX];
+        // SAFETY: m points at valid locals.
+        let n = ok(unsafe { syscall(47, r as i64, m.as_mut_ptr(), fl as i64) });
+        (n, m[6] as u32 as i32)
+    };
+    // SAFETY: valid buffer and sockaddr_in.
+    let put = || ok(unsafe { sendto(r, b"0123456789".as_ptr(), 10, 0, a.as_ptr(), len) } as i64);
+    put();
+    assert_eq!(msg(0, TRUNC | PEEK), (10, TRUNC));
+    assert_eq!(msg(4, PEEK), (4, TRUNC));
+    assert_eq!(msg(16, TRUNC | PEEK), (10, 0));
+    assert_eq!(msg(4, TRUNC), (10, TRUNC));
+    put();
+    assert_eq!(msg(4, 0), (4, TRUNC));
+    put();
+    let mut buf = [0u8; 4];
+    // SAFETY: valid buffer.
+    assert_eq!(ok(unsafe { recv(r, buf.as_mut_ptr(), 4, TRUNC) } as i64), 10);
+    assert_eq!(&buf, b"0123");
+    // SAFETY: our fd.
+    unsafe { close(r) };
+}
+
 fn main() {
+    truncated_datagrams();
     netlink();
     to_self();
     arguments();

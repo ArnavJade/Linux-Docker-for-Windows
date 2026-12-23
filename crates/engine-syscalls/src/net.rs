@@ -469,6 +469,23 @@ impl Sock {
         nonblock: bool,
         from: Option<&mut Vec<u8>>,
     ) -> R<usize> {
+        let n = self.recv_full(buf, flags, nonblock, from)?;
+        Ok(if flags & MSG_TRUNC != 0 {
+            n
+        } else {
+            n.min(buf.len())
+        })
+    }
+
+    /// As `recv`, but a datagram that did not fit answers more than the buffer holds: its
+    /// whole length with MSG_TRUNC, else just one more.
+    fn recv_full(
+        &self,
+        buf: &mut [u8],
+        flags: u32,
+        nonblock: bool,
+        from: Option<&mut Vec<u8>>,
+    ) -> R<usize> {
         let oob = flags & MSG_OOB != 0 && self.ty == 1;
         // nothing is ever queued there
         if flags & MSG_ERRQUEUE != 0 {
@@ -491,7 +508,11 @@ impl Sock {
             return Ok(got);
         }
         let wflags = (flags & 3) as i32; // MSG_OOB | MSG_PEEK
-        let len = buf.len().min(i32::MAX as usize) as i32;
+        // Winsock does not tell how long a datagram was: receive all of it
+        let mut whole = (self.ty == 2 && flags & MSG_TRUNC != 0 && buf.len() < 1 << 16)
+            .then(|| vec![0u8; 1 << 16]);
+        let to = whole.as_deref_mut().unwrap_or(&mut *buf);
+        let len = to.len().min(i32::MAX as usize) as i32;
         let mut addr = [0u8; 128];
         let mut alen = 128i32;
         let got = self.block(
@@ -503,7 +524,7 @@ impl Sock {
                 let n = unsafe {
                     ws::recvfrom(
                         self.s(),
-                        buf.as_mut_ptr(),
+                        to.as_mut_ptr(),
                         len,
                         wflags,
                         addr.as_mut_ptr() as _,
@@ -511,8 +532,8 @@ impl Sock {
                     )
                 };
                 match (n, if n == -1 { last() } else { 0 }) {
-                    (-1, 10040) if self.ty == 2 => Ok(len as usize), // WSAEMSGSIZE: datagram truncated
-                    (-1, 10022) if self.ty == 2 => Err(WSAEWOULDBLOCK), // not bound yet
+                    (-1, 10040) if self.ty == 2 => Ok(len as usize + 1), // WSAEMSGSIZE: truncated
+                    (-1, 10022) if self.ty == 2 => Err(WSAEWOULDBLOCK),  // not bound yet
                     (-1, WSAEWOULDBLOCK)
                         if self.ty == 2 && !nb && self.conn.rd_shut.load(Ordering::SeqCst) =>
                     {
@@ -529,6 +550,10 @@ impl Sock {
             Err(EAGAIN) if oob => return Err(EINVAL),
             r => r?,
         };
+        if let Some(w) = &whole {
+            let k = n.min(buf.len());
+            buf[..k].copy_from_slice(&w[..k]);
+        }
         if let Some(f) = from {
             *f = from_win(crate::bridge::peer(
                 addr[..(alen.max(0) as usize).min(128)].to_vec(),
@@ -977,8 +1002,19 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
     }
     let mut buf = vec![0u8; iov_total(p, iov, cnt)?];
     let mut from = Vec::new();
+    let mut mflags = 0i32;
     let n = match &f.kind {
-        FileKind::Socket(s) => s.recv(&mut buf, flags, f.nonblock(), Some(&mut from))?,
+        FileKind::Socket(s) => {
+            let full = s.recv_full(&mut buf, flags, f.nonblock(), Some(&mut from))?;
+            if full > buf.len() {
+                mflags = MSG_TRUNC as i32;
+            }
+            if flags & MSG_TRUNC != 0 {
+                full
+            } else {
+                full.min(buf.len())
+            }
+        }
         FileKind::Unix(u) => {
             let r = u.recv(Some(p), &mut buf, flags, f.nonblock())?;
             scatter(p, iov, cnt, &buf[..r.n])?;
@@ -1002,7 +1038,7 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
         _ => return Err(ENOTSOCK),
     };
     if !discards(f, flags) {
-        scatter(p, iov, cnt, &buf[..n])?;
+        scatter(p, iov, cnt, &buf[..n.min(buf.len())])?;
     }
     if name != 0 && !from.is_empty() {
         put_addr(p, name, msg + 8, &from)?;
@@ -1010,7 +1046,7 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
         write_val(m, msg + 8, &0u32)?;
     }
     write_val(m, msg + 40, &0u64)?; // msg_controllen: no ancillary data (no SCM_RIGHTS)
-    write_val(m, msg + 48, &0i32)?; // msg_flags
+    write_val(m, msg + 48, &mflags)?;
     Ok(n)
 }
 
