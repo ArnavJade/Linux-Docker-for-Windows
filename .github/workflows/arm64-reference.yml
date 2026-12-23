@@ -29,6 +29,6 @@ jobs:
               --tmpfs /q:size=1m -v "$PWD/target/fixtures-arm64:/f:ro" alpine:3.20 /f/$n > out.txt 2>&1 || rc=$?
             docker rm -f fx >/dev/null 2>&1 || true
             if grep -q "^$n OK" out.txt; then echo "ok   $n"
-            else echo "FAIL $n (exit $rc)"; tail -5 out.txt; fail="$fail $n"; fi
+            else echo "FAIL $n (exit $rc)"; tail -5 out.txt; fail="$fail%0A$n: $(tail -3 out.txt | tr '\n' ' ')"; fi
           done
           if [ -n "$fail" ]; then echo "::error title=fixtures that fail on arm64 Linux::$fail"; exit 1; fi
