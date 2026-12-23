@@ -331,11 +331,16 @@ impl Process {
         Ok(n)
     }
 
-    /// Creates or truncates a container file and writes `data` (resolv.conf etc.).
+    /// Creates or truncates a container file and writes `data` (resolv.conf etc.), but
+    /// never a file of the host: with `-v FILE:/etc/hosts` the container sees the user's.
     pub fn put_file(&self, path: &[u8], data: &[u8]) -> R<()> {
         use engine_abi::flags::{O_TRUNC, O_WRONLY};
         let f = match self.vfs.resolve(&[], path, true, &|| self.proc_info())? {
+            Target::Ov { comps, .. } if self.vfs.ov.mount_of(&comps).is_some() => return Ok(()),
             Target::Ov { comps, node } => self.vfs.open_node(comps, node, O_WRONLY | O_TRUNC)?,
+            Target::OvMissing { parent, .. } if self.vfs.ov.mount_of(&parent).is_some() => {
+                return Ok(());
+            }
             Target::OvMissing { parent, name } => {
                 let node = self.vfs.create_file(&parent, &name, 0o644, self.owner())?;
                 let mut comps = parent;

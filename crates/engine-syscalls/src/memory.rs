@@ -83,6 +83,9 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
     } else {
         At::Hint(addr)
     };
+    let limit = (flags & MAP_LOCKED != 0)
+        .then(|| lock_limit(p))
+        .transpose()?;
     let start = match &f {
         // MAP_STACK (thread stacks) is unnamed on Linux: only the main stack is
         // "[stack]", and musl Ruby takes the first "[stack]" line as its own.
@@ -92,6 +95,12 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
     };
     if flags & MAP_FIXED != 0 {
         crate::sysvshm::sync(p); // it may have been put over a segment
+    }
+    if let Some(max) = limit
+        && let Err(e) = p.mem.lock(start, start + page_up(len), max, false)
+    {
+        let _ = p.mem.unmap(start, len);
+        return Err(if e == ENOMEM { EAGAIN } else { e });
     }
     if flags & MAP_POPULATE != 0 {
         p.mem.populate(start, start + page_up(len));

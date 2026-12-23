@@ -221,7 +221,7 @@ impl Overlay {
     }
 
     /// The host mount containing `comps` (at or below its mount point) and the rest below it.
-    fn mount_of<'a>(&self, comps: &'a [Vec<u8>]) -> Option<(&HostMount, &'a [Vec<u8>])> {
+    pub fn mount_of<'a>(&self, comps: &'a [Vec<u8>]) -> Option<(&HostMount, &'a [Vec<u8>])> {
         let m = self
             .mounts
             .iter()

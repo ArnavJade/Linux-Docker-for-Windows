@@ -3,9 +3,6 @@
 //! name, `windows.resources`, no mounts. Linux specs work too.
 use serde_json::Value;
 
-/// Files that `winlinux run` writes itself, unless they are mounted read-only.
-const GENERATED: [&str; 3] = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"];
-
 fn strs(v: &Value) -> impl Iterator<Item = &str> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str)
 }
@@ -53,7 +50,7 @@ fn mount(m: &Value) -> Result<Vec<String>, String> {
             .is_some_and(|r| r.is_empty() || r.starts_with('/'))
     };
     let from = m["source"].as_str().unwrap_or("");
-    let mut ro = options.contains(&"ro") || options.contains(&"readonly");
+    let ro = options.contains(&"ro") || options.contains(&"readonly");
     match m["type"].as_str().unwrap_or("") {
         "proc" | "sysfs" | "devpts" | "mqueue" | "cgroup" | "cgroup2" => Ok(vec![]),
         "tmpfs" if ["/dev", "/proc", "/sys"].into_iter().any(below) => Ok(vec![]), // built in
@@ -67,7 +64,6 @@ fn mount(m: &Value) -> Result<Vec<String>, String> {
             if !std::path::Path::new(from).exists() {
                 return Err(format!("mount {to}: {from:?} does not exist"));
             }
-            ro |= GENERATED.contains(&to); // the file is the caller's: do not write to it
             let ro = if ro { "ro" } else { "rw" };
             Ok(vec!["-v".into(), format!("{from}:{to}:{ro}")])
         }
@@ -188,7 +184,7 @@ mod tests {
             "linux": {"resources": {"memory": {"limit": -1}, "cpu": {"quota": 50000, "period": 100000}, "pids": {"limit": 9}}}});
         let want = format!(
             "run --keep --cid c --network bridge -w / -u 5:6 --hostname h --tmpfs /run:mode=755,size=64m \
-             -v {0}:/data:ro -v {0}:/etc/hosts:ro --cpus 0.5 --pids-limit 9 --entrypoint '' i id",
+             -v {0}:/data:ro -v {0}:/etc/hosts:rw --cpus 0.5 --pids-limit 9 --entrypoint '' i id",
             dir.replace(' ', "+")
         );
         assert_eq!(run(&s, false, "c", "i").unwrap(), args(&want));

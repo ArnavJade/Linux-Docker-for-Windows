@@ -39,7 +39,11 @@ fn sys(nr: i64, a: [i64; 6]) -> i64 {
     // SAFETY: every caller passes valid arguments, or wrong ones the kernel refuses.
     unsafe {
         let r = syscall(nr, a[0], a[1], a[2], a[3], a[4], a[5]);
-        if r == -1 { -(*__errno_location() as i64) } else { r }
+        if r == -1 {
+            -(*__errno_location() as i64)
+        } else {
+            r
+        }
     }
 }
 fn mmap(at: i64, pages: i64, prot: i64, flags: i64, fd: i32, off: i64) -> i64 {
@@ -115,8 +119,14 @@ fn shared_at_any_page() {
     let a = anon(8, PRIVATE);
     number(a, 8);
     // file page 5 over page 2 of private memory, shared memory over page 4
-    assert_eq!(mmap(a + 2 * PG, 1, RW, SHARED | FIXED, f.as_raw_fd(), 5), a + 2 * PG);
-    assert_eq!(mmap(a + 4 * PG, 1, RW, SHARED | FIXED | ANON, -1, 0), a + 4 * PG);
+    assert_eq!(
+        mmap(a + 2 * PG, 1, RW, SHARED | FIXED, f.as_raw_fd(), 5),
+        a + 2 * PG
+    );
+    assert_eq!(
+        mmap(a + 4 * PG, 1, RW, SHARED | FIXED | ANON, -1, 0),
+        a + 4 * PG
+    );
     put(a + 2 * PG, 77);
     put(a + 4 * PG, 55);
     assert_eq!(pages(a, 8), [1, 2, 77, 4, 55, 6, 7, 8]);
@@ -171,7 +181,10 @@ fn split_and_move() {
     assert_eq!(mprotect(q + PG, 4, RW), 0);
     assert_eq!(pages(q + PG, 4), [1, 2, 3, 4]);
     let r = mremap(q + PG, 4, 4, 5, 0);
-    assert_eq!((pages(r, 4), pages(q + PG, 4)), (vec![1, 2, 3, 4], vec![0; 4]));
+    assert_eq!(
+        (pages(r, 4), pages(q + PG, 4)),
+        (vec![1, 2, 3, 4], vec![0; 4])
+    );
 }
 
 fn file_changes_size() {
@@ -216,14 +229,18 @@ fn executable() {
     for (at, fd) in [(SHARED, f.as_raw_fd()), (SHARED | ANON, -1)] {
         let w = mmap(0, 1, RWX, at, fd, 0);
         assert!(w > 0, "{w}");
-        code.iter().enumerate().for_each(|(i, c)| put(w + i as i64, *c));
+        code.iter()
+            .enumerate()
+            .for_each(|(i, c)| put(w + i as i64, *c));
         assert_eq!(run(w), 42);
     }
     // a second view of a memfd, first without the right to execute (a JIT's double mapping)
     let m = sys(319, [c"jit".as_ptr() as i64, 0, 0, 0, 0, 0]) as i32;
     assert_eq!(sys(77, [m as i64, PG, 0, 0, 0, 0]), 0);
     let (w, x) = (mmap(0, 1, RW, SHARED, m, 0), mmap(0, 1, R, SHARED, m, 0));
-    code.iter().enumerate().for_each(|(i, c)| put(w + i as i64, *c));
+    code.iter()
+        .enumerate()
+        .for_each(|(i, c)| put(w + i as i64, *c));
     assert_eq!(mprotect(x, 1, 5), 0);
     assert_eq!(run(x), 42);
     child(|| assert_eq!(run(x), 42));
@@ -315,6 +332,9 @@ fn locks() {
     assert_eq!(sys(151, [0; 6]), -EINVAL);
     assert_eq!(sys(152, [0; 6]), 0);
     assert_eq!(locked(), 0);
+    let b = sys(9, [0, 2 * PG, 3, PRIVATE | 0x20 | 0x2000, -1, 0]); // MAP_LOCKED
+    assert_eq!((core(b, 2), locked()), ((0, vec![1, 1]), 8));
+    assert_eq!(munmap(b, 2), 0);
     assert_eq!(munmap(a + 2 * PG, 1), 0);
     assert_eq!(core(a, 4).0, -ENOMEM);
     assert_eq!(lock(149, a, 4, 0), -ENOMEM);
