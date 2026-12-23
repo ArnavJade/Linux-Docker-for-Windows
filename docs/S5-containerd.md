@@ -17,10 +17,10 @@
    version = 3
    [proxy_plugins.winlinux]
      type = 'snapshot'
-     address = '\\.\pipe\winlinux-snapshotter'
+     address = '\\.\pipe\winlinux@snapshotter'
    [proxy_plugins.winlinux-diff]
      type = 'diff'
-     address = '\\.\pipe\winlinux-snapshotter'
+     address = '\\.\pipe\winlinux@snapshotter'
    [plugins.'io.containerd.service.v1.diff-service']
      default = ['winlinux-diff', 'windows', 'windows-lcow']
    # for `ctr images pull` without --local
@@ -33,8 +33,10 @@
    differ `windows`) if you pull Windows images too.
 3. Start `winlinux-snapshotter.exe`, then containerd, as the same user or both as a service:
    ```
-   winlinux-snapshotter [--address \\.\pipe\winlinux-snapshotter] [--root DIR] [--content DIR]
+   winlinux-snapshotter [--address \\.\pipe\winlinux@snapshotter] [--root DIR] [--content DIR]
    ```
+   Another pipe name needs an `@` too: Go's gRPC sends the name percent-encoded as `:authority`, which the crate `h2`
+   refuses otherwise (PROTOCOL_ERROR).
    `--root`: its files, default `%LOCALAPPDATA%\winlinux-containerd`. `--content`: containerd's content store, default
    `%ProgramData%\containerd\root\io.containerd.content.v1.content`; needed when containerd's `root` is another one.
 

@@ -383,9 +383,13 @@ pub async fn serve(s: Snapshots, pipe: &str) -> io::Result<()> {
     pipe::accept(first, pipe, client).await
 }
 
+/// gRPC clients in Go send the percent-encoded address as `:authority`, and `h2` refuses a `%`
+/// that no `@` follows. Any other pipe name needs an `@` as well.
+const ADDRESS: &str = r"\\.\pipe\winlinux@snapshotter";
+
 pub fn main() {
     let dir = |var: &str, d: &str| PathBuf::from(std::env::var_os(var).unwrap_or_default()).join(d);
-    let mut address = r"\\.\pipe\winlinux-snapshotter".to_string();
+    let mut address = ADDRESS.to_string();
     let mut root = dir("LOCALAPPDATA", "winlinux-containerd");
     let mut content = dir(
         "ProgramData",
@@ -412,5 +416,17 @@ pub fn main() {
     if let Err(e) = run() {
         eprintln!("winlinux-snapshotter: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn go_can_name_the_pipe() {
+        // `encodeAuthority` of grpc-go for "npipe://" + the address with slashes
+        let sent = |a: &str| format!("npipe:%2F%2F{}", a.replace('\\', "%2F"));
+        let ok = |a: &str| sent(a).parse::<http::uri::Authority>().is_ok();
+        assert!(ok(super::ADDRESS));
+        assert!(!ok(r"\\.\pipe\winlinux-snapshotter"));
     }
 }

@@ -18,10 +18,10 @@ root = '$win/root'
 state = '$win/state'
 [proxy_plugins.winlinux]
   type = 'snapshot'
-  address = '\\\\.\\pipe\\winlinux-snapshotter'
+  address = '\\\\.\\pipe\\winlinux@snapshotter'
 [proxy_plugins.winlinux-diff]
   type = 'diff'
-  address = '\\\\.\\pipe\\winlinux-snapshotter'
+  address = '\\\\.\\pipe\\winlinux@snapshotter'
 [plugins.'io.containerd.service.v1.diff-service']
   default = ['winlinux-diff', 'windows', 'windows-lcow']
 [[plugins.'io.containerd.transfer.v1.local'.unpack_config]]
@@ -50,6 +50,9 @@ check() { # NAME WANTED-CODE WANTED-OUTPUT COMMAND... (stdin goes to the command
     echo "containerd:"; tail -n +$from containerd.log | grep -v 'level=debug' | tail -c 1500
     echo "snapshotter:"; tail -c 500 snapshotter.log; } | say error "$name" 
 }
+stopped() { # TASK: `kill` only sends the signal, and `delete` wants the task to have ended
+  for _ in $(seq 50); do ctr tasks ls | grep -q "^$1 .*STOPPED" && return; sleep 0.2; done
+}
 image=docker.io/library/alpine:3.20
 run="ctr run --snapshotter winlinux --runtime io.containerd.winlinux.v1"
 
@@ -77,16 +80,19 @@ check running 0 3 bash -c "ctr tasks ls | grep -c RUNNING" </dev/null
 check exec 5 hello ctr tasks exec --exec-id e1 c1 /bin/sh -c 'cat; exit 5' <<<hello
 check exec-ps 0 "*" ctr tasks exec --exec-id e2 c1 ps </dev/null
 check kill-term 0 "*" ctr tasks kill -s SIGTERM c1 </dev/null
+stopped c1
 check delete-code 3 "*" ctr tasks delete c1 </dev/null
 check delete-running 1 "*" ctr tasks delete c2 </dev/null
 check kill-kill 0 "*" ctr tasks kill -s SIGKILL c2 </dev/null
+stopped c2
 check delete-killed 137 "*" ctr tasks delete c2 </dev/null
 check start-again 0 "*" ctr tasks start -d c2 </dev/null
 check delete-force 137 "*" ctr tasks delete -f c2 </dev/null
 check delete-force-3 137 "*" ctr tasks delete -f c3 </dev/null
 check containers-delete 0 "*" ctr containers delete c1 c2 c3 </dev/null
-check nothing-left 0 "" ctr snapshots --snapshotter winlinux ls -q </dev/null
+check no-active-snapshots 0 "" bash -c "ctr snapshots --snapshotter winlinux ls | awk 'NR > 1 && !/Committed/'" </dev/null
 check image-delete 0 "*" ctr images rm --sync $image "docker.io/library/alpine@$manifest" </dev/null
+check nothing-left 0 "" bash -c "ctr snapshots --snapshotter winlinux ls | awk 'NR > 1'" </dev/null
 sleep 2
 check shims-gone 1 "" bash -c 'tasklist | grep -i "containerd-shim-winlinux\|winlinux.exe"' </dev/null
 
