@@ -40,7 +40,7 @@ pub fn slice_mut(mem: &GuestMemory, addr: u64, len: usize) -> R<&mut [u8]> {
 
 /// The bytes from `addr` on, `len` at most, that `prot` allows: a transfer stops where the
 /// buffer does. EFAULT if there is none.
-fn usable(mem: &GuestMemory, addr: u64, len: usize, prot: u32) -> R<usize> {
+pub(crate) fn usable(mem: &GuestMemory, addr: u64, len: usize, prot: u32) -> R<usize> {
     if len == 0 || mem.check(addr, len as u64, prot) {
         return Ok(len);
     }

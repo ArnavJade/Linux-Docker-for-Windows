@@ -736,7 +736,7 @@ fn write_snapshot<T: Write>(
     }
     o.bytes(&p.exe.lock().unwrap())?;
     o.bytes(&p.cmdline.lock().unwrap())?;
-    o.bytes(&p.comm.lock().unwrap())?;
+    o.bytes(&p.comm_of(crate::current_tid()))?;
     o.u64(p.umask.load(Ordering::Relaxed) as u64)?;
     {
         let c = p.cred.lock().unwrap();
@@ -756,6 +756,7 @@ fn write_snapshot<T: Write>(
     o.bytes(&crate::seccomp::save())?;
     o.u64(p.attrs.dumpable.load(Ordering::SeqCst) as u64)?;
     o.u64(p.attrs.persona.load(Ordering::SeqCst) as u64)?;
+    o.u64(p.attrs.auxv.load(Ordering::SeqCst))?;
     o.bytes(&p.environ.lock().unwrap())?;
     {
         let s = p.sig.lock().unwrap();
@@ -1126,6 +1127,7 @@ pub fn child_main(
     p.attrs
         .persona
         .store(i.u64().map_err(e)? as u32, Ordering::SeqCst);
+    p.attrs.auxv.store(i.u64().map_err(e)?, Ordering::SeqCst);
     *p.environ.lock().unwrap() = i.bytes().map_err(e)?;
     {
         let mut s = p.sig.lock().unwrap();

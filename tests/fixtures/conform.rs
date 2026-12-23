@@ -28,6 +28,8 @@ unsafe extern "C" {
 
 const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
+const ESRCH: i32 = 3;
+const EIO: i32 = 5;
 const EBADF: i32 = 9;
 const ECHILD: i32 = 10;
 const EAGAIN: i32 = 11;
@@ -429,6 +431,94 @@ fn faults() {
     }
 }
 
+/// /proc/<pid>: links, files that can be written, a thread's own name, memory of a process.
+fn procfs() {
+    use std::os::unix::fs::MetadataExt;
+    let me = std::process::id();
+    let get = |f: &str| std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{f}: {e}"));
+    let link = |f: &str| std::fs::read_link(f).unwrap().to_str().unwrap().to_string();
+    assert_eq!(link("/proc/self"), me.to_string());
+    assert_eq!(link("/proc/thread-self"), format!("{me}/task/{me}"));
+    assert_eq!(link("/proc/mounts"), "self/mounts");
+    assert_eq!(std::fs::metadata("/proc").unwrap().ino(), 1);
+    assert_eq!(get("/proc/self/../self/uid_map").split_whitespace().next(), Some("0"));
+    let pid_ns = link("/proc/self/ns/pid");
+    assert_eq!(
+        pid_ns,
+        format!("pid:[{}]", std::fs::metadata("/proc/self/ns/pid").unwrap().ino())
+    );
+    let refused = |f: &str, v: &str| std::fs::write(f, v).unwrap_err().raw_os_error();
+    assert_eq!(refused("/proc/self/oom_score_adj", "2000"), Some(EINVAL));
+    std::fs::write("/proc/self/oom_score_adj", "300").unwrap();
+    assert_eq!(get("/proc/self/oom_score_adj"), "300\n");
+    let st = child(|| (get("/proc/self/oom_score_adj") != "300\n") as i32);
+    assert_eq!(st, 0, "a child has the parent's oom_score_adj");
+
+    // a thread's name is its own, and any thread of the process may change it
+    let name = get("/proc/self/comm");
+    let (tid, end) = (AtomicI32::new(0), AtomicU32::new(0));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tid.store(sc(186, &[]).unwrap() as i32, SeqCst);
+            while end.load(SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        while tid.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        let dir = format!("/proc/self/task/{}", tid.load(SeqCst));
+        assert_eq!(get(&format!("{dir}/comm")), name);
+        std::fs::write(format!("{dir}/comm"), "a name of 20 letters").unwrap();
+        assert_eq!(get(&format!("{dir}/comm")), "a name of 20 le\n");
+        assert_eq!(get("/proc/self/comm"), name);
+        let status = get(&format!("{dir}/status"));
+        assert!(status.contains(&format!("\nTgid:\t{me}\n")), "{status}");
+        end.store(1, SeqCst);
+    });
+
+    let f = open("/tmp/c/info", 0o102 | 0o2000000).unwrap(); // O_CREAT|O_RDWR|O_CLOEXEC
+    (&f).write_all(b"12345").unwrap();
+    let info = get(&format!("/proc/self/fdinfo/{}", f.as_raw_fd()));
+    assert!(info.starts_with("pos:\t5\nflags:\t02100002\n"), "{info}");
+    let auxv = std::fs::read("/proc/self/auxv").unwrap();
+    let page = auxv.chunks(16).find(|e| e[0] == 6 && e[1..8] == [0; 7]).unwrap();
+    assert_eq!(page[8..], 4096u64.to_le_bytes(), "AT_PAGESZ");
+
+    // the memory of this process and of a child
+    let mut word = *b"hello";
+    let mut mem = std::fs::OpenOptions::new().read(true).write(true).open("/proc/self/mem").unwrap();
+    let at = std::hint::black_box(word.as_mut_ptr()) as usize;
+    let mut out = [0u8; 5];
+    mem.seek(std::io::SeekFrom::Start(at as u64)).unwrap();
+    mem.read_exact(&mut out).unwrap();
+    assert_eq!(&out, b"hello");
+    mem.seek(std::io::SeekFrom::Start(16)).unwrap();
+    assert_eq!(mem.read(&mut out).unwrap_err().raw_os_error(), Some(EIO));
+    // SAFETY: fork in a process with one thread; the child waits, looks and ends.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        // SAFETY: `word` is alive.
+        while unsafe { std::ptr::read_volatile(at as *const [u8; 5]) } != *b"world" {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // SAFETY: ends the child.
+        unsafe { _exit(7) };
+    }
+    let local = [out.as_mut_ptr() as usize, 5];
+    let remote = [at, 5, 16, 5];
+    let args = |n: usize| [pid as usize, local.as_ptr() as usize, 1, remote.as_ptr() as usize, n, 0];
+    assert_eq!(sc(310, &args(1)), Ok(5), "process_vm_readv");
+    assert_eq!(&out, b"hello");
+    out = *b"world";
+    assert_eq!(sc(311, &args(2)), Ok(5), "process_vm_writev");
+    let mut st = 0;
+    // SAFETY: `st` is a valid place for the status.
+    assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+    assert_eq!(st, 7 << 8);
+    assert_eq!(sc(310, &args(1)), Err(ESRCH));
+}
+
 fn main() {
     std::fs::create_dir_all("/tmp/c/d").unwrap();
     let only = std::env::var("ONLY").unwrap_or_default();
@@ -440,6 +530,7 @@ fn main() {
         ("waits", waits),
         ("maps", maps),
         ("faults", faults),
+        ("procfs", procfs),
     ] {
         if only.is_empty() || only == name {
             f();

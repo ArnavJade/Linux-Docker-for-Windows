@@ -121,6 +121,23 @@ fn sysctl(key: &str, hostname: &[u8]) -> Option<String> {
             "kernel/printk" => "4\t4\t1\t7".into(),
             "kernel/tainted" | "kernel/panic" => "0".into(),
             "kernel/core_pattern" => "core".into(),
+            "kernel/randomize_va_space" => "2".into(),
+            "kernel/perf_event_paranoid" => "4".into(),
+            "kernel/kptr_restrict" | "kernel/dmesg_restrict" => "1".into(),
+            "kernel/yama/ptrace_scope" => "1".into(),
+            "kernel/unprivileged_bpf_disabled" => "2".into(),
+            "kernel/sched_rt_period_us" => "1000000".into(),
+            "kernel/sched_rt_runtime_us" => "950000".into(),
+            "kernel/keys/maxkeys" => "200".into(),
+            "kernel/keys/maxbytes" => "20000".into(),
+            "user/max_user_namespaces" => "126877".into(),
+            "vm/mmap_min_addr" => "65536".into(),
+            "vm/nr_hugepages" => "0".into(),
+            "fs/suid_dumpable" => "0".into(),
+            "fs/protected_hardlinks" | "fs/protected_symlinks" => "1".into(),
+            "fs/protected_fifos" => "1".into(),
+            "fs/protected_regular" => "2".into(),
+            "fs/lease-break-time" => "45".into(),
             "kernel/random/uuid" => {
                 let mut b = [0u8; 16];
                 getrandom(&mut b);
@@ -195,6 +212,25 @@ const SYSCTL_KEYS: &[&str] = &[
     "kernel/tainted",
     "kernel/panic",
     "kernel/core_pattern",
+    "kernel/randomize_va_space",
+    "kernel/perf_event_paranoid",
+    "kernel/kptr_restrict",
+    "kernel/dmesg_restrict",
+    "kernel/yama/ptrace_scope",
+    "kernel/unprivileged_bpf_disabled",
+    "kernel/sched_rt_period_us",
+    "kernel/sched_rt_runtime_us",
+    "kernel/keys/maxkeys",
+    "kernel/keys/maxbytes",
+    "user/max_user_namespaces",
+    "vm/mmap_min_addr",
+    "vm/nr_hugepages",
+    "fs/suid_dumpable",
+    "fs/protected_hardlinks",
+    "fs/protected_symlinks",
+    "fs/protected_fifos",
+    "fs/protected_regular",
+    "fs/lease-break-time",
     "kernel/random/uuid",
     "kernel/random/boot_id",
     "kernel/random/entropy_avail",
@@ -243,9 +279,20 @@ pub fn sys(rest: &[&[u8]], hostname: &[u8]) -> Option<VNode> {
     if let Some(v) = sysctl(&key, hostname) {
         return Some(VNode::File(v.into_bytes()));
     }
-    let prefix = if key.is_empty() { key } else { key + "/" };
+    listing(&key, SYSCTL_KEYS.iter().copied())
+}
+
+/// The directory `key` of a tree given by the paths of its files.
+fn listing<'a>(key: &str, files: impl Iterator<Item = &'a str>) -> Option<VNode> {
+    let prefix = match key {
+        "" => String::new(),
+        k => format!("{k}/"),
+    };
     let mut names: Vec<(Vec<u8>, u8)> = Vec::new();
-    for k in SYSCTL_KEYS.iter().filter_map(|k| k.strip_prefix(&prefix)) {
+    for k in files.filter_map(|k| k.strip_prefix(&prefix)) {
+        if k.is_empty() {
+            return Some(VNode::Dir(names)); // "dir/": an empty directory
+        }
         let (name, t) = match k.split_once('/') {
             Some((d, _)) => (d, 4),
             None => (k, 8),
@@ -255,6 +302,176 @@ pub fn sys(rest: &[&[u8]], hostname: &[u8]) -> Option<VNode> {
         }
     }
     (!names.is_empty()).then_some(VNode::Dir(names))
+}
+
+/// CPUs as sysfs lists them: "0-3,8".
+fn cpu_list(cpus: &[usize]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut k = 0;
+    while k < cpus.len() {
+        let from = cpus[k];
+        while k + 1 < cpus.len() && cpus[k + 1] == cpus[k] + 1 {
+            k += 1;
+        }
+        out.push(match cpus[k] {
+            to if to == from => from.to_string(),
+            to => format!("{from}-{to}"),
+        });
+        k += 1;
+    }
+    out.join(",") + "\n"
+}
+
+/// CPUs of a machine with `n` as sysfs masks them: 32 bits a group, the highest first.
+fn cpu_mask(cpus: &[usize], n: usize) -> String {
+    let words: Vec<String> = (0..n.div_ceil(32))
+        .rev()
+        .map(|w| {
+            let bits = cpus.iter().filter(|&&c| c / 32 == w);
+            let width = if n >= 32 { 8 } else { n.div_ceil(4) };
+            format!("{:0width$x}", bits.fold(0u32, |m, c| m | 1 << (c % 32)))
+        })
+        .collect();
+    words.join(",") + "\n"
+}
+
+/// /sys but /sys/fs: CPUs, the memory node, huge pages and network interfaces, which C
+/// libraries, language runtimes and monitoring agents read.
+/// shortcut: one package and one node, no cache and no frequency directories.
+pub fn sysfs(rest: &[&[u8]]) -> Option<VNode> {
+    let key = rest
+        .iter()
+        .map(|c| String::from_utf8_lossy(c))
+        .collect::<Vec<_>>()
+        .join("/");
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let all: Vec<usize> = (0..n).collect();
+    let (list, mask) = (cpu_list(&all), cpu_mask(&all, n));
+    let mut f: Vec<(String, String)> = Vec::new();
+    let mut add = |k: String, v: &str| f.push((k, v.to_string()));
+    let cpu = "devices/system/cpu";
+    for (k, v) in [
+        ("online", &*list),
+        ("possible", &list),
+        ("present", &list),
+        ("offline", "\n"),
+        ("isolated", "\n"),
+        ("kernel_max", "8191\n"),
+    ] {
+        add(format!("{cpu}/{k}"), v);
+    }
+    let core_of = topology(n).1;
+    for (i, core) in core_of.iter().enumerate() {
+        let twins: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&c| core_of[c] == *core)
+            .collect();
+        let (tl, tm) = (cpu_list(&twins), cpu_mask(&twins, n));
+        if i > 0 {
+            add(format!("{cpu}/cpu{i}/online"), "1\n");
+        }
+        for (k, v) in [
+            ("core_id", &*format!("{core}\n")),
+            ("physical_package_id", "0\n"),
+            ("die_id", "0\n"),
+            ("core_cpus", &tm),
+            ("core_cpus_list", &tl),
+            ("thread_siblings", &tm),
+            ("thread_siblings_list", &tl),
+            ("core_siblings", &mask),
+            ("core_siblings_list", &list),
+            ("package_cpus", &mask),
+            ("package_cpus_list", &list),
+        ] {
+            add(format!("{cpu}/cpu{i}/topology/{k}"), v);
+        }
+    }
+    let node = "devices/system/node";
+    for k in [
+        "online",
+        "possible",
+        "has_cpu",
+        "has_memory",
+        "has_normal_memory",
+    ] {
+        add(format!("{node}/{k}"), "0\n");
+    }
+    let (total, _, free, ..) = crate::vfs::host_mem();
+    let used = total.saturating_sub(free);
+    let mem = format!(
+        "Node 0 MemTotal:       {:8} kB\nNode 0 MemFree:        {:8} kB\nNode 0 MemUsed:        {:8} kB\n",
+        total / 1024,
+        free / 1024,
+        used / 1024
+    );
+    for (k, v) in [
+        ("cpulist", &*list),
+        ("cpumap", &mask),
+        ("distance", "10\n"),
+        ("meminfo", &mem),
+    ] {
+        add(format!("{node}/node0/{k}"), v);
+    }
+    for dir in [
+        "block/",
+        "class/block/",
+        "dev/block/",
+        "dev/char/",
+        "module/",
+    ] {
+        add(dir.into(), "");
+    }
+    let huge = "kernel/mm/transparent_hugepage";
+    for (k, v) in [
+        ("enabled", "always madvise [never]\n"),
+        ("defrag", "always defer defer+madvise madvise [never]\n"),
+        ("hpage_pmd_size", "2097152\n"),
+    ] {
+        add(format!("{huge}/{k}"), v);
+    }
+    if key.is_empty() || key.starts_with("class") {
+        for i in crate::netlink::ifaces() {
+            let mac: Vec<String> = match i.mac.is_empty() {
+                true => vec!["00".into(); 6],
+                false => i.mac.iter().map(|b| format!("{b:02x}")).collect(),
+            };
+            let up = if i.loopback { "unknown\n" } else { "up\n" };
+            for (k, v) in [
+                ("address", &*format!("{}\n", mac.join(":"))),
+                ("carrier", "1\n"),
+                ("flags", &format!("{:#x}\n", i.flags & 0xffff)),
+                ("ifindex", &format!("{}\n", i.index)),
+                ("mtu", &format!("{}\n", i.mtu)),
+                ("operstate", up),
+                ("type", if i.loopback { "772\n" } else { "1\n" }),
+            ] {
+                add(format!("class/net/{}/{k}", i.name), v);
+            }
+        }
+    }
+    if let Some((_, v)) = f.iter().find(|(k, _)| *k == key) {
+        return Some(VNode::File(v.clone().into_bytes()));
+    }
+    listing(&key, f.iter().map(|(k, _)| k.as_str()))
+}
+
+/// Files of /proc itself that never change here.
+pub fn fixed(name: &[u8]) -> Option<&'static str> {
+    Some(match name {
+        b"cmdline" => "BOOT_IMAGE=/boot/vmlinuz root=/dev/sda1 ro quiet\n",
+        b"devices" => {
+            "Character devices:\n  1 mem\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n\
+             136 pts\n\nBlock devices:\n  8 sd\n"
+        }
+        b"diskstats" | b"locks" | b"misc" | b"modules" => "",
+        b"partitions" => "major minor  #blocks  name\n\n",
+        b"swaps" => "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n",
+        b"vmstat" => {
+            "pgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\noom_kill 0\n"
+        }
+        _ => return None,
+    })
 }
 
 /// Raw host table from GetExtendedTcpTable/GetExtendedUdpTable.
@@ -593,6 +810,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cpu_lists_and_masks() {
+        assert_eq!(cpu_list(&[0, 1, 2, 5, 7, 8]), "0-2,5,7-8\n");
+        assert_eq!(cpu_mask(&[0, 3], 6), "09\n");
+        assert_eq!(cpu_mask(&[0, 33], 40), "00000002,00000001\n");
+    }
+
+    #[test]
     fn cpuinfo_and_stat_look_like_linux() {
         let c = String::from_utf8(cpuinfo()).unwrap();
         let n = std::thread::available_parallelism().unwrap().get();
@@ -621,7 +845,7 @@ mod tests {
             panic!()
         };
         let names: Vec<_> = d.iter().map(|(n, _)| n.as_slice()).collect();
-        assert_eq!(names, [&b"kernel"[..], b"vm", b"net", b"fs"]);
+        assert_eq!(names, [&b"kernel"[..], b"user", b"vm", b"fs", b"net"]);
         assert!(matches!(f("kernel/random"), Some(VNode::Dir(_))));
         assert!(f("kernel/nope").is_none());
         let Some(VNode::File(u)) = f("kernel/random/uuid") else {

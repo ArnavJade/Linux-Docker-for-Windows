@@ -132,7 +132,7 @@ impl Process {
         gpath(&self.mem, addr)
     }
 
-    fn fstat_file(&self, f: &OpenFile) -> Stat {
+    pub(crate) fn fstat_file(&self, f: &OpenFile) -> Stat {
         match &f.kind {
             FileKind::Host { node, comps, .. } => {
                 let mut s = self.live_stat(comps, node);
@@ -455,6 +455,21 @@ impl Process {
                 if flags & O_DIRECTORY != 0 && !matches!(node, VNode::Dir(_)) {
                     return Err(ENOTDIR);
                 }
+                if matches!(node, VNode::File(_)) && flags & O_PATH == 0 {
+                    let write = flags & (O_ACCMODE | O_TRUNC) != 0;
+                    // Docker mounts them read-only
+                    if write && (path.starts_with(b"/sys/") || path.starts_with(b"/proc/sys/")) {
+                        return Err(EROFS);
+                    }
+                    let s = virt_stat(&path, &node);
+                    let i = engine_vfs::inode::Inode {
+                        mode: s.st_mode,
+                        uid: s.st_uid,
+                        gid: s.st_gid,
+                        ..Default::default()
+                    };
+                    self.may(&i, crate::perm::open_mask(flags))?;
+                }
                 self.open_virt(path, node, flags)?
             }
         };
@@ -524,6 +539,7 @@ impl Process {
                 let off = match whence {
                     SEEK_SET => off,
                     SEEK_CUR => *f.pos.lock().unwrap() as i64 + off,
+                    SEEK_END => self.vfs.dir_entries(&f)?.len() as i64 + off,
                     _ => return Err(EINVAL),
                 };
                 if off < 0 {
@@ -534,6 +550,12 @@ impl Process {
                 }
                 *f.pos.lock().unwrap() = off as u64;
                 return ok(off);
+            }
+            // the memory of a process has no end
+            FileKind::Mem { path, .. }
+                if whence > SEEK_CUR && crate::procself::mem_of(path).is_some() =>
+            {
+                return Err(EINVAL);
             }
             _ => {}
         }
@@ -2445,26 +2467,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         157 => match a[0] {
             // PR_SET_NAME names the calling thread; the process comm (ps, pidof,
             // /proc/<pid>/comm) is the main thread's (B-G18).
-            // shortcut: no /proc/<pid>/task/<tid>/comm, and a new thread starts with the
-            // process comm rather than its creator's name.
             15 => {
                 let name: Vec<u8> = cstr(m, a[1], 16)?.into_iter().take(15).collect();
-                if crate::current_tid() == p.pid {
-                    *p.comm.lock().unwrap() = name;
-                    crate::proctab::update(p);
-                } else {
-                    THREAD_COMM.set(Some((p.epoch.load(Ordering::SeqCst), name)));
-                }
+                p.set_comm(crate::current_tid(), &name);
                 ok(0)
             }
             16 => {
-                let mut c = match THREAD_COMM.take() {
-                    Some((ep, n)) if ep == p.epoch.load(Ordering::SeqCst) => {
-                        THREAD_COMM.set(Some((ep, n.clone())));
-                        n
-                    }
-                    _ => p.comm.lock().unwrap().clone(),
-                };
+                let mut c = p.comm_of(crate::current_tid());
                 c.resize(16, 0);
                 write(m, a[1], &c)?;
                 ok(0)
@@ -2596,6 +2605,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(list.len())
         }
+        310 | 311 => crate::procself::vm_rw(p, a, nr == 311),
         188..=190 | 197..=199 => crate::xattr::change(p, nr, a),
         201 => {
             let t = now().as_secs();
@@ -3021,11 +3031,6 @@ fn clone3(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<Flow> {
         tls,
         pidfd,
     )?)
-}
-
-thread_local! {
-    /// prctl(PR_SET_NAME) of a non-main thread, tagged with the exec epoch.
-    static THREAD_COMM: std::cell::Cell<Option<(u32, Vec<u8>)>> = const { std::cell::Cell::new(None) };
 }
 
 /// The thread `tid` ends: marks the futexes of its robust list `head` that it still holds

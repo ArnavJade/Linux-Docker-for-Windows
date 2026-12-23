@@ -24,6 +24,7 @@ pub mod pipe;
 pub mod ports;
 pub mod procctl;
 pub mod procfs;
+pub mod procself;
 pub mod proctab;
 pub mod pty;
 pub mod relay;
@@ -50,7 +51,9 @@ mod xattr;
 
 use engine_abi::KSigaction;
 use engine_abi::errno::*;
-use engine_abi::flags::{PROT_EXEC, PROT_READ, PROT_WRITE};
+use engine_abi::flags::{
+    AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID, PROT_EXEC, PROT_READ, PROT_WRITE,
+};
 pub use engine_cpu::ThreadCtx;
 use engine_cpu::elf::{self, brk_base_after, build_stack, load_elf};
 use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend};
@@ -415,8 +418,26 @@ impl Process {
         let row = crate::proctab::get(self.pid).unwrap_or_default();
         let state = |s: bool| if s { proctab::SLEEPING } else { 0 };
         let tids: std::collections::BTreeMap<_, _> = (self.gthreads.lock().unwrap().iter())
-            .map(|(&t, e)| (t, state(e.sig.asleep.load(Ordering::SeqCst))))
+            .map(|(&t, e)| {
+                let t = vfs::Thread {
+                    tid: t,
+                    state: state(e.sig.asleep.load(Ordering::SeqCst)),
+                    blocked: e.sig.mask.load(Ordering::SeqCst),
+                    comm: e.sig.comm.lock().unwrap().clone(),
+                };
+                (t.tid, t)
+            })
             .collect();
+        // bit N-1 of each: signal N is ignored, has a handler
+        let mut sigs = [0u64; 3];
+        for (n, a) in self.sig.lock().unwrap().actions.iter().enumerate().skip(1) {
+            match a.handler {
+                0 => {}
+                1 => sigs[1] |= 1 << (n - 1),
+                _ => sigs[2] |= 1 << (n - 1),
+            }
+        }
+        sigs[0] = tids.get(&self.pid).map_or(0, |t| t.blocked);
         let c = self.cred.lock().unwrap();
         let me = crate::proctab::Info {
             pid: self.pid,
@@ -431,8 +452,9 @@ impl Process {
             comm: self.comm.lock().unwrap().clone(),
             cmdline: Vec::new(),
             job: 0, // a stopped process cannot read its own /proc
-            state: tids.get(&self.pid).copied().unwrap_or(0),
+            state: tids.get(&self.pid).map_or(0, |t| t.state),
             cred: Some(c.clone()),
+            sigs,
             ..row
         };
         drop(c);
@@ -448,6 +470,29 @@ impl Process {
             mem: self.mem.clone(),
             cwd: join(&self.cwd.lock().unwrap()),
             mounts,
+        }
+    }
+
+    /// PR_GET_NAME of thread `tid`.
+    pub fn comm_of(&self, tid: u32) -> Vec<u8> {
+        let own = match self.gthreads.lock().unwrap().get(&tid) {
+            Some(t) if tid != self.pid => t.sig.comm.lock().unwrap().clone(),
+            _ => Vec::new(),
+        };
+        if own.is_empty() {
+            return self.comm.lock().unwrap().clone();
+        }
+        own
+    }
+
+    /// PR_SET_NAME of thread `tid`: the main thread's is the name of the process.
+    /// shortcut: a thread cannot have an empty name.
+    pub fn set_comm(&self, tid: u32, name: &[u8]) {
+        if tid == self.pid {
+            *self.comm.lock().unwrap() = name.to_vec();
+            proctab::update(self);
+        } else if let Some(t) = self.gthreads.lock().unwrap().get(&tid) {
+            *t.sig.comm.lock().unwrap() = name.to_vec();
         }
     }
 
@@ -701,6 +746,27 @@ impl Process {
                 }
             }
             c.exec();
+            // what the C library asks to know if it runs set-user-ID (and then does not
+            // trust LD_PRELOAD and the like)
+            let at = rsp + 8 * (argv.len() + envp.len() + 3) as u64;
+            self.attrs.auxv.store(at, Ordering::SeqCst);
+            let secure = c.uid[1] != c.uid[0] || c.gid[1] != c.gid[0];
+            let ids = [
+                (AT_UID, c.uid[0]),
+                (AT_EUID, c.uid[1]),
+                (AT_GID, c.gid[0]),
+                (AT_EGID, c.gid[1]),
+                (AT_SECURE, secure as u32),
+            ];
+            for i in 0..32 {
+                let k: u64 = guest::read_val(&self.mem, at + i * 16)?;
+                if let Some((_, v)) = ids.iter().find(|(id, _)| *id == k) {
+                    guest::write_val(&self.mem, at + i * 16 + 8, &(*v as u64))?;
+                }
+                if k == 0 {
+                    break;
+                }
+            }
         }
         self.timers.clear_posix();
         self.aio.clear();
@@ -714,6 +780,7 @@ impl Process {
             .iter()
             .flat_map(|a| a.iter().copied().chain([0]))
             .collect();
+        signal::thread_sig().comm.lock().unwrap().clear();
         *self.comm.lock().unwrap() = path
             .rsplit(|&c| c == b'/')
             .next()
@@ -858,6 +925,7 @@ impl Process {
     pub fn spawn_thread(self: &Arc<Self>, ctx: Box<ThreadCtx>, tid: u32, clear_tid: u64) -> R<()> {
         let p = self.clone();
         let mask = signal::mask();
+        let comm = self.comm_of(current_tid());
         let epoch = EPOCH.get();
         self.threads.fetch_add(1, Ordering::SeqCst);
         std::thread::Builder::new()
@@ -868,6 +936,7 @@ impl Process {
                 CLEAR_TID.set(clear_tid);
                 EPOCH.set(epoch);
                 signal::init_thread(mask);
+                *signal::thread_sig().comm.lock().unwrap() = comm;
                 match p.thread_loop(ctx) {
                     ThreadEnd::Thread(_) | ThreadEnd::Zapped(_) => p.thread_exit(),
                     ThreadEnd::Group(e) => p.exit_now(e),

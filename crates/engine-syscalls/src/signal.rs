@@ -60,6 +60,8 @@ pub struct ThreadSig {
     pub robust: AtomicU64,
     /// It is in a blocking call: /proc shows S.
     pub asleep: std::sync::atomic::AtomicBool,
+    /// PR_SET_NAME of a thread; the main thread's name is the process's.
+    pub comm: std::sync::Mutex<Vec<u8>>,
 }
 
 impl Default for ThreadSig {
@@ -71,6 +73,7 @@ impl Default for ThreadSig {
             queued: Default::default(),
             robust: 0.into(),
             asleep: false.into(),
+            comm: Default::default(),
         }
     }
 }

@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::*;
 
 const SLOTS: usize = 1024;
-const CMDLINE: usize = 416;
+const CMDLINE: usize = 408;
 
 #[repr(C)]
 struct Slot {
@@ -48,6 +48,9 @@ struct Slot {
     /// nice + 20 | policy << 8 (see `Info::nice`).
     sched: AtomicU32,
     ioprio: AtomicU32,
+    /// oom_score_adj (an i32).
+    oom: AtomicU32,
+    coredump: AtomicU32,
 }
 
 /// The process has exited.
@@ -61,6 +64,8 @@ const ORPHAN: u32 = 8;
 pub const EXECED: u32 = 16;
 /// `sched` of a new process: nice 0, SCHED_OTHER.
 const SCHED0: u32 = 20;
+/// `coredump` of a new process: what Linux dumps by default.
+const COREDUMP0: u32 = 0x33;
 const _: () = assert!(size_of::<Slot>() == 512);
 
 /// What the slot has no room for, in an array of its own: exe, cwd, root, limits
@@ -105,8 +110,14 @@ pub struct Info {
     pub sched: u32,
     pub affinity: u64,
     pub ioprio: u32,
+    pub oom: i32,
+    pub coredump: u32,
     /// Full credentials: only known for the calling process.
     pub cred: Option<crate::Cred>,
+    /// A thread's process, for its own files in task/; 0 = this is a process.
+    pub tgid: u32,
+    /// Blocked, ignored and caught signals: only known for the calling process.
+    pub sigs: [u64; 3],
 }
 
 struct Table {
@@ -172,7 +183,11 @@ impl Slot {
             sched: self.sched.load(SeqCst),
             affinity: self.affinity.load(SeqCst),
             ioprio: self.ioprio.load(SeqCst),
+            oom: self.oom.load(SeqCst) as i32,
+            coredump: self.coredump.load(SeqCst),
             cred: None,
+            tgid: 0,
+            sigs: [0; 3],
         }
     }
 
@@ -407,11 +422,13 @@ pub fn sched(pid: u32) -> Option<(&'static AtomicU32, &'static AtomicU64, &'stat
 fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): (u32, u32)) {
     let me = std::process::id();
     // a fork child starts with the parent's scheduling values
-    let inherit = my_slot().map_or((SCHED0, 0, 0), |s| {
+    let inherit = my_slot().map_or((SCHED0, 0, 0, 0, COREDUMP0), |s| {
         (
             s.sched.load(SeqCst),
             s.affinity.load(SeqCst),
             s.ioprio.load(SeqCst),
+            s.oom.load(SeqCst),
+            s.coredump.load(SeqCst),
         )
     });
     for (i, s) in t.slots.iter().enumerate() {
@@ -433,6 +450,8 @@ fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): 
             s.sched.store(inherit.0, SeqCst);
             s.affinity.store(inherit.1, SeqCst);
             s.ioprio.store(inherit.2, SeqCst);
+            s.oom.store(inherit.3, SeqCst);
+            s.coredump.store(inherit.4, SeqCst);
             s.ppid.store(ppid, SeqCst);
             s.pgid.store(pgid, SeqCst);
             s.sid.store(sid, SeqCst);
@@ -516,6 +535,20 @@ fn fill(s: &Slot, p: &Process) {
     put_bytes(&s.comm, &c16);
     let n = put_bytes(&s.cmdline, &p.cmdline.lock().unwrap());
     s.cmdline_len.store(n as u32, SeqCst);
+}
+
+/// oom_score_adj of a process (its children start with it).
+pub fn set_oom(pid: u32, v: i32) {
+    if let Some(s) = slot(pid) {
+        s.oom.store(v as u32, SeqCst);
+    }
+}
+
+/// coredump_filter of a process (its children start with it).
+pub fn set_coredump(pid: u32, v: u32) {
+    if let Some(s) = slot(pid) {
+        s.coredump.store(v, SeqCst);
+    }
 }
 
 pub const JOB_STOPPED: u32 = 1;
@@ -711,17 +744,20 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
     let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
     let kb = |b: u64| b / 1024;
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{} ({})\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
+        "Name:\t{}\nUmask:\t0022\nState:\t{} ({})\nTgid:\t{tgid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
          TracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n\
          VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t{:8} kB\nVmPin:\t       0 kB\nVmHWM:\t{:8} kB\n\
          VmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\n\
          VmData:\t{:8} kB\nVmStk:\t     132 kB\nVmExe:\t       0 kB\nVmLib:\t       0 kB\n\
          VmPTE:\t       0 kB\nVmSwap:\t       0 kB\n\
          Threads:\t{}\nSigQ:\t0/63438\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n\
+         SigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n\
          CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\n\
          NoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed_list:\t0-{}\n\
          voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
-        String::from_utf8_lossy(&i.comm),
+        String::from_utf8_lossy(&i.comm)
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n"),
         i.run_state().0,
         i.run_state().1,
         i.ppid,
@@ -741,6 +777,9 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
         kb(rss),
         kb(commit),
         i.threads.max(1),
+        i.sigs[0],
+        i.sigs[1],
+        i.sigs[2],
         k.inh,
         k.perm,
         k.eff,
@@ -748,6 +787,7 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
         k.nnp as u8,
         std::thread::available_parallelism().map_or(0, |n| n.get() - 1),
         pid = i.pid,
+        tgid = if i.tgid == 0 { i.pid } else { i.tgid },
     )
 }
 
