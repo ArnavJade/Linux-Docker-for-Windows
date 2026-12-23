@@ -1,5 +1,5 @@
 // What differs between x86-64 and arm64 at the system call border, checked through libc on
-// both: uname, struct stat, open flags, struct epoll_event, the signal context (registers
+// both: uname, struct stat and semid_ds, open flags, struct epoll_event, the signal context (registers
 // and vector state), async signals and code that is written while the program runs.
 use std::arch::asm;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -34,6 +34,8 @@ unsafe extern "C" {
     fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *const Event) -> i32;
     fn epoll_wait(ep: i32, ev: *mut Event, n: i32, ms: i32) -> i32;
     fn pipe(fds: *mut [i32; 2]) -> i32;
+    fn semget(key: i32, n: i32, flags: i32) -> i32;
+    fn semctl(id: i32, num: i32, cmd: i32, ...) -> i32;
     fn write(fd: i32, b: *const u8, n: usize) -> isize;
     fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
     fn setitimer(which: i32, new: *const [i64; 4], old: *mut [i64; 4]) -> i32;
@@ -115,6 +117,20 @@ fn events() {
             got,
             [(1, 0x1122_3344_5566_7788), (1, 0x99aa_bbcc_ddee_ff00)]
         );
+    }
+}
+
+fn semaphores() {
+    // SAFETY: the buffer is larger than struct semid_ds of either arch.
+    unsafe {
+        let id = semget(0, 3, 0o1600);
+        assert!(id >= 0);
+        let mut ds = [!0u64; 16];
+        assert_eq!(semctl(id, 0, 2, ds.as_mut_ptr()), 0); // IPC_STAT
+        let (nsems, words) = if ARM { (8, 11) } else { (10, 13) };
+        assert_eq!(ds[nsems], 3);
+        assert!(ds[words..].iter().all(|&w| w == !0), "written past the struct");
+        assert_eq!(semctl(id, 0, 0), 0); // IPC_RMID
     }
 }
 
@@ -221,6 +237,7 @@ fn main() {
     names();
     files();
     events();
+    semaphores();
     fault();
     busy();
     #[cfg(target_arch = "aarch64")]

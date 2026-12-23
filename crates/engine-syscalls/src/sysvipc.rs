@@ -645,10 +645,16 @@ pub fn semctl(p: &Process, id: i32, num: i32, cmd: u64, arg: u64) -> R<u64> {
             }
             let mut d = [0u8; 104];
             s.p.put(&mut d);
-            for (at, v) in [(48, s.otime), (64, s.ctime), (80, s.n as u64)] {
+            // x86-64 has a word of padding after each time, asm-generic (arm64) has none
+            let (at, size) = if engine_cpu::a64::active() {
+                ([48, 56, 64], 88)
+            } else {
+                ([48, 64, 80], 104)
+            };
+            for (at, v) in at.into_iter().zip([s.otime, s.ctime, s.n as u64]) {
                 d[at..at + 8].copy_from_slice(&v.to_le_bytes());
             }
-            write(m, arg, &d)?;
+            write(m, arg, &d[..size])?;
             return Ok(if cmd == 2 { 0 } else { s.p.id as u64 });
         }
         11 | 12 | 14 | 15 => {
