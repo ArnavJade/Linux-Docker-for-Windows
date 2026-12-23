@@ -12,11 +12,15 @@ path = "src/main.rs"
 [dependencies]
 engine-vfs.workspace = true
 engine-syscalls.workspace = true
+containerd-shim = { path = "../containerd-shim" }
 serde_json = "1"
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus"] }
-
-[dev-dependencies]
 tar = "0.4.47"
+bytes = "1"
+http = "1"
+h2 = "0.4"
+# pinned as in containerd-shim
+tokio = { version = "=1.54.1", features = ["rt", "io-util", "sync"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus"] }
 
 [lints]
 workspace = true

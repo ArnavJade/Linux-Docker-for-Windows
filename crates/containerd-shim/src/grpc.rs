@@ -64,7 +64,7 @@ pub fn unframe(b: &[u8]) -> Option<&[u8]> {
 }
 
 /// `grpc-message` is percent-encoded.
-fn percent(s: &str) -> String {
+pub fn percent(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b' '..=b'~' if b != b'%' => (b as char).to_string(),

@@ -24,7 +24,7 @@ fn errno(e: i32) -> io::Error {
 
 /// One tar entry. Names go into the header as raw bytes (the tar crate would turn a
 /// backslash into a slash on Windows) or, when too long for it, into pax records.
-fn entry(
+pub fn entry(
     b: &mut tar::Builder<impl Write>,
     path: &[u8],
     n: &Inode,

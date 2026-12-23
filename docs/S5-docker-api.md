@@ -93,8 +93,9 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - tmpfs (`--tmpfs`, `Mounts` type tmpfs): the same kind of filesystem in `containers/<cid>/tmpfs/<n>`, made
   anew at every start.
 - HostConfig.Memory / NanoCpus (or CpuQuota/CpuPeriod) / PidsLimit -> `--memory/--cpus/--pids-limit`.
-- Build (`build.rs`, `dockerfile.rs`): the classic builder API, so clients need `DOCKER_BUILDKIT=0` (also for
-  `docker compose build`). All instructions, multi-stage, `--target`, build args, ONBUILD, `ADD` of tar files. The
+- Build (`build.rs`, `dockerfile.rs`): `docker build`, `docker compose build` and buildx with its docker driver work without
+  settings. `buildkit.rs` speaks BuildKit's protocol (gRPC over `POST /grpc` and `POST /session`, D140) and lets the
+  same builder do the work as the classic API (`POST /build`, `DOCKER_BUILDKIT=0`). All instructions, multi-stage, `--target`, build args, ONBUILD, `ADD` of tar files. The
   context is unpacked into a throw-away layer; `COPY` makes a layer directly from it or from another stage
   (`engine_vfs::pack::copy_layer`); `RUN` is an ordinary container whose writable layer is committed
   (`pack::commit_container`). Cache: `<store>/buildcache/<key>` -> layer and date; the key chains the step
@@ -124,10 +125,11 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   its host part. The gateway is always 172.B.0.1.
 - A port is free for a moment between the daemon's test bind and the container's proxy binding it.
 - pause = SIGSTOP/SIGCONT to every guest process except pid 1 (init ignores both).
-- No BuildKit itself (`DOCKER_BUILDKIT=0`), but most of its Dockerfile syntax: here-documents, `ADD` of http(s) URLs with
-  `--checksum`, `RUN --mount` of type cache (a volume `buildcache-*`), bind and tmpfs. Limits: writes into a bind mount
-  end up in the layer (BuildKit drops them); a URL is loaded again by every build; a secret or ssh mount
-  that is not `required` is left out. Errors: required secrets, `RUN --security`, `ADD` of git or of xz/bzip2 archives,
+- The builder is not BuildKit: steps run one after the other, also of stages nobody needs; no `-o`/`--output` other than an image, no
+  cache import and export, attestations, `--build-context`, `--check`/`--call`, no platform but linux/amd64 (an error each,
+  except cache and attestations, which are ignored, as are `--shm-size` and `--ulimit`). `# syntax=` is ignored. `RUN --mount`: writes into
+  a bind mount end up in the layer (BuildKit drops them), a secret's mount point stays as an empty file, ssh is
+  missing. A URL in `ADD` is loaded again by every build. Errors: `RUN --security`, `ADD` of git or of xz/bzip2 archives,
   `COPY --exclude/--parents`.
 - `docker load` needs docker's manifest.json (no plain OCI layouts). `docker import` reads plain, gzip and zstd tars.
 - Image id is the manifest digest for pulled images, the config digest (as in docker) for built ones. Blobs of deleted layers stay on disk.

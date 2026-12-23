@@ -1,4 +1,5 @@
-//! `docker build` (the classic builder API: `DOCKER_BUILDKIT=0`) and `docker commit`.
+//! `docker build` and `docker commit`. The classic builder API (`DOCKER_BUILDKIT=0`) is here,
+//! BuildKit's is in `buildkit.rs`; both use `make`.
 //! A `RUN` step is an ordinary container whose writable layer becomes the image layer.
 use crate::api::{Resp::*, *};
 use crate::dockerfile::*;
@@ -435,6 +436,11 @@ struct Mounts {
     caches: Vec<(String, Comps, Perm)>,
     /// type=tmpfs: path and options.
     tmpfs: Map<String, Value>,
+    /// type=secret: files on the host that go with the step, and where the container sees them.
+    /// shortcut: the empty file they are mounted on stays in the layer.
+    secrets: Vec<(Cleanup, String)>,
+    /// type=secret,env=NAME
+    env: Vec<String>,
 }
 
 impl Copy {
@@ -480,32 +486,94 @@ impl Copy {
 
 // ------------------------------------------------------------ builder
 
+/// What a build reports.
+pub enum Say<'a> {
+    /// The number of the instruction (none for an ONBUILD trigger), of how many, its text.
+    Step(Option<usize>, usize, &'a str),
+    Cached,
+    /// The container of a RUN step.
+    Running(&'a str),
+    /// The image after a step.
+    Made(&'a str),
+    Log(&'a [u8]),
+    /// Nothing new; an error says that the client is gone.
+    Idle,
+}
+
+/// What to build.
+pub struct Job<'a> {
+    pub ctx: Unpacked,
+    /// The Dockerfile.
+    pub src: &'a str,
+    pub target: &'a str,
+    pub cache: bool,
+    pub pull: bool,
+    pub args: BTreeMap<String, String>,
+    pub labels: Value,
+    pub network: &'a str,
+    /// `--add-host`: NAME:ADDRESS
+    pub hosts: Vec<String>,
+    pub tags: &'a [&'a str],
+    /// Credentials for a registry.
+    pub auth: &'a dyn Fn(&str) -> Auth,
+    /// The secret with this id.
+    pub secret: &'a dyn Fn(&str) -> Option<Vec<u8>>,
+}
+
+/// Builds and tags; returns the image and its new names.
+pub fn make(
+    d: &Arc<Daemon>,
+    job: Job,
+    out: &mut dyn FnMut(Say) -> Res<()>,
+) -> Res<(Value, Vec<String>)> {
+    let mut b = Builder {
+        d,
+        out,
+        cache: job.cache,
+        hits: job.cache,
+        ctx: job.ctx,
+        build_args: job.args,
+        network: job.network.to_string(),
+        hosts: job.hosts,
+        stages: vec![],
+        pins: vec![],
+        auth: job.auth,
+        secret: job.secret,
+    };
+    let rec = b.run(job.src, job.target, job.pull, &job.labels)?;
+    let names = tag_all(d, &rec, job.tags)?;
+    Ok((rec, names))
+}
+
+/// The regular file `path` of a build context.
+pub fn text_file(ctx: &Unpacked, path: &str) -> io::Result<Option<String>> {
+    let node = found(ctx.overlay(), path).filter(|n| n.inode.is_reg());
+    let Some(node) = node else { return Ok(None) };
+    Ok(Some(match ctx.overlay().data_path(&node) {
+        Some(p) => String::from_utf8_lossy(&fs::read(p)?).into_owned(),
+        None => String::new(),
+    }))
+}
+
 struct Builder<'a> {
     d: &'a Arc<Daemon>,
-    conn: &'a mut Conn,
-    quiet: bool,
+    out: &'a mut dyn FnMut(Say) -> Res<()>,
     cache: bool,
     /// Cleared by the first step of a stage that is not in the cache.
     hits: bool,
     ctx: Unpacked,
     build_args: BTreeMap<String, String>,
     network: String,
+    hosts: Vec<String>,
     /// Finished stages: name and image.
     stages: Vec<(String, Img)>,
     /// By-id records that keep the layers made so far; removed at the end.
     pins: Vec<String>,
-    /// `X-Registry-Config`: registry -> credentials.
-    auths: Value,
+    auth: &'a dyn Fn(&str) -> Auth,
+    secret: &'a dyn Fn(&str) -> Option<Vec<u8>>,
 }
 
 impl Builder<'_> {
-    fn say(&mut self, s: &str) -> Res<()> {
-        if self.quiet {
-            return Ok(());
-        }
-        writeln!(self.conn, "{}", json!({"stream": s})).map_err(|e| format!("client gone: {e}"))
-    }
-
     /// Keeps `rec` until the build ends; returns the name it can be run under. The name is
     /// this build's own, so that builds at the same time do not remove each other's.
     fn pin(&mut self, rec: &Value) -> Res<String> {
@@ -535,19 +603,14 @@ impl Builder<'_> {
         if let Some(r) = find_image(self.d, name).filter(|_| !pull) {
             return Ok(Img::of(&r, esc));
         }
-        self.say(&format!("Pulling {name}\n"))?;
-        let auth = |registry: &str| {
-            let mut all = self.auths.as_object().into_iter().flatten();
-            let mine = all.find(|(k, _)| host_of(k) == host_of(registry));
-            mine.map_or(Auth::Anonymous, |(_, v)| Auth::from_json(v))
-        };
-        let r = engine_vfs::registry::pull(&self.d.store, name, auth, &mut |_| {}).map_err(text)?;
+        (self.out)(Say::Log(format!("Pulling {name}\n").as_bytes()))?;
+        let r = registry::pull(&self.d.store, name, self.auth, &mut |_| {}).map_err(text)?;
         Ok(Img::of(&r, esc))
     }
 
     /// Runs the Dockerfile `src`; returns the final image.
     fn run(&mut self, src: &str, target: &str, pull: bool, labels: &Value) -> Res<Value> {
-        let (instrs, esc) = parse(src)?;
+        let (instrs, esc) = parse(src).map_err(|e| format!("dockerfile parse error: {e}"))?;
         let mut globals: BTreeMap<String, String> = [
             ("TARGETPLATFORM", "linux/amd64"),
             ("BUILDPLATFORM", "linux/amd64"),
@@ -572,10 +635,7 @@ impl Builder<'_> {
                     break;
                 }
             }
-            self.say(&match n {
-                Some(n) => format!("Step {n}/{total} : {}\n", i.text()),
-                None => format!("# Executing ONBUILD trigger\n{}\n", i.text()),
-            })?;
+            (self.out)(Say::Step(n, total, &i.text()))?;
             if i.kw == "FROM" {
                 let w = words(&i.rest, esc, true, &|k| globals.get(k).cloned())?;
                 let name = match w.as_slice() {
@@ -622,7 +682,7 @@ impl Builder<'_> {
             key = self.step(img, &i, &key)?;
             let rec = img.record();
             self.pin(&rec)?;
-            self.say(&format!(" ---> {}\n", &rec_id(&rec)[7..19]))?;
+            (self.out)(Say::Made(rec_id(&rec)))?;
         }
         self.stages.extend(cur);
         let last = match target {
@@ -684,7 +744,7 @@ impl Builder<'_> {
         };
         let done = match self.hits.then(read).flatten().filter(there) {
             Some(v) => {
-                self.say(" ---> Using cache\n")?;
+                (self.out)(Say::Cached)?;
                 v
             }
             None => {
@@ -772,8 +832,27 @@ impl Builder<'_> {
                     let size = get(&["size"]).map(|s| format!("size={s}"));
                     m.tmpfs.insert(need()?, json!(size.unwrap_or_default()));
                 }
-                // this API cannot pass them; BuildKit leaves out one that is not required too
-                "secret" | "ssh" if get(&["required"]).is_none_or(|r| r == "false" || r == "0") => {
+                k @ ("secret" | "ssh") => {
+                    let id = get(&["id"]).or_else(|| Some(to.as_ref()?.rsplit('/').next()?.into()));
+                    let id = id.unwrap_or_default();
+                    let data = if k == "ssh" { None } else { (self.secret)(&id) };
+                    let env = get(&["env"]);
+                    let Some(data) = data else {
+                        if get(&["required"]).is_none_or(|r| r == "false" || r == "0") {
+                            continue; // like BuildKit
+                        }
+                        return Err(format!("--mount={v}: the client has no {k} {id:?}"));
+                    };
+                    if at.is_some() || env.is_none() {
+                        let file = Cleanup(store.tmp_path("secret"));
+                        fs::write(&file.0, &data).map_err(text)?;
+                        let to = at.unwrap_or_else(|| format!("/run/secrets/{id}"));
+                        m.secrets.push((file, to));
+                    }
+                    if let Some(k) = env {
+                        let v = String::from_utf8(data).map_err(text)?;
+                        m.env.push(format!("{k}={v}"));
+                    }
                 }
                 _ => return Err(format!("RUN --mount={v} {NO_BUILDKIT}")),
             }
@@ -803,14 +882,17 @@ impl Builder<'_> {
             below.layers.push(l.map_err(text)?); // a new volume starts as a copy of it
             binds.push(format!("{vol}:{}", join(&dir)));
         }
+        for (file, to) in &m.secrets {
+            binds.push(format!("{}:{to}:ro", file.0.display()));
+        }
         let rec = below.record();
         let name = self.pin(&rec)?;
         let argv = img.command(i);
         let args = img.args.iter().map(|(k, v)| format!("{k}={v}"));
         let c = &img.cfg["config"];
         let cfg = json!({"Image": name, "_ImageName": name, "Entrypoint": [], "Cmd": argv,
-            "Env": args.chain(img.env()).collect::<Vec<_>>(), "WorkingDir": c["WorkingDir"],
-            "User": c["User"], "Labels": {}, "HostConfig": {"NetworkMode": net, "Binds": binds, "Tmpfs": m.tmpfs}});
+            "Env": args.chain(img.env()).chain(m.env).collect::<Vec<_>>(), "WorkingDir": c["WorkingDir"],
+            "User": c["User"], "Labels": {}, "HostConfig": {"NetworkMode": net, "ExtraHosts": self.hosts, "Binds": binds, "Tmpfs": m.tmpfs}});
         let c = self
             .d
             .create(None, &name, rec_id(&rec), cfg)
@@ -824,13 +906,18 @@ impl Builder<'_> {
     }
 
     fn run_container(&mut self, c: &Arc<Container>, argv: &[String]) -> Res<String> {
-        self.say(&format!(" ---> Running in {}\n", c.cid()))?;
+        (self.out)(Say::Running(c.cid()))?;
         self.d.join_create_networks(c).map_err(|e| e.1)?;
         let (_, rx) = c.subscribe(false, true);
         c.start(self.d)?;
         c.close_stdin();
-        for (_, data, _) in rx.into_iter().flatten() {
-            self.say(&String::from_utf8_lossy(&data))?;
+        use std::sync::mpsc::RecvTimeoutError::*;
+        while let Some(rx) = &rx {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok((_, data, _)) => (self.out)(Say::Log(&data))?,
+                Err(Timeout) => (self.out)(Say::Idle)?,
+                Err(Disconnected) => break,
+            }
         }
         let code = c.wait("");
         if code != 0 {
@@ -1019,13 +1106,8 @@ pub fn build(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
         "" => "Dockerfile",
         f => f,
     };
-    let node = found(ctx.overlay(), file).filter(|n| n.inode.is_reg());
-    let Some(node) = node else {
+    let Some(src) = text_file(&ctx, file)? else {
         return err(500, format!("Cannot locate specified Dockerfile: {file}"));
-    };
-    let src = match ctx.overlay().data_path(&node) {
-        Some(p) => String::from_utf8_lossy(&fs::read(p)?).into_owned(),
-        None => String::new(),
     };
     match parse(&src) {
         Err(e) => return err(400, format!("dockerfile parse error: {e}")),
@@ -1037,38 +1119,49 @@ pub fn build(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
     stream_head(conn.as_mut(), 200, "application/json")?;
     let args = obj("buildargs");
     let args = args.as_object().into_iter().flatten();
-    let cache = !req.flag("nocache");
-    let mut b = Builder {
-        d,
-        conn,
-        quiet: req.flag("q"),
-        cache,
-        hits: cache,
+    let auths: Value = req
+        .headers
+        .get("x-registry-config")
+        .and_then(|h| serde_json::from_slice(&unbase64(h)?).ok())
+        .unwrap_or_default();
+    let quiet = req.flag("q");
+    let mut say = |s: Say| {
+        let s = match s {
+            Say::Step(Some(n), total, i) => format!("Step {n}/{total} : {i}\n"),
+            Say::Step(None, _, i) => format!("# Executing ONBUILD trigger\n{i}\n"),
+            Say::Cached => " ---> Using cache\n".into(),
+            Say::Running(cid) => format!(" ---> Running in {cid}\n"),
+            Say::Made(id) => format!(" ---> {}\n", &id[7..19]),
+            Say::Log(b) => String::from_utf8_lossy(b).into_owned(),
+            Say::Idle => return Ok(()),
+        };
+        if quiet {
+            return Ok(());
+        }
+        writeln!(conn, "{}", json!({"stream": s})).map_err(|e| format!("client gone: {e}"))
+    };
+    let job = Job {
         ctx,
-        build_args: args
+        src: &src,
+        target: q("target"),
+        cache: !req.flag("nocache"),
+        pull: req.flag("pull"),
+        args: args
             .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
             .collect(),
-        network: q("networkmode").to_string(),
-        stages: vec![],
-        pins: vec![],
-        auths: req
-            .headers
-            .get("x-registry-config")
-            .and_then(|h| serde_json::from_slice(&unbase64(h)?).ok())
-            .unwrap_or_default(),
+        labels: obj("labels"),
+        network: q("networkmode"),
+        hosts: strs(&obj("extrahosts")),
+        tags: &req.all("t"),
+        auth: &|registry| {
+            let mut all = auths.as_object().into_iter().flatten();
+            let mine = all.find(|(k, _)| host_of(k) == host_of(registry));
+            mine.map_or(Auth::Anonymous, |(_, v)| Auth::from_json(v))
+        },
+        secret: &|_| None,
     };
-    let mut r = b.run(&src, q("target"), req.flag("pull"), &obj("labels"));
-    let mut names = Vec::new();
-    if let Ok(rec) = &r {
-        match tag_all(d, rec, &req.all("t")) {
-            Ok(n) => names = n,
-            Err(e) => r = Err(e),
-        }
-    }
-    let quiet = b.quiet;
-    drop(b);
-    match r {
-        Ok(rec) => {
+    match make(d, job, &mut say) {
+        Ok((rec, names)) => {
             let id = rec_id(&rec);
             writeln!(conn, "{}", json!({"aux": {"ID": id}}))?;
             let mut out = vec![format!("{id}\n")];

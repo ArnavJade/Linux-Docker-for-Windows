@@ -199,19 +199,35 @@ impl Store {
         let mut f = File::create(&tmp)?;
         let (h, n) = copy_hashing(r, &mut f)?;
         drop(f);
-        let dst = self.blob_path(&h);
+        self.adopt(&tmp, &h)?;
+        Ok((h, n))
+    }
+
+    /// `put_blob` for contents whose hash is known.
+    pub fn put_hashed(&self, h: &Sha256, data: &[u8]) -> io::Result<()> {
+        if self.blob_path(h).exists() {
+            return Ok(());
+        }
+        let tmp = self.tmp_path("blob");
+        fs::write(&tmp, data)?;
+        self.adopt(&tmp, h)
+    }
+
+    /// Makes the file `tmp` the blob `h`.
+    fn adopt(&self, tmp: &Path, h: &Sha256) -> io::Result<()> {
+        let dst = self.blob_path(h);
         if dst.exists() {
-            fs::remove_file(&tmp)?;
+            fs::remove_file(tmp)?;
         } else {
             fs::create_dir_all(dst.parent().unwrap())?;
-            if let Err(e) = fs::rename(&tmp, &dst) {
-                let _ = fs::remove_file(&tmp);
+            if let Err(e) = fs::rename(tmp, &dst) {
+                let _ = fs::remove_file(tmp);
                 if !dst.exists() {
                     return Err(e);
                 }
             }
         }
-        Ok((h, n))
+        Ok(())
     }
 }
 
