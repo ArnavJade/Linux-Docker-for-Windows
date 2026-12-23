@@ -84,7 +84,10 @@ pub struct Caps {
     pub perm: u64,
     pub inh: u64,
     pub bnd: u64,
-    pub keep: bool,
+    /// The ambient set.
+    pub amb: u64,
+    /// Securebits: `SEC_*` and their locks (the bit above each).
+    pub sec: u32,
     pub nnp: bool,
 }
 
@@ -96,11 +99,17 @@ impl Default for Caps {
             perm: c,
             inh: 0,
             bnd: c,
-            keep: false,
+            amb: 0,
+            sec: 0,
             nnp: false,
         }
     }
 }
+
+pub const SEC_NOROOT: u32 = 1;
+pub const SEC_NO_SETUID_FIXUP: u32 = 1 << 2;
+pub const SEC_KEEP_CAPS: u32 = 1 << 4;
+pub const SEC_NO_AMBIENT_RAISE: u32 = 1 << 6;
 
 /// [real, effective, saved] uid and gid + supplementary groups.
 #[derive(Default, Clone, Debug)]
@@ -109,6 +118,9 @@ pub struct Cred {
     pub gid: [u32; 3],
     pub groups: Vec<u32>,
     pub caps: Caps,
+    /// setfsuid, setfsgid: the ids files are accessed with. None = the effective ones, as
+    /// after every change of those.
+    pub fs: [Option<u32>; 2],
 }
 
 impl Cred {
@@ -131,8 +143,61 @@ impl Cred {
                 *c = v;
             }
         }
+        self.fs[gid as usize] = None;
         if !gid {
             self.uid_changed(old);
+        }
+        Ok(())
+    }
+
+    /// The user (group with `gid`) id files are accessed with.
+    pub fn fs_id(&self, gid: bool) -> u32 {
+        self.fs[gid as usize].unwrap_or(if gid { self.gid[1] } else { self.uid[1] })
+    }
+
+    /// setfsuid/setfsgid: the old id; an id the caller may not take changes nothing.
+    pub fn set_fs(&mut self, gid: bool, new: u32) -> u32 {
+        /// CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, LINUX_IMMUTABLE, MKNOD
+        const FILES: u64 = 0x0800_021f;
+        let old = self.fs_id(gid);
+        let mine = if gid { self.gid } else { self.uid };
+        if new == u32::MAX || !(self.may_set(gid) || mine.contains(&new) || new == old) {
+            return old;
+        }
+        self.fs[gid as usize] = Some(new);
+        if !gid && old == 0 && new != 0 {
+            self.caps.eff &= !FILES;
+        } else if !gid && old != 0 && new == 0 {
+            self.caps.eff |= self.caps.perm & FILES;
+        }
+        old
+    }
+
+    /// setreuid/setregid: without the capability the real id may become the real or
+    /// effective one, the effective id any of the three. The saved id follows the
+    /// effective one if the real one is set or the effective one is not the old real one.
+    pub fn set_re(&mut self, gid: bool, r: u32, e: u32) -> R<()> {
+        let old = if gid { self.gid } else { self.uid };
+        if !self.may_set(gid)
+            && (r != u32::MAX && !old[..2].contains(&r) || e != u32::MAX && !old.contains(&e))
+        {
+            return Err(EPERM);
+        }
+        let follows = r != u32::MAX || e != u32::MAX && e != old[0];
+        let before = self.uid;
+        let now = if gid { &mut self.gid } else { &mut self.uid };
+        if r != u32::MAX {
+            now[0] = r;
+        }
+        if e != u32::MAX {
+            now[1] = e;
+        }
+        if follows {
+            now[2] = now[1];
+        }
+        self.fs[gid as usize] = None;
+        if !gid {
+            self.uid_changed(before);
         }
         Ok(())
     }
@@ -140,8 +205,14 @@ impl Cred {
     /// capabilities(7) "Effect of user ID changes on capabilities".
     fn uid_changed(&mut self, old: [u32; 3]) {
         let c = &mut self.caps;
-        if old.contains(&0) && !self.uid.contains(&0) && !c.keep {
-            c.perm = 0;
+        if c.sec & SEC_NO_SETUID_FIXUP != 0 {
+            return;
+        }
+        if old.contains(&0) && !self.uid.contains(&0) {
+            c.amb = 0;
+            if c.sec & SEC_KEEP_CAPS == 0 {
+                (c.perm, c.eff) = (0, 0);
+            }
         }
         if old[1] == 0 && self.uid[1] != 0 {
             c.eff = 0;
@@ -154,14 +225,20 @@ impl Cred {
     /// (no file caps, see Caps); keepcaps is cleared.
     pub fn exec(&mut self) {
         let c = &mut self.caps;
-        if self.uid[0] == 0 || self.uid[1] == 0 {
-            c.perm = c.inh | c.bnd;
-            c.eff = if self.uid[1] == 0 { c.perm } else { 0 };
-        } else {
-            c.perm = 0;
-            c.eff = 0;
+        // a set-user/group-ID program gets no ambient capabilities
+        if self.uid[1] != self.uid[0] || self.gid[1] != self.gid[0] {
+            c.amb = 0;
         }
-        c.keep = false;
+        let root = c.sec & SEC_NOROOT == 0;
+        if root && (self.uid[0] == 0 || self.uid[1] == 0) {
+            c.perm = c.inh | c.bnd;
+            c.eff = if self.uid[1] == 0 { c.perm } else { c.amb };
+        } else {
+            c.perm = c.amb;
+            c.eff = c.amb;
+        }
+        c.sec &= !SEC_KEEP_CAPS;
+        self.fs = [None; 2];
     }
 }
 
@@ -207,7 +284,7 @@ pub struct Process {
     pub hard_exit: fn(Exit) -> !,
     /// Process-directed pending signals (bit sig-1) and their siginfo.
     pub sig_pending: std::sync::atomic::AtomicU64,
-    pub sig_info: Mutex<[Option<signal::SigInfo>; 65]>,
+    pub sig_info: Mutex<signal::Queue>,
     pub timers: timer::Timers,
     /// Live guest threads by tid (signal targeting, async injection).
     pub gthreads: Mutex<std::collections::BTreeMap<u32, signal::GThread>>,
@@ -304,7 +381,7 @@ impl Process {
             next_tid: AtomicU32::new(1_000_000),
             hard_exit: exit_docker,
             sig_pending: Default::default(),
-            sig_info: Mutex::new([None; 65]),
+            sig_info: Default::default(),
             timers: Default::default(),
             gthreads: Default::default(),
             epoch: AtomicU32::new(0),
@@ -332,7 +409,7 @@ impl Process {
     /// shortcut: a setgid parent directory's group is not inherited.
     pub fn owner(&self) -> (u32, u32) {
         let c = self.cred.lock().unwrap();
-        (c.uid[1], c.gid[1])
+        (c.fs_id(false), c.fs_id(true))
     }
 
     /// Creates an overlay node owned by this process's euid/egid.
@@ -640,6 +717,9 @@ impl Process {
         flags: u32,
     ) -> R<Box<ThreadCtx>> {
         use engine_abi::flags::AT_FDCWD;
+        if argv.is_empty() {
+            argv.push(Vec::new()); // no program is started without argv[0] (Linux 5.18)
+        }
         // what the program (and the interpreter of a script) gets as its name
         let named = match path {
             _ if dirfd == AT_FDCWD || path.starts_with(b"/") => path.to_vec(),

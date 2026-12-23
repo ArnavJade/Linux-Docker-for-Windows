@@ -22,6 +22,7 @@ struct MsgHdr {
 
 unsafe extern "C" {
     fn fork() -> i32;
+    fn syscall(nr: i64, ...) -> i64;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn _exit(code: i32) -> !;
     fn socketpair(d: i32, t: i32, p: i32, sv: *mut i32) -> i32;
@@ -40,6 +41,7 @@ unsafe extern "C" {
     fn connect(fd: i32, a: *const u8, len: u32) -> i32;
     fn setsockopt(fd: i32, l: i32, o: i32, v: *const u8, len: u32) -> i32;
     fn close(fd: i32) -> i32;
+    fn mmap(at: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn bind(fd: i32, a: *const u8, len: u32) -> i32;
     fn listen(fd: i32, n: i32) -> i32;
     fn accept(fd: i32, a: *mut u8, len: *mut u32) -> i32;
@@ -55,6 +57,7 @@ unsafe extern "C" {
 
 const EDOM: i32 = 33;
 const ENXIO: i32 = 6;
+const EFAULT: i32 = 14;
 const EISCONN: i32 = 106;
 const ECONNREFUSED: i32 = 111;
 const PEEK: i32 = 2;
@@ -810,6 +813,183 @@ fn peer_end() {
     }
 }
 
+/// Socket options, bad arguments, and passed files that nobody takes out.
+fn options_and_edges() {
+    let [a, b] = pair(1);
+    // SO_REUSEADDR, SO_BROADCAST, SO_KEEPALIVE, SO_NO_CHECK, SO_PASSCRED
+    for name in [2, 6, 9, 11, 16] {
+        let get = || i32::from_le_bytes(opt(a, 1, name).unwrap().try_into().unwrap());
+        assert_eq!(get(), 0, "option {name}");
+        set_int(a, name, 1);
+        assert_eq!(get(), 1, "option {name}");
+    }
+    assert_eq!(opt(a, 1, -1), Err(ENOPROTOOPT));
+    assert_eq!(opt(a, 263, 3), Err(EOPNOTSUPP));
+    set_int(a, 16, 0);
+    close_fd(a);
+    close_fd(b);
+    // MSG_WAITALL gives up with what it has when SO_RCVTIMEO passes
+    let [a, b] = pair(1);
+    let tv = [0i64, 100_000];
+    // SAFETY: a struct timeval.
+    assert_eq!(unsafe { setsockopt(b, 1, 20, tv.as_ptr().cast(), 16) }, 0);
+    assert_eq!(wr(a), Ok(3));
+    assert_eq!(peek_len(b, 16, 0x100).0, Ok(3), "MSG_WAITALL");
+    // what was queued is still there after both sides shut down
+    assert_eq!(wr(a), Ok(3));
+    // SAFETY: our fds.
+    unsafe { assert_eq!((shutdown(a, 2), shutdown(b, 2)), (0, 0)) };
+    assert_eq!(rd(b), Ok(3));
+    close_fd(a);
+    close_fd(b);
+    // read() takes the bytes and closes the files that came with them
+    for ty in [1, 2, 5] {
+        let [a, b] = pair(ty);
+        let mut p = [0i32; 2];
+        // SAFETY: valid out array; O_NONBLOCK.
+        assert_eq!(unsafe { pipe2(p.as_mut_ptr(), NONBLOCK) }, 0);
+        send_fd(a, b"f", p[1]);
+        close_fd(p[1]);
+        assert_eq!(rd(b), Ok(1));
+        assert_eq!(rd(p[0]), Ok(0), "type {ty}");
+        close_fd(p[0]);
+        // a receive without any buffer gets the files
+        send_fd(a, b"f", a);
+        let (n, got) = recv_fd(b, &mut []);
+        assert!(n == 0 && got >= 0, "type {ty}: {n} {got}");
+        close_fd(got);
+        if ty == 1 {
+            assert_eq!(rd(b), Ok(1), "the byte stays in a stream");
+        } else {
+            assert_eq!(peek_len(b, 8, DONTWAIT).0, Err(EAGAIN), "the packet is gone");
+        }
+        close_fd(a);
+        close_fd(b);
+    }
+    // a mapping beyond the end of its file cannot be sent
+    let [a, b] = pair(1);
+    let f = std::fs::File::create_new("/tmp-mapped").unwrap();
+    // SAFETY: a new read-only shared mapping of one page.
+    let m = unsafe { mmap(std::ptr::null_mut(), 4096, 1, 1, f.as_raw_fd(), 0) };
+    assert_ne!(m as isize, -1);
+    // SAFETY: the kernel checks the buffer.
+    let r = unsafe { send(a, m.cast(), 4096, NOSIGNAL) };
+    assert_eq!((r, errno()), (-1, EFAULT), "beyond the end of the file");
+    std::fs::remove_file("/tmp-mapped").unwrap();
+    close_fd(a);
+    close_fd(b);
+}
+
+/// Shutdown on datagram and packet pairs, and what wakes a poll() that waits for it.
+fn packet_shutdowns() {
+    const OUT: i32 = 4;
+    const HUP: i32 = 0x10;
+    const RDHUP: i32 = 0x2000;
+    // revents of a poll() in another thread while `trigger` runs
+    let blocked = |fd: i32, events: i32, trigger: &dyn Fn()| {
+        let t = std::thread::spawn(move || revents(fd, events, 1000));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        trigger();
+        t.join().unwrap()
+    };
+    // SAFETY: our fds.
+    let down = |fd: i32, how: i32| unsafe { assert_eq!(shutdown(fd, how), 0) };
+    for ty in [2, 5] {
+        let [a, b] = pair(ty);
+        down(a, 2);
+        assert_eq!(revents(a, IN | OUT | RDHUP, 0), IN | OUT | RDHUP | HUP, "type {ty}");
+        close_fd(a);
+        close_fd(b);
+        let [a, b] = pair(ty);
+        assert_eq!(blocked(a, 0, &|| down(a, 2)), HUP, "type {ty}: own shutdown");
+        close_fd(a);
+        close_fd(b);
+        let [a, b] = pair(ty);
+        assert_eq!(blocked(a, RDHUP, &|| down(a, 0)), RDHUP, "type {ty}: own SHUT_RD");
+        close_fd(a);
+        close_fd(b);
+        let [a, b] = pair(ty);
+        let seen = blocked(a, RDHUP, &|| down(b, 1));
+        assert_eq!(seen, if ty == 5 { RDHUP } else { 0 }, "type {ty}: peer's SHUT_WR");
+        // nothing to read: a packet socket sees the end, a datagram socket does not
+        for fl in [0, PEEK, TRUNC, PEEK | TRUNC] {
+            let want = if ty == 5 { (Ok(0), 0) } else { (Err(EAGAIN), 0) };
+            assert_eq!(peek_len(a, 0, fl | DONTWAIT), want, "type {ty}, flags {fl:#x}");
+        }
+        close_fd(a);
+        close_fd(b);
+        // empty messages are messages
+        let [a, b] = pair(ty);
+        for _ in 0..2 {
+            // SAFETY: a zero length send touches no buffer.
+            assert_eq!(unsafe { send(b, std::ptr::null(), 0, 0) }, 0);
+        }
+        assert_eq!(peek_len(a, 1, DONTWAIT).0, Ok(0));
+        assert_eq!(peek_len(a, 1, DONTWAIT).0, Ok(0));
+        assert_eq!(peek_len(a, 1, DONTWAIT).0, Err(EAGAIN));
+        close_fd(a);
+        close_fd(b);
+    }
+    // a full datagram sender is not writable after SHUT_WR either, only once read
+    let [a, b] = pair(2);
+    let buf = [b'x'; 4096];
+    // SAFETY: a valid buffer.
+    let fill = || unsafe { send(a, buf.as_ptr().cast(), buf.len(), DONTWAIT) };
+    let mut sent = 0;
+    while fill() > 0 {
+        sent += 1;
+        assert!(sent < 1 << 16);
+    }
+    assert_eq!(errno(), EAGAIN);
+    assert_eq!(revents(a, OUT, 0), 0, "full");
+    down(a, 1);
+    assert_eq!(revents(a, OUT, 0), 0, "full, shut down");
+    while peek_len(b, 4096, DONTWAIT).0.is_ok() {}
+    assert_eq!(revents(a, OUT, 0), OUT, "drained");
+    close_fd(a);
+    close_fd(b);
+}
+
+/// A socket has a mode (bind() uses it), its own filesystem, and connect() needs to write it.
+fn modes() {
+    let path = "/tmp-mode.sock";
+    let mut sa = [0u8; 110];
+    sa[0] = 1;
+    sa[2..2 + path.len()].copy_from_slice(path.as_bytes());
+    let len = 2 + path.len() as u32 + 1;
+    // SAFETY: AF_UNIX sockets, a sockaddr_un of `len` bytes, a 120 byte struct statfs.
+    unsafe {
+        let l = socket(1, 1, 0);
+        let mut fs = [0i64; 15];
+        assert_eq!(syscall(138, l, fs.as_mut_ptr()), 0); // fstatfs
+        assert_eq!((fs[0], fs[1], fs[8]), (0x534F_434B, 4096, 255), "SOCKFS_MAGIC");
+        assert_eq!(syscall(91, l, 0o765), 0, "fchmod: {}", errno());
+        let old = syscall(95, 0o123); // umask
+        assert_eq!(bind(l, sa.as_ptr(), len), 0, "bind: {}", errno());
+        syscall(95, old);
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).unwrap();
+        assert_eq!(m.permissions().mode(), 0o140644);
+        assert!(m.atime() != 0 && m.atime() == m.mtime() && m.atime() == m.ctime());
+        assert_eq!(listen(l, 4), 0);
+        let pid = fork();
+        if pid == 0 {
+            // 0644: somebody else may not write it
+            let ok = syscall(106, 1000) == 0
+                && syscall(105, 1000) == 0
+                && connect(socket(1, 1, 0), sa.as_ptr(), len) == -1
+                && errno() == 13;
+            _exit(!ok as i32);
+        }
+        let mut st = -1;
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(st, 0, "connect without write permission is EACCES");
+        close_fd(l);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 /// listen(), credentials and what a listener's close does to those still waiting.
 fn listeners() {
     let name = b"\0winlinux-fixture-listen";
@@ -955,6 +1135,9 @@ fn main() {
     timeouts();
     send_buffer();
     peer_end();
+    options_and_edges();
+    packet_shutdowns();
+    modes();
     listeners();
     prefork();
     unreceived_fds();

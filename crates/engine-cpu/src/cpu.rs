@@ -47,11 +47,17 @@ impl ThreadCtx {
         // SAFETY: all-zero is a valid ThreadCtx (plain integers / byte arrays).
         let mut c: Box<ThreadCtx> = unsafe { Box::new_zeroed().assume_init() };
         c.regs.rflags = 0x202;
-        // Legacy region: FCW (x87 control) = 0x37F at 0, MXCSR = 0x1F80 at 24.
-        // XSTATE_BV stays 0 so xrstor loads the init state for everything except MXCSR.
-        c.xsave[0..2].copy_from_slice(&0x37Fu16.to_le_bytes());
-        c.xsave[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        c.reset_fpu();
         c
+    }
+
+    /// The FPU state a program and a signal handler start with. XSTATE_BV 0 makes xrstor
+    /// load the init state for everything except MXCSR.
+    pub fn reset_fpu(&mut self) {
+        self.xsave[..576].fill(0);
+        // Legacy region: FCW (x87 control) = 0x37F at 0, MXCSR = 0x1F80 at 24.
+        self.xsave[0..2].copy_from_slice(&0x37Fu16.to_le_bytes());
+        self.xsave[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
     }
 
     /// Guest MXCSR from the saved XSAVE area.

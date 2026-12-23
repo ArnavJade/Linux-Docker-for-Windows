@@ -255,7 +255,8 @@ pub fn ctl(p: &Process, a: [u64; 6]) -> R<Flow> {
     {
         return Err(EINVAL);
     }
-    if op == ADD && nested && nests(&target, &ep, 5) {
+    // shortcut: Linux also counts the instances that `ep` is in
+    if op == ADD && nested && nests(&target, &ep, 4) {
         return Err(ELOOP);
     }
     let have = (e.interest.lock().unwrap().get(&fd))

@@ -262,6 +262,9 @@ pub fn sendfile(p: &Process, a: [u64; 6]) -> R<Flow> {
     if !inp.readable() || !out.writable() {
         return Err(EBADF);
     }
+    if (a[3] as i64) < 0 {
+        return Err(EINVAL);
+    }
     // the input must be a file (not a pipe or socket)
     if !matches!(
         inp.kind,

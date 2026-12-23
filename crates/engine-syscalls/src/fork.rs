@@ -749,8 +749,19 @@ fn write_snapshot<T: Write>(
             o.u64(*g as u64)?;
         }
         let k = c.caps;
-        for v in [k.eff, k.perm, k.inh, k.bnd, k.keep as u64, k.nnp as u64] {
+        for v in [
+            k.eff,
+            k.perm,
+            k.inh,
+            k.bnd,
+            k.amb,
+            k.sec as u64,
+            k.nnp as u64,
+        ] {
             o.u64(v)?;
+        }
+        for v in c.fs {
+            o.u64(v.map_or(u64::MAX, u64::from))?;
         }
     }
     o.bytes(&crate::rlimit::save())?;
@@ -1106,19 +1117,23 @@ pub fn child_main(
             .map(|_| i.u64().map(|g| g as u32))
             .collect::<Result<_, _>>()
             .map_err(e)?;
-        let mut v = [0u64; 6];
+        let mut v = [0u64; 7];
         for x in &mut v {
             *x = i.u64().map_err(e)?;
         }
-        let [eff, perm, inh, bnd, keep, nnp] = v;
+        let [eff, perm, inh, bnd, amb, sec, nnp] = v;
         c.caps = crate::Caps {
             eff,
             perm,
             inh,
             bnd,
-            keep: keep != 0,
+            amb,
+            sec: sec as u32,
             nnp: nnp != 0,
         };
+        for f in &mut c.fs {
+            *f = u32::try_from(i.u64().map_err(e)?).ok();
+        }
     }
     crate::rlimit::load(&i.bytes().map_err(e)?);
     crate::seccomp::load(&i.bytes().map_err(e)?);

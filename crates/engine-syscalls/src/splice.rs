@@ -183,6 +183,25 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             if !is_file(&inp) || !matches!(out.kind, FileKind::Host { .. }) {
                 return Err(EINVAL);
             }
+            // a negative offset is one that something added to it wraps around
+            let off = |f, at| match off_ptr(p, f, at) {
+                Err(EINVAL) if a[4] != 0 => Err(EOVERFLOW),
+                r => r,
+            };
+            let from = off(&inp, a[1])?.unwrap_or_else(|| *inp.pos.lock().unwrap());
+            let to = off(&out, a[3])?.unwrap_or_else(|| *out.pos.lock().unwrap());
+            if from.checked_add(a[4]).is_none() || to.checked_add(a[4]).is_none() {
+                return Err(EOVERFLOW);
+            }
+            let n = a[4].min(inp.size().saturating_sub(from));
+            if let (FileKind::Host { node: x, .. }, FileKind::Host { node: y, .. }) =
+                (&inp.kind, &out.kind)
+                && x.st_ino() == y.st_ino()
+                && to < from + n
+                && from < to + n
+            {
+                return Err(EINVAL); // onto itself
+            }
             // Loop to `len` (bounded: a signal is noticed within 16 MiB).
             // xfer re-reads and advances the guest offsets (or file positions) each round.
             let (mut done, len) = (0usize, (a[4] as usize).min(16 << 20));

@@ -442,6 +442,9 @@ struct Rx {
 pub struct Unix {
     /// SOCK_STREAM / SOCK_DGRAM / SOCK_SEQPACKET
     pub ty: u32,
+    /// What fchmod() set: bind() makes the file with it.
+    /// shortcut: a fork child starts at 0777 again.
+    pub mode: std::sync::atomic::AtomicU32,
     st: Mutex<St>,
     /// Serializes readers and holds a partly read (stream) or peeked message.
     rx: Mutex<Rx>,
@@ -938,6 +941,7 @@ fn resolve(p: &Process, addr: &[u8], ty: u32) -> R<String> {
     match p.lookup(AT_FDCWD, addr, true)? {
         Target::Ov { node, .. } if node.inode.kind() == S_IFSOCK => match &node.inode.data {
             Data::Inline(n) => {
+                p.may(&node.inode, crate::perm::MAY_WRITE)?;
                 let n = String::from_utf8_lossy(n).into_owned();
                 if !n.ends_with(&format!("-t{ty}")) {
                     return Err(EPROTOTYPE);
@@ -996,6 +1000,7 @@ impl Unix {
             ty,
             st: Mutex::new(St::default()),
             rx: Mutex::new(Rx::default()),
+            mode: 0o777.into(),
             passcred: AtomicBool::new(false),
             timeo: Default::default(),
             me: Mutex::new(me),
@@ -1071,7 +1076,7 @@ impl Unix {
             };
             let umask = p.umask.load(Ordering::Relaxed);
             let inode = Inode {
-                mode: S_IFSOCK | (0o777 & !umask),
+                mode: S_IFSOCK | (self.mode.load(Ordering::Relaxed) & !umask),
                 nlink: 1,
                 data: Data::Inline(name.clone().into_bytes()),
                 ..Default::default()
@@ -1539,9 +1544,13 @@ impl Unix {
             let fds = match (blob.is_empty(), p) {
                 (true, _) => Vec::new(),
                 (false, Some(p)) => take_fds(p, u32_at(&m, 4), blob),
-                // shortcut: fds that arrive through read() (no Process) are dropped,
-                // and their duplicates leak in the sender.
-                (false, None) => Vec::new(),
+                // read() takes the bytes only: the files are closed, as Linux does
+                (false, None) => {
+                    if close_fds(&m) {
+                        crate::futex_shared::recheck();
+                    }
+                    Vec::new()
+                }
             };
             let data = m[HDR + flen + dlen..].to_vec();
             if let Some(l) = &self.st.lock().unwrap().link {
@@ -1565,10 +1574,14 @@ impl Unix {
         let mut rx = self.rx.lock().unwrap();
         let mut out = Recv::default();
         let waitall = flags & MSG_WAITALL != 0 && !nonblock;
-        if !nonblock && let Some(by) = self.deadline(0) {
-            self.wait_input(p, &mut rx, by)?;
-        }
+        let by = self.deadline(0).filter(|_| !nonblock);
         loop {
+            if let Some(by) = by
+                && (out.n == 0 || waitall)
+                && let Err(e) = self.wait_input(p, &mut rx, by)
+            {
+                return if out.n > 0 { Ok(out) } else { Err(e) };
+            }
             if rx.eof {
                 return if self.reset(true) {
                     Err(ECONNRESET)

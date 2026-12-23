@@ -55,7 +55,7 @@ pub struct ThreadSig {
     /// Ends the thread's `waiter::sleep`.
     pub wake: Arc<crate::waiter::Wake>,
     /// Payload of pending thread signals that have one (rt_tgsigqueueinfo, timers).
-    pub queued: std::sync::Mutex<std::collections::BTreeMap<u32, SigInfo>>,
+    pub queued: std::sync::Mutex<Queue>,
     /// `set_robust_list`: address of the list head.
     pub robust: AtomicU64,
     /// It is in a blocking call: /proc shows S.
@@ -221,10 +221,6 @@ fn tp() -> u64 {
     TSIG.with(|t| t.pending.load(Ordering::SeqCst))
 }
 
-fn tp_clear(sig: u32) {
-    TSIG.with(|t| t.pending.fetch_and(!bit(sig), Ordering::SeqCst));
-}
-
 pub fn bit(sig: u32) -> u64 {
     1 << (sig - 1)
 }
@@ -236,6 +232,45 @@ pub enum Delivery {
     Ignored,
     /// This signal's default action terminates the process.
     Fatal(u32),
+}
+
+/// What pending signals say, by number: one of each standard signal, any number of each
+/// real-time one, in the order they were sent.
+pub type Queue = std::collections::BTreeMap<u32, std::collections::VecDeque<SigInfo>>;
+
+/// Makes `info` pending. A standard signal that already is stays as it was; a timer whose
+/// signal is still pending counts an overrun in it (true).
+fn enqueue(q: &std::sync::Mutex<Queue>, pending: &AtomicU64, info: SigInfo) -> bool {
+    let sig = info.signo as u32;
+    let mut q = q.lock().unwrap();
+    let list = q.entry(sig).or_default();
+    if pending.load(Ordering::SeqCst) & bit(sig) == 0 {
+        list.clear();
+    } else if info.code == crate::timer::SI_TIMER
+        && let Some(i) = (list.iter_mut()).find(|i| i.code == info.code && i.pid == info.pid)
+    {
+        i.status = i.status.saturating_add(info.status).saturating_add(1);
+        return true;
+    } else if sig < 32 || list.len() as u64 >= crate::rlimit::sigpending() {
+        return false;
+    }
+    list.push_back(info);
+    pending.fetch_or(bit(sig), Ordering::SeqCst);
+    false
+}
+
+/// Takes one pending `sig`: None = there is none, Some(None) = nothing is known about it.
+fn dequeue(q: &std::sync::Mutex<Queue>, pending: &AtomicU64, sig: u32) -> Option<Option<SigInfo>> {
+    let mut q = q.lock().unwrap();
+    if pending.load(Ordering::SeqCst) & bit(sig) == 0 {
+        return None;
+    }
+    let list = q.entry(sig).or_default();
+    let info = list.pop_front();
+    if list.is_empty() {
+        pending.fetch_and(!bit(sig), Ordering::SeqCst);
+    }
+    Some(info)
 }
 
 /// Linux siginfo_t (128 bytes) with the fields we fill.
@@ -323,14 +358,26 @@ impl Process {
     /// Marks a process-directed signal pending (kill, SIGCHLD, timers) and makes a
     /// thread that does not block it notice even if it spins in guest code.
     pub fn raise(&self, info: SigInfo) {
+        self.raise_timer(info, None);
+    }
+
+    /// The signal of a timer, to thread `tid` or the process; true = it was still pending
+    /// from the last time.
+    pub fn raise_timer(&self, info: SigInfo, tid: Option<u32>) -> bool {
         let sig = info.signo as u32;
         self.job_generate(sig);
-        if self.discards(sig, None) {
-            return;
+        if self.discards(sig, tid) {
+            return false;
         }
-        self.sig_info.lock().unwrap()[sig as usize] = Some(info);
-        self.sig_pending.fetch_or(bit(sig), Ordering::SeqCst);
-        self.kick(sig, None);
+        let again = match tid {
+            None => enqueue(&self.sig_info, &self.sig_pending, info),
+            Some(t) => match self.gthreads.lock().unwrap().get(&t) {
+                Some(g) => enqueue(&g.sig.queued, &g.sig.pending, info),
+                None => return false,
+            },
+        };
+        self.kick(sig, tid);
+        again
     }
 
     /// tgkill/tkill to thread `tid` of this process.
@@ -351,18 +398,18 @@ impl Process {
             };
         }
         if tid == crate::current_tid() {
-            if let Some(info) = info {
-                TSIG.with(|t| t.queued.lock().unwrap().insert(sig, info));
+            match info {
+                Some(i) => _ = TSIG.with(|t| enqueue(&t.queued, &t.pending, i)),
+                None => raise_thread(sig),
             }
-            raise_thread(sig);
             return Ok(());
         }
         let g = self.gthreads.lock().unwrap();
         let t = g.get(&tid).ok_or(engine_abi::errno::ESRCH)?;
-        if let Some(info) = info {
-            t.sig.queued.lock().unwrap().insert(sig, info);
+        match info {
+            Some(i) => _ = enqueue(&t.sig.queued, &t.sig.pending, i),
+            None => _ = t.sig.pending.fetch_or(bit(sig), Ordering::SeqCst),
         }
-        t.sig.pending.fetch_or(bit(sig), Ordering::SeqCst);
         drop(g);
         self.kick(sig, Some(tid));
         Ok(())
@@ -492,6 +539,16 @@ impl Process {
         }
     }
 
+    /// The main thread blocks `sig`; asked by it, or by a thread of the engine.
+    pub fn leader_blocks(&self, sig: u32) -> bool {
+        let g = self.gthreads.lock().unwrap();
+        let m = match g.get(&self.pid) {
+            Some(t) if crate::current_tid() != self.pid => t.sig.mask.load(Ordering::SeqCst),
+            _ => mask(),
+        };
+        m & bit(sig) != 0
+    }
+
     /// Every live thread blocks `sig` (then a process-directed one waits).
     pub fn blocked_everywhere(&self, sig: u32) -> bool {
         let g = self.gthreads.lock().unwrap();
@@ -570,9 +627,10 @@ impl Process {
         false
     }
 
-    /// The payload of thread signal `sig`, just taken: what was queued, else a tkill.
-    fn thread_info(&self, sig: u32) -> SigInfo {
-        TSIG.with(|t| t.queued.lock().unwrap().remove(&sig))
+    /// Takes thread signal `sig`: what was queued, else a tkill.
+    fn take_thread(&self, sig: u32) -> SigInfo {
+        TSIG.with(|t| dequeue(&t.queued, &t.pending, sig))
+            .flatten()
             .unwrap_or_else(|| SigInfo {
                 uid: self.cred.lock().unwrap().uid[0],
                 ..SigInfo::tkill(sig, self.pid)
@@ -583,9 +641,7 @@ impl Process {
     pub fn take_pending(&self, set: u64) -> Option<SigInfo> {
         let tp = tp() & set;
         if tp != 0 {
-            let sig = tp.trailing_zeros() + 1;
-            tp_clear(sig);
-            return Some(self.thread_info(sig));
+            return Some(self.take_thread(tp.trailing_zeros() + 1));
         }
         loop {
             let pp = self.sig_pending.load(Ordering::SeqCst) & set;
@@ -593,12 +649,8 @@ impl Process {
                 return None;
             }
             let sig = pp.trailing_zeros() + 1;
-            if self.sig_pending.fetch_and(!bit(sig), Ordering::SeqCst) & bit(sig) != 0 {
-                return Some(
-                    self.sig_info.lock().unwrap()[sig as usize]
-                        .take()
-                        .unwrap_or(SigInfo::user(sig, 0)),
-                );
+            if let Some(i) = dequeue(&self.sig_info, &self.sig_pending, sig) {
+                return Some(i.unwrap_or(SigInfo::user(sig, 0)));
             }
         }
     }
@@ -620,17 +672,13 @@ impl Process {
             let tp = tp() & !mask();
             let pp = self.sig_pending.load(Ordering::SeqCst) & !mask();
             let info = if tp != 0 {
-                let sig = tp.trailing_zeros() + 1;
-                tp_clear(sig);
-                self.thread_info(sig)
+                self.take_thread(tp.trailing_zeros() + 1)
             } else if pp != 0 {
                 let sig = pp.trailing_zeros() + 1;
-                if self.sig_pending.fetch_and(!bit(sig), Ordering::SeqCst) & bit(sig) == 0 {
-                    continue; // another thread took it
+                match dequeue(&self.sig_info, &self.sig_pending, sig) {
+                    None => continue, // another thread took it
+                    Some(i) => i.unwrap_or(SigInfo::user(sig, 0)),
                 }
-                self.sig_info.lock().unwrap()[sig as usize]
-                    .take()
-                    .unwrap_or(SigInfo::user(sig, 0))
             } else {
                 return None;
             };
@@ -759,6 +807,7 @@ impl Process {
         r.rdx = uc;
         r.rax = 0;
         r.rflags &= !(1 << 10 | 1 << 8); // clear DF and TF like the kernel
+        ctx.reset_fpu(); // a handler starts with a clean FPU
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 //! kill(2), tkill, tgkill, rt_sig[tg]queueinfo and pidfd_send_signal: who may signal
 //! whom, and how it reaches a process or thread of this or another process.
-use crate::signal::{self, SIGCONT, SigInfo};
+use crate::signal::{SIGCONT, SigInfo};
 use crate::vfs::FileKind;
 use crate::vfs::OpenFile;
 use crate::{Process, R};
@@ -38,7 +38,7 @@ fn to_self(p: &Process, info: SigInfo) {
     let sig = info.signo as u32;
     let init_ignores = p.pid == 1
         && sig != 0
-        && signal::mask() & signal::bit(sig) == 0
+        && !p.leader_blocks(sig)
         && p.sig.lock().unwrap().actions[sig as usize].handler == 0;
     if sig != 0 && !init_ignores {
         p.raise(info);
@@ -47,7 +47,9 @@ fn to_self(p: &Process, info: SigInfo) {
 
 /// To process `pid` (signal 0 only checks).
 fn to_process(p: &Process, pid: u32, info: SigInfo) -> R<()> {
-    if pid == p.pid {
+    // the number of a thread stands for its process here
+    // shortcut: only for our own threads, others' are not in the process table
+    if pid == p.pid || p.gthreads.lock().unwrap().contains_key(&pid) {
         to_self(p, info);
         return Ok(());
     }
@@ -69,20 +71,44 @@ pub struct Sigio {
     /// F_OWNER_TID 0, F_OWNER_PID 1, F_OWNER_PGRP 2; the id (0 = nobody).
     pub kind: AtomicU32,
     pub id: AtomicU32,
-    /// 0 = SIGIO.
+    /// 0 = SIGIO, without a siginfo.
     pub sig: AtomicU32,
+    /// The descriptor O_ASYNC was set through, for si_fd.
+    fd: AtomicU32,
     watched: AtomicBool,
+}
+
+impl Sigio {
+    /// F_SETOWN[_EX]: id 0 = nobody.
+    pub fn own(&self, p: &Process, kind: u32, id: u32) -> R<()> {
+        let there = match kind {
+            _ if id == 0 => true,
+            2 => crate::proctab::list().iter().any(|i| i.pgid == id),
+            _ => {
+                id == p.pid
+                    || p.gthreads.lock().unwrap().contains_key(&id)
+                    || crate::proctab::get(id).is_some()
+            }
+        };
+        if !there {
+            return Err(ESRCH);
+        }
+        self.kind.store(kind, SeqCst);
+        self.id.store(id, SeqCst);
+        Ok(())
+    }
 }
 
 pub const O_ASYNC: u32 = 0x2000;
 
 /// Signals the owner of `f` when input comes up, for as long as O_ASYNC is set.
 /// shortcut: a thread per such file that looks for the change from "nothing to read", so
-/// data that follows unread data is not announced; no si_fd, nothing for output space.
-pub fn watch_async(p: &Arc<Process>, f: &Arc<OpenFile>) {
+/// data that follows unread data is not announced; nothing for output space.
+pub fn watch_async(p: &Arc<Process>, f: &Arc<OpenFile>, fd: u32) {
     if f.flags.load(SeqCst) & O_ASYNC == 0 || f.sigio.watched.swap(true, SeqCst) {
         return;
     }
+    f.sigio.fd.store(fd, SeqCst);
     // looked at before fcntl returns: input that comes right after it must count
     let mut was = crate::events::readiness(f, 1) != 0;
     let (p, f) = (Arc::downgrade(p), Arc::downgrade(f));
@@ -95,12 +121,25 @@ pub fn watch_async(p: &Arc<Process>, f: &Arc<OpenFile>) {
             }
             let ready = crate::events::readiness(&f, 1) != 0;
             let (id, sig) = (f.sigio.id.load(SeqCst), f.sigio.sig.load(SeqCst));
-            let sig = if sig == 0 { 29 } else { sig as u64 };
+            let info = match sig {
+                0 => SigInfo {
+                    code: crate::timer::SI_KERNEL,
+                    ..SigInfo::user(29, 0)
+                },
+                // POLL_IN; si_band = POLLIN | POLLRDNORM lies where si_pid and si_uid do
+                _ => SigInfo {
+                    code: 1,
+                    status: f.sigio.fd.load(SeqCst) as i32,
+                    ..SigInfo::user(sig, 0x41)
+                },
+            };
             if ready && !was && id != 0 {
                 let _ = match f.sigio.kind.load(SeqCst) {
-                    0 => tkill(&p, None, id as i32, sig),
-                    1 => kill(&p, id as i32, sig),
-                    _ => kill(&p, -(id as i32), sig),
+                    0 => to_thread(&p, None, id as i32, info, true),
+                    1 => to_process(&p, id, info),
+                    _ => (crate::proctab::list().iter())
+                        .filter(|i| i.pgid == id)
+                        .try_for_each(|i| to_process(&p, i.pid, info)),
                 };
             }
             was = ready;

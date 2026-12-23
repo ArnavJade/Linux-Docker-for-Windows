@@ -34,6 +34,7 @@ const EBADF: i32 = 9;
 const ECHILD: i32 = 10;
 const EAGAIN: i32 = 11;
 const EACCES: i32 = 13;
+const ENOMSG: i32 = 42;
 const ENOTDIR: i32 = 20;
 const EISDIR: i32 = 21;
 const EINVAL: i32 = 22;
@@ -519,6 +520,302 @@ fn procfs() {
     assert_eq!(sc(310, &args(1)), Err(ESRCH));
 }
 
+/// One look each at calls whose checks or answers were wrong once.
+fn small() {
+    let bad = usize::MAX;
+    let mut b = [0u64; 32];
+    let at = b.as_mut_ptr() as usize;
+    // file ids: set and answered one behind; -1 only asks
+    let st = child(|| {
+        assert_eq!(sc(122, &[1000]), Ok(0));
+        assert_eq!(sc(122, &[bad]), Ok(1000));
+        std::fs::write("/tmp/c/byfs", "").unwrap_err(); // the directory is root's
+        assert_eq!(sc(122, &[0]), Ok(1000));
+        std::fs::write("/tmp/c/byfs", "").unwrap();
+        assert_eq!(sc(123, &[7]), Ok(0));
+        assert_eq!(sc(123, &[bad]), Ok(7));
+        // setreuid: the saved id follows, and what it allows
+        assert_eq!(sc(114, &[bad, 5]), Ok(0));
+        assert_eq!(sc(120, &[at, at + 4, at + 8]), Ok(0));
+        // SAFETY: three u32 were written there.
+        assert_eq!(unsafe { std::ptr::read_volatile(at as *const [u32; 3]) }, [0, 5, 5]);
+        assert_eq!(sc(113, &[1000, 2000]), Ok(0));
+        assert_eq!(sc(113, &[2000, 1000]), Ok(0));
+        assert_eq!(sc(113, &[bad, 0]), Err(EPERM));
+        0
+    });
+    assert_eq!(st, 0);
+    // time: only looked at
+    assert_eq!(sc(96, &[at, bad - 4095]), Err(EFAULT));
+    assert_eq!(sc(164, &[at, 0]), Err(EPERM), "settimeofday");
+    b[1] = 2_000_000;
+    assert_eq!(sc(164, &[at, 0]), Err(EINVAL));
+    b = [0; 32];
+    assert!(sc(159, &[at]).is_ok(), "adjtimex");
+    b[0] = 0x8000;
+    assert_eq!(sc(159, &[at]), Err(EINVAL));
+    b[0] = 1;
+    assert_eq!(sc(159, &[at]), Err(EPERM));
+    // timers
+    assert_eq!(sc(224, &[bad, at]), Err(EINVAL), "timer_gettime(-1)");
+    b = [0; 32];
+    let t = sc(283, &[1, 0]).unwrap() as usize;
+    assert_eq!(sc(286, &[t, 8, at, 0]), Err(EINVAL), "timerfd_settime flags");
+    assert_eq!(sc(3, &[t]), Ok(0));
+    // devices
+    let null = c"/tmp/c/null".as_ptr() as usize;
+    sc(87, &[null]).ok();
+    assert_eq!(sc(133, &[null, 0o020666, 0x103]), Ok(0), "mknod");
+    std::fs::write("/tmp/c/null", "gone").unwrap();
+    assert_eq!(std::fs::read("/tmp/c/null").unwrap(), b"");
+    // getrandom, prctl, arch_prctl
+    assert_eq!(sc(318, &[at, 8, 8]), Err(EINVAL));
+    assert_eq!(sc(318, &[at, 8, 6]), Err(EINVAL));
+    assert_eq!(sc(157, &[39, 1, 0, 0, 0]), Err(EINVAL));
+    assert_eq!(sc(157, &[47, 1, 99, 0, 0]), Err(EINVAL));
+    assert_eq!(sc(157, &[29, 1234, 0, 0, 0]), Ok(0));
+    assert_eq!(sc(157, &[30, 0, 0, 0, 0]), Ok(1234));
+    assert_eq!(sc(158, &[0x1011, 0]), Ok(1));
+    // epoll instances in epoll instances: five are too many
+    let mut last = sc(291, &[0]).unwrap() as usize;
+    for k in 0..5 {
+        let outer = sc(291, &[0]).unwrap() as usize;
+        let r = sc(233, &[outer, 1, last, at]);
+        assert_eq!(r, if k < 4 { Ok(0) } else { Err(ELOOP) }, "{k}");
+        last = outer;
+    }
+    // pidfd_getfd of ourselves
+    let f = File::open("/etc/passwd").unwrap();
+    let me = sc(434, &[std::process::id() as usize, 0]).unwrap() as usize;
+    assert_eq!(sc(438, &[me, 999, 0]), Err(EBADF));
+    assert_eq!(sc(438, &[f.as_raw_fd() as usize, 0, 0]), Err(EBADF));
+    let twin = sc(438, &[me, f.as_raw_fd() as usize, 0]).unwrap() as usize;
+    assert_eq!(sc(72, &[twin, 1, 0]), Ok(1), "close-on-exec");
+    // a copy of a queued message leaves it there
+    let q = sc(68, &[0, 0o1600]).unwrap() as usize;
+    b[0] = 3;
+    b[1] = 0x41;
+    assert_eq!(sc(69, &[q, at, 1, 0]), Ok(0));
+    assert_eq!(sc(70, &[q, at, 1, 0, 0o40000]), Err(EINVAL));
+    assert_eq!(sc(70, &[q, at, 1, 1, 0o44000]), Err(ENOMSG));
+    assert_eq!(sc(70, &[q, at, 1, 0, 0o44000]), Ok(1));
+    assert_eq!(sc(70, &[q, at, 1, 0, 0o4000]), Ok(1));
+    assert_eq!(sc(71, &[q, 0, 0]), Ok(0));
+    // a program started without arguments gets an empty name
+    let st = child(|| {
+        let argv = [0usize];
+        let e = sc(59, &[c"/bin/true".as_ptr() as usize, argv.as_ptr() as usize, argv.as_ptr() as usize]);
+        e.unwrap_err()
+    });
+    assert!(st == 0 || st == 127 << 8, "busybox needs a name, coreutils does not: {st}");
+    let sum: u64 = b.iter().sum();
+    std::hint::black_box(sum);
+}
+
+static CTL: AtomicU32 = AtomicU32::new(0);
+static COUNT: AtomicU32 = AtomicU32::new(0);
+static LAST_TID: AtomicI32 = AtomicI32::new(0);
+
+/// Notes MXCSR and xmm7 as they come in, the thread, and that it ran.
+extern "C" fn on_plain(_: i32) {
+    let (mut csr, mut x) = (0u32, 0u64);
+    // SAFETY: only reads the two registers.
+    unsafe {
+        std::arch::asm!("stmxcsr [{0}]", "movq {1}, xmm7", in(reg) &mut csr, out(reg) x);
+    }
+    CTL.store(csr | (x != 0) as u32, SeqCst);
+    LAST_TID.store(sc(186, &[]).unwrap() as i32, SeqCst);
+    COUNT.fetch_add(1, SeqCst);
+}
+
+fn handle(sig: i32, f: usize) {
+    let a = SigAction { handler: f, mask: [0; 16], flags: 0, restorer: 0 };
+    // SAFETY: a valid action.
+    assert_eq!(unsafe { sigaction(sig, &a, null_mut()) }, 0);
+}
+
+fn block(sig: u32, on: bool) {
+    let set = 1u64 << (sig - 1);
+    assert_eq!(sc(14, &[!on as usize, &set as *const u64 as usize, 0, 8]), Ok(0));
+}
+
+/// Takes one of the signals in `set` within `ms`: its siginfo as words, or the errno.
+fn take(sig: u32, ms: i64) -> Result<[i32; 32], i32> {
+    let (set, mut info) = (1u64 << (sig - 1), [0i32; 32]);
+    let t = [ms / 1000, ms % 1000 * 1_000_000];
+    sc(128, &[&set as *const u64 as usize, info.as_mut_ptr() as usize, t.as_ptr() as usize, 8])?;
+    Ok(info)
+}
+
+/// What signals carry, how many of them there are, and the registers they start with.
+fn signals() {
+    let me = std::process::id() as usize;
+    handle(10, on_plain as extern "C" fn(i32) as usize);
+    // the handler's FPU is clean, and the program's comes back
+    let (round, mut back, mut x) = (0x7f80u32, 0u32, 0u64);
+    // SAFETY: kill(getpid(), SIGUSR1) with registers set around it; all of them declared.
+    unsafe {
+        std::arch::asm!(
+            "ldmxcsr [{0}]", "movq xmm7, {2}", "syscall", "stmxcsr [{1}]", "movq {2}, xmm7",
+            "ldmxcsr [{3}]",
+            in(reg) &round, in(reg) &mut back, inout(reg) 0x1234u64 => x, in(reg) &0x1f80u32,
+            inout("rax") 62u64 => _, in("rdi") me, in("rsi") 10u64,
+            out("rcx") _, out("r11") _, out("xmm7") _,
+        );
+    }
+    assert_eq!((CTL.load(SeqCst), COUNT.swap(0, SeqCst)), (0x1f80, 1));
+    assert_eq!((back, x), (round, 0x1234));
+    // real-time signals queue with their values, others do not
+    for sig in [40u32, 12] {
+        block(sig, true);
+        for v in 1..=3 {
+            let mut i = [0i32; 32];
+            (i[0], i[2], i[4], i[6]) = (sig as i32, -1, me as i32, v);
+            assert_eq!(sc(129, &[me, sig as usize, i.as_ptr() as usize]), Ok(0));
+        }
+        let got: Vec<i32> = std::iter::from_fn(|| take(sig, 0).ok()).map(|i| i[6]).collect();
+        assert_eq!(got, if sig == 40 { vec![1, 2, 3] } else { vec![1] });
+        block(sig, false);
+    }
+    // a timer whose signal is not taken counts its overruns
+    let timer = |clock: usize, sig: u32, tid: i32| {
+        let (ev, mut id) = ([7i32, 0, sig as i32, if tid != 0 { 4 } else { 0 }, tid, 0, 0, 0], 0i32);
+        let mut all = [0i32; 16];
+        all[..8].copy_from_slice(&ev);
+        let at = [all.as_ptr() as usize, &mut id as *mut i32 as usize];
+        sc(222, &[clock, at[0], at[1]]).map(|_| id as usize)
+    };
+    let arm = |id: usize, first: i64, every: i64| {
+        let t = [0, every * 1_000_000, 0, first * 1_000_000];
+        assert_eq!(sc(223, &[id, 0, t.as_ptr() as usize, 0]), Ok(0));
+    };
+    block(41, true);
+    let id = timer(1, 41, 0).unwrap();
+    arm(id, 20, 20);
+    std::thread::sleep(Duration::from_millis(210));
+    let i = take(41, 1000).unwrap();
+    assert!(i[5] >= 5 && i[6] == 7 && i[2] == -2, "overruns {} {}", i[5], i[6]);
+    assert_eq!(sc(226, &[id]), Ok(0));
+    take(41, 0).ok();
+    block(41, false);
+    assert_eq!(timer(4, 41, 0), Err(95), "no timers on CLOCK_MONOTONIC_RAW");
+    // a timer on a thread's CPU time, for that thread: it stands while the thread sleeps
+    COUNT.store(0, SeqCst);
+    std::thread::spawn(move || {
+        let tid = sc(186, &[]).unwrap() as i32;
+        let id = timer(3, 10, tid).unwrap();
+        arm(id, 60, 0);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(COUNT.load(SeqCst), 0, "a sleeping thread uses no CPU time");
+        let t0 = Instant::now();
+        while COUNT.load(SeqCst) == 0 && t0.elapsed() < Duration::from_secs(20) {
+            std::hint::spin_loop();
+        }
+        assert_eq!((COUNT.load(SeqCst), LAST_TID.load(SeqCst)), (1, tid));
+        assert_eq!(sc(226, &[id]), Ok(0));
+    })
+    .join()
+    .unwrap();
+    // a write that loses its reader half way: what it wrote, and SIGPIPE; then EPIPE
+    let mut fds = [0i32; 2];
+    assert_eq!(sc(293, &[fds.as_mut_ptr() as usize, 0]), Ok(0));
+    handle(13, on_plain as extern "C" fn(i32) as usize);
+    COUNT.store(0, SeqCst);
+    let w = fds[1] as usize;
+    let t = std::thread::spawn(move || {
+        let b = vec![0u8; 131072];
+        let first = sc(1, &[w, b.as_ptr() as usize, b.len()]);
+        (first, sc(1, &[w, b.as_ptr() as usize, b.len()]))
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(sc(3, &[fds[0] as usize]), Ok(0));
+    assert_eq!(t.join().unwrap(), (Ok(65536), Err(32)));
+    assert_eq!(COUNT.load(SeqCst), 2, "SIGPIPE");
+    handle(13, 1); // SIG_IGN, as std has it
+    assert_eq!(sc(3, &[w]), Ok(0));
+    // F_SETSIG: the signal names the descriptor
+    assert_eq!(sc(293, &[fds.as_mut_ptr() as usize, 0]), Ok(0));
+    let r = fds[0] as usize;
+    block(42, true);
+    assert_eq!(sc(72, &[r, 8, 999_999]), Err(ESRCH));
+    assert_eq!(sc(72, &[r, 8, me]), Ok(0));
+    assert_eq!(sc(72, &[r, 10, 42]), Ok(0));
+    assert_eq!(sc(72, &[r, 4, 0x2000]), Ok(0));
+    assert_eq!(sc(1, &[fds[1] as usize, fds.as_ptr() as usize, 1]), Ok(1));
+    let i = take(42, 2000).unwrap();
+    assert_eq!((i[2], i[4], i[6]), (1, 0x41, r as i32));
+    block(42, false);
+    for fd in fds {
+        assert_eq!(sc(3, &[fd as usize]), Ok(0));
+    }
+    // rt_sigpending with other sizes
+    let mut set = [!0u64; 2];
+    assert_eq!(sc(127, &[set.as_mut_ptr() as usize, 16]), Err(EINVAL));
+    assert_eq!(sc(127, &[set.as_mut_ptr() as usize, 4]), Ok(0));
+    assert_eq!(set[0] >> 32, 0xffff_ffff);
+}
+
+/// Ambient capabilities, securebits, memory policy, copies within a file, eventfd edges.
+fn grants() {
+    const BIND: usize = 10;
+    let st = child(|| {
+        let mut hdr = [0x2008_0522u32, 0];
+        let mut d = [0u32; 6];
+        let at = [hdr.as_mut_ptr() as usize, d.as_mut_ptr() as usize];
+        assert_eq!(sc(125, &at), Ok(0));
+        assert_eq!(sc(157, &[47, 2, BIND, 0, 0]), Err(EPERM), "not inheritable");
+        d[2] |= 1 << BIND;
+        assert_eq!(sc(126, &at), Ok(0));
+        assert_eq!(sc(157, &[47, 2, BIND, 0, 0]), Ok(0));
+        assert_eq!(sc(157, &[47, 1, BIND, 0, 0]), Ok(1));
+        // becoming someone else drops it, unless the fixup is off
+        assert_eq!(sc(157, &[28, 4, 0, 0, 0]), Ok(0));
+        assert_eq!(sc(157, &[27, 0, 0, 0, 0]), Ok(4));
+        assert_eq!(sc(117, &[1000, 1000, 1000]), Ok(0));
+        assert_eq!(sc(157, &[47, 1, BIND, 0, 0]), Ok(1));
+        let out = std::process::Command::new("/bin/grep")
+            .args(["-E", "Cap(Eff|Prm|Amb)", "/proc/self/status"])
+            .output()
+            .unwrap();
+        let out = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(out.matches("0000000000000400").count(), 3, "{out}");
+        0
+    });
+    assert_eq!(st, 0);
+    // one memory node
+    let (mut mode, mut nodes) = (9u32, 0u64);
+    let at = [&mut mode as *mut u32 as usize, &mut nodes as *mut u64 as usize];
+    assert_eq!(sc(239, &[at[0], 0, 0, 0, 0]), Ok(0));
+    assert_eq!(mode, 0);
+    assert_eq!(sc(238, &[99, at[1], 64]), Err(EINVAL));
+    assert_eq!(sc(238, &[2, at[1], 64]), Err(EINVAL), "bind to no node");
+    assert_eq!(sc(238, &[0, 0, 0]), Ok(0));
+    // copy_file_range within one file
+    std::fs::write("/tmp/c/copy", "0123456789").unwrap();
+    let f = open("/tmp/c/copy", 2).unwrap();
+    let fd = f.as_raw_fd() as usize;
+    let copy = |from: i64, to: i64, n: usize| {
+        let o = [from, to];
+        sc(326, &[fd, &o[0] as *const i64 as usize, fd, &o[1] as *const i64 as usize, n, 0])
+    };
+    assert_eq!(copy(0, 5, 6), Err(EINVAL), "overlap");
+    assert_eq!(copy(-1, 5, 1), Err(EOVERFLOW));
+    assert_eq!(copy(0, 5, 5), Ok(5));
+    assert_eq!(std::fs::read("/tmp/c/copy").unwrap(), b"0123401234");
+    // a read of an eventfd is an edge for those who wait to write
+    let (ep, ev) = (sc(291, &[0]).unwrap() as usize, sc(290, &[0, 0]).unwrap() as usize);
+    let mut e = [0x8000_0004u32, 5, 0];
+    let e = e.as_mut_ptr() as usize;
+    assert_eq!(sc(233, &[ep, 1, ev, e]), Ok(0));
+    let ready = || sc(232, &[ep, e, 1, 50]).unwrap();
+    assert_eq!((ready(), ready()), (1, 0));
+    let mut v = u64::MAX - 1;
+    let v = &mut v as *mut u64 as usize;
+    assert_eq!(sc(1, &[ev, v, 8]), Ok(8));
+    assert_eq!(sc(0, &[ev, v, 8]), Ok(8));
+    assert_eq!((ready(), ready()), (1, 0));
+}
+
 fn main() {
     std::fs::create_dir_all("/tmp/c/d").unwrap();
     let only = std::env::var("ONLY").unwrap_or_default();
@@ -531,6 +828,9 @@ fn main() {
         ("maps", maps),
         ("faults", faults),
         ("procfs", procfs),
+        ("small", small),
+        ("signals", signals),
+        ("grants", grants),
     ] {
         if only.is_empty() || only == name {
             f();

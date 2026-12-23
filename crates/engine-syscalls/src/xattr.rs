@@ -9,16 +9,26 @@ use engine_abi::errno::*;
 const XATTR_CREATE: u64 = 1;
 const XATTR_REPLACE: u64 = 2;
 
+/// The attribute name at `at`; one of an unknown space is no name.
+pub fn name(m: &engine_cpu::mem::GuestMemory, at: u64) -> R<Vec<u8>> {
+    let name = cstr(m, at, 256)?;
+    if name.is_empty() || name.len() > 255 {
+        return Err(ERANGE);
+    }
+    let known = [&b"user."[..], b"trusted.", b"security.", b"system."];
+    if !known.iter().any(|k| name.starts_with(k)) {
+        return Err(EOPNOTSUPP);
+    }
+    Ok(name)
+}
+
 pub fn change(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
     let remove = nr >= 197;
     let flags = if remove { 0 } else { a[4] };
     if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 {
         return Err(EINVAL);
     }
-    let name = cstr(&p.mem, a[1], 256)?;
-    if name.is_empty() || name.len() > 255 {
-        return Err(ERANGE);
-    }
+    let name = name(&p.mem, a[1])?;
     let value = if remove {
         Vec::new()
     } else if a[3] > 65536 {
@@ -34,7 +44,6 @@ pub fn change(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
     let i = &node.inode;
     let space = name.split(|&b| b == b'.').next().unwrap_or_default();
     match space {
-        _ if space.len() == name.len() => return Err(EOPNOTSUPP),
         b"user" => {
             // only files and directories; in a sticky directory only the owner's
             if !i.is_reg() && !i.is_dir() {
