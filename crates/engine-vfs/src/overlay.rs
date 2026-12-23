@@ -406,6 +406,10 @@ impl Overlay {
         while let Some(c) = queue.pop_front() {
             let checked = trusted == 0;
             trusted = trusted.saturating_sub(1);
+            // "file/." and "file/.." name nothing
+            if (c == b"." || c == b"..") && !nodes.last().unwrap().inode.is_dir() {
+                return Err(ENOTDIR);
+            }
             if c == b"." {
                 continue;
             }

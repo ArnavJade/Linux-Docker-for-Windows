@@ -396,27 +396,6 @@ fn unlinked() {
     let mut s = String::new();
     f.read_to_string(&mut s).unwrap();
     assert_eq!(s, "abcdef");
-
-    // replaced by a rename, and held by a child after we closed it
-    std::fs::write("old", "old").unwrap();
-    std::fs::write("new", "new").unwrap();
-    let mut old = std::fs::File::open("old").unwrap();
-    std::fs::rename("new", "old").unwrap();
-    // SAFETY: the child reads, checks and exits.
-    let pid = unsafe { syscall(57) };
-    if pid == 0 {
-        // SAFETY: waits for the parent to close its descriptor.
-        sys!(35, [0i64, 200_000_000].as_ptr(), 0usize);
-        let mut s = String::new();
-        old.rewind().unwrap();
-        old.read_to_string(&mut s).unwrap();
-        let ok = s == "old" && sys!(91, old.as_raw_fd() as i64, 0o600i64) == 0;
-        sys!(60, i64::from(!ok));
-    }
-    drop(old);
-    let mut st = 0i32;
-    assert_eq!(sys!(61, pid, &mut st as *mut i32, 0i64, 0usize), pid);
-    assert_eq!(st, 0);
 }
 
 /// openat2: the checks of struct open_how and the RESOLVE_* limits.
@@ -477,6 +456,30 @@ fn openat2() {
     sys!(3, jail);
 }
 
+/// mkdir, unlink, rmdir and rename of paths that end in "." or "..".
+fn dot_paths() {
+    std::fs::create_dir_all("dots/in").unwrap();
+    std::fs::write("dots/file", "").unwrap();
+    let mkdir = |p: &str| sys!(83, c(p).as_ptr(), 0o755);
+    let unlink = |p: &str| sys!(87, c(p).as_ptr());
+    let rmdir = |p: &str| sys!(84, c(p).as_ptr());
+    let rename = |a: &str, b: &str, fl: i64| {
+        sys!(316, -100i64, c(a).as_ptr(), -100i64, c(b).as_ptr(), fl)
+    };
+    for p in ["dots/in/.", "dots/in/..", "dots/in/./"] {
+        assert_eq!(mkdir(p), -17, "{p}");
+        assert_eq!(unlink(p), -21, "{p}");
+        assert_eq!(rename(p, "dots/new", 0), -16, "{p}");
+        assert_eq!(rename("dots/file", p, 0), -16, "{p}");
+        assert_eq!(rename("dots/file", p, 1), -17, "{p}");
+    }
+    assert_eq!(rmdir("dots/in/."), EINVAL);
+    assert_eq!(rmdir("dots/in/.."), -39);
+    assert_eq!(rmdir("dots/none/."), ENOENT);
+    assert_eq!(rmdir("dots/file/."), -20);
+    assert_eq!(rmdir("dots/in/"), 0);
+}
+
 fn main() {
     let d = "/tmp/fileops";
     let _ = std::fs::remove_dir_all(d);
@@ -493,6 +496,7 @@ fn main() {
     xattrs_and_errnos();
     unlinked();
     openat2();
+    dot_paths();
     std::env::set_current_dir("/").unwrap();
     std::fs::remove_dir_all(d).unwrap();
     println!("fileops OK");

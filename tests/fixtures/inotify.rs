@@ -239,10 +239,39 @@ fn more() {
     assert!(got.contains(&ev(p, NOWRITE, "")), "{got:?}");
 }
 
+/// An unlinked file (here: replaced by a rename) stays for a child that holds it after the
+/// parent closed it. (Not in fileops: run_fixtures cannot fork.)
+fn held_by_child() {
+    use std::io::{Read, Seek};
+    use std::os::unix::fs::PermissionsExt;
+    fs::write("/tmp/old", "old").unwrap();
+    fs::write("/tmp/new", "new").unwrap();
+    let mut old = fs::File::open("/tmp/old").unwrap();
+    fs::rename("/tmp/new", "/tmp/old").unwrap();
+    // SAFETY: the child sleeps, reads, checks and exits.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        // SAFETY: waits for the parent to close its descriptor.
+        unsafe { usleep(200_000) };
+        let mut s = String::new();
+        old.rewind().unwrap();
+        old.read_to_string(&mut s).unwrap();
+        let chmod = old.set_permissions(fs::Permissions::from_mode(0o600));
+        // SAFETY: ends the child.
+        unsafe { _exit((s != "old" || chmod.is_err()) as i32) };
+    }
+    drop(old);
+    let mut st = 0;
+    // SAFETY: plain call.
+    assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+    assert_eq!(st, 0);
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("exit") {
         return;
     }
+    held_by_child();
     more();
     fs::create_dir_all("/tmp/w").unwrap();
     // SAFETY: plain syscall.

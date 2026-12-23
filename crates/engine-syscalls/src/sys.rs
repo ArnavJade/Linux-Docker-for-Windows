@@ -316,8 +316,24 @@ impl Process {
         }
     }
 
+    /// A path that ends in "." or ".." names a directory by what is in it, so there is no
+    /// name to create, remove or rename: 1 or 2, else 0. Errors of the walk come first.
+    fn dot_end(&self, dirfd: u64, pathp: u64) -> R<u8> {
+        let path = self.path_arg(pathp)?;
+        let dots = match path.rsplit(|&b| b == b'/').find(|c| !c.is_empty()) {
+            Some(b".") => 1,
+            Some(b"..") => 2,
+            _ => return Ok(0),
+        };
+        self.lookup(dirfd as i32, &path, false)?;
+        Ok(dots)
+    }
+
     /// `parent_of` for a path about to be created: a virtual entry already exists.
     fn new_parent_of(&self, dirfd: u64, pathp: u64) -> R<(Vec<Vec<u8>>, Vec<u8>, bool)> {
+        if self.dot_end(dirfd, pathp)? != 0 {
+            return Err(EEXIST);
+        }
         self.parent_of(dirfd, pathp)
             .map_err(|e| if e == EPERM { EEXIST } else { e })
     }
@@ -1793,6 +1809,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if fl & !3 != 0 || fl == 3 {
                 return Err(EINVAL);
             }
+            if p.dot_end(od, op)? != 0 {
+                return Err(EBUSY);
+            }
+            if p.dot_end(nd, np)? != 0 {
+                return Err(if fl == 1 { EEXIST } else { EBUSY });
+            }
             let (sp, sn, sexists) = p.parent_of(od, op)?;
             if !sexists {
                 return Err(ENOENT);
@@ -1828,8 +1850,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             // "/" and virtual dirs (/proc, /dev) exist: EEXIST, which `mkdir -p` accepts
             let (parent, name, exists) = p
-                .parent_of(d, pp)
-                .map_err(|e| if e == EBUSY || e == EPERM { EEXIST } else { e })?;
+                .new_parent_of(d, pp)
+                .map_err(|e| if e == EBUSY { EEXIST } else { e })?;
             if exists {
                 return Err(EEXIST);
             }
@@ -1878,6 +1900,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             if nr == 263 && a[2] as u32 & !AT_REMOVEDIR != 0 {
                 return Err(EINVAL);
+            }
+            match p.dot_end(d, pp)? {
+                0 => {}
+                // unlink: it is a directory; rmdir ".": nothing to take out; "..": not empty
+                _ if !dir => return Err(EISDIR),
+                1 => return Err(EINVAL),
+                _ => return Err(ENOTEMPTY),
             }
             let (parent, name, exists) = p.parent_of(d, pp)?;
             if !exists {
