@@ -16,7 +16,7 @@ const CAP_SYS_PTRACE: u32 = 19;
 const CAP_SYS_RESOURCE: u32 = 24;
 
 /// Files of /proc/<pid> that every process has and that `node` makes.
-pub const NAMES: [(&str, u8); 17] = [
+pub const NAMES: [(&str, u8); 18] = [
     ("clear_refs", 8),
     ("coredump_filter", 8),
     ("cpuset", 8),
@@ -28,6 +28,7 @@ pub const NAMES: [(&str, u8); 17] = [
     ("oom_adj", 8),
     ("oom_score", 8),
     ("oom_score_adj", 8),
+    ("pagemap", 8),
     ("projid_map", 8),
     ("schedstat", 8),
     ("sessionid", 8),
@@ -54,7 +55,7 @@ const NS: [(&str, &str, u32); 10] = [
 /// namespaces of its own (but the user and time ones).
 pub fn node(tail: &[&[u8]], i: &Info, host: &[u8]) -> Option<VNode> {
     let s = match tail {
-        [b"clear_refs" | b"mem"] => String::new(),
+        [b"clear_refs" | b"mem" | b"pagemap"] => String::new(),
         [b"coredump_filter"] => format!("{:08x}\n", i.coredump),
         [b"cpuset"] => "/\n".into(),
         [b"uid_map" | b"gid_map" | b"projid_map"] => "         0          0 4294967295\n".into(),
@@ -120,6 +121,27 @@ pub fn owner_of(path: &[u8]) -> Option<u32> {
 /// The process whose memory the file is.
 pub fn mem_of(path: &[u8]) -> Option<u32> {
     path.ends_with(b"/mem").then(|| owner_of(path)).flatten()
+}
+
+/// A read of /proc/<pid>/pagemap: 8 bytes for each page, bit 63 = in memory. The page frame
+/// numbers are 0, as for everyone without CAP_SYS_ADMIN.
+/// shortcut: of the own process only.
+pub fn pagemap(p: &Process, path: &[u8], at: u64, buf: &mut [u8]) -> R<usize> {
+    if at % 8 != 0 || buf.len() % 8 != 0 {
+        return Err(EINVAL);
+    }
+    if owner_of(path) != Some(p.pid) {
+        return Err(EPERM);
+    }
+    let end = (1 << 47) / PAGE as u64 * 8;
+    let n = (buf.len() as u64).min(end.saturating_sub(at)) as usize;
+    for (i, b) in buf[..n].chunks_mut(8).enumerate() {
+        let page = (at / 8 + i as u64) * PAGE as u64;
+        let there = p.mem.residency(page, page + PAGE as u64);
+        let there = there.is_ok_and(|r| r[0] != 0);
+        b.copy_from_slice(&((there as u64) << 63).to_le_bytes());
+    }
+    Ok(n)
 }
 
 fn io(winpid: u32) -> String {

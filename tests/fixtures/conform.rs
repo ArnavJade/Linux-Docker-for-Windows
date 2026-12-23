@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::FileExt;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -545,6 +546,15 @@ fn small() {
         0
     });
     assert_eq!(st, 0);
+    // pagemap: of two pages only the first was touched
+    let two = sc(9, &[0, 8192, 3, 0x22, bad, 0]).unwrap() as usize;
+    // SAFETY: just mapped, writable.
+    unsafe { std::ptr::write_volatile(two as *mut u8, 1) };
+    let map = open("/proc/self/pagemap", 0).unwrap();
+    let mut pages = [0u8; 16];
+    assert_eq!(map.read_at(&mut pages, two as u64 / 512).unwrap(), 16);
+    assert_eq!((pages[7] >> 7, pages[15] >> 7), (1, 0), "pagemap");
+    assert_eq!(map.read_at(&mut pages, 3).unwrap_err().raw_os_error(), Some(EINVAL));
     // time: only looked at
     assert_eq!(sc(96, &[at, bad - 4095]), Err(EFAULT));
     assert_eq!(sc(164, &[at, 0]), Err(EPERM), "settimeofday");

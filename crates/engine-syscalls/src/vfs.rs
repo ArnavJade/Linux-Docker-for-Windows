@@ -239,6 +239,10 @@ impl OpenFile {
                     Err(_) => 0, // the process has ended
                 }
             }
+            FileKind::Mem { path, .. } if path.ends_with(b"/pagemap") => {
+                let p = crate::inotify::process().ok_or(EIO)?;
+                crate::procself::pagemap(&p, path, at, buf)?
+            }
             FileKind::Mem { data, .. } => {
                 let s = (at as usize).min(data.len());
                 let n = buf.len().min(data.len() - s);

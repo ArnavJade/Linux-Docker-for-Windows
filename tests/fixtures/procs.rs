@@ -223,6 +223,57 @@ fn parent_settid() {
     assert_eq!(wait(c), (c, 0), "the child did not see its id");
 }
 
+/// A child of CLONE_VM | CLONE_VFORK leaves what it wrote on the heap and in the frame of the
+/// caller, as posix_spawn of glibc needs to tell of a failed execve. With a second thread that
+/// writes beside it, nothing of that thread is lost.
+fn vfork_memory() {
+    struct Told {
+        heap: *mut i32,
+        err: i32,
+    }
+    extern "C" fn child(t: *mut c_void) -> i32 {
+        // SAFETY: `Told` of the caller, who waits; the paths are C strings.
+        unsafe {
+            let t = &mut *(t as *mut Told);
+            *t.heap = 7;
+            let none: *const u8 = std::ptr::null();
+            syscall(59, c"/no/such/program".as_ptr(), &none, &none);
+            t.err = errno();
+            _exit(3)
+        }
+    }
+    let run = || {
+        let mut stack = vec![0u128; 4096];
+        let mut heap = Box::new(0);
+        let mut t = Told { heap: &mut *heap, err: 0 };
+        // SAFETY: as in `parent_settid`.
+        let c = unsafe {
+            let top = stack.as_mut_ptr().add(stack.len()).cast();
+            clone(child, top, 0x100 | 0x4000 | SIGCHLD, (&raw mut t).cast())
+        };
+        assert_eq!(wait(c), (c, 3 << 8));
+        // SAFETY: both are alive; volatile, as the compiler knows nothing of the child.
+        unsafe { ((&raw const t.err).read_volatile(), (&raw const *heap).read_volatile()) }
+    };
+    assert_eq!(run(), (2, 7));
+    let count = AtomicU32::new(0);
+    let stop = AtomicU32::new(0);
+    std::thread::scope(|s| {
+        let t = s.spawn(|| {
+            let mut n = 0;
+            while stop.load(SeqCst) == 0 {
+                assert_eq!(count.fetch_add(1, SeqCst), n, "the child undid a write");
+                n += 1;
+            }
+        });
+        for _ in 0..5 {
+            assert_eq!(run().0, 2);
+        }
+        stop.store(1, SeqCst);
+        t.join().unwrap();
+    });
+}
+
 fn who_may_signal() {
     let target = spawn(|| {
         // SAFETY: plain syscall.
@@ -480,6 +531,7 @@ fn main() {
     assert_eq!(wait(sub), (sub, 0));
     clone_parent();
     parent_settid();
+    vfork_memory();
     who_may_signal();
     id_checks();
     other_processes();

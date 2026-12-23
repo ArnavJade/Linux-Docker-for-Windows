@@ -277,6 +277,8 @@ pub struct Process {
     pub children: fork::Children,
     /// Opaque strings a forked child needs to re-mount the same rootfs (set by the CLI).
     pub mount_args: Vec<String>,
+    /// Memory that is to be given back to the parent.
+    pub loan: Mutex<Option<fork::Loan>>,
     pub futex: futex::Futexes,
     /// Live guest threads.
     pub threads: AtomicUsize,
@@ -377,6 +379,7 @@ impl Process {
             ppid: 0,
             children: Default::default(),
             mount_args: Vec::new(),
+            loan: Default::default(),
             futex: Default::default(),
             threads: AtomicUsize::new(0),
 
@@ -785,6 +788,7 @@ impl Process {
         // Point of no return: end the other threads (Linux de_thread), then tear
         // down the old image they could still be running in.
         self.zap_other_threads();
+        *self.loan.lock().unwrap() = None; // the parent goes on
         for (s, v) in self.mem.vmas() {
             self.cpu.on_code_invalidate(s, v.end - s);
         }
@@ -959,6 +963,12 @@ impl Process {
         }
         if self.pid == 1 {
             return e; // init: the container ends with it
+        }
+        // (after a crash of the engine itself the lock may be taken)
+        if let Ok(mut l) = self.loan.try_lock()
+            && let Some(l) = l.take()
+        {
+            l.give_back(self);
         }
         if let Some(to) = proctab::orphan(self.pid) {
             sigbox::notify_adopt(self, to);
