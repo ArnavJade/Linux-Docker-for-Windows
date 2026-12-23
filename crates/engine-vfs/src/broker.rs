@@ -26,7 +26,7 @@ pub type Msg = Vec<Vec<u8>>;
 
 /// The largest message (`plan` sends all the code of a program), and what one supervisor
 /// holds of its container's requests at any time: it runs outside the container's limits.
-const MAX: usize = 256 << 20;
+const MAX: usize = 512 << 20;
 /// Threads of the container with a connection; more have to wait.
 const MAX_CONNECTIONS: usize = 4096;
 
