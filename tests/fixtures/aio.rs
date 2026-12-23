@@ -282,7 +282,8 @@ fn polls() {
         assert_eq!(sys(1, [w, b"x".as_ptr() as i64, 1, 0, 0, 0]), 1);
     });
     let e = events(ctx, 1, 4, 10_000).unwrap();
-    assert_eq!((e[0].0, e[0].2), (21, 1));
+    // Linux gives the whole wake-up mask here (POLLIN | POLLRDNORM), not just what was asked
+    assert_eq!((e[0].0, e[0].2 & 1), (21, 1));
     join(kid);
     // ready at once
     assert_eq!(run(ctx, &c), 1);
