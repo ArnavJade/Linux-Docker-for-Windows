@@ -399,9 +399,16 @@ impl Inner {
     }
 
     /// Nothing is at [a, a + len), ours or the host's; the range is then reserved.
+    /// shortcut: a reservation outside the arena is never given back, so no more are made
+    /// for hints after 256 (V8 hints at random); release the empty ones if that matters.
     fn hint_free(&mut self, a: u64, len: u64) -> bool {
-        let end = a.checked_add(len).filter(|&e| a >= GRAN && e <= 1 << 47);
-        end.is_some_and(|e| !self.overlaps(a, e) && self.ensure_reserved(a, e).is_ok())
+        let Some(e) = a.checked_add(len).filter(|&e| a >= GRAN && e <= 1 << 47) else {
+            return false;
+        };
+        let ours = a >= self.arena.0 && e <= self.arena.1;
+        !self.overlaps(a, e)
+            && (ours || self.extra.len() < 256)
+            && self.ensure_reserved(a, e).is_ok()
     }
 
     fn window(&mut self) -> bool {
