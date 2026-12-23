@@ -257,7 +257,7 @@ fn mmap_errors() {
     let low = mmap(0, 4, RW, PRIVATE | ANON | 0x40, -1, 0);
     assert!(low > 0 && low < 1 << 31, "{low:#x}");
     number(low, 4);
-    assert_eq!(munmap(1 << 47, 1), -EINVAL);
+    assert_eq!(munmap(1 << 60, 1), -EINVAL); // 1 << 47 is valid with 5-level page tables
 }
 
 fn advice() {
