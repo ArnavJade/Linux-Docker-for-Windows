@@ -202,6 +202,28 @@ fn more() {
     open.write_all(b"x").unwrap();
     expect(drain(fd), vec![]);
 
+    drop(open);
+    // unlinked but open: the watched file goes with the last descriptor
+    fs::write("/tmp/more/held", "x").unwrap();
+    drain(fd);
+    let h = watch(fd, "/tmp/more/held", 0xfff);
+    let held = fs::File::open("/tmp/more/held").unwrap();
+    fs::remove_file("/tmp/more/held").unwrap();
+    assert_eq!(watch(fd, "/tmp/more", 0xfff), d);
+    let got = drain(fd);
+    assert!(!got.contains(&ev(h, IN_DELETE_SELF, "")), "{got:?}");
+    drop(held);
+    expect(
+        drain(fd),
+        vec![
+            ev(d, NOWRITE, "held"),
+            ev(h, NOWRITE, ""),
+            ev(h, IN_DELETE_SELF, ""),
+            ev(h, IN_IGNORED, ""),
+        ],
+    );
+    assert_eq!(watch(fd, "/tmp/more", IN_MODIFY), d);
+
     // execve opens, reads and closes the program
     fs::copy("/proc/self/exe", "/tmp/more/prog").unwrap();
     drain(fd);

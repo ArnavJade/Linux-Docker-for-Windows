@@ -238,7 +238,13 @@ impl Process {
     /// stat of an open object: its inode as it is now, not as it was at open.
     fn live_stat(&self, comps: &[Vec<u8>], n: &engine_vfs::Node) -> Stat {
         match self.vfs.ov.refresh(comps, n) {
-            Some(n) => self.vfs.stat_node(&n),
+            Some(n) => {
+                let mut s = self.vfs.stat_node(&n);
+                if n.layer == 0 && n.inode.nlink == 0 {
+                    s.st_nlink = 0; // unlinked, still open
+                }
+                s
+            }
             None => {
                 let mut s = self.vfs.stat_node(n);
                 s.st_nlink = 0;

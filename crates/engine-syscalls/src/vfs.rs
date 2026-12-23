@@ -148,6 +148,15 @@ impl Drop for OpenFile {
             key,
             dir,
         );
+        // the handle goes first: only then may this be the last close of an unlinked file
+        if let FileKind::Host { file, node, .. } =
+            std::mem::replace(&mut self.kind, FileKind::Dev(Dev::Null))
+        {
+            drop(file);
+            if process().is_some_and(|p| p.vfs.ov.release(&node)) {
+                emit_self(IN_DELETE_SELF, node.st_ino());
+            }
+        }
     }
 }
 

@@ -971,11 +971,47 @@ impl Overlay {
                 w.remove_dirent(ino, &name)?;
             }
         }
+        // Still open somewhere: record and data stay, with no name, until `release`.
+        if n.is_reg() && n.data == Data::Upper && held_open(&self.upper_file(ino)) {
+            n.nlink = 0;
+            (n.ctime, n.ctime_nsec) = now();
+            return w.put_inode(ino, &n);
+        }
         w.remove_inode(ino)?;
         if n.data == Data::Upper {
             w.doomed.push(ino); // deleted after the commit (Layer::write)
         }
         Ok(())
+    }
+
+    /// A descriptor of `n` was closed: true if that was the last one of an unlinked file,
+    /// which is freed now.
+    /// shortcut: a holder that is killed, or only maps the file, never closes; its record
+    /// and data stay until the container is removed.
+    pub fn release(&self, n: &Node) -> bool {
+        if n.layer == HOST {
+            return false;
+        }
+        if let Some((_, v)) = self.vol_node(n) {
+            return v.ov.release(&untag(n));
+        }
+        let unnamed = |i: Option<Inode>| i.is_some_and(|i| i.nlink == 0 && i.is_reg());
+        if n.layer != 0
+            || !self.layers[0].inode(n.ino).is_ok_and(unnamed)
+            || held_open(&self.upper_file(n.ino))
+        {
+            return false;
+        }
+        self.layers[0]
+            .write(|w| {
+                let mine = unnamed(w.inode(n.ino)?);
+                if mine {
+                    w.remove_inode(n.ino)?;
+                    w.doomed.push(n.ino);
+                }
+                Ok(mine)
+            })
+            .unwrap_or(false)
     }
 
     /// rename(2), atomic: copy-ups first (metadata only, idempotent), then one
@@ -1275,6 +1311,14 @@ impl Overlay {
             })
             .map_err(ioe)
     }
+}
+
+/// Does any process have a handle on `p`? An open that shares nothing tells.
+fn held_open(p: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARING_VIOLATION: i32 = 32;
+    let alone = std::fs::File::options().read(true).share_mode(0).open(p);
+    alone.is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
 /// Inside a write: sets the ctime of upper inode `ino` (and its mtime too when

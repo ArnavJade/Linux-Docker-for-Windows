@@ -368,6 +368,57 @@ fn xattrs_and_errnos() {
     assert_eq!(swap(&x, &d), 0);
 }
 
+/// An unlinked file lives until its last descriptor is closed, in whatever process.
+fn unlinked() {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let mut f = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("gone")
+        .unwrap();
+    f.write_all(b"abc").unwrap();
+    std::fs::remove_file("gone").unwrap();
+    let fd = f.as_raw_fd() as i64;
+    let m = f.metadata().unwrap();
+    assert_eq!((m.len(), m.nlink()), (3, 0));
+    assert_eq!(sys!(91, fd, 0o640i64), 0); // fchmod
+    assert_eq!(sys!(93, fd, 1000i64, 1000i64), 0); // fchown
+    let times = [[5i64, 0], [6, 0]];
+    assert_eq!(sys!(280, fd, 0usize, times.as_ptr(), 0i64), 0); // futimens
+    let m = f.metadata().unwrap();
+    assert_eq!((m.mode() & 0o777, m.uid(), m.mtime()), (0o640, 1000, 6));
+    f.write_all(b"def").unwrap();
+    f.rewind().unwrap();
+    let mut s = String::new();
+    f.read_to_string(&mut s).unwrap();
+    assert_eq!(s, "abcdef");
+
+    // replaced by a rename, and held by a child after we closed it
+    std::fs::write("old", "old").unwrap();
+    std::fs::write("new", "new").unwrap();
+    let mut old = std::fs::File::open("old").unwrap();
+    std::fs::rename("new", "old").unwrap();
+    // SAFETY: the child reads, checks and exits.
+    let pid = unsafe { syscall(57) };
+    if pid == 0 {
+        // SAFETY: waits for the parent to close its descriptor.
+        sys!(35, [0i64, 200_000_000].as_ptr(), 0usize);
+        let mut s = String::new();
+        old.rewind().unwrap();
+        old.read_to_string(&mut s).unwrap();
+        let ok = s == "old" && sys!(91, old.as_raw_fd() as i64, 0o600i64) == 0;
+        sys!(60, i64::from(!ok));
+    }
+    drop(old);
+    let mut st = 0i32;
+    assert_eq!(sys!(61, pid, &mut st as *mut i32, 0i64, 0usize), pid);
+    assert_eq!(st, 0);
+}
+
 fn main() {
     let d = "/tmp/fileops";
     let _ = std::fs::remove_dir_all(d);
@@ -382,6 +433,7 @@ fn main() {
     sync_alloc();
     paths();
     xattrs_and_errnos();
+    unlinked();
     std::env::set_current_dir("/").unwrap();
     std::fs::remove_dir_all(d).unwrap();
     println!("fileops OK");

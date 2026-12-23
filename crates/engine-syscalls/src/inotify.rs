@@ -159,6 +159,11 @@ pub fn set_host(h: &[u8]) {
     let _ = HOST.set(String::from_utf8_lossy(h).into_owned());
 }
 
+/// This process, once it runs.
+pub(crate) fn process() -> Option<Arc<Process>> {
+    PROC.get()?.upgrade()
+}
+
 /// Called when a process starts running: from now on its mutations publish events.
 pub fn bind(p: &Arc<Process>) {
     set_host(&p.hostname);
@@ -282,28 +287,34 @@ pub fn created(parent: &[Vec<u8>], name: &[u8], dir: bool) {
 }
 
 /// What an unlink/rename is about to affect: (st_ino, is_dir, nlink).
-#[derive(Clone, Copy)]
-pub struct Probe(u64, bool, u32);
+#[derive(Clone)]
+pub struct Probe(u64, bool, u32, engine_vfs::Node);
 
 pub fn probe(parent: &[Vec<u8>], name: &[u8]) -> Option<Probe> {
     active()?;
     let p = PROC.get()?.upgrade()?;
     let n = p.vfs.ov.lookup(&p.vfs.ov.walk(parent).ok()?, name).ok()??;
-    Some(Probe(n.st_ino(), n.inode.is_dir(), n.inode.nlink))
+    Some(Probe(n.st_ino(), n.inode.is_dir(), n.inode.nlink, n))
+}
+
+/// Unlinked but open: the last close sends IN_DELETE_SELF (OpenFile's drop).
+fn still_open(p: &Probe) -> bool {
+    let now = process().and_then(|me| me.vfs.ov.refresh(&[], &p.3));
+    !p.1 && now.is_some_and(|n| n.inode.nlink == 0)
 }
 
 /// The object's own events, in Linux's order around the parent's IN_DELETE: a directory
 /// says goodbye first, a file says that its link count changed and goes afterwards.
-fn gone(p: Probe, before: bool) {
+fn gone(p: &Probe, before: bool) {
     if before && !p.1 {
         emit_self(IN_ATTRIB, p.0);
-    } else if before == p.1 && (p.1 || p.2 <= 1) {
+    } else if before == p.1 && (p.1 || p.2 <= 1) && !still_open(p) {
         emit_self(IN_DELETE_SELF, p.0);
     }
 }
 
 pub fn removed(parent: &[Vec<u8>], name: &[u8], pre: Option<Probe>) {
-    let Some(p) = pre else { return };
+    let Some(p) = &pre else { return };
     gone(p, true);
     emit(
         IN_DELETE | if p.1 { IN_ISDIR } else { 0 },
@@ -326,7 +337,7 @@ pub fn renamed(
     let (Some(s), Some(r)) = (src, active()) else {
         return;
     };
-    if (sp, sn) == (dp, dn) || dst.is_some_and(|d| d.0 == s.0) {
+    if (sp, sn) == (dp, dn) || dst.as_ref().is_some_and(|d| d.0 == s.0) {
         return;
     }
     let d = if s.1 { IN_ISDIR } else { 0 };
@@ -335,8 +346,8 @@ pub fn renamed(
     emit(IN_MOVED_TO | d, dp, dn, 0, cookie);
     emit_self(IN_MOVE_SELF, s.0);
     if let Some(v) = dst {
-        gone(v, true);
-        gone(v, false);
+        gone(&v, true);
+        gone(&v, false);
     }
 }
 
