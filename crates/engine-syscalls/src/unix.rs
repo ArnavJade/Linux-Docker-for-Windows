@@ -22,6 +22,7 @@ use crate::{Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_vfs::inode::{Data, Inode};
+use engine_vfs::named::CreateFileMappingW;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -31,6 +32,9 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows_sys::Win32::System::Memory::{
+    FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+};
 use windows_sys::Win32::System::Pipes::*;
 use windows_sys::Win32::System::Threading::*;
 
@@ -42,6 +46,12 @@ const HDR: usize = 32;
 const KIND_DATA: u32 = 0;
 const KIND_HELLO: u32 = 1;
 const KIND_EOF: u32 = 2;
+/// Carries nothing: wakes the peer's waiters after a shutdown.
+const KIND_WAKE: u32 = 3;
+/// Bits of a `Link` end: shutdown(SHUT_RD), shutdown(SHUT_WR), closed with unread data.
+const SHUT_RD: u32 = 1;
+const SHUT_WR: u32 = 2;
+const UNREAD: u32 = 4;
 /// Largest datagram (Linux default wmem_max-ish); stream writes are chunked to this.
 const MAX_MSG: usize = 212_992;
 const SCM_RIGHTS: i32 = 1;
@@ -79,6 +89,69 @@ struct Msg {
     flagged: bool,
 }
 
+/// What the two ends of a connection know of each other beyond the pipe: a shared section
+/// with each end's bits. The client names it in its hello.
+struct Link {
+    name: String,
+    _map: Handle,
+    at: *const [AtomicU32; 2],
+    /// 0 = the client's end, 1 = the server's.
+    side: usize,
+}
+
+// SAFETY: the view lives as long as the Link and holds only atomics.
+unsafe impl Send for Link {}
+// SAFETY: as above.
+unsafe impl Sync for Link {}
+
+impl Link {
+    fn open(name: String, side: usize) -> Option<Arc<Link>> {
+        let w = wide(&name);
+        // SAFETY: a pagefile section of 8 bytes (one page), mapped until `drop`.
+        unsafe {
+            let h = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                engine_vfs::sandbox::shared(),
+                PAGE_READWRITE,
+                0,
+                8,
+                w.as_ptr(),
+            );
+            if h.is_null() {
+                return None;
+            }
+            let _map = Handle(h);
+            let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 8);
+            (!v.Value.is_null()).then(|| {
+                Arc::new(Link {
+                    name,
+                    _map,
+                    at: v.Value.cast(),
+                    side,
+                })
+            })
+        }
+    }
+
+    fn end(&self, other: bool) -> &AtomicU32 {
+        // SAFETY: mapped and aligned, see `open`.
+        unsafe { &(*self.at)[self.side ^ other as usize] }
+    }
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        // SAFETY: the view that `open` mapped.
+        unsafe {
+            UnmapViewOfFile(
+                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.at.cast_mut().cast(),
+                },
+            )
+        };
+    }
+}
+
 #[derive(Default)]
 struct St {
     /// sun_path bytes (no trailing NUL; abstract names start with 0); empty = unbound.
@@ -93,7 +166,9 @@ struct St {
     /// Datagram sendto() connection cache: (pipe name, client handle).
     dest: Option<(String, Handle)>,
     pump: Option<Arc<Pump>>,
-    shut_wr: bool,
+    /// Our own SHUT_ bits (also in `link`, for the other processes and the peer).
+    shut: u32,
+    link: Option<Arc<Link>>,
     peer_cred: Option<Cred>,
     /// SOL_SOCKET options that are only remembered.
     opts: BTreeMap<u32, Vec<u8>>,
@@ -125,8 +200,21 @@ pub struct Unix {
 impl Drop for Unix {
     fn drop(&mut self) {
         if let Some(pump) = &self.st.get_mut().unwrap().pump {
-            pump.stop.store(true, Ordering::Relaxed);
-            pump.cv.notify_all();
+            pump.stop();
+        }
+        // The last close with unread data resets the peer (ECONNRESET).
+        let (st, rx) = (self.st.get_mut().unwrap(), self.rx.get_mut().unwrap());
+        if let (Some(h), Some(l)) = (&st.conn, &st.link)
+            && Arc::strong_count(h) == 1
+        {
+            let unread = rx.pending.is_some()
+                || rx.raw.is_some()
+                || pipe::available(h.0).is_some_and(|n| n > 0) && !control_first(h.0);
+            if unread {
+                l.end(false).fetch_or(UNREAD, Ordering::SeqCst);
+            } else {
+                l.end(false).fetch_and(!UNREAD, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -147,6 +235,8 @@ struct Pump {
     /// The instance the next client gets (a stream listener's), or 0. Changed under `q`
     /// whenever the handle may go away.
     waiting: AtomicU64,
+    /// A datagram socket's connected instances, while their readers run. Locked after `q`.
+    clients: Mutex<Vec<u64>>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -245,14 +335,21 @@ fn connect_wait(h: &Handle, stop: &AtomicBool) -> bool {
 }
 
 impl Pump {
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.cv.notify_all();
+        self.w.notify();
+    }
+
     fn start(name: String, dgram: bool, backlog: usize, first: Option<Handle>) -> Arc<Pump> {
-        let waiting = first.as_ref().filter(|_| !dgram).map_or(0, Handle::raw);
+        let waiting = first.as_ref().map_or(0, Handle::raw);
         let pump = Arc::new(Pump {
             q: Mutex::new(VecDeque::new()),
             cv: Condvar::new(),
             w: Default::default(),
             stop: AtomicBool::new(false),
             waiting: waiting.into(),
+            clients: Default::default(),
         });
         let pm = pump.clone();
         std::thread::spawn(move || {
@@ -273,9 +370,7 @@ impl Pump {
                         continue;
                     }
                 };
-                if !dgram {
-                    pm.waiting.store(h.raw(), Ordering::SeqCst);
-                }
+                pm.waiting.store(h.raw(), Ordering::SeqCst);
                 if !connect_wait(&h, &pm.stop) {
                     let _q = pm.q.lock().unwrap();
                     pm.waiting.store(0, Ordering::SeqCst);
@@ -283,18 +378,12 @@ impl Pump {
                 }
                 if dgram {
                     let pr = pm.clone();
-                    std::thread::spawn(move || {
-                        let h = h; // capture the whole Handle (Send), not its raw field
-                        while let Ok(Some(m)) = read_msg(h.0, false) {
-                            if pr.stop.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            if m.len() >= HDR && u32_at(&m, 0) == KIND_DATA {
-                                pr.q.lock().unwrap().push_back(Item::Dgram(m));
-                                pr.w.notify();
-                            }
-                        }
-                    });
+                    {
+                        let _q = pm.q.lock().unwrap();
+                        pm.clients.lock().unwrap().push(h.raw());
+                        pm.waiting.store(0, Ordering::SeqCst);
+                    }
+                    std::thread::spawn(move || pr.receive(h));
                 } else {
                     let mut q = pm.q.lock().unwrap();
                     q.push_back(Item::Conn(h));
@@ -312,10 +401,45 @@ impl Pump {
         pump
     }
 
-    /// A client's connect() has returned, but the pump's thread has not queued it yet.
+    /// Queues the datagrams of one sender.
+    fn receive(&self, h: Handle) {
+        while !self.stop.load(Ordering::Relaxed) {
+            match pipe::available(h.0) {
+                None => break,
+                // wait without taking: `on_the_way` must see the datagram until it is queued
+                Some(0) => {
+                    let mut b = 0u8;
+                    // SAFETY: a read of zero bytes touches no buffer.
+                    let r = pipe::io_intr(h.0, true, pipe::Wait::Done, |n, o| unsafe {
+                        ReadFile(h.0, &mut b, 0, n, o)
+                    });
+                    if r.is_err_and(|e| e != ERROR_MORE_DATA) {
+                        break;
+                    }
+                }
+                Some(_) => {
+                    let mut q = self.q.lock().unwrap();
+                    let Ok(Some(m)) = read_msg(h.0, false) else {
+                        break;
+                    };
+                    if m.len() >= HDR && u32_at(&m, 0) == KIND_DATA {
+                        q.push_back(Item::Dgram(m));
+                        drop(q);
+                        self.w.notify();
+                    }
+                }
+            }
+        }
+        let _q = self.q.lock().unwrap();
+        self.clients.lock().unwrap().retain(|&c| c != h.raw());
+    }
+
+    /// A connect() or sendto() has returned, but its connection or datagram is not queued yet.
     fn on_the_way(&self, q: &VecDeque<Item>) -> bool {
-        let h = self.waiting.load(Ordering::SeqCst);
-        q.is_empty() && h != 0 && pipe::available(h as HANDLE).is_some_and(|n| n > 0)
+        let there = |h: u64| h != 0 && pipe::available(h as HANDLE).is_some_and(|n| n > 0);
+        q.is_empty()
+            && (there(self.waiting.load(Ordering::SeqCst))
+                || self.clients.lock().unwrap().iter().any(|&c| there(c)))
     }
 
     /// Something to accept or receive.
@@ -380,10 +504,10 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }
 
-/// The next message is a hello.
-fn hello_first(h: HANDLE) -> bool {
+/// The next message carries no data (a hello or a wake).
+fn control_first(h: HANDLE) -> bool {
     let mut hdr = [0u8; 4];
-    pipe::peek(h, &mut hdr) >= Some(4) && u32::from_le_bytes(hdr) == KIND_HELLO
+    pipe::peek(h, &mut hdr) >= Some(4) && matches!(u32::from_le_bytes(hdr), KIND_HELLO | KIND_WAKE)
 }
 
 /// Reads one whole pipe message; None = the peer closed the pipe.
@@ -471,6 +595,13 @@ fn frame(kind: u32, cred: Cred, from: &[u8], fds: &[u8], data: &[u8]) -> Vec<u8>
     m.extend_from_slice(fds);
     m.extend_from_slice(data);
     m
+}
+
+/// A new name for a `Link`.
+fn link_name() -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    format!(r"Local\winlinux-ul-{}-{n}", std::process::id())
 }
 
 /// Pipe name for a socket address (`addr` = sun_path bytes).
@@ -563,8 +694,12 @@ impl Unix {
         let s = instance(&name, true).map_err(|_| EMFILE)?;
         let c = open_client(&name).map_err(|_| EMFILE)?;
         let (a, b) = (Unix::connected(ty, s, me), Unix::connected(ty, c, me));
-        a.st.lock().unwrap().peer_cred = Some(me);
-        b.st.lock().unwrap().peer_cred = Some(me);
+        let link = link_name();
+        for (u, side) in [(&a, 0), (&b, 1)] {
+            let mut st = u.st.lock().unwrap();
+            st.peer_cred = Some(me);
+            st.link = Link::open(link.clone(), side);
+        }
         Ok((a, b))
     }
 
@@ -671,10 +806,14 @@ impl Unix {
         }
         let h = open_server(p, &name, nonblock, self.deadline(1))?;
         let me = cred_of(p);
+        let mut link = None;
         if self.ty != DGRAM {
-            pipe::write(h.0, &frame(KIND_HELLO, me, &[], &[], &[]))?;
+            let name = link_name();
+            link = Link::open(name.clone(), 0);
+            pipe::write(h.0, &frame(KIND_HELLO, me, &[], &[], name.as_bytes()))?;
         }
         let mut st = self.st.lock().unwrap();
+        st.link = link;
         st.conn = Some(Arc::new(h));
         st.peer = addr.to_vec();
         *self.me.lock().unwrap() = me;
@@ -683,17 +822,78 @@ impl Unix {
 
     pub fn accept(&self, p: &Process, nonblock: bool) -> R<Unix> {
         let pump = self.pump().ok_or(EINVAL)?;
-        let h = match pump.pop(nonblock, self.deadline(0), &|| p.signal_pending())? {
-            Item::Conn(h) => h,
-            Item::Dgram(_) => return Err(EINVAL),
+        let shut = || self.st.lock().unwrap().shut & SHUT_RD != 0;
+        if shut() {
+            return Err(EINVAL);
+        }
+        let h = match pump.pop(nonblock, self.deadline(0), &|| p.signal_pending() || shut()) {
+            Ok(Item::Conn(h)) => h,
+            Ok(Item::Dgram(_)) => return Err(EINVAL),
+            Err(_) if shut() => return Err(EINVAL),
+            Err(e) => return Err(e),
         };
         let me = cred_of(p);
         // Our credentials for the client's SO_PEERCRED; a dead client is the reader's problem.
         let _ = pipe::write(h.0, &frame(KIND_HELLO, me, &[], &[], &[]));
         let u = Unix::connected(self.ty, h, me);
+        u.read_hello();
         u.st.lock().unwrap().local = self.st.lock().unwrap().local.clone();
         u.passcred.store(self.passcred(), Ordering::Relaxed);
         Ok(u)
+    }
+
+    /// Server side: the client's hello, written before its connect() returned.
+    fn read_hello(&self) {
+        let Some(h) = self.st.lock().unwrap().conn.clone() else {
+            return;
+        };
+        let first = loop {
+            match read_msg(h.0, false) {
+                Err(EINTR) => continue,
+                r => break r,
+            }
+        };
+        match first {
+            Ok(Some(m)) if m.len() >= HDR && u32_at(&m, 0) == KIND_HELLO => {
+                let mut st = self.st.lock().unwrap();
+                st.peer_cred = Some([u32_at(&m, 8), u32_at(&m, 12), u32_at(&m, 16)]);
+                st.link = Link::open(String::from_utf8_lossy(&m[HDR..]).into_owned(), 1);
+            }
+            Ok(m) => self.rx.lock().unwrap().raw = m,
+            Err(_) => {}
+        }
+    }
+
+    /// (receiving is over, sending is over), by our shutdown or the peer's.
+    fn over(&self) -> (bool, bool) {
+        let st = self.st.lock().unwrap();
+        let (mine, theirs) = match &st.link {
+            Some(l) => (
+                l.end(false).load(Ordering::SeqCst),
+                l.end(true).load(Ordering::SeqCst),
+            ),
+            None => (st.shut, 0),
+        };
+        // only a connection passes the peer's SHUT_WR on
+        let ends = self.ty != DGRAM && theirs & SHUT_WR != 0;
+        (
+            mine & SHUT_RD != 0 || ends,
+            mine & SHUT_WR != 0 || theirs & SHUT_RD != 0,
+        )
+    }
+
+    /// The peer closed with unread data: true once (`take`) or as long as not taken.
+    fn reset(&self, take: bool) -> bool {
+        let st = self.st.lock().unwrap();
+        let Some(l) = st.link.as_ref().filter(|_| self.ty != DGRAM) else {
+            return false;
+        };
+        let bits = if take {
+            l.end(true).fetch_and(!UNREAD, Ordering::SeqCst)
+        } else {
+            l.end(true).load(Ordering::SeqCst)
+        };
+        bits & UNREAD != 0
     }
 
     /// When a blocking receive (0) or send (1) gives up.
@@ -796,10 +996,10 @@ impl Unix {
                 };
             }
             _ => {
-                let st = self.st.lock().unwrap();
-                if st.shut_wr {
+                if self.over().1 {
                     return Err(EPIPE);
                 }
+                let st = self.st.lock().unwrap();
                 match &st.conn {
                     Some(h) => h.clone(),
                     None if self.ty == DGRAM => return Err(EDESTADDRREQ),
@@ -833,15 +1033,27 @@ impl Unix {
                 rx.raw.take()
             } else if self.ty == DGRAM && self.st.lock().unwrap().name.is_some() {
                 let pump = self.pump().ok_or(EINVAL)?;
-                let intr = || p.is_some_and(|p| p.signal_pending());
-                match pump.pop(nonblock, None, &intr)? {
-                    Item::Dgram(m) => Some(m),
-                    Item::Conn(_) => continue,
+                let intr = || p.is_some_and(|p| p.signal_pending()) || self.over().0;
+                match pump.pop(nonblock || self.over().0, None, &intr) {
+                    Ok(Item::Dgram(m)) => Some(m),
+                    Ok(Item::Conn(_)) => continue,
+                    Err(EAGAIN | EINTR) if !nonblock && self.over().0 => None,
+                    Err(e) => return Err(e),
                 }
             } else {
                 let h = self.st.lock().unwrap().conn.clone();
                 match h {
-                    Some(h) => read_msg(h.0, nonblock)?,
+                    Some(h) => {
+                        // after a shutdown: what is queued, then end of file
+                        let over = self.over().0;
+                        match read_msg(h.0, nonblock || over) {
+                            Err(EAGAIN) if over && (self.ty != DGRAM || !nonblock) => None,
+                            // our own shutdown cancelled the read
+                            Err(EINTR) if self.over().0 => None,
+                            Ok(None) if self.reset(true) => return Err(ECONNRESET),
+                            r => r?,
+                        }
+                    }
                     None if self.st.lock().unwrap().backlog.is_some() => return Err(EINVAL),
                     None => return Err(ENOTCONN),
                 }
@@ -860,6 +1072,7 @@ impl Unix {
                     continue;
                 }
                 KIND_EOF => return Ok(None),
+                KIND_WAKE => continue,
                 _ => {}
             }
             if HDR + flen + dlen > m.len() {
@@ -952,7 +1165,7 @@ impl Unix {
     /// Waits until there is something to read or `by` (SO_RCVTIMEO) has passed: EAGAIN.
     fn wait_input(&self, p: Option<&Process>, rx: &mut Rx, by: Instant) -> R<()> {
         loop {
-            if rx.pending.is_some() || rx.raw.is_some() || rx.eof {
+            if rx.pending.is_some() || rx.raw.is_some() || rx.eof || self.over().0 {
                 return Ok(());
             }
             let mut set = WaitSet::default();
@@ -983,12 +1196,43 @@ impl Unix {
     }
 
     pub fn shutdown(&self, how: u64) -> R<()> {
-        let mut st = self.st.lock().unwrap();
-        let conn = st.conn.clone().ok_or(ENOTCONN)?;
-        if how != 0 && !st.shut_wr {
-            st.shut_wr = true;
+        let bits = match how {
+            0 => SHUT_RD,
+            1 => SHUT_WR,
+            2 => SHUT_RD | SHUT_WR,
+            _ => return Err(EINVAL),
+        };
+        let (conn, new) = {
+            let mut st = self.st.lock().unwrap();
+            let new = bits & !st.shut;
+            st.shut |= bits;
+            if let Some(l) = &st.link {
+                l.end(false).fetch_or(bits, Ordering::SeqCst);
+            }
+            // a listener refuses from now on; blocked accept() and recv() look again
+            if bits & SHUT_RD != 0
+                && let Some(pump) = &st.pump
+            {
+                pump.stop();
+            }
+            (st.conn.clone(), new)
+        };
+        let Some(conn) = conn else { return Ok(()) };
+        if self.ty != DGRAM && new != 0 {
+            let kind = if new & SHUT_WR != 0 {
+                KIND_EOF
+            } else {
+                KIND_WAKE
+            };
             let me = *self.me.lock().unwrap();
-            let _ = pipe::write(conn.0, &frame(KIND_EOF, me, &[], &[], &[]));
+            // no room = the peer has data to read and then finds our bits
+            let _ = put(conn.0, &frame(kind, me, &[], &[], &[]), true);
+        }
+        if bits & SHUT_RD != 0 {
+            // wakes a recv() of ours that waits in the pipe
+            // shortcut: one that is between `over` and ReadFile misses it.
+            // SAFETY: cancels I/O on a handle we hold.
+            unsafe { CancelIoEx(conn.0, std::ptr::null()) };
         }
         Ok(())
     }
@@ -997,12 +1241,15 @@ impl Unix {
     /// (the lock of `rx`) may do that. Another process with this socket can still be faster:
     /// then we get the message behind the hello, and keep it for `next`.
     fn drain_hello(&self, rx: &mut Rx, h: HANDLE) {
-        while rx.raw.is_none() && hello_first(h) {
+        while rx.raw.is_none() && control_first(h) {
             match read_msg(h, true) {
                 Ok(Some(m)) if m.len() >= HDR && u32_at(&m, 0) == KIND_HELLO => {
                     rx.stale = rx.stale.saturating_sub(m.len());
                     self.st.lock().unwrap().peer_cred =
                         Some([u32_at(&m, 8), u32_at(&m, 12), u32_at(&m, 16)]);
+                }
+                Ok(Some(m)) if m.len() >= HDR && u32_at(&m, 0) == KIND_WAKE => {
+                    rx.stale = rx.stale.saturating_sub(m.len());
                 }
                 Ok(m) => {
                     rx.raw = m;
@@ -1020,11 +1267,16 @@ impl Unix {
         }
     }
 
-    /// Waits for input on the connection, if there is one.
-    pub fn arm(&self, set: &mut WaitSet) {
+    /// Waits for input or a hangup on the connection, if there is one.
+    pub fn arm(&self, input: bool, set: &mut WaitSet) {
         let conn = self.st.lock().unwrap().conn.clone();
         if let Some(h) = conn {
-            set.pipe(h.0);
+            // unread data would end a wait for the hangup alone at once, every time
+            if !input && pipe::available(h.0).is_some_and(|n| n > 0) {
+                set.within(Duration::from_millis(10));
+            } else {
+                set.pipe(h.0);
+            }
         }
         if self.rx.try_lock().is_err() {
             // another thread reads now and may leave part of a message for us
@@ -1032,7 +1284,7 @@ impl Unix {
         }
     }
 
-    /// poll/epoll readiness (POLLIN 1, POLLOUT 4, POLLHUP 0x10).
+    /// poll/epoll readiness (POLLIN 1, POLLOUT 4, POLLERR 8, POLLHUP 0x10, POLLRDHUP 0x2000).
     pub fn poll(&self, events: u32) -> u32 {
         // A reader blocked in recv holds `rx`; never wait for it here.
         let rx_ready = match self.rx.try_lock() {
@@ -1047,9 +1299,10 @@ impl Unix {
                 st.backlog.is_some(),
             )
         };
+        let (mut rcv, mut snd) = self.over();
         let mut r = events & 4;
         if rx_ready {
-            return r | (events & 1);
+            r |= events & 1;
         }
         if bound_dgram || listening {
             if let Some(pump) = self.pump()
@@ -1057,23 +1310,35 @@ impl Unix {
             {
                 r |= events & 1;
             }
-            return if listening { r & !4 } else { r };
-        }
-        if let Some(h) = conn {
-            if hello_first(h.0)
+            if listening {
+                r &= !4;
+            }
+        } else if let Some(h) = &conn {
+            if control_first(h.0)
                 && let Ok(mut rx) = self.rx.try_lock()
             {
                 self.drain_hello(&mut rx, h.0);
                 if rx.raw.is_some() {
-                    return r | (events & 1);
+                    r |= events & 1;
                 }
             }
             match pipe::available(h.0) {
                 Some(0) => {}
-                Some(_) if hello_first(h.0) => {} // a reader is about to take it
+                Some(_) if control_first(h.0) => {} // a reader is about to take it
                 Some(_) => r |= events & 1,
-                None => r |= (events & 1) | 0x10,
+                None => (rcv, snd) = (true, true),
             }
+        } else if self.ty != DGRAM {
+            r |= 0x10; // never connected
+        }
+        if rcv {
+            r |= events & (1 | 0x2000);
+        }
+        if rcv && snd {
+            r |= 0x10;
+        }
+        if self.reset(false) && conn.is_some_and(|h| pipe::available(h.0).is_none()) {
+            r |= 8;
         }
         r
     }
@@ -1268,7 +1533,9 @@ impl Unix {
         put(st.name.as_deref().unwrap_or("").as_bytes());
         put(&st.backlog.map_or(0u64, |b| b as u64 + 1).to_le_bytes());
         put(&st.conn.as_ref().map_or(0, |h| put_h(h.raw())).to_le_bytes());
-        put(&[st.shut_wr as u8, self.passcred() as u8]);
+        let side = st.link.as_ref().map_or(0, |l| l.side);
+        put(&[st.shut as u8, self.passcred() as u8, side as u8]);
+        put(st.link.as_ref().map_or(&[][..], |l| l.name.as_bytes()));
         let pc = st.peer_cred.map_or(Vec::new(), |c| {
             c.iter().flat_map(|v| v.to_le_bytes()).collect()
         });
@@ -1305,6 +1572,7 @@ impl Unix {
             backlog,
             conn,
             fl,
+            link,
             pc,
             timeo,
             mut opts,
@@ -1329,7 +1597,11 @@ impl Unix {
                     h => st.conn = Some(Arc::new(Handle(h as _))),
                 }
             }
-            st.shut_wr = fl.first() == Some(&1);
+            st.shut = *fl.first()? as u32;
+            if !link.is_empty() {
+                let name = String::from_utf8_lossy(link).into_owned();
+                st.link = Link::open(name, *fl.get(2)? as usize & 1);
+            }
             u.passcred.store(fl.get(1) == Some(&1), Ordering::Relaxed);
             if pc.len() == 12 {
                 st.peer_cred = Some([u32_at(pc, 0), u32_at(pc, 4), u32_at(pc, 8)]);

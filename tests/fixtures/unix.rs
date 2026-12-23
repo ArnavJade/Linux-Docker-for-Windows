@@ -34,6 +34,7 @@ unsafe extern "C" {
     fn write(fd: i32, b: *const c_void, n: usize) -> isize;
     fn poll(fds: *mut [i32; 2], n: u64, timeout: i32) -> i32;
     fn getpid() -> i32;
+    fn shutdown(fd: i32, how: i32) -> i32;
     fn socket(d: i32, t: i32, p: i32) -> i32;
     fn connect(fd: i32, a: *const u8, len: u32) -> i32;
     fn setsockopt(fd: i32, l: i32, o: i32, v: *const u8, len: u32) -> i32;
@@ -364,7 +365,167 @@ fn poll_while_receiving() {
     std::fs::remove_file("/tmp/race.sock").unwrap();
 }
 
+const IN: i32 = 1;
+const OUT: i32 = 4;
+const HUP: i32 = 0x10;
+const RDHUP: i32 = 0x2000;
+const EPIPE: i32 = 32;
+const ECONNRESET: i32 = 104;
+const NOSIGNAL: i32 = 0x4000;
+
+fn revents(fd: i32, events: i32, ms: i32) -> i32 {
+    let mut pfd = [fd, events];
+    // SAFETY: a valid pollfd (events and revents share the second word).
+    let n = unsafe { poll(&mut pfd, 1, ms) };
+    assert!(n >= 0, "poll: {}", errno());
+    pfd[1] >> 16
+}
+
+fn get(fd: i32) -> Result<Vec<u8>, i32> {
+    let mut b = [0u8; 16];
+    // SAFETY: valid buffer.
+    match unsafe { recv(fd, b.as_mut_ptr().cast(), 16, 0) } {
+        -1 => Err(errno()),
+        n => Ok(b[..n as usize].to_vec()),
+    }
+}
+
+fn put(fd: i32) -> Result<isize, i32> {
+    // SAFETY: valid buffer.
+    match unsafe { send(fd, b"y".as_ptr().cast(), 1, NOSIGNAL) } {
+        -1 => Err(errno()),
+        n => Ok(n),
+    }
+}
+
+fn shut(fd: i32, how: i32) {
+    // SAFETY: plain syscall.
+    assert_eq!(unsafe { shutdown(fd, how) }, 0, "shutdown {how}: {}", errno());
+}
+
+fn later(f: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        f()
+    })
+}
+
+fn shutdowns() {
+    let all = IN | OUT | RDHUP;
+    // SHUT_WR: the peer reads what is there, then the end; the other direction works
+    let [a, b] = pair(1);
+    say(a, b"x");
+    shut(a, 1);
+    assert_eq!(revents(b, all, 1000), IN | OUT | RDHUP);
+    assert_eq!((get(b), get(b)), (Ok(b"x".to_vec()), Ok(vec![])));
+    assert_eq!(put(a), Err(EPIPE));
+    assert_eq!((put(b), get(a)), (Ok(1), Ok(b"y".to_vec())));
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b)) };
+    // SHUT_RD: the peer may not send any more
+    let [a, b] = pair(1);
+    shut(a, 0);
+    assert_eq!(put(b), Err(EPIPE));
+    assert_eq!(revents(a, all, 0), IN | OUT | RDHUP);
+    assert_eq!(revents(b, all, 0), OUT);
+    assert_eq!(get(a), Ok(vec![]));
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b)) };
+    // both ways: hangup at both ends, which also wakes who asks for nothing else
+    let [a, b] = pair(1);
+    let t = later(move || shut(a, 2));
+    assert_eq!(revents(b, 0, 5000), HUP, "peer's shutdown");
+    t.join().unwrap();
+    assert_eq!(revents(a, 0, 0), HUP);
+    assert_eq!((get(b), put(b)), (Ok(vec![]), Err(EPIPE)));
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b)) };
+    // a blocked recv is woken by our own SHUT_RD and by the peer's SHUT_WR
+    for (own, how) in [(true, 0), (false, 1)] {
+        let [a, b] = pair(1);
+        let t = later(move || shut(if own { a } else { b }, how));
+        assert_eq!(get(a), Ok(vec![]), "woken (own {own})");
+        t.join().unwrap();
+        // SAFETY: our fds.
+        unsafe { (close(a), close(b)) };
+    }
+    // a close with unread data resets the peer, once
+    let [a, b] = pair(1);
+    say(a, b"q");
+    // SAFETY: our fd.
+    unsafe { close(b) };
+    assert_eq!((get(a), get(a)), (Err(ECONNRESET), Ok(vec![])));
+    // SAFETY: our fd.
+    unsafe { close(a) };
+    let [a, b] = pair(1);
+    // SAFETY: our fd.
+    unsafe { close(b) };
+    assert_eq!(get(a), Ok(vec![]));
+    assert_eq!(revents(a, all, 0), IN | OUT | HUP | RDHUP);
+    assert_eq!(revents(a, 0, 0), HUP);
+    // SAFETY: our fd; then an unconnected socket.
+    unsafe {
+        close(a);
+        let s = socket(1, 1, 0);
+        assert_eq!(revents(s, IN | OUT, 0), OUT | HUP);
+        assert_eq!(revents(s, 0, 0), HUP);
+        shut(s, 2);
+        assert_eq!((shutdown(s, 3), errno()), (-1, EINVAL));
+        close(s);
+    }
+    // a listener that was shut down refuses, and its accept() does not block
+    let l = UnixListener::bind("/tmp/shut.sock").unwrap();
+    let fd = l.as_raw_fd();
+    let t = later(move || shut(fd, 2));
+    assert_eq!(l.accept().unwrap_err().raw_os_error(), Some(EINVAL), "blocked accept");
+    t.join().unwrap();
+    std::fs::remove_file("/tmp/shut.sock").unwrap();
+}
+
+/// A datagram is there for a non-blocking receiver as soon as sendto() returned.
+fn datagram_at_once() {
+    use std::os::unix::net::UnixDatagram;
+    let r = UnixDatagram::bind("/tmp/dg.sock").unwrap();
+    r.set_nonblocking(true).unwrap();
+    let senders = [UnixDatagram::unbound().unwrap(), UnixDatagram::unbound().unwrap()];
+    let mut b = [0u8; 8];
+    for i in 0..600 {
+        senders[i % 2].send_to(b"d", "/tmp/dg.sock").unwrap();
+        assert_eq!(r.recv(&mut b).unwrap_or_else(|e| panic!("datagram {i}: {e}")), 1);
+        assert_eq!(r.recv(&mut b).unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+    std::fs::remove_file("/tmp/dg.sock").unwrap();
+}
+
+/// A blocking send that the peer's close cuts short reports what went through.
+fn partial_write() {
+    let [a, b] = pair(1);
+    assert!(int(a, 7) > 0, "SO_SNDBUF");
+    let t = std::thread::spawn(move || {
+        let data = vec![0u8; 8 << 20];
+        // SAFETY: valid buffer.
+        unsafe { send(a, data.as_ptr().cast(), data.len(), NOSIGNAL) }
+    });
+    let mut buf = vec![0u8; 1 << 16];
+    let mut got = 0;
+    while got < 1 << 20 {
+        // SAFETY: valid buffer.
+        let n = unsafe { recv(b, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        assert!(n > 0, "recv: {n}");
+        got += n;
+    }
+    // SAFETY: our fds.
+    unsafe { close(b) };
+    let sent = t.join().unwrap();
+    assert!(sent >= 1 << 19 && sent < 8 << 20, "partial send: {sent}");
+    // SAFETY: our fd.
+    unsafe { close(a) };
+}
+
 fn main() {
+    partial_write();
+    datagram_at_once();
+    shutdowns();
     poll_while_receiving();
     accept_right_after_connect();
     credentials();
