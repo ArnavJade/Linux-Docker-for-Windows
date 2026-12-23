@@ -41,7 +41,19 @@ pub struct ThreadCtx {
     step: u64,
     _pad: [u64; 5],
     pub xsave: [u8; XSAVE_SIZE],
+    /// From the supervisor (engine-vfs, faults.rs): the record and context of a fault.
+    fault: Fault,
 }
+
+#[repr(C, align(16))]
+struct Fault {
+    record: EXCEPTION_RECORD,
+    _pad: u64,
+    context: CONTEXT,
+}
+const _: () = assert!(offset_of!(Fault, context) == 160);
+// SAFETY: its pointers are addresses in the guest; nobody follows them.
+unsafe impl Send for Fault {}
 const _: () = assert!(offset_of!(ThreadCtx, xsave) % 64 == 0);
 
 impl ThreadCtx {
@@ -101,35 +113,19 @@ global_asm!(
     "xrstor64 [r11 + {xsave}]",
     "mov rax, [r11 + {fs}]",
     "wrfsbase rax",
-    // Fast path (resume after a syscall: rcx == rip && r11 == rflags, exactly what the
-    // syscall instruction leaves): never touches the guest stack, which may already be
-    // unmapped (musl __unmapself: munmap(own stack); exit).
-    "mov rax, [r11 + {rcx}]", "cmp rax, [r11 + {rip}]", "jne 2f",
-    "mov rax, [r11 + {r11}]", "cmp rax, [r11 + {rflags}]", "jne 2f",
+    // Touches no guest memory: the stack may be gone (musl __unmapself: munmap(own stack);
+    // exit), or end just below, with another goroutine's behind it.
+    "mov rax, [r11 + {rip}]",
+    "mov gs:[{resume}], rax",
     "push qword ptr [r11 + {rflags}]",
     "popfq",
-    "mov rax, [r11 + {rax}]", "mov rbx, [r11 + {rbx}]", "mov rdx, [r11 + {rdx}]",
-    "mov rsi, [r11 + {rsi}]", "mov rdi, [r11 + {rdi}]", "mov rbp, [r11 + {rbp}]", "mov r8, [r11 + {r8}]",
-    "mov r9, [r11 + {r9}]", "mov r10, [r11 + {r10}]", "mov r12, [r11 + {r12}]", "mov r13, [r11 + {r13}]",
-    "mov r14, [r11 + {r14}]", "mov r15, [r11 + {r15}]",
-    "mov rsp, [r11 + {rsp}]",
-    "mov rcx, [r11 + {rip}]",
-    "mov r11, [r11 + {r11}]",
-    "jmp rcx",
-    // General path: build [rflags, rip] below the guest red zone, restore GPRs, popfq, jump.
-    "2:",
-    "mov rsp, [r11 + {rsp}]",
-    "lea rsp, [rsp - 128]",
-    "push qword ptr [r11 + {rip}]",
-    "push qword ptr [r11 + {rflags}]",
     "mov rax, [r11 + {rax}]", "mov rbx, [r11 + {rbx}]", "mov rcx, [r11 + {rcx}]", "mov rdx, [r11 + {rdx}]",
     "mov rsi, [r11 + {rsi}]", "mov rdi, [r11 + {rdi}]", "mov rbp, [r11 + {rbp}]", "mov r8, [r11 + {r8}]",
     "mov r9, [r11 + {r9}]", "mov r10, [r11 + {r10}]", "mov r12, [r11 + {r12}]", "mov r13, [r11 + {r13}]",
     "mov r14, [r11 + {r14}]", "mov r15, [r11 + {r15}]",
+    "mov rsp, [r11 + {rsp}]",
     "mov r11, [r11 + {r11}]",
-    "popfq",
-    "lea rsp, [rsp + 136]",
-    "jmp qword ptr [rsp - 136]",
+    "jmp qword ptr gs:[{resume}]",
 
     // Entered from guest code with R11 = ctx, RCX = return RIP, everything else guest.
     ".globl winlinux_syscall_entry",
@@ -141,7 +137,7 @@ global_asm!(
     "mov [r11 + {rip}], rcx",
     "mov [r11 + {rcx}], rcx",
     "mov [r11 + {rsp}], rsp",
-    // RFLAGS via the host stack: the guest stack may be gone (see fast path above).
+    // RFLAGS via the host stack: the guest stack may be gone (see above).
     "mov rsp, [r11 + {host_rsp}]",
     "pushfq",
     "pop rax",
@@ -208,6 +204,28 @@ global_asm!(
     "mov eax, -1", "mov edx, -1",
     "xsave64 [r11 + {xsave}]",
     "jmp winlinux_exit_to_host",
+
+    // Where the supervisor puts a thread whose guest code faulted (engine-vfs, faults.rs):
+    // rcx = ctx, rsp = its host_rsp, `fault` filled, vector registers as the guest left them.
+    // Asks the VEH as Windows would, then goes on as it says.
+    ".globl winlinux_debug_entry",
+    "winlinux_debug_entry:",
+    "mov rbx, rcx",
+    "mov eax, -1", "mov edx, -1",
+    "xsave64 [rbx + {xsave}]",
+    "ldmxcsr [rsp+160]", "fnclex", "fldcw [rsp+164]",
+    "sub rsp, 32",
+    "call {told}",
+    "mov eax, -1", "mov edx, -1",
+    "xrstor64 [rbx + {xsave}]",
+    "lea rcx, [rbx + {fault_ctx}]",
+    "xor edx, edx",
+    "call {go_on}",
+    "ud2",
+    told = sym debugged,
+    resume = const 0x1480 + RESUME_SLOT * 8,
+    go_on = sym NtContinue,
+    fault_ctx = const offset_of!(ThreadCtx, fault) + offset_of!(Fault, context),
     host_rsp = const offset_of!(ThreadCtx, host_rsp),
     in_guest = const offset_of!(ThreadCtx, in_guest),
     stop = const offset_of!(ThreadCtx, stop),
@@ -228,6 +246,41 @@ unsafe extern "win64" {
     fn winlinux_copy_guest(dst: *mut u8, src: *const u8, n: usize) -> u32;
     fn winlinux_copy_insn();
     fn winlinux_copy_fixup();
+    fn winlinux_debug_entry();
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtContinue(c: *const CONTEXT, alert: u8) -> i32;
+}
+
+/// See `winlinux_debug_entry`: lets the VEH change the context.
+unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) {
+    // SAFETY: the running thread's context; the supervisor has filled `fault`.
+    let handled = unsafe {
+        let f = &raw mut (*ctx).fault;
+        let mut info = EXCEPTION_POINTERS {
+            ExceptionRecord: &raw mut (*f).record,
+            ContextRecord: &raw mut (*f).context,
+        };
+        veh(&mut info)
+    };
+    if handled == 0 {
+        eprintln!("winlinux: a fault that nobody handles");
+        std::process::abort();
+    }
+}
+
+/// What the supervisor needs to know of us: engine-vfs, faults.rs `Entry`.
+pub fn fault_entry() -> [u64; 6] {
+    [
+        0x1480 + g().tls_index as u64 * 8,
+        offset_of!(ThreadCtx, in_guest) as u64,
+        offset_of!(ThreadCtx, host_rsp) as u64,
+        offset_of!(ThreadCtx, fault) as u64,
+        winlinux_debug_entry as *const () as u64,
+        winlinux_async_entry as *const () as u64,
+    ]
 }
 
 /// Copies `n` bytes from `src` to `dst`, either of which may be guest memory that
@@ -313,6 +366,7 @@ fn g() -> &'static Globals {
             std::env::var_os("WINLINUX_VEH_TRACE").is_some(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        reserve_slot(RESUME_SLOT);
         Globals {
             tls_index: idx,
             fs_index: reserve_slot(FS_SLOT),
@@ -326,6 +380,8 @@ fn g() -> &'static Globals {
 /// Fixed TEB TLS slots for rewritten `fs:` instructions. Fixed, not TlsAlloc'd:
 /// the rewritten code is copied into fork children, which must agree on them.
 const FS_SLOT: u32 = 62;
+/// Where `winlinux_enter_guest` jumps to: no register is free for it.
+const RESUME_SLOT: u32 = 61;
 const SCRATCH_SLOT: u32 = 63;
 
 /// Claims TLS index `want` (TlsAlloc hands out the lowest free index, so take and
@@ -654,6 +710,12 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         return CONTINUE_SEARCH;
     }
     let code = rec.ExceptionCode;
+    // 0b. `interrupt` came between the fault and us and has moved the thread: it goes there,
+    // and comes back to the same fault. (The record may name either place; the entry's own
+    // first instruction cannot fault.)
+    if code != EXCEPTION_SINGLE_STEP && c.Rip == winlinux_async_entry as *const () as u64 {
+        return CONTINUE_EXECUTION;
+    }
     // 1. Windows reset FS_BASE on a context switch: restore and retry (design §2.4).
     if code == EXCEPTION_ACCESS_VIOLATION
         && ctx.regs.fs_base != 0
