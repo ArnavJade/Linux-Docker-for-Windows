@@ -147,6 +147,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-dac-nobody' '^denied-denied-ok$' { & $wl run --user nobody alpine:3.20 sh -c 'cat /etc/shadow 2>/dev/null || printf denied-; touch /x 2>/dev/null || printf denied-; touch /tmp/y && echo ok' }
     # pidfd_open/send_signal/waitid(P_PIDFD), clone3 thread + fork + CLONE_PIDFD (B7/B8)
     Invoke-Expect 's3-pidfd-fixture' '^pidfd OK$' { & $wl run --host-elf target/fixtures/pidfd alpine:3.20 }
+    # shared memory at any page, files that change size under a mapping, mlock, mseal (D1, D2)
+    Invoke-Expect 's3-mapping-fixture' '^mapping OK$' { & $wl run --host-elf target/fixtures/mapping alpine:3.20 }
     # SysV semaphores and message queues; shared memory outlives its creator (A15)
     Invoke-Expect 's3-sysvipc-fixture' '^sysvipc OK$' { & $wl run --host-elf target/fixtures/sysvipc alpine:3.20 }
     Invoke-Expect 's3-python-pidfd' '^True 1 1 7$' { & $wl run python:3.12-slim python3 -c 'import os,select,time; p=os.fork(); (time.sleep(0.3), os._exit(7)) if p==0 else None; fd=os.pidfd_open(p); q=select.poll(); q.register(fd,select.POLLIN); a=q.poll(0); b=q.poll(10000); r=os.waitid(os.P_PIDFD,fd,os.WEXITED); print(a==[], len(b), r.si_code, r.si_status)' }

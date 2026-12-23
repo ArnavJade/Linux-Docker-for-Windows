@@ -198,15 +198,24 @@ pub fn shmat(p: &Process, id: i32, _addr: u64, flags: u64) -> R<u64> {
     } else {
         crate::shm::ACCESS_ALL
     };
-    // SAFETY: opening the named section; map_shared takes ownership of the handle.
+    // SAFETY: opening the named section; the Object takes ownership of the handle.
     let h = unsafe { OpenFileMappingW(access, 0, t.seg_name(id).as_ptr()) };
     if h.is_null() {
         return Err(EINVAL); // every handle was closed: the segment is gone
     }
     let size = s.size.load(SeqCst);
+    let obj = std::sync::Arc::new(engine_cpu::section::Object {
+        handle: h as usize,
+        ino: 0,
+        size,
+        write: !ro,
+        exec: !ro,
+    });
     let prot = if ro { 1 } else { 3 };
     let name = format!("/SYSV{:08x} (deleted)", s.key.load(SeqCst) as u32);
-    let at = p.mem.map_shared(h as usize, 0, size, prot, access, &name)?;
+    let at = p
+        .mem
+        .map_shared(engine_cpu::mem::At::Any, size, prot, &obj, 0, &name)?;
     ATTACHED.lock().unwrap().push((at, id, size));
     s.nattch.fetch_add(1, SeqCst);
     s.lpid.store(p.pid, SeqCst);

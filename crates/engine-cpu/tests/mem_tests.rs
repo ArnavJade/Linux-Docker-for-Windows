@@ -2,7 +2,8 @@
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_cpu::GuestMemory;
-use engine_cpu::mem::{Backing, reserve_early};
+use engine_cpu::mem::{At, Backing, reserve_early};
+use engine_cpu::section::Object;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use windows_sys::Win32::System::Memory::*;
 
@@ -39,14 +40,16 @@ fn dontneed_decommits_anon_and_keeps_protection() {
     bytes(a, 8 * P as usize).fill(0x5A);
     m.protect(a, 8 * P, PROT_READ).unwrap();
     let mut never = |_: &mut [u8], _: &Backing, _: u64| panic!("anon must not refill");
-    m.discard(a + 2 * P, a + 4 * P, false, &mut never).unwrap();
+    m.discard(a + 2 * P, a + 4 * P, false, false, &mut never)
+        .unwrap();
     assert!(bytes(a + 2 * P, 2 * P as usize).iter().all(|&b| b == 0));
     assert_eq!(bytes(a + P, 1)[0], 0x5A);
     assert_eq!(bytes(a + 4 * P, 1)[0], 0x5A);
     assert_eq!(query(a + 2 * P).Protect, PAGE_READONLY, "protection kept");
     // PROT_NONE pages: decommitted; a later mprotect(RW) sees zeros
     m.protect(a + 6 * P, 2 * P, PROT_NONE).unwrap();
-    m.discard(a + 6 * P, a + 8 * P, false, &mut never).unwrap();
+    m.discard(a + 6 * P, a + 8 * P, false, false, &mut never)
+        .unwrap();
     assert_eq!(query(a + 6 * P).State, MEM_RESERVE);
     m.protect(a + 6 * P, 2 * P, PROT_READ | PROT_WRITE).unwrap();
     assert_eq!(bytes(a + 6 * P, 1)[0], 0);
@@ -56,7 +59,10 @@ fn dontneed_decommits_anon_and_keeps_protection() {
         .unwrap();
     bytes(b, 2 * P as usize).fill(1);
     m.unmap(b + P, P).unwrap();
-    assert_eq!(m.discard(b, b + 2 * P, false, &mut never), Err(ENOMEM));
+    assert_eq!(
+        m.discard(b, b + 2 * P, false, false, &mut never),
+        Err(ENOMEM)
+    );
     assert_eq!(bytes(b, 1)[0], 0);
 }
 
@@ -82,14 +88,18 @@ fn dontneed_refills_private_file_pages() {
         seen.push((off, d.len()));
         d.fill(0xF1);
     };
-    m.discard(a + P, a + 3 * P, false, &mut refill).unwrap();
+    m.discard(a + P, a + 3 * P, false, false, &mut refill)
+        .unwrap();
     assert_eq!(seen, vec![(0x10000 + P, 2 * P as usize)]);
     assert_eq!(bytes(a + P, 1)[0], 0xF1);
     assert_eq!(bytes(a, 1)[0], 0xEE);
     assert_eq!(query(a + P).Protect, PAGE_READONLY);
     // MADV_FREE (anon_only) leaves file pages alone
     let mut never = |_: &mut [u8], _: &Backing, _: u64| panic!("MADV_FREE refilled");
-    m.discard(a, a + 4 * P, true, &mut never).unwrap();
+    assert_eq!(
+        m.discard(a, a + 4 * P, true, false, &mut never),
+        Err(EINVAL)
+    );
     assert_eq!(bytes(a, 1)[0], 0xEE);
 }
 
@@ -124,35 +134,58 @@ fn exec_sweep_policy() {
     );
 }
 
-#[test]
-fn mprotect_mixed_shared_private_applies_both() {
+/// A pagefile section, not executable.
+fn section(size: u64) -> Arc<Object> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    let m = mem();
-    // SAFETY: pagefile-backed section, handle handed to map_shared.
-    let s = unsafe {
+    let none = std::ptr::null();
+    // SAFETY: a new section, owned by the Object.
+    let h = unsafe {
         CreateFileMappingW(
             INVALID_HANDLE_VALUE,
-            std::ptr::null(),
+            none,
             PAGE_READWRITE,
             0,
-            0x10000,
+            size as u32,
             std::ptr::null(),
         )
     };
-    assert!(!s.is_null());
+    assert!(!h.is_null());
+    Arc::new(Object {
+        handle: h as usize,
+        ino: 0,
+        size,
+        write: true,
+        exec: false,
+    })
+}
+
+const RW: u32 = PROT_READ | PROT_WRITE;
+
+fn page(at: u64) -> u8 {
+    // SAFETY: a page mapped by the test.
+    unsafe { (at as *const u8).read_volatile() }
+}
+
+fn fill_pages(at: u64, n: u64) {
+    for i in 0..n {
+        bytes(at + i * P, P as usize).fill(i as u8 + 1);
+    }
+}
+
+#[test]
+fn mprotect_mixed_shared_private_applies_both() {
+    let m = mem();
     let v = m
         .map_shared(
-            s as usize,
-            0,
+            At::Any,
             0x10000,
-            PROT_READ | PROT_WRITE,
-            FILE_MAP_ALL_ACCESS,
+            RW,
+            &section(0x10000),
+            0,
             "/dev/zero (deleted)",
         )
         .unwrap();
-    let p = m
-        .map(v + 0x10000, P, PROT_READ | PROT_WRITE, true, false, "")
-        .unwrap();
+    let p = m.map(v + 0x10000, P, RW, true, false, "").unwrap();
     m.protect(v + 0x10000 - P, 2 * P, PROT_READ).unwrap();
     assert_eq!(query(v + 0x10000 - P).Protect, PAGE_READONLY);
     assert_eq!(
@@ -165,32 +198,131 @@ fn mprotect_mixed_shared_private_applies_both() {
 
 #[test]
 fn refused_shared_prot_leaves_no_vma() {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     let m = mem();
-    // SAFETY: pagefile-backed non-exec section, handle handed to map_shared.
-    let s = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            PAGE_READWRITE,
-            0,
-            0x1000,
-            std::ptr::null(),
-        )
-    };
-    assert!(!s.is_null());
-    let r = m.map_shared(
-        s as usize,
-        0,
-        0x1000,
-        PROT_READ | PROT_EXEC,
-        FILE_MAP_READ | FILE_MAP_WRITE,
-        "memfd:x",
-    );
-    // EACCES alone; ENOMEM when a parallel test's fixed map took the window slot
-    assert!(matches!(r, Err(EACCES | ENOMEM)), "{r:?}");
+    let r = m.map_shared(At::Any, P, PROT_READ | PROT_EXEC, &section(P), 0, "memfd:x");
+    assert_eq!(r, Err(EACCES));
     let stale = m.vmas().iter().any(|(_, v)| v.name == "memfd:x");
     assert!(!stale, "no stale shared VMA for fork (BEAM)");
+}
+
+#[test]
+fn shared_view_inside_private_memory() {
+    let m = mem();
+    let s = section(8 * P);
+    let a = m.map(0, 9 * P, RW, false, false, "").unwrap();
+    fill_pages(a, 9);
+    // page 3 of the section over page 4 of the private mapping
+    let v = m
+        .map_shared(At::Fixed(a + 4 * P), P, RW, &s, 3 * P, "s")
+        .unwrap();
+    bytes(v, 1)[0] = 77;
+    assert_eq!((page(a + 3 * P), page(v), page(a + 5 * P)), (4, 77, 6));
+    let w = m.map_shared(At::Any, 8 * P, RW, &s, 0, "s").unwrap();
+    assert_eq!(page(w + 3 * P), 77);
+    // calls that span the cuts
+    m.protect(a, 9 * P, PROT_READ).unwrap();
+    m.protect(a, 9 * P, RW).unwrap();
+    assert_eq!((page(a), page(v), page(a + 8 * P)), (1, 77, 9));
+    // private again, zeroed, and the section keeps its data
+    m.map(a + 3 * P, 3 * P, RW, true, false, "").unwrap();
+    assert_eq!(
+        (page(a + 2 * P), page(a + 4 * P), page(a + 6 * P)),
+        (3, 0, 7)
+    );
+    assert_eq!(page(w + 3 * P), 77);
+    m.unmap(a, 9 * P).unwrap();
+    // a view over several old allocations
+    let b = m.map_shared(At::Fixed(a), 8 * P, RW, &s, 0, "s").unwrap();
+    assert_eq!(page(b + 3 * P), 77);
+}
+
+#[test]
+fn shared_view_splits_and_moves() {
+    let m = mem();
+    let s = section(16 * P);
+    let a = m.map_shared(At::Any, 8 * P, RW, &s, 0, "s").unwrap();
+    fill_pages(a, 8);
+    m.protect(a + 6 * P, P, PROT_READ).unwrap();
+    m.unmap(a + 2 * P, P).unwrap();
+    assert!(!m.check(a + 2 * P, P, PROT_READ));
+    assert_eq!((page(a + P), page(a + 3 * P), page(a + 7 * P)), (2, 4, 8));
+    assert_eq!(query(a + 6 * P).Protect, PAGE_READONLY);
+    // MREMAP_MAYMOVE | MREMAP_FIXED over the hole: page 5 shows up there
+    assert_eq!(m.remap(a + 5 * P, P, P, 3, a + 2 * P), Ok(a + 2 * P));
+    assert_eq!(page(a + 2 * P), 6);
+    assert!(!m.check(a + 5 * P, 1, PROT_READ));
+    // growing moves the view or not, but never copies
+    let w = m.map_shared(At::Any, 2 * P, RW, &s, 0, "s").unwrap();
+    let g = m.remap(w, 2 * P, 12 * P, 1, 0).unwrap();
+    assert_eq!((page(g), page(g + 7 * P), page(g + 11 * P)), (1, 8, 0));
+    bytes(g, 1)[0] = 99;
+    assert_eq!(page(a), 99);
+    // old length 0: a second mapping
+    let d = m.remap(a, 0, 2 * P, 1, 0).unwrap();
+    assert_eq!((page(d), page(a)), (99, 99));
+    assert_eq!(m.remap(a, P, P, 2, a), Err(EINVAL));
+    assert_eq!(m.remap(a + 5 * P, P, 2 * P, 1, 0), Err(EFAULT));
+}
+
+#[test]
+fn private_remap_keeps_unreadable_pages() {
+    let m = mem();
+    let a = m.map(0, 4 * P, RW, false, false, "").unwrap();
+    fill_pages(a, 4);
+    m.protect(a, 4 * P, PROT_NONE).unwrap();
+    let to = m.map(0, 64 * P, PROT_NONE, false, false, "").unwrap();
+    assert_eq!(m.remap(a, 4 * P, 4 * P, 3, to + P), Ok(to + P));
+    m.protect(to + P, 4 * P, PROT_READ).unwrap();
+    assert_eq!((page(to + P), page(to + 4 * P)), (1, 4));
+}
+
+#[test]
+fn file_views_follow_the_file() {
+    let path = std::env::temp_dir().join(format!("wl-mem-{}", std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    let f = o
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    f.set_len(3 * P + 5).unwrap();
+    let obj = Object::file(&f, true, false).unwrap();
+    let m = mem();
+    let a = m.map_shared(At::Any, 8 * P, RW, &obj, 0, "f").unwrap();
+    let r = m.map_shared(
+        At::Any,
+        8 * P,
+        PROT_READ,
+        &Object::file(&f, false, false).unwrap(),
+        P,
+        "f",
+    );
+    let r = r.unwrap();
+    fill_pages(a, 3);
+    assert_eq!((page(r), page(r + P)), (2, 3));
+    assert_eq!(
+        m.fault_in(a + 4 * P, PROT_READ),
+        Some(false),
+        "past the end"
+    );
+    assert!(f.set_len(P).is_err());
+    m.without_views(obj.ino, || f.set_len(P)).unwrap();
+    assert_eq!(page(a), 1);
+    assert_eq!(m.fault_in(a + P, PROT_READ), Some(false));
+    f.set_len(6 * P).unwrap();
+    for at in [a + 5 * P, r + 4 * P] {
+        assert_eq!(m.fault_in(at, PROT_READ), Some(true));
+        assert_eq!(page(at), 0);
+    }
+    assert_eq!(m.fault_in(a, PROT_EXEC), None);
+    m.unmap(a, 8 * P).unwrap();
+    m.unmap(r, 8 * P).unwrap();
+    f.set_len(0).unwrap();
+    drop(f);
+    drop(obj);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -201,12 +333,18 @@ fn residency_and_sync() {
         .unwrap();
     m.protect(a + 3 * P, 2 * P, PROT_NONE).unwrap();
     let mut never = |_: &mut [u8], _: &Backing, _: u64| panic!("anon must not refill");
-    m.discard(a + 3 * P, a + 5 * P, false, &mut never).unwrap();
-    assert_eq!(m.residency(a, a + 5 * P), Ok(vec![1, 1, 1, 0, 0]));
-    assert_eq!(m.sync(a, a + 3 * P), Ok(()));
+    m.discard(a + 3 * P, a + 5 * P, false, false, &mut never)
+        .unwrap();
+    assert_eq!(m.residency(a, a + 5 * P), Ok(vec![0; 5]));
+    bytes(a, 1)[0] = 1;
+    m.lock(a + 2 * P, a + 3 * P, P, false).unwrap();
+    assert_eq!(m.lock(a, a + P, P, false), Err(ENOMEM), "limit");
+    assert_eq!(m.residency(a, a + 5 * P), Ok(vec![1, 0, 1, 0, 0]));
+    assert_eq!(m.sync(a, a + 3 * P, true, false), Ok(()));
+    assert_eq!(m.sync(a, a + 3 * P, true, true), Err(EBUSY));
     m.unmap(a + P, P).unwrap();
     assert_eq!(m.residency(a, a + 3 * P), Err(ENOMEM));
-    assert_eq!(m.sync(a, a + 3 * P), Err(ENOMEM));
+    assert_eq!(m.sync(a, a + 3 * P, false, false), Err(ENOMEM));
 }
 
 #[test]
