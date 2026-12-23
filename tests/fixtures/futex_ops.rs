@@ -242,6 +242,27 @@ fn between_processes() {
     assert_eq!(shared(&m[1], WAKE, i32::MAX as u32, NT), 3);
     kids.into_iter().for_each(join);
     assert_eq!(shared(&m[1], WAKE, 1, NT), 0);
+    // CMP_REQUEUE: of three, one wakes and two move to the second word, still asleep
+    let kids: Vec<_> = (0..3)
+        .map(|_| {
+            spawn(&|| {
+                m[6].fetch_add(1, SeqCst);
+                let ts = Ts { sec: 10, nsec: 0 };
+                if shared(&m[4], WAIT, 0, &ts) != 0 {
+                    // SAFETY: the child gives up.
+                    unsafe { _exit(1) };
+                }
+            })
+        })
+        .collect();
+    until(|| m[6].load(SeqCst) == 3);
+    std::thread::sleep(Duration::from_millis(100));
+    // SAFETY: raw futex syscall on live words; val2 = 2, val3 = the value of the first.
+    let n = unsafe { syscall(SYS_FUTEX, m[4].as_ptr(), CMP_REQUEUE, 1u32, 2usize, m[5].as_ptr(), 0u32) };
+    assert_eq!(n, 3, "woken and requeued");
+    assert_eq!(shared(&m[4], WAKE, 10, NT), 0);
+    assert_eq!(shared(&m[5], WAKE, 10, NT), 2);
+    kids.into_iter().for_each(join);
     // a waiter that timed out is not counted
     let ts = Ts { sec: 0, nsec: 20_000_000 };
     assert_eq!(shared(&m[3], WAIT, 0, &ts), -1);

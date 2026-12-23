@@ -3535,9 +3535,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
                 return Err(EINVAL);
             }
             let n = (p.futex).requeue(queue(addr), cmp, val, queue(a[4]), n2)?;
-            // waiters in other processes are woken instead of moved
-            let all = val.saturating_add(n2);
-            ok(Cross::wake_more(shared(addr), n, all))
+            ok(Cross::requeue_more(shared(addr), shared(a[4]), n, val, n2))
         }
         5 => {
             let n2 = a[3] as u32;

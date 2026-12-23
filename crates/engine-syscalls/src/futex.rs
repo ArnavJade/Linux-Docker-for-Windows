@@ -51,6 +51,22 @@ impl Cross {
             _ => woke,
         }
     }
+
+    /// FUTEX_[CMP_]REQUEUE: this process woke and moved `ours` of its own waiters, of `n` to
+    /// wake and `n2` to move; the rest is for those of other processes.
+    pub fn requeue_more(cross: Option<Cross>, to: Option<Cross>, ours: u32, n: u32, n2: u32) -> u32 {
+        let woke = ours.min(n);
+        match (cross, to) {
+            (
+                Some(Cross {
+                    table: Some(t),
+                    offset,
+                }),
+                Some(to),
+            ) => ours + t.requeue(offset, n - woke, to.offset, n2 - (ours - woke).min(n2)),
+            _ => Cross::wake_more(cross, ours, n.saturating_add(n2)),
+        }
+    }
 }
 
 type Queues = HashMap<u64, VecDeque<Arc<Waiter>>>;
