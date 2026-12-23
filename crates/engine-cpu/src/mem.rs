@@ -818,6 +818,7 @@ impl GuestMemory {
     pub fn clear(&self) {
         let mut m = self.inner.lock().unwrap();
         m.lock_new = false;
+        (m.brk_base, m.brk_cur) = (0, 0); // `map_near` keeps away from the heap
         let _ = m.unmap(0, 1 << 47);
     }
 
