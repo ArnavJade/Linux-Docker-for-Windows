@@ -374,6 +374,7 @@ impl Process {
             Target::OvMissing { .. } => return Err(ENOENT),
             _ => return Err(ENOTDIR),
         }
+        proctab::update(self);
         Ok(())
     }
 
@@ -387,6 +388,7 @@ impl Process {
                     return Err(EPERM);
                 }
                 *self.root.lock().unwrap() = comps;
+                proctab::update(self);
                 Ok(())
             }
             Target::OvMissing { .. } => Err(ENOENT),
@@ -434,6 +436,7 @@ impl Process {
             environ: self.environ.lock().unwrap().clone(),
             hostname: self.hostname.clone(),
             fd_paths,
+            tids: self.gthreads.lock().unwrap().keys().copied().collect(),
             mem: self.mem.clone(),
             cwd: join(&self.cwd.lock().unwrap()),
             mounts,

@@ -280,6 +280,88 @@ fn setpgid_after_exec() {
     wait(c);
 }
 
+/// /proc/<pid> of another process: its paths, environment and limits, and who may read them.
+fn other_processes() {
+    let read = |p: &str| std::fs::read(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let link = |p: &str| std::fs::read_link(p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let fails = |r: std::io::Result<()>| r.err().and_then(|e| e.raw_os_error());
+    let (ready, go) = (pipes(), pipes());
+    let child = spawn(|| {
+        std::env::set_current_dir("/tmp").unwrap();
+        // RLIMIT_NOFILE: a soft limit of 77
+        let lim = [77u64, 1024];
+        // SAFETY: prlimit64 of ourselves with a valid rlimit.
+        assert_eq!(unsafe { syscall(302, 0, 7, &lim, 0usize) }, 0);
+        send(ready[1], 0);
+        recv(go[0]);
+        0
+    });
+    recv(ready[0]);
+    let at = format!("/proc/{child}");
+    assert_eq!(link(&format!("{at}/exe")), link("/proc/self/exe"), "exe");
+    assert_eq!(link(&format!("{at}/cwd")).to_str(), Some("/tmp"), "cwd");
+    assert_eq!(link(&format!("{at}/root")).to_str(), Some("/"), "root");
+    assert_eq!(read(&format!("{at}/environ")), read("/proc/self/environ"), "environ");
+    let limits = String::from_utf8(read(&format!("{at}/limits"))).unwrap();
+    let files = limits.lines().find(|l| l.starts_with("Max open files")).unwrap();
+    assert!(files.split_whitespace().nth(3) == Some("77"), "{files}");
+    for f in ["mounts", "mountinfo", "cmdline", "stat", "status"] {
+        assert!(!read(&format!("{at}/{f}")).is_empty(), "{f}");
+    }
+    let tasks: Vec<_> = std::fs::read_dir(format!("{at}/task")).unwrap().collect();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(pid_field(&format!("{at}/task/{child}/stat")), child, "task stat");
+
+    // our own threads are all listed
+    let (up, down) = (pipes(), pipes());
+    let other = std::thread::spawn(move || {
+        // SAFETY: gettid.
+        send(up[1], unsafe { syscall(186) } as i32);
+        recv(down[0]);
+    });
+    let tid = recv(up[0]);
+    assert_eq!(pid_field(&format!("/proc/self/task/{tid}/stat")), tid);
+    let mut tids: Vec<i32> = std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_str().unwrap().parse().unwrap())
+        .collect();
+    tids.sort();
+    // SAFETY: plain syscall.
+    assert_eq!(tids, [unsafe { getpid() }, tid]);
+    send(down[1], 0);
+    other.join().unwrap();
+
+    // another user may not look
+    let me = unsafe { getpid() };
+    let stranger = spawn(move || {
+        // SAFETY: setresuid to an unprivileged id.
+        assert_eq!(unsafe { syscall(117, 1000, 1000, 1000) }, 0);
+        for f in ["exe", "cwd", "root"] {
+            let r = std::fs::read_link(format!("/proc/{me}/{f}")).map(drop);
+            assert_eq!(fails(r), Some(EACCES), "{f} of another user");
+        }
+        for f in ["environ", "fd"] {
+            let p = format!("/proc/{me}/{f}");
+            let r = if f == "fd" { std::fs::read_dir(p).map(drop) } else { std::fs::read(p).map(drop) };
+            assert_eq!(fails(r), Some(EACCES), "{f} of another user");
+        }
+        0
+    });
+    assert_eq!(wait(stranger), (stranger, 0));
+
+    send(go[1], 0);
+    until("a zombie", || state(child) == Some('Z'));
+    let r = std::fs::read_link(format!("{at}/exe")).map(drop);
+    assert_eq!(fails(r), Some(2), "exe of a zombie");
+    assert_eq!(wait(child), (child, 0));
+}
+
+/// The pid field of a stat file.
+fn pid_field(path: &str) -> i32 {
+    let s = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    s.split(' ').next().unwrap().parse().unwrap()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "sleep") {
@@ -320,6 +402,7 @@ fn main() {
     parent_settid();
     who_may_signal();
     id_checks();
+    other_processes();
     setpgid_after_exec();
     println!("procs OK");
 }

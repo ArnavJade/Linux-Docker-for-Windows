@@ -62,6 +62,25 @@ pub const EXECED: u32 = 16;
 const SCHED0: u32 = 20;
 const _: () = assert!(size_of::<Slot>() == 512);
 
+/// What the slot has no room for, in an array of its own: exe, cwd, root, limits
+/// (`rlimit::save`), environ. shortcut: each is cut at its size here.
+const EXTRA: [usize; 5] = [512, 512, 256, 256, 4096];
+
+#[repr(C)]
+struct Extra {
+    len: [AtomicU32; 5],
+    bytes: [AtomicU8; 512 + 512 + 256 + 256 + 4096],
+}
+
+/// Another process's /proc/<pid> data.
+pub struct Files {
+    pub exe: Vec<u8>,
+    pub cwd: Vec<u8>,
+    pub root: Vec<u8>,
+    pub limits: Vec<u8>,
+    pub environ: Vec<u8>,
+}
+
 /// A snapshot of one process's row.
 #[derive(Clone, Debug, Default)]
 pub struct Info {
@@ -91,6 +110,7 @@ pub struct Info {
 
 struct Table {
     slots: &'static [Slot],
+    extra: &'static [Extra],
     /// This process's slot.
     mine: AtomicU32,
 }
@@ -217,7 +237,7 @@ pub fn peek(host: &[u8]) -> Vec<Info> {
 pub fn register(p: &Process) {
     let t = TABLE.get_or_init(|| {
         let name = section_name(&p.hostname);
-        let size = SLOTS * size_of::<Slot>();
+        let size = SLOTS * (size_of::<Slot>() + size_of::<Extra>());
         // SAFETY: pagefile-backed named section, mapped for the life of the process;
         // all fields are atomics, so concurrent access from other processes is fine.
         unsafe {
@@ -237,8 +257,12 @@ pub fn register(p: &Process) {
                 return None;
             }
             let slots = std::slice::from_raw_parts(v.Value as *const Slot, SLOTS);
+            // the `Extra` array follows the slots in the same view
+            let extra = (v.Value as *const u8).add(SLOTS * size_of::<Slot>());
+            let extra = std::slice::from_raw_parts(extra as *const Extra, SLOTS);
             Some(Table {
                 slots,
+                extra,
                 mine: AtomicU32::new(u32::MAX),
             })
         }
@@ -415,6 +439,7 @@ fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): 
                 t.mine.store(i as u32, SeqCst);
             }
             fill(s, p);
+            fill_extra(&t.extra[i], p);
             s.pid.store(pid, SeqCst); // published last
             return;
         }
@@ -428,9 +453,49 @@ fn my_slot() -> Option<&'static Slot> {
 
 /// Refreshes comm/cmdline/ids/threads of this process's row (exec, prctl, setuid).
 pub fn update(p: &Process) {
-    if let Some(s) = my_slot() {
-        fill(s, p);
+    if let Some(t) = table() {
+        let i = t.mine.load(SeqCst) as usize;
+        if i < SLOTS {
+            fill(&t.slots[i], p);
+            fill_extra(&t.extra[i], p);
+        }
     }
+}
+
+fn fill_extra(e: &Extra, p: &Process) {
+    let path = |c: &crate::Comps| crate::vfs::join(c);
+    let fields = [
+        p.exe.lock().unwrap().clone(),
+        path(&p.cwd.lock().unwrap()),
+        path(&p.root.lock().unwrap()),
+        crate::rlimit::save(),
+        p.environ.lock().unwrap().clone(),
+    ];
+    let mut at = 0;
+    for ((len, size), v) in e.len.iter().zip(EXTRA).zip(fields) {
+        len.store(put_bytes(&e.bytes[at..at + size], &v) as u32, SeqCst);
+        at += size;
+    }
+}
+
+/// The paths, limits and environment of process `pid`.
+pub fn files(pid: u32) -> Option<Files> {
+    let t = table()?;
+    let i = t.slots.iter().position(|s| s.pid.load(SeqCst) == pid)?;
+    let (e, mut at) = (&t.extra[i], 0);
+    let [exe, cwd, root, limits, environ] = std::array::from_fn(|k| {
+        let n = (e.len[k].load(SeqCst) as usize).min(EXTRA[k]);
+        let v = e.bytes[at..at + n].iter().map(|b| b.load(SeqCst)).collect();
+        at += EXTRA[k];
+        v
+    });
+    Some(Files {
+        exe,
+        cwd,
+        root,
+        limits,
+        environ,
+    })
 }
 
 fn fill(s: &Slot, p: &Process) {

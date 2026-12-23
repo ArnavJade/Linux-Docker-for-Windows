@@ -924,6 +924,7 @@ fn prlimit(p: &Arc<Process>, pid: u32, res: u64, new: u64, old: u64) -> R<Flow> 
     if new != 0 {
         let caps = p.cred.lock().unwrap().caps.eff;
         crate::rlimit::set(res, read_val(&p.mem, new)?, caps)?;
+        crate::proctab::update(p);
         crate::rlimit::start(p);
     }
     if old != 0 {
@@ -1661,6 +1662,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 _ => return Err(ENOTDIR),
             };
             *p.cwd.lock().unwrap() = comps;
+            crate::proctab::update(p);
             ok(0)
         }
         82 | 264 | 316 => {
