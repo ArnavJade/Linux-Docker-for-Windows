@@ -35,7 +35,7 @@ impl Gate {
         let h = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
         });
-        let name = |what: &str| crate::sandbox::wide(&format!(r"Local\winlinux-{what}-{h:016x}"));
+        let name = |what: &str| crate::sandbox::wide(format!(r"Local\winlinux-{what}-{h:016x}"));
         // SAFETY: names are NUL-terminated; not initially owned; results checked. The view is
         // page-aligned, zeros at first, and mapped until `drop`.
         unsafe {

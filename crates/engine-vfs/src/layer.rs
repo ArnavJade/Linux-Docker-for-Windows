@@ -186,7 +186,7 @@ impl Layer {
         // a writable layer without a gate is one that is being imported
         let cached = commits.is_some() || matches!(self.db, Db::Ro(_));
         let n = commits.map_or(0, |c| c.load(SeqCst));
-        if cached && n % 2 == 0 {
+        if cached && n.is_multiple_of(2) {
             let c = self.cache.lock().unwrap();
             if c.commits == n
                 && let Some(t) = hit(&c)
