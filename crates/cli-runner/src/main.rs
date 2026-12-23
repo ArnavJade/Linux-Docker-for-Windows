@@ -731,7 +731,7 @@ fn run_container(
         Some(n) => engine_vfs::quota::set(&dir, false, n).map_err(|e| e.to_string())?,
         None => engine_vfs::quota::clear(&dir),
     }
-    let ov = mount_container(store, &rec, &id).map_err(|e| e.to_string())?;
+    let ov = mount_container(store, &rec, &id).map_err(|e| format!("mount {image}: {e}"))?;
     let net = nw.join(store, &given["net"])?;
     let host = nw.hostname.clone().unwrap_or_else(|| id.clone());
     set_hostname(&host);
@@ -806,7 +806,7 @@ fn run_container(
     });
     // `winlinux exec` joins the container from this
     std::fs::write(store.container_dir(&id).join("run.json"), spec.to_string())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("run.json: {e}"))?;
     engine_syscalls::tty::save_console();
     let (p, ctx) = launch(p, &spec, &[], &cmd, tty, true)
         .inspect_err(|_| engine_syscalls::tty::restore_console())?;
@@ -822,7 +822,9 @@ fn run_container(
 
 /// Marks the container as in use (see `claim_container`) and cleans up after others.
 fn claim(store: &Store, id: &str, keep: bool) -> Result<engine_vfs::store::Claimed, String> {
-    let owner = store.claim_container(id, keep).map_err(|e| e.to_string())?;
+    let owner = store
+        .claim_container(id, keep)
+        .map_err(|e| format!("claim container {id}: {e}"))?;
     // Leftovers of killed runs (no --rm cleanup happened); off the start path.
     let s = store.clone();
     std::thread::spawn(move || s.sweep_containers(std::time::Duration::from_secs(60)));

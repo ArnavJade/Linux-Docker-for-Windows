@@ -511,7 +511,7 @@
    ],
    "verify_commands": [],
    "passes": false,
-   "verified_commit": null, "notes": "LTP 598 of 967 (787b153); gVisor 4549 cases pass, 3792 fail (76282ba); next rounds wait for the GitHub login; HANDOFF 10"
+   "verified_commit": null, "notes": "LTP 812 of 967, gVisor 7200 cases pass, 2404 fail (67cd97f); HANDOFF 10, 11"
   }
  ]
 }

@@ -2346,4 +2346,11 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
   `sys::robust_exit` walks a thread's list when it ends (Linux: exit_robust_list), for all threads when the process ends. Not after SIGKILL: that is
   TerminateProcess, nothing runs in the victim any more; its robust locks still hang the waiters. A process with one thread ends through
   `Process::ending`, not `exit_now`: cleanup for every exit belongs into `ending`.
-* None of round 3 has run on real Linux, LTP or gVisor yet: `git push` needs the user's login (HANDOFF §10).
+* Round of `67cd97f` (pushed by the user): LTP 812 of 967 (was 598), nothing lost; gVisor 7200 cases pass (was 4549), 94 that passed before do not (HANDOFF §11).
+* **F111** Order of a deletion on real Linux (since 5.17 the name is dropped before the parent hears of it): IN_ATTRIB, IN_DELETE_SELF, IN_IGNORED of the file, then
+  IN_DELETE of the parent. Our code and our fixture had IN_DELETE before IN_DELETE_SELF. The only fixture that failed on real Linux; it stops at the first
+  difference, so what `inotify` checks after it had not been compared yet at that point.
+* **F112** Open. In the gVisor round one `winlinux run` of thousands ended at once with "The process cannot access the file because it is being used by another process.
+  (os error 32)" (51 lost cases, 196 in all: one binary). Not reproduced here: 240 starts six at once, 48 starts four at once on new stores. The error had no context;
+  the start path now names the step. Look for "winlinux:" in the next gVisor results.
+* `scripts/ci-results.sh` takes the check suite: LTP and gVisor runs of one commit have jobs of the same name and overwrote each other's files.

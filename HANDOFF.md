@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D142, F111.
+> `docs/HANDOFF-archive.md`. Next free numbers: D142, F113.
 
 ## 1. Goal
 
@@ -189,7 +189,7 @@ each needs a subfolder of its own. Stop processes with PowerShell `Stop-Process 
 
 ## 10. CI on GitHub: how to read results and logs
 
-There is **no `gh`** on this machine. `git push` needs the user's saved GitHub login, which **expired on 2026-12-23**: it hangs or says
+There is **no `gh`** on this machine. `git push` needs the user's saved GitHub login, which **works in the user's own terminal, not in ours** (2026-12-23): it hangs or says
 "user interactivity has been disabled". Test with `GCM_INTERACTIVE=never GIT_TERMINAL_PROMPT=0 timeout 60 git push`; only the user can
 sign in again (one `git push` in their own terminal). The repository is public: states and
 **annotations** can be read without a login, but log files and artifacts cannot (HTTP 403). So every workflow writes
@@ -199,7 +199,8 @@ what matters into annotations. If a new workflow or step can fail, make it do th
 
 ```
 bash scripts/ci-results.sh COMMIT              # states of all jobs of that commit, 1 request
-bash scripts/ci-results.sh COMMIT .harness/ltp-NAME   # annotations of all jobs into NAME/<job>.txt, 1 request PER JOB
+bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one workflow run into NAME/<job>.txt, 1 request PER JOB
+                                               # SUITE: last column of the states
 ```
 
 - **60 requests an hour** for this machine, all agents together. A full LTP fetch costs 14. Look at states every 3 to 4
@@ -219,6 +220,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME   # annotations of all jobs 
 | `6f17dd9` | 576 | F96 fixed, also seen on AMX |
 | `787b153` (memory, containerd) | **598**, nothing lost | containerd 2.0.7 and 2.4.3 pass; fixtures pass on real Linux |
 | `8cc7387`, `96015aa` (`wip/s13-lead`) | not run (`wip/**`) | all fixtures pass on real Linux |
+| `67cd97f` (`s12`, all of session 13) | **812**, nothing lost; 575 + 23 pinned | containerd passes; gVisor **7200 pass**, 2404 fail, 145 hang, 202 crash, 2876 not run; fixtures: only `inotify` failed (F111, fixed after it) |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -255,7 +257,7 @@ notes of then at the end of the archive.
 
 | Branch | State |
 |---|---|
-| `s12` | see `git log`; what is on GitHub: `git log origin/s12` (pushes wait for the login, §10) |
+| `s12` | see `git log`; what is on GitHub: `git log origin/s12` (the user pushes, §10) |
 | `s13-lead` (on GitHub as `wip/s13-lead`, up to `96015aa`) | session 13: exec checks (D134), rewriter fixes (D135), mqueue + AIO, SysV shm (D133), sockets, processes, `/proc` of others, files, pipes, memfd seals, epoll, inotify, xattrs, sandbox without the logon SID (D137), docker export/import/push/diff and build syntax, faster fork (D139), agents' round 3, BuildKit protocol (D140) |
 | `worktree-agent-adf8a99298be716f7` (agent A), `worktree-agent-afbd9b397c5759ee4` (agent B) | all three rounds merged; nothing running |
 | `s12-rewriter` | **do not merge**: a `0F 05` it does not reach stays unpatched and would enter the NT kernel |
@@ -264,9 +266,14 @@ notes of then at the end of the archive.
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with
 different layouts of the shared sections must not run in one container.
 
-**Work left by group** (from the first gVisor round, less what session 13 fixed; a second round is needed to know): futex PI and wake_op, `/proc/PID/fd` + maps, clocks of other processes;
+**Passed in gVisor round 1, not in round 2** (94; compare `.harness/ltp-gvisor{,2}/results.tsv`): 51 are one start error (F112). The others:
+UDP `SO_REUSEADDR` then `SO_REUSEPORT` on one address must be EADDRINUSE; AF_UNIX `listen(0)` + nonblocking connect must be EAGAIN; negative IP_TOS and
+TCP_DEFER_ACCEPT read back as -1; TCP_WINDOW_CLAMP 1151 for 1152; exec checks of D134 too strict (ElfTest.MissingText, PIEOverflow, UnalignedOffset: ENOEXEC,
+Linux starts them); RENAME_EXCHANGE with an own ancestor must be EINVAL; getcpu IsValidCpu; mknod FifoRacesWithOpenCreate hangs; multicast (3); AlignmentHalt.
+
+**Work left by group** (from the first gVisor round, less what session 13 fixed; the second is in `.harness/ltp-gvisor2`): futex PI and wake_op, `/proc/PID/fd` + maps, clocks of other processes;
 AF_INET dual-stack connect hangs (86), SO_LINGER and buffer sizes, TCP_INFO. LTP: mmap18 (MAP_GROWSDOWN), membarrier01 (GLOBAL),
 mmap12 (pagemap), msync03 (cause not looked at).
 
-**Pin after two rounds** (`tests/conformance/ltp.txt`; passed once, in `787b153`): madvise02 madvise10 mincore02 mincore03 mlock05 mlock201
-mlock203 mmap03 mmap04 mmap06 mmap08 mmap09 mmap20 mprotect01 mremap01 mremap03 mremap05 mremap06 mseal01 mseal02 munlockall01 tgkill01.
+**Pin after two rounds**: 214 LTP tests passed once, in `67cd97f` (`.harness/ltp-67cd97f/pass.txt` less `tests/conformance/ltp.txt`); after the next round pin
+those in both. The same for gVisor (`tests/conformance/gvisor.txt` is still empty).

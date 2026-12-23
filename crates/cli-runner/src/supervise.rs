@@ -32,12 +32,12 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
     if !valid_id(&id) {
         return Err(format!("invalid container id {id}"));
     }
-    let err = |e: std::io::Error| e.to_string();
+    let at = |step: &'static str| move |e: std::io::Error| format!("{step}: {e}");
     let owner = claim(store, &id, r.keep)?;
     let dir = store.container_dir(&id);
     let code = (|| {
-        sandbox::prepare_store(store).map_err(err)?;
-        sandbox::grant(&dir, To::One(&id), false).map_err(err)?;
+        sandbox::prepare_store(store).map_err(at("prepare the image store"))?;
+        sandbox::grant(&dir, To::One(&id), false).map_err(at("container folder"))?;
         let mut mounts = Vec::new();
         let mut sids = Vec::new();
         let volumes = r.volumes.iter();
@@ -60,14 +60,14 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
                 .map_err(|e| format!("{}: {e}", h.display()))?;
             elf = Some(to_file.to_string_lossy().into_owned());
         }
-        let job = create_job(&id, r.limits).map_err(err)?;
+        let job = create_job(&id, r.limits).map_err(at("container job"))?;
         let done = Arc::new(Mutex::new(false));
         // a second handle: `job` goes to the launcher, which the broker keeps
         let kill = open_job(&id, JOB_OBJECT_TERMINATE).ok_or("container job")?;
         let dns = engine_syscalls::net::host_dns(); // not visible from inside
         let settings = json!({"volumes": volumes, "net": net, "host_elf": elf, "dns": dns});
         let b = Broker {
-            launcher: Launcher::new(&id, job, &sids).map_err(err)?,
+            launcher: Launcher::new(&id, job, &sids).map_err(at("sandbox"))?,
             mounts,
             settings: settings.to_string(),
             net: engine_syscalls::netlink::wire_ifaces,
