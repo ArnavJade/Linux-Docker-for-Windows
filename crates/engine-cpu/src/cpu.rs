@@ -108,6 +108,8 @@ global_asm!(
     "stmxcsr [rsp+160]", "fnstcw [rsp+164]",
     "mov [rcx + {host_rsp}], rsp",
     "mov r11, rcx",
+    ".globl winlinux_resume",
+    "winlinux_resume:", // r11 = ctx, rsp = its host_rsp
     "mov qword ptr [r11 + {in_guest}], 1",
     "mov eax, -1", "mov edx, -1",
     "xrstor64 [r11 + {xsave}]",
@@ -207,7 +209,8 @@ global_asm!(
 
     // Where the supervisor puts a thread whose guest code faulted (engine-vfs, faults.rs):
     // rcx = ctx, rsp = its host_rsp, `fault` filled, vector registers as the guest left them.
-    // Asks the VEH as Windows would, then goes on as it says.
+    // Asks the VEH as Windows would, then goes on as it says. Not with NtContinue: without
+    // floating point state in the context it loads xmm0 to xmm5 with what is on the kernel stack.
     ".globl winlinux_debug_entry",
     "winlinux_debug_entry:",
     "mov rbx, rcx",
@@ -216,16 +219,13 @@ global_asm!(
     "ldmxcsr [rsp+160]", "fnclex", "fldcw [rsp+164]",
     "sub rsp, 32",
     "call {told}",
-    "mov eax, -1", "mov edx, -1",
-    "xrstor64 [rbx + {xsave}]",
-    "lea rcx, [rbx + {fault_ctx}]",
-    "xor edx, edx",
-    "call {go_on}",
-    "ud2",
+    "add rsp, 32",
+    "mov r11, rbx",
+    "test al, al",
+    "jnz winlinux_resume",
+    "jmp winlinux_exit_to_host",
     told = sym debugged,
     resume = const 0x1480 + RESUME_SLOT * 8,
-    go_on = sym NtContinue,
-    fault_ctx = const offset_of!(ThreadCtx, fault) + offset_of!(Fault, context),
     host_rsp = const offset_of!(ThreadCtx, host_rsp),
     in_guest = const offset_of!(ThreadCtx, in_guest),
     stop = const offset_of!(ThreadCtx, stop),
@@ -249,13 +249,9 @@ unsafe extern "win64" {
     fn winlinux_debug_entry();
 }
 
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtContinue(c: *const CONTEXT, alert: u8) -> i32;
-}
-
-/// See `winlinux_debug_entry`: lets the VEH change the context.
-unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) {
+/// See `winlinux_debug_entry`: does the thread go on where the VEH says (with `ctx.regs`)? Or
+/// is it a stop for the host?
+unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) -> bool {
     // SAFETY: the running thread's context; the supervisor has filled `fault`.
     let handled = unsafe {
         let f = &raw mut (*ctx).fault;
@@ -269,6 +265,13 @@ unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) {
         eprintln!("winlinux: a fault that nobody handles");
         std::process::abort();
     }
+    // SAFETY: as above.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.fault.context.Rip == winlinux_fault_entry as *const () as u64 {
+        return false;
+    }
+    ctx.regs.load(&ctx.fault.context);
+    true
 }
 
 /// What the supervisor needs to know of us: engine-vfs, faults.rs `Entry`.
@@ -681,6 +684,17 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
 /// Debug aid (`WINLINUX_VEH_TRACE=1`): print every exception the VEH sees.
 static VEH_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+impl GuestRegs {
+    fn load(&mut self, c: &CONTEXT) {
+        let r = self;
+        (r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp) =
+            (c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp);
+        (r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15) =
+            (c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15);
+        (r.rip, r.rflags) = (c.Rip, c.EFlags as u64);
+    }
+}
+
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     const CONTINUE_EXECUTION: i32 = -1;
     const CONTINUE_SEARCH: i32 = 0;
@@ -763,14 +777,9 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
     }
     // 4. Genuine guest fault: capture state and leave guest execution.
-    let r = &mut ctx.regs;
-    (r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp) =
-        (c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp);
-    (r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15) =
-        (c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15);
-    (r.rip, r.rflags) = (c.Rip, c.EFlags as u64);
+    ctx.regs.load(c);
     if code == EXCEPTION_BREAKPOINT {
-        r.rip += 1; // Linux says where to go on, Windows where the int3 is
+        ctx.regs.rip += 1; // Linux says where to go on, Windows where the int3 is
     }
     ctx.stop = STOP_FAULT;
     ctx.fault_code = code as u32 as u64;

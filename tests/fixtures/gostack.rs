@@ -44,20 +44,25 @@ extern "C" fn on_usr1(_: i32, _: *mut c_void, _: *mut c_void) {
     KICKS.fetch_add(1, SeqCst);
 }
 
-/// Loads from address 0 with the stack pointer at `sp`; gives back what xmm7 was then.
-fn fault_at(sp: usize, mark: u64) -> u64 {
-    let after: u64;
+/// Loads from address 0 with the stack pointer at `sp` and `mark` + n in xmm n; gives back
+/// what is in xmm0 to xmm7 then.
+fn fault_at(sp: usize, mark: u64) -> [u64; 8] {
+    let marks: [u64; 8] = std::array::from_fn(|n| mark + n as u64);
+    let mut after = [0; 8];
     // SAFETY: the handler skips the load; the stack pointer comes back from a saved register.
     unsafe {
         asm!(
-            "movq xmm7, {m}",
+            "movq xmm0, [{m}]", "movq xmm1, [{m} + 8]", "movq xmm2, [{m} + 16]", "movq xmm3, [{m} + 24]",
+            "movq xmm4, [{m} + 32]", "movq xmm5, [{m} + 40]", "movq xmm6, [{m} + 48]", "movq xmm7, [{m} + 56]",
             "mov r12, rsp",
             "mov rsp, {sp}",
             "mov rax, [rax]",
             "mov rsp, r12",
-            "movq {a}, xmm7",
-            m = in(reg) mark, sp = in(reg) sp, a = lateout(reg) after,
-            inout("rax") 0u64 => _, out("r12") _, out("xmm7") _,
+            "movq [{a}], xmm0", "movq [{a} + 8], xmm1", "movq [{a} + 16], xmm2", "movq [{a} + 24], xmm3",
+            "movq [{a} + 32], xmm4", "movq [{a} + 40], xmm5", "movq [{a} + 48], xmm6", "movq [{a} + 56], xmm7",
+            m = in(reg) &marks, sp = in(reg) sp, a = in(reg) &mut after,
+            inout("rax") 0u64 => _, out("r12") _, out("xmm0") _, out("xmm1") _, out("xmm2") _,
+            out("xmm3") _, out("xmm4") _, out("xmm5") _, out("xmm6") _, out("xmm7") _,
         );
     }
     after
@@ -84,7 +89,8 @@ fn main() {
     let mut near = vec![0xa5u8; 64 << 10];
     let sp = (near.as_mut_ptr() as usize + near.len() - 64) & !15;
     for i in 0..ROUNDS {
-        assert_eq!(fault_at(sp, 0x1234_5678_0000 + i as u64), 0x1234_5678_0000 + i as u64);
+        let mark = 0x1234_5678_0000 + ((i as u64) << 4);
+        assert_eq!(fault_at(sp, mark), std::array::from_fn(|n| mark + n as u64), "round {i}");
         // SAFETY: reads our own buffer, which the compiler does not know to have a stack in it.
         let changed = near.iter().filter(|b| unsafe { std::ptr::read_volatile(*b) } != 0xa5).count();
         assert_eq!(changed, 0, "bytes below the stack pointer changed in round {i}");
