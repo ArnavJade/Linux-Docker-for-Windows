@@ -71,6 +71,13 @@ impl Node {
     }
 }
 
+/// openat2(2) `resolve` bits.
+pub const RESOLVE_NO_XDEV: u64 = 1;
+pub const RESOLVE_NO_MAGICLINKS: u64 = 2;
+pub const RESOLVE_NO_SYMLINKS: u64 = 4;
+pub const RESOLVE_BENEATH: u64 = 8;
+pub const RESOLVE_IN_ROOT: u64 = 0x10;
+
 #[derive(Debug)]
 pub enum Resolved {
     Found {
@@ -359,7 +366,7 @@ impl Overlay {
         follow_last: bool,
         is_mount: &dyn Fn(&[Vec<u8>]) -> bool,
     ) -> Res<Resolved> {
-        self.resolve_as(&[], cwd, path, follow_last, is_mount, &|_| Ok(()))
+        self.resolve_as(&[], cwd, path, follow_last, is_mount, &|_| Ok(()), 0)
     }
 
     /// `resolve` that calls `search(dir)` before looking a name up in each directory
@@ -375,9 +382,15 @@ impl Overlay {
         follow_last: bool,
         is_mount: &dyn Fn(&[Vec<u8>]) -> bool,
         search: &dyn Fn(&Inode) -> Res<()>,
+        resolve: u64,
     ) -> Res<Resolved> {
         if path.is_empty() {
             return Err(ENOENT);
+        }
+        // openat2: the caller passes the start directory as `root` when the walk is scoped
+        let has = |bit| resolve & bit != 0;
+        if has(RESOLVE_BENEATH) && path[0] == b'/' {
+            return Err(EXDEV);
         }
         let must_dir = path.ends_with(b"/");
         let follow_last = follow_last || must_dir;
@@ -393,13 +406,24 @@ impl Overlay {
         while let Some(c) = queue.pop_front() {
             let checked = trusted == 0;
             trusted = trusted.saturating_sub(1);
+            // "file/." and "file/.." name nothing
+            if (c == b"." || c == b"..") && !nodes.last().unwrap().inode.is_dir() {
+                return Err(ENOTDIR);
+            }
             if c == b"." {
                 continue;
             }
             if c == b".." {
                 if !comps.is_empty() && comps != root {
+                    if has(RESOLVE_NO_XDEV)
+                        && (is_mount(&comps) || self.mount_root(&comps).is_some())
+                    {
+                        return Err(EXDEV);
+                    }
                     comps.pop();
                     nodes.pop();
+                } else if has(RESOLVE_BENEATH) {
+                    return Err(EXDEV);
                 }
                 continue;
             }
@@ -416,7 +440,11 @@ impl Overlay {
             }
             // Mount points need not exist in the overlay (virtual entries under a real dir).
             comps.push(c.clone());
+            let crossing = checked && has(RESOLVE_NO_XDEV);
             if is_mount(&comps) {
+                if crossing {
+                    return Err(EXDEV);
+                }
                 return Ok(Resolved::Mount {
                     at: comps,
                     rest: queue.into(),
@@ -425,6 +453,7 @@ impl Overlay {
             comps.pop();
             let found =
                 match self.mount_root(&[comps.as_slice(), std::slice::from_ref(&c)].concat()) {
+                    Some(_) if crossing => return Err(EXDEV),
                     Some(r) => Some(r?),
                     None => self.lookup(dir, &c)?,
                 };
@@ -440,11 +469,14 @@ impl Overlay {
             };
             if n.inode.is_symlink() && (!last || follow_last) {
                 hops += 1;
-                if hops > MAX_SYMLINK_HOPS {
+                if hops > MAX_SYMLINK_HOPS || has(RESOLVE_NO_SYMLINKS) {
                     return Err(ELOOP);
                 }
                 let target = self.read_link(&n)?;
                 if target.first() == Some(&b'/') {
+                    if has(RESOLVE_BENEATH) {
+                        return Err(EXDEV);
+                    }
                     comps.clear();
                     nodes.truncate(1);
                 }
@@ -971,11 +1003,47 @@ impl Overlay {
                 w.remove_dirent(ino, &name)?;
             }
         }
+        // Still open somewhere: record and data stay, with no name, until `release`.
+        if n.is_reg() && n.data == Data::Upper && held_open(&self.upper_file(ino)) {
+            n.nlink = 0;
+            (n.ctime, n.ctime_nsec) = now();
+            return w.put_inode(ino, &n);
+        }
         w.remove_inode(ino)?;
         if n.data == Data::Upper {
             w.doomed.push(ino); // deleted after the commit (Layer::write)
         }
         Ok(())
+    }
+
+    /// A descriptor of `n` was closed: true if that was the last one of an unlinked file,
+    /// which is freed now.
+    /// shortcut: a holder that is killed, or only maps the file, never closes; its record
+    /// and data stay until the container is removed.
+    pub fn release(&self, n: &Node) -> bool {
+        if n.layer == HOST {
+            return false;
+        }
+        if let Some((_, v)) = self.vol_node(n) {
+            return v.ov.release(&untag(n));
+        }
+        let unnamed = |i: Option<Inode>| i.is_some_and(|i| i.nlink == 0 && i.is_reg());
+        if n.layer != 0
+            || !self.layers[0].inode(n.ino).is_ok_and(unnamed)
+            || held_open(&self.upper_file(n.ino))
+        {
+            return false;
+        }
+        self.layers[0]
+            .write(|w| {
+                let mine = unnamed(w.inode(n.ino)?);
+                if mine {
+                    w.remove_inode(n.ino)?;
+                    w.doomed.push(n.ino);
+                }
+                Ok(mine)
+            })
+            .unwrap_or(false)
     }
 
     /// rename(2), atomic: copy-ups first (metadata only, idempotent), then one
@@ -1275,6 +1343,14 @@ impl Overlay {
             })
             .map_err(ioe)
     }
+}
+
+/// Does any process have a handle on `p`? An open that shares nothing tells.
+fn held_open(p: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARING_VIOLATION: i32 = 32;
+    let alone = std::fs::File::options().read(true).share_mode(0).open(p);
+    alone.is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
 /// Inside a write: sets the ctime of upper inode `ino` (and its mtime too when

@@ -368,6 +368,118 @@ fn xattrs_and_errnos() {
     assert_eq!(swap(&x, &d), 0);
 }
 
+/// An unlinked file lives until its last descriptor is closed, in whatever process.
+fn unlinked() {
+    use std::io::{Read, Seek, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    let mut f = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("gone")
+        .unwrap();
+    f.write_all(b"abc").unwrap();
+    std::fs::remove_file("gone").unwrap();
+    let fd = f.as_raw_fd() as i64;
+    let m = f.metadata().unwrap();
+    assert_eq!((m.len(), m.nlink()), (3, 0));
+    assert_eq!(sys!(91, fd, 0o640i64), 0); // fchmod
+    assert_eq!(sys!(93, fd, 1000i64, 1000i64), 0); // fchown
+    let times = [[5i64, 0], [6, 0]];
+    assert_eq!(sys!(280, fd, 0usize, times.as_ptr(), 0i64), 0); // futimens
+    let m = f.metadata().unwrap();
+    assert_eq!((m.mode() & 0o777, m.uid(), m.mtime()), (0o640, 1000, 6));
+    f.write_all(b"def").unwrap();
+    f.rewind().unwrap();
+    let mut s = String::new();
+    f.read_to_string(&mut s).unwrap();
+    assert_eq!(s, "abcdef");
+}
+
+/// openat2: the checks of struct open_how and the RESOLVE_* limits.
+fn openat2() {
+    const NO_XDEV: u64 = 1;
+    const NO_MAGIC: u64 = 2;
+    const NO_SYMLINKS: u64 = 4;
+    const BENEATH: u64 = 8;
+    const IN_ROOT: u64 = 16;
+    let link = |to: &str, at: &str| std::os::unix::fs::symlink(to, at).unwrap();
+    std::fs::create_dir_all("jail/sub").unwrap();
+    std::fs::write("jail/sub/f", "in").unwrap();
+    std::fs::write("out", "out").unwrap();
+    link("sub/f", "jail/rel");
+    link("/sub/f", "jail/abs");
+    link("../out", "jail/up");
+    let jail = open("jail", O_PATH | O_DIRECTORY);
+    let how = |dir: i64, path: &str, flags: u64, mode: u64, resolve: u64| {
+        let how = [flags, mode, resolve, 0];
+        let fd = sys!(437, dir, c(path).as_ptr(), how.as_ptr(), 24usize);
+        if fd >= 0 {
+            sys!(3, fd);
+        }
+        fd.min(0)
+    };
+    let at = |path: &str, resolve: u64| how(jail, path, 0, 0, resolve);
+    for resolve in [0, BENEATH, IN_ROOT] {
+        assert_eq!(at("sub/f", resolve), 0);
+        assert_eq!(at("rel", resolve), 0);
+        assert_eq!(at("sub/../sub/f", resolve), 0);
+        assert_eq!(at("sub/f", resolve | NO_SYMLINKS), 0);
+        assert_eq!(at("rel", resolve | NO_SYMLINKS), -40);
+    }
+    assert_eq!(at("abs", 0), ENOENT); // the container's /sub/f
+    assert_eq!(at("up", 0), 0);
+    assert_eq!(at("abs", IN_ROOT), 0);
+    assert_eq!(at("/sub/f", IN_ROOT), 0);
+    assert_eq!(at("../sub/f", IN_ROOT), 0); // ".." stops at the root
+    assert_eq!(at("up", IN_ROOT), ENOENT);
+    for path in ["abs", "/sub/f", "..", "sub/../..", "up"] {
+        assert_eq!(at(path, BENEATH), EXDEV, "{path}");
+    }
+    assert_eq!(how(-100, "/proc/version", 0, 0, NO_XDEV), EXDEV);
+    assert_eq!(how(-100, "/proc/self/exe", 0, 0, NO_MAGIC), -40);
+    assert_eq!(how(-100, "/proc/self/exe", 0, 0, 0), 0);
+    // how: unknown bits, a mode without O_CREAT, both scopes, a bad size
+    assert_eq!(at("sub/f", 0x40), EINVAL);
+    assert_eq!(at("sub/f", BENEATH | IN_ROOT), EINVAL);
+    assert_eq!(how(jail, "sub/f", 1 << 40, 0, 0), EINVAL);
+    assert_eq!(how(jail, "sub/f", 0, 0o600, 0), EINVAL);
+    assert_eq!(how(jail, "sub/f", O_PATH as u64 | 1, 0, 0), EINVAL);
+    let h = [0u64; 4];
+    assert_eq!(sys!(437, jail, c("sub/f").as_ptr(), h.as_ptr(), 16usize), EINVAL);
+    let h = [0u64, 0, 0, 1];
+    assert_eq!(sys!(437, jail, c("sub/f").as_ptr(), h.as_ptr(), 32usize), -7); // E2BIG
+    assert_eq!(how(jail, "made", (O_CREAT | O_WRONLY) as u64, 0o600, BENEATH), 0);
+    assert!(std::fs::metadata("jail/made").is_ok());
+    sys!(3, jail);
+}
+
+/// mkdir, unlink, rmdir and rename of paths that end in "." or "..".
+fn dot_paths() {
+    std::fs::create_dir_all("dots/in").unwrap();
+    std::fs::write("dots/file", "").unwrap();
+    let mkdir = |p: &str| sys!(83, c(p).as_ptr(), 0o755);
+    let unlink = |p: &str| sys!(87, c(p).as_ptr());
+    let rmdir = |p: &str| sys!(84, c(p).as_ptr());
+    let rename = |a: &str, b: &str, fl: i64| {
+        sys!(316, -100i64, c(a).as_ptr(), -100i64, c(b).as_ptr(), fl)
+    };
+    for p in ["dots/in/.", "dots/in/..", "dots/in/./"] {
+        assert_eq!(mkdir(p), -17, "{p}");
+        assert_eq!(unlink(p), -21, "{p}");
+        assert_eq!(rename(p, "dots/new", 0), -16, "{p}");
+        assert_eq!(rename("dots/file", p, 0), -16, "{p}");
+        assert_eq!(rename("dots/file", p, 1), -17, "{p}");
+    }
+    assert_eq!(rmdir("dots/in/."), EINVAL);
+    assert_eq!(rmdir("dots/in/.."), -39);
+    assert_eq!(rmdir("dots/none/."), ENOENT);
+    assert_eq!(rmdir("dots/file/."), -20);
+    assert_eq!(rmdir("dots/in/"), 0);
+}
+
 fn main() {
     let d = "/tmp/fileops";
     let _ = std::fs::remove_dir_all(d);
@@ -382,6 +494,9 @@ fn main() {
     sync_alloc();
     paths();
     xattrs_and_errnos();
+    unlinked();
+    openat2();
+    dot_paths();
     std::env::set_current_dir("/").unwrap();
     std::fs::remove_dir_all(d).unwrap();
     println!("fileops OK");

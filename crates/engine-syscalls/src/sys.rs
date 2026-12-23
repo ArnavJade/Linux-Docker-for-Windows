@@ -238,7 +238,13 @@ impl Process {
     /// stat of an open object: its inode as it is now, not as it was at open.
     fn live_stat(&self, comps: &[Vec<u8>], n: &engine_vfs::Node) -> Stat {
         match self.vfs.ov.refresh(comps, n) {
-            Some(n) => self.vfs.stat_node(&n),
+            Some(n) => {
+                let mut s = self.vfs.stat_node(&n);
+                if n.layer == 0 && n.inode.nlink == 0 {
+                    s.st_nlink = 0; // unlinked, still open
+                }
+                s
+            }
             None => {
                 let mut s = self.vfs.stat_node(n);
                 s.st_nlink = 0;
@@ -310,13 +316,66 @@ impl Process {
         }
     }
 
+    /// A path that ends in "." or ".." names a directory by what is in it, so there is no
+    /// name to create, remove or rename: 1 or 2, else 0. Errors of the walk come first.
+    fn dot_end(&self, dirfd: u64, pathp: u64) -> R<u8> {
+        let path = self.path_arg(pathp)?;
+        let dots = match path.rsplit(|&b| b == b'/').find(|c| !c.is_empty()) {
+            Some(b".") => 1,
+            Some(b"..") => 2,
+            _ => return Ok(0),
+        };
+        self.lookup(dirfd as i32, &path, false)?;
+        Ok(dots)
+    }
+
     /// `parent_of` for a path about to be created: a virtual entry already exists.
     fn new_parent_of(&self, dirfd: u64, pathp: u64) -> R<(Vec<Vec<u8>>, Vec<u8>, bool)> {
+        if self.dot_end(dirfd, pathp)? != 0 {
+            return Err(EEXIST);
+        }
         self.parent_of(dirfd, pathp)
             .map_err(|e| if e == EPERM { EEXIST } else { e })
     }
 
-    fn openat(&self, dirfd: u64, pathp: u64, flags: u32, mode: u32) -> R<Flow> {
+    /// openat2(dirfd, path, struct open_how {flags, mode, resolve}, size).
+    fn openat2(&self, dirfd: u64, pathp: u64, how: u64, size: u64) -> R<Flow> {
+        const VALID_FLAGS: u64 = 0x7f_ffc3;
+        const TMPFILE: u64 = 0o20000000;
+        const RESOLVE_CACHED: u64 = 0x20;
+        if size < 24 {
+            return Err(EINVAL);
+        }
+        if size > 4096 {
+            return Err(E2BIG);
+        }
+        let [flags, mode, resolve]: [u64; 3] = read_val(&self.mem, how)?;
+        // a longer struct of a newer kernel is fine as long as we miss nothing
+        if crate::guest::copy(&self.mem, how + 24, size as usize - 24)?
+            .iter()
+            .any(|&b| b != 0)
+        {
+            return Err(E2BIG);
+        }
+        let has = |f: u32| flags & f as u64 != 0;
+        let creat = has(O_CREAT) || flags & TMPFILE != 0;
+        let path_flags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+        if flags & !VALID_FLAGS != 0
+            || resolve & !0x3f != 0
+            || resolve & 0x18 == 0x18
+            || mode & !if creat { 0o7777 } else { 0 } != 0
+            || has(O_PATH) && flags & !(path_flags as u64) != 0
+            || has(O_CREAT) && has(O_DIRECTORY)
+        {
+            return Err(EINVAL);
+        }
+        if resolve & RESOLVE_CACHED != 0 && (creat || has(O_TRUNC)) {
+            return Err(EAGAIN);
+        }
+        self.openat(dirfd, pathp, flags as u32, mode as u32, resolve)
+    }
+
+    fn openat(&self, dirfd: u64, pathp: u64, flags: u32, mode: u32, resolve: u64) -> R<Flow> {
         let path = self.path_arg(pathp)?;
         // O_PATH ignores every other flag but these
         let flags = match flags & O_PATH {
@@ -328,7 +387,8 @@ impl Process {
         }
         let creat = flags & O_CREAT != 0;
         let excl = creat && flags & O_EXCL != 0;
-        let file = match self.lookup(dirfd as i32, &path, flags & O_NOFOLLOW == 0 && !excl)? {
+        let follow = flags & O_NOFOLLOW == 0 && !excl;
+        let file = match self.lookup_resolve(dirfd as i32, &path, follow, resolve)? {
             Target::Ov { comps, node } => {
                 if excl {
                     return Err(EEXIST);
@@ -353,7 +413,7 @@ impl Process {
                 let m = mode & !self.umask.load(Ordering::Relaxed);
                 let node = match self.vfs.create_file(&parent, &name, m, self.owner()) {
                     // another process created it since the lookup: plain O_CREAT opens it
-                    Err(EEXIST) if !excl => return self.openat(dirfd, pathp, flags, mode),
+                    Err(EEXIST) if !excl => return self.openat(dirfd, pathp, flags, mode, resolve),
                     r => r?,
                 };
                 let mut comps = parent;
@@ -512,6 +572,24 @@ impl Process {
         let f = self.fd(fd)?;
         if f.is_path() {
             return Err(EBADF);
+        }
+        // struct termios2 is struct termios (36 bytes) and then the two line speeds
+        // (TCGETS2, which glibc 2.42's tcgetattr uses; TCSETS2, TCSETSW2, TCSETSF2)
+        if req == 0x802c_542a {
+            let r = self.ioctl(fd, TCGETS, arg)?;
+            let cflag: u32 = read_val(&self.mem, arg + 8)?;
+            let out = crate::tty::baud(cflag);
+            let inp = crate::tty::baud(cflag >> 16);
+            write_val(
+                &self.mem,
+                arg + 36,
+                &[if inp != 0 { inp } else { out }, out],
+            )?;
+            return Ok(r);
+        }
+        if (0x402c_542b..=0x402c_542d).contains(&req) {
+            read_val::<[u32; 2]>(&self.mem, arg + 36)?;
+            return self.ioctl(fd, TCSETS + (req - 0x402c_542b), arg);
         }
         if let FileKind::Pty(t) = &f.kind
             && let Some(r) = crate::pty::ioctl(self, t, req, arg)
@@ -976,13 +1054,14 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
     let m = &p.mem;
     match nr {
         0 | 1 | 17 | 18 => crate::files::rw(p, nr, a),
-        2 => p.openat(AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32),
+        2 => p.openat(AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32, 0),
         // creat(path, mode) = open(path, O_CREAT | O_WRONLY | O_TRUNC, mode)
         85 => p.openat(
             AT_FDCWD as u64,
             a[0],
             O_CREAT | O_WRONLY | O_TRUNC,
             a[1] as u32,
+            0,
         ),
         3 => ok(p.fds.lock().unwrap().close(a[0] as i32).map(|_| 0)?),
         4 | 6 => {
@@ -1730,6 +1809,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if fl & !3 != 0 || fl == 3 {
                 return Err(EINVAL);
             }
+            if p.dot_end(od, op)? != 0 {
+                return Err(EBUSY);
+            }
+            if p.dot_end(nd, np)? != 0 {
+                return Err(if fl == 1 { EEXIST } else { EBUSY });
+            }
             let (sp, sn, sexists) = p.parent_of(od, op)?;
             if !sexists {
                 return Err(ENOENT);
@@ -1765,8 +1850,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             // "/" and virtual dirs (/proc, /dev) exist: EEXIST, which `mkdir -p` accepts
             let (parent, name, exists) = p
-                .parent_of(d, pp)
-                .map_err(|e| if e == EBUSY || e == EPERM { EEXIST } else { e })?;
+                .new_parent_of(d, pp)
+                .map_err(|e| if e == EBUSY { EEXIST } else { e })?;
             if exists {
                 return Err(EEXIST);
             }
@@ -1815,6 +1900,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             if nr == 263 && a[2] as u32 & !AT_REMOVEDIR != 0 {
                 return Err(EINVAL);
+            }
+            match p.dot_end(d, pp)? {
+                0 => {}
+                // unlink: it is a directory; rmdir ".": nothing to take out; "..": not empty
+                _ if !dir => return Err(EISDIR),
+                1 => return Err(EINVAL),
+                _ => return Err(ENOTEMPTY),
             }
             let (parent, name, exists) = p.parent_of(d, pp)?;
             if !exists {
@@ -2439,7 +2531,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             interruptible_sleep(p, d, if a[1] & 1 != 0 { 0 } else { a[3] })
         }
-        257 => p.openat(a[0], a[1], a[2] as u32, a[3] as u32),
+        257 => p.openat(a[0], a[1], a[2] as u32, a[3] as u32, 0),
+        437 => p.openat2(a[0], a[1], a[2], a[3]),
         262 => {
             // NOFOLLOW, NO_AUTOMOUNT, EMPTY_PATH, the statx sync types
             if a[3] as u32 & !(AT_SYMLINK_NOFOLLOW | 0x800 | AT_EMPTY_PATH | 0x6000) != 0 {

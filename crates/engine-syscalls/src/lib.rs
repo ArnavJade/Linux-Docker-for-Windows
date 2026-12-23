@@ -485,10 +485,18 @@ impl Process {
 
     /// Resolves `path` relative to `dirfd` (AT_FDCWD = cwd).
     pub fn lookup(&self, dirfd: i32, path: &[u8], follow: bool) -> R<Target> {
+        self.lookup_resolve(dirfd, path, follow, 0)
+    }
+
+    /// `lookup` under the `resolve` bits of openat2.
+    pub fn lookup_resolve(&self, dirfd: i32, path: &[u8], follow: bool, resolve: u64) -> R<Target> {
+        use engine_vfs::overlay::{RESOLVE_BENEATH, RESOLVE_IN_ROOT};
         if path.is_empty() {
             return Err(ENOENT);
         }
-        let base = if path[0] == b'/' {
+        // a scoped walk starts at `dirfd` even for an absolute path, and may not leave it
+        let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
+        let base = if path[0] == b'/' && !scoped {
             Vec::new()
         } else if dirfd == engine_abi::flags::AT_FDCWD {
             self.cwd.lock().unwrap().clone()
@@ -509,9 +517,13 @@ impl Process {
             Some(c) => c.may(i, crate::perm::MAY_EXEC),
             None => Ok(()),
         };
-        let root = self.root.lock().unwrap().clone();
+        let root = match scoped {
+            true => base.clone(),
+            false => self.root.lock().unwrap().clone(),
+        };
+        let info = || self.proc_info();
         self.vfs
-            .resolve_as(&root, &base, path, follow, &|| self.proc_info(), &search)
+            .resolve_as(&root, &base, path, follow, &info, &search, resolve)
     }
 
     /// An executable's bytes, canonical path and inode (for set-id bits).

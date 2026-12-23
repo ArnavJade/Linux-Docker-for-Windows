@@ -50,6 +50,9 @@ unsafe extern "C" {
     fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
     fn usleep(us: u32) -> i32;
     fn __errno_location() -> *mut i32;
+    fn setpgid(pid: i32, pgid: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
+    fn poll(f: *mut [i32; 2], n: u64, ms: i32) -> i32;
     fn _exit(c: i32) -> !;
 }
 
@@ -127,6 +130,161 @@ fn wait(pid: i32) -> i32 {
     // SAFETY: valid out pointer.
     assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
     st
+}
+
+/// poll for IN, PRI and OUT: the events that are up after at most `ms`.
+fn ready(fd: i32, ms: i32) -> i32 {
+    let mut p = [[fd, 7]];
+    // SAFETY: one pollfd: fd, then events in the low half and revents in the high half.
+    assert!(unsafe { poll(p.as_mut_ptr(), 1, ms) } >= 0);
+    p[0][1] >> 16
+}
+
+fn ctl<T>(fd: i32, req: u64, arg: *mut T) -> i32 {
+    // SAFETY: the callers pass what the request reads or writes.
+    if unsafe { ioctl(fd, req, arg) } == 0 { 0 } else { -errno() }
+}
+
+fn set(fd: i32, f: impl FnOnce(&mut Termios)) {
+    // SAFETY: a termios on the stack.
+    unsafe {
+        let mut t: Termios = std::mem::zeroed();
+        assert_eq!(tcgetattr(fd, &mut t), 0);
+        f(&mut t);
+        assert_eq!(tcsetattr(fd, 0, &t), 0);
+    }
+}
+
+/// TCGETS2, packet mode, back to canonical mode, IUTF8 and a hung-up master.
+fn modes() {
+    const TCFLSH: u64 = 0x540B;
+    const TIOCPKT: u64 = 0x5420;
+    const TCGETS2: u64 = 0x802C_542A;
+    const TCSETS2: u64 = 0x402C_542B;
+    const ICANON: u32 = 2;
+    const ECHO: u32 = 0o10;
+    let (mut m, name) = new_pty();
+    // SAFETY: plain libc call.
+    unsafe { unlockpt(m) };
+    let s = open_path(&name, O_RDWR | O_NOCTTY);
+
+    let mut t2 = [0u32; 11];
+    assert_eq!(ctl(s, TCGETS2, &mut t2), 0);
+    assert_eq!((t2[9], t2[10]), (38400, 38400));
+    assert_eq!(ctl(s, TCSETS2, &mut t2), 0);
+
+    let mut on = 1i32;
+    assert_eq!(ctl(s, TIOCPKT, &mut on), -25, "packet mode is the master's");
+    assert_eq!(ctl(m, TIOCPKT, &mut on), 0);
+    wr(s, b"a");
+    expect(&mut m, b"\0a");
+    // what the slave flushes is reported; what the master flushes is not
+    for (queue, status) in [(0u64, 1u8), (1, 2), (2, 3)] {
+        assert_eq!(ctl(s, TCFLSH, queue as *mut u8), 0);
+        assert_eq!(ready(m, 1000), 7, "PRI, IN and OUT");
+        assert_eq!(rd(m), [status]);
+    }
+    assert_eq!(ctl(m, TCFLSH, std::ptr::null_mut::<u8>()), 0);
+    assert_eq!(ready(m, 0), 4);
+    set(s, |t| t.iflag &= !0o2000); // IXON off: TIOCPKT_NOSTOP
+    assert_eq!(rd(m), [16]);
+    set(s, |t| t.iflag |= 0o2000);
+    assert_eq!(rd(m), [32]);
+    let mut off = 0i32;
+    assert_eq!(ctl(m, TIOCPKT, &mut off), 0);
+
+    // raw input that is still unread becomes one line when canonical mode returns
+    set(s, |t| t.lflag &= !(ICANON | ECHO));
+    wr(m, b"ab\ncd");
+    assert_eq!(ready(s, 1000) & 1, 1);
+    set(s, |t| t.lflag |= ICANON);
+    assert_eq!(ready(s, 1000) & 1, 1);
+    assert_eq!(rd(s), b"ab\ncd");
+
+    // IUTF8: erase takes a whole character
+    set(s, |t| t.iflag |= 0o40000);
+    wr(m, b"a\xc3\xa9\x7f\n");
+    assert_eq!(rd(s), b"a\n");
+
+    // every slave closed, nothing queued: the master is hung up, not readable
+    // SAFETY: closing our fd.
+    unsafe { close(s) };
+    assert_eq!(ready(m, 1000), 0x14);
+    // SAFETY: closing our fd.
+    unsafe { close(m) };
+}
+
+/// SIGTTIN and SIGTTOU for a group in the background of its terminal.
+fn job_control() {
+    let (m, name) = new_pty();
+    // SAFETY: plain libc call.
+    unsafe { unlockpt(m) };
+    let leader = spawn(|| {
+        // SAFETY: plain libc calls in the forked child.
+        unsafe {
+            close(m);
+            setsid();
+            let c = open_path(&name, O_RDWR); // becomes the controlling terminal
+            // runs `f` in a background group: the signal that stops it, or its exit code
+            let background = |f: &dyn Fn() -> i32| {
+                let p = spawn(|| {
+                    setpgid(0, 0);
+                    f()
+                });
+                let mut st = 0;
+                assert_eq!(waitpid(p, &mut st, 2 /* WUNTRACED */), p);
+                if st & 0xff == 0x7f {
+                    kill(p, 9);
+                    wait(p);
+                    -(st >> 8)
+                } else {
+                    st >> 8
+                }
+            };
+            let read_one = || {
+                let mut b = [0u8; 8];
+                if read(c, b.as_mut_ptr().cast(), 8) < 0 { errno() } else { 0 }
+            };
+            let write_one = || write(c, b"w".as_ptr().cast(), 1) as i32;
+            let quiet = |t: &mut Termios| t.lflag &= !0o400; // TOSTOP off
+            if background(&read_one) != -21 {
+                return 1;
+            }
+            let ignoring = || {
+                let a = SigAction {
+                    handler: 1, // SIG_IGN
+                    mask: [0; 16],
+                    flags: 0,
+                    restorer: 0,
+                };
+                sigaction(21, &a, std::ptr::null_mut());
+                read_one()
+            };
+            if background(&ignoring) != EIO {
+                return 2;
+            }
+            if background(&write_one) != 1 {
+                return 3;
+            }
+            let change = || {
+                set(c, |_| {});
+                0
+            };
+            if background(&change) != -22 {
+                return 4;
+            }
+            set(c, |t| t.lflag |= 0o400); // TOSTOP
+            if background(&write_one) != -22 {
+                return 5;
+            }
+            set(c, quiet);
+            0
+        }
+    });
+    let st = wait(leader);
+    assert_eq!(st, 0, "job control: exit status {st:#x}");
+    // SAFETY: closing our fd.
+    unsafe { close(m) };
 }
 
 fn main() {
@@ -275,5 +433,7 @@ fn main() {
     // SAFETY: closing our fd.
     unsafe { close(m2) };
     assert_eq!(wait(child), 1, "no SIGHUP on master close");
+    modes();
+    job_control();
     println!("pty OK");
 }

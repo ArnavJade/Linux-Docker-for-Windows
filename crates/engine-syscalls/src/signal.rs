@@ -93,7 +93,7 @@ pub fn bind_thread(p: &Process) {
     PROC.set(p);
 }
 
-fn bound() -> Option<&'static Process> {
+pub(crate) fn bound() -> Option<&'static Process> {
     let pp = PROC.get();
     // SAFETY: set by bind_thread from the Arc<Process> that this thread's loop holds
     // for as long as it runs guest code (the only time these helpers are called).
