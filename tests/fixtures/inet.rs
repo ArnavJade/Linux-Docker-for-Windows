@@ -341,6 +341,28 @@ fn connects() {
     assert_eq!(n.poll(OUT, 5000), OUT);
 }
 
+/// The listener accepted and closed before the client asked how its connect() did: connected,
+/// no error.
+fn closed_at_once() {
+    let (l, p) = listener(5);
+    let n = Fd::new(STREAM | NONBLOCK);
+    assert_eq!(n.connect(p), -EINPROGRESS);
+    drop(l.accept().unwrap());
+    nap(50);
+    assert_eq!(n.poll(OUT, 5000), OUT);
+    assert_eq!((n.error(), n.connect(p), n.recv(0)), (0, 0, 0));
+    // the same for a blocking connect() that returns late
+    let serve = std::thread::spawn(move || {
+        for _ in 0..200 {
+            drop(l.accept().unwrap());
+        }
+    });
+    for _ in 0..200 {
+        ok(Fd::new(STREAM).connect(p));
+    }
+    serve.join().unwrap();
+}
+
 /// More connections than the queue takes wait until there is room.
 fn full_queue() {
     let (l, p) = listener(1);
@@ -885,6 +907,11 @@ fn sharing() {
 
 /// Groups on the loopback interface.
 fn multicast() {
+    // every host is in the all-hosts groups
+    for (file, group) in [("igmp", "010000E0"), ("igmp6", "ff020000000000000000000000000001")] {
+        let s = std::fs::read_to_string(format!("/proc/net/{file}")).unwrap();
+        assert!(s.contains(group), "{file}: {s}");
+    }
     const GROUP: [u8; 4] = [224, 1, 1, 7];
     let opt = |s: &Fd, name, v: &[u8]| {
         r(unsafe { setsockopt(s.0, 0, name, v.as_ptr(), v.len() as u32) })
@@ -946,6 +973,7 @@ fn multicast() {
 fn main() {
     listeners();
     connects();
+    closed_at_once();
     full_queue();
     half_closed();
     resets();

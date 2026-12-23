@@ -71,7 +71,7 @@ const MSG_TRUNC: u32 = 0x20;
 pub(crate) const MSG_CTRUNC: u32 = 8;
 const MSG_DONTWAIT: u32 = 0x40;
 const MSG_WAITALL: u32 = 0x100;
-const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
+pub(crate) const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
 
 /// Linux (pid, euid, egid) of a process.
 pub type Cred = [u32; 3];

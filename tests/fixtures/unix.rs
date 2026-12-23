@@ -205,8 +205,9 @@ fn credentials() {
     let (d, c, _) = hear(b, 16, 64, 0);
     assert_eq!((&d[..], creds(&c)), (&b"early"[..], [0, 65534, 65534]), "sent before SO_PASSCRED");
     say(a, b"late");
-    let (d, c, fl) = hear(b, 16, 64, 0);
-    assert_eq!((&d[..], creds(&c), fl & 8), (&b"late"[..], me, 0));
+    // MSG_CMSG_CLOEXEC comes back in msg_flags
+    let (d, c, fl) = hear(b, 16, 64, 0x4000_0000);
+    assert_eq!((&d[..], creds(&c), fl & 0x4000_0008), (&b"late"[..], me, 0x4000_0000));
     // a short control buffer cuts the message off and says so (MSG_CTRUNC)
     for room in [20, 16] {
         say(a, b"x");
@@ -220,6 +221,18 @@ fn credentials() {
     assert_eq!(send_creds(a, me, 24), Err(EINVAL), "short credentials");
     // SAFETY: our fds.
     unsafe { (close(a), close(b)) };
+}
+
+/// A datagram of a socket without a name comes with an address of length 0.
+fn unnamed_sender() {
+    let rx = UnixDatagram::bind("/tmp/unnamed.sock").unwrap();
+    let tx = UnixDatagram::unbound().unwrap();
+    tx.send_to(b"u", "/tmp/unnamed.sock").unwrap();
+    let (mut b, mut from, mut len) = ([0u8; 4], [0u8; 110], 110u32);
+    // SAFETY: valid buffers of the given lengths.
+    let n = unsafe { syscall(45, rx.as_raw_fd(), b.as_mut_ptr(), 4usize, 0, from.as_mut_ptr(), &mut len) };
+    assert_eq!((n, len), (1, 0));
+    std::fs::remove_file("/tmp/unnamed.sock").unwrap();
 }
 
 /// A stream read takes all that is there; MSG_TRUNC and msg_flags know no truncation.
@@ -1147,6 +1160,7 @@ fn main() {
     poll_while_receiving();
     accept_right_after_connect();
     credentials();
+    unnamed_sender();
     stream_reads();
     options();
     // stream over a path; socket file type; errors for missing / non-listening names

@@ -629,6 +629,38 @@ pub fn proc_net_route() -> Vec<u8> {
     s.into_bytes()
 }
 
+/// /proc/net/igmp: every interface is in the all-hosts group, 224.0.0.1.
+/// shortcut: groups that sockets joined are not listed, here or in igmp6.
+pub fn proc_net_igmp() -> Vec<u8> {
+    let mut s = String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
+    for i in ifaces() {
+        s += &format!("{}\t{:<10}:     1      V3\n", i.index, i.name);
+        s += "\t\t\t\t010000E0     1 0:00000000\t\t0\n";
+    }
+    s.into_bytes()
+}
+
+/// /proc/net/igmp6: all nodes (interface and link scope), and the solicited-node group of
+/// each address.
+pub fn proc_net_igmp6() -> Vec<u8> {
+    let mut s = String::new();
+    for i in ifaces() {
+        let mut groups = vec![0xff02u128 << 112 | 1, 0xff01 << 112 | 1];
+        for (a, _) in i.addrs.iter().filter(|_| !i.loopback) {
+            if let IpAddr::V6(v) = a {
+                let g = 0xff02 << 112 | 0x1_ff00_0000 | u128::from(*v) & 0xff_ffff;
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+            }
+        }
+        for g in groups {
+            s += &format!("{:<4} {:<15} {g:032x}     1 0000000C 0\n", i.index, i.name);
+        }
+    }
+    s.into_bytes()
+}
+
 /// /proc/net/if_inet6
 pub fn proc_net_if_inet6() -> Vec<u8> {
     let mut s = String::new();
