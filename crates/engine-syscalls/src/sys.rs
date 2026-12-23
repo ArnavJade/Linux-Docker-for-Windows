@@ -2450,18 +2450,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             Err(EPERM)
         }
-        // clock_settime: only CLOCK_REALTIME can be set at all
-        227 => {
-            if a[0] != 0 {
-                return Err(EINVAL);
-            }
-            let [s, ns] = read_val::<[i64; 2]>(m, a[1])?;
-            Err(if s < 0 || !(0..1_000_000_000).contains(&ns) {
-                EINVAL
-            } else {
-                EPERM
-            })
-        }
         // adjtimex, clock_adjtime(CLOCK_REALTIME): only looking is allowed
         159 | 305 => {
             let at = if nr == 159 { a[0] } else { a[1] };
@@ -2715,10 +2703,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         140..=148 | 203 | 204 | 251 | 252 | 314 | 315 => ok(crate::sched::call(p, nr, a)?),
-        // mount/umount2/pivot_root/unshare/setns, acct, swap, reboot, host and domain
-        // name, ports: capabilities Docker's default profile does not grant, so EPERM
-        // (callers such as unshare(1) expect that).
-        155 | 163 | 165..=173 | 308 => Err(EPERM),
         272 => {
             use crate::fork::*;
             const ALONE: u64 = CLONE_THREAD | CLONE_SIGHAND | CLONE_VM;
@@ -3269,10 +3253,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         436 => crate::files::close_range(p, a),
         // What Docker's seccomp profile keeps from a container without capabilities: syslog,
         // acct, swapon/off, reboot, set{host,domain}name, iopl, ioperm, modules, quotactl,
-        // clock_settime, keys, kexec, perf, fanotify, bpf, userfaultfd, io_uring, mounts
+        // clock_settime, keys, kexec, perf, fanotify, bpf, userfaultfd, io_uring, mounts,
+        // pivot_root, setns (callers such as unshare(1) expect EPERM)
         103
+        | 155
         | 163
-        | 167..=173
+        | 165..=173
+        | 308
         | 175
         | 176
         | 179

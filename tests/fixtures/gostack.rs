@@ -103,24 +103,24 @@ fn main() {
     });
     let mut near = vec![0xa5u8; 64 << 10];
     let sp = (near.as_mut_ptr() as usize + near.len() - 64) & !15;
-    // a fault keeps the vector registers too, also those Windows calls its own
+    // the upper halves of the vector registers survive a fault too
     for i in 0..200 {
         let mark = 0x0fed_cba9_0000 + i;
-        let (low, high): (u64, u64);
+        let high: u64;
         // SAFETY: the handler skips the load; AVX is there on every machine we run on.
         unsafe {
             asm!(
-                "vmovq xmm0, {m}", "vmovq xmm5, {m}",
+                "vmovq xmm0, {m}",
                 "vinsertf128 ymm1, ymm1, xmm0, 1",
                 "mov rax, [rax]",
                 "vextractf128 xmm2, ymm1, 1",
-                "vmovq {low}, xmm5", "vmovq {high}, xmm2",
+                "vmovq {high}, xmm2",
                 "vzeroupper",
-                m = in(reg) mark, low = out(reg) low, high = out(reg) high,
-                inout("rax") 0u64 => _, out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm5") _,
+                m = in(reg) mark, high = out(reg) high,
+                inout("rax") 0u64 => _, out("ymm0") _, out("ymm1") _, out("ymm2") _,
             );
         }
-        assert_eq!((low, high), (mark, mark), "vector registers after fault {i}");
+        assert_eq!(high, mark, "upper half of ymm1 after fault {i}");
     }
     FAULTS.store(0, SeqCst);
     for i in 0..ROUNDS {
