@@ -168,15 +168,15 @@ fn more() {
     expect(drain(fd), vec![ev(f, IN_ATTRIB, ""), ev(d, IN_CREATE, "g")]);
     fs::remove_file("/tmp/more/g").unwrap();
     expect(drain(fd), vec![ev(f, IN_ATTRIB, ""), ev(d, IN_DELETE, "g")]);
-    // the last name: the link count, the name, then the file itself
+    // the last name: the link count, the file itself, then its name in the parent
     fs::remove_file("/tmp/more/f").unwrap();
     expect(
         drain(fd),
         vec![
             ev(f, IN_ATTRIB, ""),
-            ev(d, IN_DELETE, "f"),
             ev(f, IN_DELETE_SELF, ""),
             ev(f, IN_IGNORED, ""),
+            ev(d, IN_DELETE, "f"),
         ],
     );
     // a directory says goodbye before its parent hears of it; no IN_ISDIR about itself

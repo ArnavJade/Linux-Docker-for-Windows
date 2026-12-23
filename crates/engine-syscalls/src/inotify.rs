@@ -341,19 +341,20 @@ fn account(key: u64, on: bool) {
     }
 }
 
-/// The object's own events, in Linux's order around the parent's IN_DELETE: a directory
-/// says goodbye first, a file says that its link count changed and goes afterwards.
-fn gone(p: &Probe, before: bool) {
-    if before && !p.1 {
+/// The object's own events: a file says that its link count changed; what lost its last
+/// name and is not open goes.
+fn gone(p: &Probe) {
+    if !p.1 {
         emit_self(IN_ATTRIB, p.0);
-    } else if before == p.1 && (p.1 || p.2 <= 1) && !still_open(p) {
+    }
+    if (p.1 || p.2 <= 1) && !still_open(p) {
         emit_self(IN_DELETE_SELF, p.0);
     }
 }
 
 pub fn removed(parent: &[Vec<u8>], name: &[u8], pre: Option<Probe>) {
     let Some(p) = &pre else { return };
-    gone(p, true);
+    gone(p); // Linux drops the name before it tells the parent
     emit(
         IN_DELETE | if p.1 { IN_ISDIR } else { 0 },
         parent,
@@ -361,7 +362,6 @@ pub fn removed(parent: &[Vec<u8>], name: &[u8], pre: Option<Probe>) {
         0,
         0,
     );
-    gone(p, false);
 }
 
 pub fn renamed(
@@ -384,8 +384,7 @@ pub fn renamed(
     emit(IN_MOVED_TO | d, dp, dn, 0, cookie);
     emit_self(IN_MOVE_SELF, s.0);
     if let Some(v) = dst {
-        gone(&v, true);
-        gone(&v, false);
+        gone(&v);
     }
 }
 
