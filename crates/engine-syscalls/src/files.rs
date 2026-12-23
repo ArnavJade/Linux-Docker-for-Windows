@@ -214,11 +214,11 @@ pub fn vmsplice(p: &Process, a: [u64; 6]) -> R<Flow> {
         // one pipe full at most: what does not fit is the caller's next call
         let mut buf = Vec::new();
         for v in &vs {
-            let l = (v.iov_len as usize).min((1 << 16) - buf.len());
+            let l = (v.iov_len as usize).min(h.capacity() - buf.len());
             buf.extend_from_slice(&guest::copy(&p.mem, v.iov_base, l)?);
         }
         loop {
-            match crate::pipe::write_nonblock(h.0, &buf, false) {
+            match h.write(&buf, true) {
                 Err(EAGAIN) if !nonblock => {
                     if crate::signal::interrupted() {
                         return Err(EINTR);
@@ -229,11 +229,8 @@ pub fn vmsplice(p: &Process, a: [u64; 6]) -> R<Flow> {
             }
         }
     }
-    if nonblock && crate::pipe::available(h.0) == Some(0) {
-        return Err(EAGAIN);
-    }
     let mut buf = vec![0u8; want.min(1 << 20) as usize];
-    let n = drain_pipe(h.0, &mut buf, nonblock)?;
+    let n = h.read(&mut buf, nonblock)?;
     let mut at = 0;
     for v in &vs {
         if at >= n {
@@ -244,22 +241,6 @@ pub fn vmsplice(p: &Process, a: [u64; 6]) -> R<Flow> {
         at += l;
     }
     ret(at as u64)
-}
-
-/// One blocking read of a pipe, then whatever else is already in it.
-pub fn drain_pipe(
-    h: windows_sys::Win32::Foundation::HANDLE,
-    buf: &mut [u8],
-    nonblock: bool,
-) -> R<usize> {
-    let mut n = crate::pipe::read(h, buf, nonblock)?;
-    while n > 0 && n < buf.len() && crate::pipe::available(h).is_some_and(|a| a > 0) {
-        match crate::pipe::read(h, &mut buf[n..], true) {
-            Ok(k) if k > 0 => n += k,
-            _ => break,
-        }
-    }
-    Ok(n)
 }
 
 /// sendfile(out, in, *offset, count).

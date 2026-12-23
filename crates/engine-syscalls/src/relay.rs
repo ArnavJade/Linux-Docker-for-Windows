@@ -49,7 +49,7 @@ pub fn start(p: &Process) -> R<()> {
     std::thread::spawn(move || input(r));
     std::thread::spawn(move || {
         while pump(r) {
-            std::thread::sleep(Duration::from_millis(2));
+            r.pty.idle();
         }
     });
     if console {

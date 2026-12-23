@@ -249,26 +249,20 @@ pub fn readiness_all<'a>(
 /// Adds the kernel objects to `set` that tell when one of `want` comes up in `f`, which is
 /// not ready now. Files that notify their waiters are registered already.
 pub fn arm(f: &Arc<OpenFile>, want: u32, set: &mut WaitSet) {
-    // For kinds that announce nothing (console, inotify, full pipes, ptys).
+    // For kinds that announce nothing (console, inotify).
     const LOOK: Duration = Duration::from_millis(10);
     let input = want & (EPOLLIN | EPOLLRDHUP) != 0;
     match &f.kind {
         FileKind::Socket(s) => s.arm(want, set),
-        FileKind::Pipe(h) if f.readable() => {
-            if input {
-                set.pipe(h.0);
-            }
-        }
-        FileKind::Pipe(_) if want & EPOLLOUT != 0 => set.within(LOOK),
-        // only EPOLLERR (reader gone) can come
-        FileKind::Pipe(_) => set.within(Duration::from_millis(200)),
+        FileKind::Pipe(h) => h.arm(want, set),
+        FileKind::Pty(t) => t.arm(want, f, set),
         FileKind::Unix(u) if input => u.arm(set),
         FileKind::TimerFd(t) if input => {
             if let Some(t) = t.next() {
                 set.by(t);
             }
         }
-        FileKind::PidFd(pf) if input => set.object(f, pf.h.0),
+        FileKind::PidFd(pf) if input => set.object(f.clone(), pf.h.0),
         FileKind::Unix(_)
         | FileKind::TimerFd(_)
         | FileKind::PidFd(_)
@@ -299,14 +293,7 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
         None => (events & EPOLLIN) | EPOLLHUP,
     };
     match &f.kind {
-        FileKind::Pipe(h) if f.readable() => pipe_in(h.0),
-        // shortcut: two readers blocked at once can read as "full" (quota 0): looked at again
-        // every 10 ms.
-        FileKind::Pipe(h) => match crate::pipe::write_quota(h.0) {
-            Some(q) if q >= 4096 => events & EPOLLOUT,
-            Some(_) => 0,
-            None => (events & EPOLLOUT) | EPOLLERR,
-        },
+        FileKind::Pipe(h) => h.poll(events),
         FileKind::Unix(u) => u.poll(events),
         FileKind::Netlink(n) => {
             (if n.readable() { events & EPOLLIN } else { 0 }) | (events & EPOLLOUT)

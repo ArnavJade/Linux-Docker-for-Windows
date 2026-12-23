@@ -176,10 +176,11 @@ impl Process {
                 s.st_mode = 0o600;
                 s
             }
-            FileKind::Pipe(_) => {
+            FileKind::Pipe(h) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFIFO | 0o600;
                 s.st_size = 0;
+                s.st_ino = h.id().unwrap_or(s.st_ino);
                 s
             }
             FileKind::Stdio(_) => {
@@ -668,16 +669,16 @@ impl Process {
                 );
                 ok(0)
             }
-            // F_SETPIPE_SZ / F_GETPIPE_SZ: our pipes have a 64 KiB buffer (Linux's
-            // default). shortcut: a larger request is reported as granted (rounded
-            // to a power-of-two page count, as Linux) but the host buffer stays 64 KiB, which only costs speed.
-            1031 => match f.kind {
-                FileKind::Pipe(_) if arg <= 1 << 20 => ok(arg.max(4096).next_power_of_two()),
-                FileKind::Pipe(_) => Err(EPERM),
+            // F_SETPIPE_SZ / F_GETPIPE_SZ
+            1031 => match &f.kind {
+                FileKind::Pipe(h) => {
+                    const CAP_SYS_RESOURCE: u32 = 24;
+                    ok(h.resize(arg as u32, self.cred.lock().unwrap().cap(CAP_SYS_RESOURCE))?)
+                }
                 _ => Err(EBADF),
             },
-            1032 => match f.kind {
-                FileKind::Pipe(_) => ok(1 << 16),
+            1032 => match &f.kind {
+                FileKind::Pipe(h) => ok(h.capacity()),
                 _ => Err(EBADF),
             },
             1033 | 1034 => ok(0), // F_ADD_SEALS / F_GET_SEALS: shortcut: seals are not enforced
@@ -1459,18 +1460,16 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT) != 0 {
                 return Err(EINVAL);
             }
-            let (r, w) = crate::pipe::pipe()?;
+            slice_mut(m, a[0], 8)?; // EFAULT before there are fds
+            let [r, w] = crate::ring::pipe();
             let fl = flags & O_NONBLOCK;
+            let cloexec = flags & O_CLOEXEC != 0;
             let (fr, fw) = {
                 let mut t = p.fds.lock().unwrap();
-                let fr = t.insert(
-                    OpenFile::new(FileKind::Pipe(r), O_RDONLY | fl),
-                    flags & O_CLOEXEC != 0,
-                )?;
-                let fw = t.insert(
-                    OpenFile::new(FileKind::Pipe(w), O_WRONLY | fl),
-                    flags & O_CLOEXEC != 0,
-                )?;
+                let fr = t.insert(OpenFile::new(FileKind::Pipe(r), O_RDONLY | fl), cloexec)?;
+                let fw = t
+                    .insert(OpenFile::new(FileKind::Pipe(w), O_WRONLY | fl), cloexec)
+                    .inspect_err(|_| _ = t.close(fr))?;
                 (fr, fw)
             };
             write_val(m, a[0], &[fr, fw])?;
@@ -1778,7 +1777,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         133 | 259 => {
-            // mknod / mknodat: FIFOs (named pipe, pipe::open_fifo), regular files, sockets.
+            // mknod / mknodat: FIFOs (ring.rs), regular files, sockets.
             let (d, pp, mode) = if nr == 133 {
                 (AT_FDCWD as u64, a[0], a[1] as u32)
             } else {
@@ -1795,11 +1794,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 S_IFCHR | S_IFBLK => return Err(EPERM), // shortcut: no device nodes
                 _ => return Err(EINVAL),
             };
-            let data = if kind == S_IFIFO {
-                engine_vfs::inode::Data::Inline(crate::pipe::fifo_name().into_bytes())
-            } else {
-                Default::default()
-            };
             p.create(
                 &parent,
                 &name,
@@ -1807,7 +1801,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     mode: kind | (mode & 0o7777 & !p.umask.load(Ordering::Relaxed)),
                     nlink: 1,
                     mtime: crate::vfs::now_secs(),
-                    data,
                     ..Default::default()
                 },
             )?;

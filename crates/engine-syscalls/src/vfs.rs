@@ -74,8 +74,8 @@ pub enum FileKind {
     Dev(Dev),
     /// The winlinux process's own std handle (inherited by forked children).
     Stdio(Stdio),
-    /// One end of an inheritable anonymous pipe.
-    Pipe(crate::pipe::Handle),
+    /// An end of a pipe or FIFO.
+    Pipe(crate::ring::Pipe),
     Epoll(crate::events::Epoll),
     EventFd(crate::events::EventFd),
     TimerFd(crate::timer::TimerFd),
@@ -227,7 +227,7 @@ impl OpenFile {
                     n
                 }
             }
-            FileKind::Pipe(h) => crate::pipe::read(h.0, buf, self.nonblock())?,
+            FileKind::Pipe(h) => h.read(buf, self.nonblock())?,
             FileKind::Unix(u) => u.recv(None, buf, 0, self.nonblock())?.n,
             FileKind::Netlink(n) => n.recv(buf, false)?.0,
             FileKind::EventFd(e) => {
@@ -359,8 +359,7 @@ impl OpenFile {
             }
             FileKind::Stdio(s) => crate::pipe::write_std(std_handle(*s), buf)?,
             FileKind::Dev(Dev::Tty) => crate::pipe::write_std(std_handle(Stdio::Err), buf)?,
-            FileKind::Pipe(h) if self.nonblock() => crate::pipe::write_nonblock(h.0, buf, false)?,
-            FileKind::Pipe(h) => crate::pipe::write(h.0, buf)?,
+            FileKind::Pipe(h) => h.write(buf, self.nonblock())?,
             FileKind::Unix(u) => u.send(None, buf, &[], None, self.nonblock())?,
             FileKind::Netlink(n) => {
                 let r = n.send(buf)?;
@@ -388,8 +387,8 @@ impl OpenFile {
         Ok(n)
     }
 
-    /// read/write bytes of this kind are moved by the OS alone (it probes the buffer
-    /// and fails cleanly on a fault), so guest memory may be passed through unbounced.
+    /// read/write bytes of this kind are moved by the OS alone (it probes the buffer and
+    /// fails cleanly on a fault) or by `copy_guest`, so guest memory may be passed through unbounced.
     pub fn direct_io(&self, write: bool) -> bool {
         match &self.kind {
             FileKind::Host { .. }
@@ -410,7 +409,7 @@ impl OpenFile {
         match &self.kind {
             FileKind::Host { file, .. } => file.metadata().map(|m| m.len()).unwrap_or(0),
             FileKind::Mem { data, .. } => data.len() as u64,
-            FileKind::Pipe(h) => crate::pipe::available(h.0).unwrap_or(0) as u64,
+            FileKind::Pipe(h) => h.len() as u64,
             FileKind::Unix(u) => u.available(),
             FileKind::Socket(s) => s.available(),
             _ => 0,
@@ -729,12 +728,13 @@ impl Vfs {
             return Ok(OpenFile::new(FileKind::Empty { node, comps }, flags));
         }
         if !node.inode.is_reg() {
-            return match (node.inode.kind(), &node.inode.data) {
-                (S_IFCHR, _) => Ok(OpenFile::new(FileKind::Dev(Dev::Null), flags)),
-                (S_IFIFO, Data::Inline(name)) => {
-                    let name = String::from_utf8_lossy(name);
+            return match node.inode.kind() {
+                S_IFCHR => Ok(OpenFile::new(FileKind::Dev(Dev::Null), flags)),
+                S_IFIFO => {
+                    let (vol, ino) = self.ov.identity(&node);
+                    let side = [acc != O_WRONLY, acc != O_RDONLY];
                     let nb = flags & O_NONBLOCK != 0;
-                    let h = crate::pipe::open_fifo(&name, acc == O_WRONLY, acc == O_RDWR, nb)?;
+                    let h = crate::ring::open(crate::inotify::host(), vol, ino, side, nb)?;
                     Ok(OpenFile::new(FileKind::Pipe(h), flags))
                 }
                 _ => Err(ENXIO),

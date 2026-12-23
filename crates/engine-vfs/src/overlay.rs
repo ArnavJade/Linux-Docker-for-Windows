@@ -548,6 +548,17 @@ impl Overlay {
         }
     }
 
+    /// What names `n` in every container that sees it: the directory of its volume (None =
+    /// it is this container's own) and its number there.
+    pub fn identity(&self, n: &Node) -> (Option<&std::path::Path>, u64) {
+        let upper = self.vol_node(n).map(|(_, v)| &v.ov.layers[0]);
+        let shared = upper.filter(|l| !l.quota.as_ref().is_some_and(|q| q.tmpfs));
+        match shared.and_then(|l| l.upper_dir.as_ref()?.parent()) {
+            Some(dir) => (Some(dir), untag(n).st_ino()),
+            None => (None, n.st_ino()),
+        }
+    }
+
     /// The size limit of the layer that `n`'s bytes are in.
     pub fn quota(&self, n: &Node) -> Option<&Arc<Quota>> {
         if n.layer == HOST {

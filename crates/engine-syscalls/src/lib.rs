@@ -22,6 +22,7 @@ pub mod procfs;
 pub mod proctab;
 pub mod pty;
 pub mod relay;
+pub mod ring;
 pub mod rlimit;
 pub mod rusage;
 pub mod seccomp;
@@ -403,6 +404,7 @@ impl Process {
             comm: self.comm.lock().unwrap().clone(),
             cmdline: Vec::new(),
             job: 0, // a stopped process cannot read its own /proc
+            asleep: false,
             cred: Some(c.clone()),
         };
         drop(c);
@@ -437,7 +439,7 @@ impl Process {
             FileKind::Dev(d) => format!("/dev/{}", format!("{d:?}").to_lowercase()).into_bytes(),
             FileKind::Stdio(_) if f.is_tty() => b"/dev/pts/0".to_vec(),
             FileKind::Stdio(s) => format!("pipe:[{}]", *s as u32 + 1).into_bytes(),
-            FileKind::Pipe(h) => format!("pipe:[{}]", h.raw()).into_bytes(),
+            FileKind::Pipe(h) => format!("pipe:[{}]", h.id().unwrap_or(0)).into_bytes(),
             FileKind::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
             FileKind::Unix(u) => format!("socket:[{:p}]", u as *const _).into_bytes(),
             FileKind::Socket(s) => format!("socket:[{}]", s.s).into_bytes(),
@@ -571,11 +573,9 @@ impl Process {
         let rsp = build_stack(&self.mem, &argv, &envp, &path, &main, interp.as_ref())?;
         {
             let mut t = self.fds.lock().unwrap();
-            for i in 0..t.fds.len() {
-                if t.fds[i].as_ref().is_some_and(|e| e.cloexec)
-                    && let Some(e) = t.take(i)
-                {
-                    crate::locks::fd_closed(&e.file);
+            for fd in 0..t.fds.len() {
+                if t.fds[fd].as_ref().is_some_and(|e| e.cloexec) {
+                    let _ = t.close(fd as i32);
                 }
             }
         }
@@ -667,6 +667,7 @@ impl Process {
         crate::inotify::bind(self);
         crate::proctab::register(self);
         crate::locks::init(&self.hostname, self.pid);
+        crate::futex_shared::table(&self.hostname);
         match self.thread_loop(ctx) {
             ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => e,
             ThreadEnd::Group(e) => self.exit_now(e),

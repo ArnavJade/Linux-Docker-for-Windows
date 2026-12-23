@@ -8,8 +8,6 @@ use engine_abi::errno::*;
 use engine_abi::flags::O_APPEND;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use windows_sys::Win32::Foundation::HANDLE;
-use windows_sys::Win32::Storage::FileSystem::{FileNameInfo, GetFileInformationByHandleEx};
 
 const SPLICE_F_NONBLOCK: u64 = 2;
 const CHUNK: usize = 1 << 20;
@@ -31,26 +29,7 @@ fn ret(n: usize) -> R<Flow> {
 
 /// Both ends of one pipe (or FIFO)?
 fn same_pipe(a: &OpenFile, b: &OpenFile) -> bool {
-    let (FileKind::Pipe(a), FileKind::Pipe(b)) = (&a.kind, &b.kind) else {
-        return false;
-    };
-    let name = pipe_name(a.0);
-    name.is_some() && name == pipe_name(b.0)
-}
-
-/// The host pipe's name, the same for both of its ends (byte length, then UTF-16).
-fn pipe_name(h: HANDLE) -> Option<[u32; 130]> {
-    let mut b = [0u32; 130];
-    // SAFETY: a FILE_NAME_INFO of the size passed, writable and aligned.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            h,
-            FileNameInfo,
-            b.as_mut_ptr().cast(),
-            size_of_val(&b) as u32,
-        )
-    };
-    (ok != 0).then_some(b)
+    matches!((&a.kind, &b.kind), (FileKind::Pipe(a), FileKind::Pipe(b)) if a.same(b))
 }
 
 /// What splice can read from (`out` false) or write to.
@@ -98,11 +77,6 @@ fn xfer(
     let start = oin.unwrap_or_else(|| *inp.pos.lock().unwrap());
     let n = if is_file(inp) {
         inp.read(&mut buf, Some(start))?
-    } else if let FileKind::Pipe(h) = &inp.kind
-        && inp.readable()
-    {
-        // all that is there, not only one read's worth
-        crate::files::drain_pipe(h.0, &mut buf, inp.nonblock())?
     } else {
         inp.read(&mut buf, None).map_err(|e| match e {
             ENOTCONN => EINVAL, // an unconnected socket has nothing to splice
@@ -156,7 +130,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             }
             if let FileKind::Pipe(h) = &inp.kind
                 && a[5] & SPLICE_F_NONBLOCK != 0
-                && crate::pipe::available(h.0) == Some(0)
+                && h.peek(&mut [0])?.is_none()
             {
                 return Err(EAGAIN);
             }
@@ -175,16 +149,18 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 return Err(EINVAL);
             }
             let mut buf = vec![0u8; (a[2] as usize).min(CHUNK)];
+            if buf.is_empty() {
+                return ret(0);
+            }
             let n = loop {
-                match crate::pipe::peek(hi.0, &mut buf) {
-                    None => return ret(0), // writer gone: EOF
-                    Some(0) if buf.is_empty() => return ret(0),
-                    Some(0) if inp.nonblock() || a[3] & SPLICE_F_NONBLOCK != 0 => {
+                match hi.peek(&mut buf)? {
+                    Some(0) => return ret(0), // writer gone: EOF
+                    Some(n) => break n,
+                    None if inp.nonblock() || a[3] & SPLICE_F_NONBLOCK != 0 => {
                         return Err(EAGAIN);
                     }
-                    Some(0) if crate::signal::interrupted() => return Err(EINTR),
-                    Some(0) => crate::events::block_on(&inp, crate::events::EPOLLIN, None),
-                    Some(n) => break n,
+                    None if crate::signal::interrupted() => return Err(EINTR),
+                    None => crate::events::block_on(&inp, crate::events::EPOLLIN, None),
                 }
             };
             ret(out.write(&buf[..n], None)?)
