@@ -774,6 +774,42 @@ RUN --mount=from=lib,source=/lib.txt,target=/mnt/l --mount=type=bind,target=/ctx
 }
 
 #[test]
+#[ignore = "needs alpine:3.20, pulls its arm64 image"]
+fn build_for_arm64() {
+    let d = Daemon::start();
+    let tag = format!("wlarm{}", std::process::id());
+    // a stage that runs here and one that runs under the interpreter
+    let file = "FROM --platform=$BUILDPLATFORM alpine:3.20 AS here
+ARG TARGETARCH
+RUN echo $TARGETARCH $(uname -m) > /o
+FROM alpine:3.20
+ARG TARGETPLATFORM
+COPY --from=here /o /o
+RUN echo $TARGETPLATFORM $(uname -m) >> /o";
+    let (text, id) = build(
+        &d,
+        &format!("t={tag}&platform=linux/arm64&nocache=1"),
+        &[("Dockerfile", file.as_bytes())],
+    );
+    id.unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let (_, v) = d.json("GET", &format!("/images/{tag}/json"), None);
+    assert_eq!(v["Architecture"], "arm64", "{v}");
+    let out = output(&d, &tag, &["cat", "/o"]);
+    assert_eq!(out, "arm64 x86_64\nlinux/arm64 aarch64\n");
+    // `docker run --platform linux/arm64` finds the tag
+    let body = json!({"Image": tag});
+    let (st, v) = d.json(
+        "POST",
+        "/containers/create?platform=linux/arm64",
+        Some(&body),
+    );
+    assert_eq!(st, 201, "{v}");
+    let id = v["Id"].as_str().unwrap();
+    d.req("DELETE", &format!("/containers/{id}"), None);
+    assert_eq!(d.req("DELETE", &format!("/images/{tag}"), None).0, 200);
+}
+
+#[test]
 #[ignore = "needs alpine:3.20"]
 fn images_move_by_id_save_load_commit() {
     let d = Daemon::start();

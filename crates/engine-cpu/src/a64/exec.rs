@@ -9,6 +9,8 @@ pub const MISALIGNED: u32 = 0x8000_0002;
 
 pub enum Step {
     Next,
+    /// A fused pair that did not branch.
+    Skip,
     /// `pc` is set.
     Jump,
     /// The block ends here; go on with the next instruction.
@@ -41,8 +43,18 @@ impl Regs {
         self.set_x(i.rd, if i.sf { v } else { v & 0xffff_ffff });
     }
 
+    #[inline(always)]
     pub(super) fn holds(&self, cond: u8) -> bool {
-        let f = self.nzcv;
+        CONDITIONS[(cond & 15) as usize] >> (self.nzcv & 15) & 1 != 0
+    }
+}
+
+/// Per condition, a bit for every NZCV: a lookup instead of branches the host cannot guess.
+const CONDITIONS: [u16; 16] = {
+    let mut t = [0; 16];
+    let mut k = 0;
+    while k < 16 * 16 {
+        let (cond, f) = (k / 16, k % 16);
         let (n, z, c, v) = (f & 8 != 0, f & 4 != 0, f & 2 != 0, f & 1 != 0);
         let r = match cond >> 1 {
             0 => z,
@@ -52,11 +64,16 @@ impl Regs {
             4 => c && !z,
             5 => n == v,
             6 => n == v && !z,
-            _ => return true,
+            _ => true,
         };
-        r != (cond & 1 != 0)
+        // the odd conditions are the opposites, except NV, which is AL
+        if r != (cond & 1 != 0 && cond != 15) {
+            t[cond] |= 1 << f;
+        }
+        k += 1;
     }
-}
+    t
+};
 
 /// a + b + carry with its NZCV.
 #[inline(always)]
@@ -92,6 +109,14 @@ fn logic_flags(r: u64, sf: bool) -> u32 {
 fn shifted(c: &Regs, i: &Insn) -> u64 {
     let v = c.x(i.rm);
     let n = i.imm as u32;
+    // LSL, which includes no shift at all, is nearly all there is
+    if i.x == 0 {
+        return if i.sf {
+            v << n
+        } else {
+            ((v as u32) << n) as u64
+        };
+    }
     let r = if i.sf {
         match i.x & 3 {
             0 => v << n,
@@ -224,13 +249,12 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
             c.pc = pc.wrapping_add(i.imm);
             return Ok(Step::Jump);
         }
+        // A conditional branch leaves the block only if it is taken.
         Op::Bcond => {
-            c.pc = if c.holds(i.x) {
-                pc.wrapping_add(i.imm)
-            } else {
-                pc + 4
-            };
-            return Ok(Step::Jump);
+            if c.holds(i.x) {
+                c.pc = pc.wrapping_add(i.imm);
+                return Ok(Step::Jump);
+            }
         }
         Op::Cbz | Op::Cbnz => {
             let v = if sf {
@@ -238,21 +262,33 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
             } else {
                 c.x(i.rn) & 0xffff_ffff
             };
-            c.pc = if (v == 0) == (i.op == Op::Cbz) {
-                pc.wrapping_add(i.imm)
-            } else {
-                pc + 4
-            };
-            return Ok(Step::Jump);
+            if (v == 0) == (i.op == Op::Cbz) {
+                c.pc = pc.wrapping_add(i.imm);
+                return Ok(Step::Jump);
+            }
         }
         Op::Tbz | Op::Tbnz => {
             let set = c.x(i.rn) >> i.x & 1 != 0;
-            c.pc = if set == (i.op == Op::Tbnz) {
-                pc.wrapping_add(i.imm)
+            if set == (i.op == Op::Tbnz) {
+                c.pc = pc.wrapping_add(i.imm);
+                return Ok(Step::Jump);
+            }
+        }
+        Op::SubsImmB | Op::SubsRegB => {
+            let b = if i.op == Op::SubsImmB {
+                i.imm & 0xffff_ffff
             } else {
-                pc + 4
+                shifted(c, i)
             };
-            return Ok(Step::Jump);
+            let (r, f) = add_flags(c.x(i.rn), !b, 1, sf);
+            c.nzcv = f;
+            c.set_x(i.rd, r);
+            if c.holds(i.size) {
+                let offset = (i.imm as i64 >> 32) as u64;
+                c.pc = pc.wrapping_add(4).wrapping_add(offset);
+                return Ok(Step::Jump);
+            }
+            return Ok(Step::Skip);
         }
         Op::Br => {
             c.pc = c.x(i.rn);
@@ -504,6 +540,33 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
                 }
             };
             c.put(i, v);
+        }
+        Op::LdrX => {
+            let v = mem::load64(c.x(i.rn).wrapping_add(i.imm))?;
+            c.set_x(i.rd, v);
+        }
+        Op::LdrW => {
+            let v = mem::load32(c.x(i.rn).wrapping_add(i.imm))?;
+            c.set_x(i.rd, v);
+        }
+        Op::LdrB => {
+            let v = mem::load8(c.x(i.rn).wrapping_add(i.imm))?;
+            c.set_x(i.rd, v);
+        }
+        Op::StrX => mem::store64(c.x(i.rn).wrapping_add(i.imm), c.x(i.rd))?,
+        Op::StrW => mem::store32(c.x(i.rn).wrapping_add(i.imm), c.x(i.rd))?,
+        Op::StrB => mem::store8(c.x(i.rn).wrapping_add(i.imm), c.x(i.rd))?,
+        Op::LdpX => {
+            let a = c.x(i.rn).wrapping_add(i.imm);
+            let v1 = mem::load64(a)?;
+            let v2 = mem::load64(a.wrapping_add(8))?;
+            c.set_x(i.rd, v1);
+            c.set_x(i.ra, v2);
+        }
+        Op::StpX => {
+            let a = c.x(i.rn).wrapping_add(i.imm);
+            mem::store64(a, c.x(i.rd))?;
+            mem::store64(a.wrapping_add(8), c.x(i.ra))?;
         }
         Op::Load => {
             let (a, back) = address(c, i);
