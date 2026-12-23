@@ -238,6 +238,21 @@ pub fn write(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
     write_any(h, buf, true)
 }
 
+/// Blocking write of one message of a message-mode pipe: never cut into pieces, so it pends
+/// until there is room for all of it.
+pub fn write_message(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
+    let len = buf.len() as u32;
+    // SAFETY: buf is valid for len bytes until `io_intr` returns.
+    match io_intr(h, true, Wait::UntilSignal, |n, o| unsafe {
+        WriteFile(h, buf.as_ptr(), len, n, o)
+    }) {
+        Ok(n) => Ok(n as usize),
+        Err(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Err(EPIPE),
+        Err(ERROR_OPERATION_ABORTED) => Err(EINTR),
+        Err(_) => Err(EIO),
+    }
+}
+
 /// O_NONBLOCK write: what fits now (PIPE_BUF-sized writes, and all with `whole` =
 /// message-mode frames, are all or nothing), else EAGAIN.
 pub fn write_nonblock(h: HANDLE, buf: &[u8], whole: bool) -> Result<usize, i32> {

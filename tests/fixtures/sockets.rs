@@ -362,7 +362,52 @@ fn autobind() {
     assert_eq!(read_all(fd, 2), 2);
 }
 
+/// A netlink route dump: NLMSG_DONE is its own datagram, a zero length MSG_TRUNC receive says
+/// how long each one is, and a request can be spliced in from a pipe.
+fn netlink() {
+    const TRUNC: i32 = 0x20;
+    let fd = ok(unsafe { socket(16, 3, 0) }) as i32;
+    // struct nlmsghdr + rtgenmsg: RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP
+    let mut req = [0u8; 20];
+    req[0] = 20;
+    req[4] = 22;
+    req[6..8].copy_from_slice(&0x301u16.to_le_bytes());
+    let dump = |first: &mut dyn FnMut()| {
+        first();
+        let mut lens = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            // SAFETY: a zero length receive touches no buffer.
+            let full = ok(unsafe { recv(fd, buf.as_mut_ptr(), 0, TRUNC | 2) } as i64); // MSG_PEEK
+            // SAFETY: valid buffer.
+            let n = ok(unsafe { recv(fd, buf.as_mut_ptr(), buf.len(), 0) } as i64);
+            assert_eq!(full, n, "MSG_TRUNC length");
+            lens.push(n);
+            if u16::from_le_bytes([buf[4], buf[5]]) == 3 {
+                return lens; // NLMSG_DONE starts its datagram
+            }
+        }
+    };
+    let lens = dump(&mut || {
+        // SAFETY: valid buffer.
+        ok(unsafe { send(fd, req.as_ptr(), 20, 0) } as i64);
+    });
+    assert!(lens.len() >= 2 && lens[0] != lens[lens.len() - 1], "{lens:?}");
+    let mut p = [0i32; 2];
+    ok(unsafe { syscall(293, p.as_mut_ptr(), 0) }); // pipe2
+    dump(&mut || {
+        // SAFETY: valid fds and buffer; splice(2) without offsets.
+        unsafe {
+            ok(syscall(1, p[1], req.as_ptr(), 20usize)); // write
+            assert_eq!(syscall(275, p[0], 0usize, fd, 0usize, 21usize, 0), 20, "splice");
+        }
+    });
+    // SAFETY: our fds.
+    unsafe { (close(fd), close(p[0]), close(p[1])) };
+}
+
 fn main() {
+    netlink();
     to_self();
     arguments();
     options();
