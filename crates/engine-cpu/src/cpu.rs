@@ -662,7 +662,9 @@ pub fn install_handler() {
 /// `thread` must be a live thread handle with SUSPEND_RESUME | GET_CONTEXT |
 /// SET_CONTEXT access, and `ctx` the ThreadCtx it runs (or null if none yet).
 pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
-    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+    use windows_sys::Win32::System::Threading::{
+        GetThreadPriority, ResumeThread, SetThreadPriority, SuspendThread, THREAD_PRIORITY_HIGHEST,
+    };
     if ctx.is_null() {
         return Kick::InHost;
     }
@@ -675,6 +677,10 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
     // thread runs guest code the host never touches its ctx.regs, so writing rip/r11
     // there is race-free.
     unsafe {
+        // Windows suspends a thread that waits for a processor only once it runs again: with
+        // more busy threads than processors that took 11 ms of the one who asks.
+        let priority = GetThreadPriority(thread);
+        SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
         if SuspendThread(thread) == u32::MAX {
             return Kick::InHost;
         }
@@ -701,6 +707,7 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
             }
         };
         ResumeThread(thread);
+        SetThreadPriority(thread, priority);
         r
     }
 }
