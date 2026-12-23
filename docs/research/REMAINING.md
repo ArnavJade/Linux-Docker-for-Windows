@@ -151,41 +151,26 @@ Exit: pinned lists for both, no regression, a step in `init.ps1 -Stage 6`.
 Exit: `ctr run --snapshotter winlinux --runtime io.containerd.winlinux.v1 --rm
 docker.io/library/alpine:3.20 test /bin/echo ok` prints `ok`.
 
-## 7. Translating backend, DBT (S6-01)
+## 7. Self-modifying code (S6-01): DONE without a translator (D145)
 
-For code the rewriter cannot see: `0F 05` written into a page that is already writable and executable,
-and data in `.text`. Behind the `CpuBackend` trait (`backend.rs`), selected with `--backend=dbt`.
+`engine-cpu/src/mem/jit.rs` searches a page each time it runs after a write. Rest, only if a program needs it: code that builds a `syscall` in a
+page that is written and run more than 512 times; a `syscall` that is entered from another page and has its number from somewhere else than
+the `mov eax` before it. Programs that compare their own code with their file see our patches. A translator (basic blocks with iced-x86, blink's
+`GetJitHook` as the model) would solve all three and is large.
 
-- Translate basic blocks on demand with iced-x86 into a code cache; replace `syscall`, indirect branches
-  and, if useful, `fs:` accesses (orig).
-- Dispatch through a table without locks (model: blink's `GetJitHook`, box64's fast path). Dispatch is
-  where such translators lose their time (orig, box64 issue 3577).
-- Self-modifying code: make translated guest pages read-only. On a write fault raise
-  `code_cache_generation`, unlink every direct jump into stale blocks, allow the write, translate again at
-  the next entry. A forgotten link jumps into freed code (orig).
-- `RtlInstallFunctionTableCallback` for the cache, so that debuggers can unwind (orig).
-- It would also remove B4 (faults on the guest stack) for the code it runs, since it controls the stack.
-- Windows has nothing like Linux's syscall user dispatch: an unpatched `syscall` enters the NT kernel with
-  a Linux number.
+## 8. linux/arm64 images (S6-02): DONE as an interpreter (D146)
 
-Exit: a program that writes raw `0F 05` into a writable and executable page, without mprotect, passes.
-
-## 8. linux/arm64 images (S6-02)
-
-- Pull with `--platform linux/arm64`; an interpreter or JIT behind `CpuBackend`; `SVC #0` with the
-  `asm-generic` syscall numbers, mapped to our dispatch by name. Struct layouts differ too (`stat`,
-  `epoll_event` is not packed, signal frame) (partly ours, not in the original).
-- Engines, both pure Rust: `icicle-emu` with `icicle-jit` (MIT/Apache, from git, crates lack the licence
-  field) or `rsemu` from `nixvm` (MIT) (orig).
-- `nixvm` as a whole is no option: it targets KVM, HVF and wasm, not Windows (orig).
-
-Exit: `winlinux run --platform linux/arm64 alpine:3.20 uname -m` prints `aarch64`.
+Left, by use: speed (180 million instructions/s, 5 to 10 times slower than x86-64 here; blocks average 4.3 instructions, so linking blocks and fusing compare and
+branch come first, a JIT to x86-64 behind the same decoder second); `--platform` in dockerd, `docker build` and the containerd shim; AES, SHA and
+PMULL (OpenSSL is slow without them); ptrace; FP16 and dot product; about 20 fixtures with x86 numbers. Read the first run of
+`arm64-reference.yml` before you change semantics.
 
 ## 9. Memory and CPU correctness
 
 Read: `D-memory-cpu.md`, the part named in each line.
 
-**D1 shared mappings at 4 KiB, C10 memfd seals: DONE** (D132, session 13). Left of D1: file mappings are private copies, not
+**D1 shared mappings at 4 KiB, C10 memfd seals: DONE** (D132, session 13). Large programs are read and copied whole at each exec: ClickHouse (510 MB) 1.7 s and
+about 1 GB of commit per process, so copy-on-write views (2.6) are the next step here. Left of D1: file mappings are private copies, not
 copy-on-write views (2.6); commit on demand (2.7).
 
 **D3, decoding (2.2).** The rewriter decodes linearly, only over executable sections (D98), which already
@@ -193,9 +178,7 @@ broke a library once (F67). Better: start from known function starts (`.eh_frame
 symbols, relocations) and follow the code; patch only what was reached. `plan.rs` caches the result; its key
 contains the source, so old plans expire by themselves.
 
-**B4, faults on the guest stack (2.3).** Windows writes 2 to 5 KiB below RSP for every exception before we
-see it (F27). It cannot be moved: larger patch windows do not help (F106); keep spare
-committed space below stacks we create, take no lock in the handler. The complete fix is [7].
+**B4, faults on the guest stack: DONE for Go** (D144). Other programs with small stacks and handlers on another one could need the same (`elf::is_go` decides).
 
 **D6, vDSO (2.11).** An ELF image with `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
 `__vdso_getcpu`, version `LINUX_2.6`, announced by `AT_SYSINFO_EHDR` (orig). Go needs `DT_VERDEF`. Clock from
@@ -216,13 +199,13 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
   A reset after which data was still unread loses that data (Windows). On `--network bridge`: no multicast, pktinfo on `lo` names eth0.
 - A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
 - A11 descriptors are lost when they arrive through plain `read()` or their sender has exited.
-- splice drops bytes when the output fails. inotify: mmap writes, fallocate and changes made
+- inotify: mmap writes, fallocate and changes made
   by Windows are silent. pidfd_getfd works for the own process only.
 
 **Processes, signals** (`B-process-signals.md`)
 - Robust futexes of a process killed with SIGKILL stay locked (F110).
 - /proc/PID/fd/N of another process can be read as a link, not opened (procask.rs).
-- B12 ptrace: done (D142), without: hardware breakpoints (debug registers; gdb needs `set can-use-hw-watchpoints 0`), PTRACE_O_TRACESECCOMP,
+- B12 ptrace: done (D142), only on x86-64, without: hardware breakpoints (debug registers; gdb needs `set can-use-hw-watchpoints 0`), PTRACE_O_TRACESECCOMP,
   SYSEMU, per-thread tracers, Yama's PR_SET_PTRACER. PEEK of code shows our patched bytes; a step over `mov eax, N; syscall` is one step.
 - Credentials are per process, not per thread (setresuid as a raw call in one thread).
 - A signal for the process may run its handler on any thread; Linux prefers the main thread.
@@ -231,7 +214,6 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - RLIMIT_STACK, MEMLOCK and RSS are only stored.
 
 **Files** (`C-filesystem.md`)
-- C6 a layer's hard link to a file of a lower layer is skipped (about 80 lines, see note).
 - C8 device nodes: made with CAP_MKNOD, only the usual ones (null, zero, tty ...) can be opened. C11 directory positions are per process after fork; directory fds are
   re-opened by path. `/proc/self/fd/N` of a file shares its position.
 - C13 root directory without `./` in the tar shows 1970. C15 /proc, /dev, /sys must exist in the image.

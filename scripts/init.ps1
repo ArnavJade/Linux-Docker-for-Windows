@@ -444,4 +444,10 @@ volumes: {data: {}}
     } finally { Stop-Process -Id $dp.Id -Force -ErrorAction SilentlyContinue }
   }
 }
+# linux/arm64: the interpreter (engine-cpu/src/a64)
+if ($Stage -ge 6) {
+  Invoke-Step 'pull-alpine-arm64' { & $wl pull --platform linux/arm64 alpine:3.20 }
+  Invoke-Expect 's6-arm64-uname' '^aarch64$' { & $wl run --platform linux/arm64 alpine:3.20 uname -m }
+  Invoke-Expect 's6-arm64-fork-pipe' '^9$' { & $wl run --platform linux/arm64 alpine:3.20 sh -c 'for i in $(seq 9); do (echo $i | sort) & done | wc -l' }
+}
 Write-Host $(if ($Shard) { "shard $Shard ok" } else { 'ALL GREEN' })
