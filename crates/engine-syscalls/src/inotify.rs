@@ -481,28 +481,28 @@ impl St {
         }
     }
 
+    /// Records were lost. The rest goes too: an overflow is the last event of a queue.
+    fn lapped(&mut self, head: u64) {
+        (self.pos, self.stuck) = (head, None);
+        self.queue(Ev {
+            wd: -1,
+            mask: IN_Q_OVERFLOW,
+            cookie: 0,
+            name: vec![],
+        });
+    }
+
     /// Moves the ring records published since the last call into the queue.
     fn pump(&mut self) {
         let Some(r) = ring() else { return };
         let head = r.hdr().head.load(Acquire);
         if head - self.pos > NSLOT as u64 {
-            self.pos = head - NSLOT as u64;
-            self.queue(Ev {
-                wd: -1,
-                mask: IN_Q_OVERFLOW,
-                cookie: 0,
-                name: vec![],
-            });
+            return self.lapped(head);
         }
         while self.pos < head {
             match r.get(self.pos) {
                 Got::Rec(rec) => self.deliver(rec),
-                Got::Lapped => self.queue(Ev {
-                    wd: -1,
-                    mask: IN_Q_OVERFLOW,
-                    cookie: 0,
-                    name: vec![],
-                }),
+                Got::Lapped => return self.lapped(r.hdr().head.load(Acquire)),
                 Got::NotYet => {
                     // a writer between claiming and publishing; skip it if it died there
                     let t = *self.stuck.get_or_insert_with(Instant::now);
@@ -533,6 +533,20 @@ impl Inotify {
             q: VecDeque::new(),
             stuck: None,
         }))
+    }
+
+    /// The watch lines of /proc/self/fdinfo.
+    pub fn fdinfo(&self) -> String {
+        let s = self.0.lock().unwrap();
+        let line = |(wd, w): (&i32, &Watch)| {
+            let mask = w.mask & (ALL_EVENTS | IN_EXCL_UNLINK | IN_ONESHOT);
+            format!(
+                "inotify wd:{wd} ino:{:x} sdev:2a mask:{mask:x} ignored_mask:0 \
+                 fhandle-bytes:8 fhandle-type:1 f_handle:{:016x}\n",
+                w.key, w.key
+            )
+        };
+        s.watches.iter().map(line).collect()
     }
 
     /// Fork snapshot: (wd, key, mask) triples and the next wd.

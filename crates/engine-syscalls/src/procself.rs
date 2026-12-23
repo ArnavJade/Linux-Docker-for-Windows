@@ -203,6 +203,7 @@ pub fn fdinfo(p: &Process, fd: i32) -> Option<String> {
                 )
             })
             .collect(),
+        FileKind::Inotify(i) => i.fdinfo(),
         _ => String::new(),
     };
     Some(s)
