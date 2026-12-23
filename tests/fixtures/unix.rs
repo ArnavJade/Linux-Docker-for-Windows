@@ -40,11 +40,25 @@ unsafe extern "C" {
     fn connect(fd: i32, a: *const u8, len: u32) -> i32;
     fn setsockopt(fd: i32, l: i32, o: i32, v: *const u8, len: u32) -> i32;
     fn close(fd: i32) -> i32;
+    fn bind(fd: i32, a: *const u8, len: u32) -> i32;
+    fn listen(fd: i32, n: i32) -> i32;
+    fn accept(fd: i32, a: *mut u8, len: *mut u32) -> i32;
+    fn sendto(fd: i32, b: *const c_void, n: usize, fl: i32, a: *const u8, len: u32) -> isize;
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    fn ioctl(fd: i32, req: u64, arg: *mut i32) -> i32;
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(ep: i32, op: i32, fd: i32, ev: *mut u8) -> i32;
+    fn epoll_wait(ep: i32, ev: *mut u8, n: i32, timeout: i32) -> i32;
     #[link_name = "getsockopt"]
     fn getsockopt_(fd: i32, l: i32, o: i32, v: *mut u8, len: *mut u32) -> i32;
 }
 
 const EDOM: i32 = 33;
+const ENXIO: i32 = 6;
+const EISCONN: i32 = 106;
+const ECONNREFUSED: i32 = 111;
+const PEEK: i32 = 2;
+const TRUNC: i32 = 0x20;
 const EMSGSIZE: i32 = 90;
 const DONTWAIT: i32 = 0x40;
 const EPERM: i32 = 1;
@@ -665,6 +679,233 @@ fn send_buffer() {
     unsafe { (close(a), close(b)) };
 }
 
+fn close_fd(fd: i32) {
+    // SAFETY: our fd.
+    assert_eq!(unsafe { close(fd) }, 0);
+}
+
+/// A receive of at most `room` bytes: (result or errno, msg_flags).
+fn peek_len(fd: i32, room: usize, fl: i32) -> (Result<usize, i32>, i32) {
+    let mut buf = vec![0u8; room];
+    let mut iov = [buf.as_mut_ptr() as usize, room];
+    let mut m = MsgHdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: std::ptr::null_mut(),
+        controllen: 0,
+        flags: -1,
+    };
+    // SAFETY: m points at valid locals.
+    let n = unsafe { recvmsg(fd, &mut m, fl) };
+    if n < 0 { (Err(errno()), 0) } else { (Ok(n as usize), m.flags) }
+}
+
+fn rd(fd: i32) -> Result<usize, i32> {
+    let mut b = [0u8; 16];
+    // SAFETY: valid buffer.
+    let n = unsafe { read(fd, b.as_mut_ptr().cast(), 16) };
+    if n < 0 { Err(errno()) } else { Ok(n as usize) }
+}
+
+fn wr(fd: i32) -> Result<usize, i32> {
+    // SAFETY: valid buffer.
+    let n = unsafe { send(fd, b"abc".as_ptr().cast(), 3, NOSIGNAL) };
+    if n < 0 { Err(errno()) } else { Ok(n as usize) }
+}
+
+/// What the end of one side does to the other, and the smaller rules of AF_UNIX.
+fn peer_end() {
+    // datagrams: a gone peer refuses, and reading finds nothing rather than an end
+    let [a, b] = pair(2 | NONBLOCK);
+    close_fd(a);
+    assert_eq!(rd(b), Err(EAGAIN), "dgram read, peer closed");
+    assert_eq!(revents(b, IN, 0), 0, "nothing to read");
+    assert_eq!(wr(b), Err(ECONNREFUSED), "dgram write, peer closed");
+    close_fd(b);
+    // unread data at the close resets the peer, also after an end of file
+    let [a, b] = pair(1);
+    assert_eq!(wr(b), Ok(3));
+    // SAFETY: our fd.
+    assert_eq!(unsafe { shutdown(a, 2) }, 0);
+    assert_eq!(rd(b), Ok(0));
+    close_fd(a);
+    assert_eq!(rd(b), Err(ECONNRESET));
+    close_fd(b);
+    // sendto() on a connected stream
+    let [a, b] = pair(1);
+    let mut sa = [0u8; 20];
+    sa[0] = 1;
+    sa[3..14].copy_from_slice(b"nonexistent");
+    // SAFETY: valid buffer and sockaddr_un.
+    let r = unsafe { sendto(a, b"abc".as_ptr().cast(), 3, 0, sa.as_ptr(), 14) };
+    assert_eq!((r, errno()), (-1, EISCONN));
+    // zero length receives on a stream say nothing is cut off
+    assert_eq!(wr(b), Ok(3));
+    for fl in [0, PEEK, TRUNC, PEEK | TRUNC] {
+        assert_eq!(peek_len(a, 0, fl), (Ok(0), 0), "stream, flags {fl:#x}");
+    }
+    assert_eq!(peek_len(a, 8, PEEK | TRUNC), (Ok(3), 0), "the data is still there");
+    close_fd(a);
+    close_fd(b);
+    // on packets they do
+    let [a, b] = pair(5);
+    assert_eq!(wr(b), Ok(3));
+    assert_eq!(peek_len(a, 0, PEEK), (Ok(0), TRUNC));
+    assert_eq!(peek_len(a, 0, PEEK | TRUNC), (Ok(3), TRUNC));
+    assert_eq!(peek_len(a, 0, 0), (Ok(0), TRUNC));
+    assert_eq!(peek_len(a, 8, DONTWAIT).0, Err(EAGAIN), "consumed");
+    close_fd(a);
+    close_fd(b);
+    // an edge triggered watcher hears of data that arrives on top of unread data
+    let [a, b] = pair(1);
+    // SAFETY: a new epoll instance; `ev` is a struct epoll_event (packed on x86-64).
+    unsafe {
+        let ep = epoll_create1(0);
+        let mut ev = [1u32 | 1 << 31, b as u32, 0]; // EPOLLIN | EPOLLET
+        assert_eq!(epoll_ctl(ep, 1, b, ev.as_mut_ptr().cast()), 0);
+        let mut got = [0u32; 3];
+        for round in 0..2 {
+            assert_eq!(wr(a), Ok(3));
+            assert_eq!(epoll_wait(ep, got.as_mut_ptr().cast(), 1, 1000), 1, "round {round}");
+            assert_eq!(epoll_wait(ep, got.as_mut_ptr().cast(), 1, 100), 0, "once");
+        }
+        close_fd(ep);
+    }
+    // TIOCOUTQ: what the peer has not taken; nothing once it is gone
+    let queued = |fd: i32| {
+        let mut n = -1i32;
+        // SAFETY: TIOCOUTQ writes an int.
+        assert_eq!(unsafe { ioctl(fd, 0x5411, &mut n) }, 0, "TIOCOUTQ: {}", errno());
+        n
+    };
+    assert!(queued(a) > 0);
+    close_fd(b);
+    assert_eq!(queued(a), 0);
+    // a socket cannot be opened through /proc
+    let e = std::fs::File::options().write(true).open(format!("/proc/self/fd/{a}")).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(ENXIO));
+    // forcing a buffer size needs CAP_NET_ADMIN, which a container does not have
+    for name in [32, 33] {
+        let v = 1i32 << 20;
+        // SAFETY: a valid int.
+        let r = unsafe { setsockopt(a, 1, name, (&v as *const i32).cast(), 4) };
+        assert_eq!((r, errno()), (-1, EPERM));
+    }
+    close_fd(a);
+    // a passed descriptor is closed with the receiver that never took it
+    for _ in 0..3 {
+        let [a, b] = pair(1);
+        let mut p = [0i32; 2];
+        // SAFETY: valid out array; O_NONBLOCK.
+        assert_eq!(unsafe { pipe2(p.as_mut_ptr(), NONBLOCK) }, 0);
+        send_fd(a, b"f", p[1]);
+        close_fd(p[1]);
+        assert_eq!(rd(p[0]), Err(EAGAIN), "still on its way");
+        close_fd(b);
+        assert_eq!(rd(p[0]), Ok(0), "closed at once");
+        close_fd(a);
+        close_fd(p[0]);
+    }
+}
+
+/// listen(), credentials and what a listener's close does to those still waiting.
+fn listeners() {
+    let name = b"\0winlinux-fixture-listen";
+    let mut sa = [0u8; 110];
+    sa[0] = 1;
+    sa[2..2 + name.len()].copy_from_slice(name);
+    let len = 2 + name.len() as u32;
+    // SAFETY: AF_UNIX sockets and a sockaddr_un of `len` bytes.
+    let new = |ty: i32| unsafe {
+        let fd = socket(1, ty, 0);
+        assert!(fd >= 0);
+        fd
+    };
+    // SAFETY: as above.
+    let conn = |fd: i32| match unsafe { connect(fd, sa.as_ptr(), len) } {
+        0 => Ok(()),
+        _ => Err(errno()),
+    };
+    let listener = |backlog: i32| {
+        let l = new(1);
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(bind(l, sa.as_ptr(), len), 0, "bind: {}", errno());
+            assert_eq!(listen(l, backlog), 0);
+        }
+        l
+    };
+    let cred = |fd: i32| {
+        let v = opt(fd, 1, 17).unwrap();
+        [0, 4, 8].map(|i| u32::from_le_bytes(v[i..i + 4].try_into().unwrap()))
+    };
+    // a backlog of 0 holds one connection
+    let l = listener(0);
+    // SAFETY: plain syscall.
+    let me = unsafe { getpid() } as u32;
+    assert_eq!(cred(l), [me, 0, 0], "a listener's own credentials");
+    let (c, d) = (new(1 | NONBLOCK), new(1 | NONBLOCK));
+    assert_eq!(conn(c), Ok(()));
+    assert_eq!(conn(d), Err(EAGAIN), "backlog full");
+    close_fd(d);
+    // SO_PEERCRED of a client is the listener's, before anybody accepted
+    assert_eq!(cred(c), [me, 0, 0], "before accept");
+    // SAFETY: the child only connects, looks and exits.
+    unsafe {
+        close_fd(c);
+        let _ = accept(l, std::ptr::null_mut(), std::ptr::null_mut());
+        let pid = fork();
+        if pid == 0 {
+            let c = new(1);
+            let ok = conn(c).is_ok() && cred(c)[0] == me;
+            _exit(!ok as i32);
+        }
+        let mut st = -1;
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(st, 0, "the child sees its parent as the peer");
+    }
+    close_fd(l);
+    // closing a listener resets who still waits to be accepted
+    let l = listener(5);
+    let c = new(1);
+    assert_eq!(conn(c), Ok(()));
+    close_fd(l);
+    assert_eq!(revents(c, IN, 1000) & 0x18, 0x18, "EPOLLERR and EPOLLHUP");
+    assert_eq!(i32::from_le_bytes(opt(c, 1, 4).unwrap().try_into().unwrap()), ECONNRESET);
+    assert_eq!(rd(c), Ok(0), "the error was taken by SO_ERROR");
+    close_fd(c);
+    let l = listener(5);
+    let c = new(1);
+    assert_eq!(conn(c), Ok(()));
+    close_fd(l);
+    assert_eq!(rd(c), Err(ECONNRESET));
+    assert_eq!(rd(c), Ok(0));
+    close_fd(c);
+    // a connection that was accepted keeps neither the name nor the listener alive
+    let l = listener(5);
+    let c = new(1);
+    assert_eq!(conn(c), Ok(()));
+    // SAFETY: as above.
+    let a = unsafe { accept(l, std::ptr::null_mut(), std::ptr::null_mut()) };
+    assert!(a >= 0);
+    close_fd(l);
+    let d = new(1);
+    assert_eq!(conn(d), Err(ECONNREFUSED), "nobody listens any more");
+    close_fd(d);
+    let l = listener(5); // binds the same name
+    close_fd(l);
+    close_fd(a);
+    close_fd(c);
+    // datagram sockets do not accept
+    let d = new(2);
+    // SAFETY: as above.
+    assert_eq!(unsafe { accept(d, std::ptr::null_mut(), std::ptr::null_mut()) }, -1);
+    assert_eq!(errno(), EOPNOTSUPP);
+    close_fd(d);
+}
+
 /// A server that listens and leaves accepting to the workers it forks (nginx, postgres).
 fn prefork() {
     use std::io::{Read, Write};
@@ -713,6 +954,8 @@ fn prefork() {
 fn main() {
     timeouts();
     send_buffer();
+    peer_end();
+    listeners();
     prefork();
     unreceived_fds();
     partial_write();
