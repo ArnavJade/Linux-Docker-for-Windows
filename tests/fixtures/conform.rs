@@ -566,6 +566,10 @@ fn small() {
     assert_eq!(sc(159, &[at]), Err(EINVAL));
     b[0] = 1;
     assert_eq!(sc(159, &[at]), Err(EPERM));
+    // capabilities a container does not have, and a pid nobody has
+    assert_eq!(sc(170, &[at, 1]), Err(EPERM), "sethostname");
+    assert_eq!(sc(171, &[at, 1]), Err(EPERM), "setdomainname");
+    assert_eq!(sc(204, &[bad, 128, at]), Err(ESRCH), "sched_getaffinity(-1)");
     // timers
     assert_eq!(sc(224, &[bad, at]), Err(EINVAL), "timer_gettime(-1)");
     b = [0; 32];

@@ -156,7 +156,8 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<u64> {
         }
         // sched_setaffinity, sched_getaffinity
         203 => {
-            let s = slot(p, a[0])?.1;
+            // unlike the policy calls, a negative pid is only a pid nobody has
+            let s = slot(p, a[0]).map_err(|_| ESRCH)?.1;
             let mut mask = [0u8; 8];
             let n = (a[1] as usize).min(8);
             mask[..n].copy_from_slice(&crate::guest::copy(m, a[2], n)?);
@@ -169,7 +170,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<u64> {
             0
         }
         204 => {
-            let kept = slot(p, a[0])?.1.load(SeqCst);
+            let kept = slot(p, a[0]).map_err(|_| ESRCH)?.1.load(SeqCst);
             let all = u64::MAX >> (64 - cpus());
             let size = cpus().div_ceil(64) * 8;
             if (a[1] as usize) < size || !a[1].is_multiple_of(8) {

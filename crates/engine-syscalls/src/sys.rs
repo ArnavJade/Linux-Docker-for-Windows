@@ -2675,9 +2675,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         140..=148 | 203 | 204 | 251 | 252 | 314 | 315 => ok(crate::sched::call(p, nr, a)?),
-        // mount/umount2/pivot_root/unshare/setns need CAP_SYS_ADMIN: Docker's
-        // default profile answers EPERM (callers such as unshare(1) expect that).
-        155 | 165 | 166 | 308 => Err(EPERM),
+        // mount/umount2/pivot_root/unshare/setns, acct, swap, reboot, host and domain
+        // name, ports: capabilities Docker's default profile does not grant, so EPERM
+        // (callers such as unshare(1) expect that).
+        155 | 163 | 165..=173 | 308 => Err(EPERM),
         272 => {
             use crate::fork::*;
             const ALONE: u64 = CLONE_THREAD | CLONE_SIGHAND | CLONE_VM;
