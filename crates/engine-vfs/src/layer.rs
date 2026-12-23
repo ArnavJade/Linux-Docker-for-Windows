@@ -762,3 +762,45 @@ fn extract_entries(
     }
     Ok(st)
 }
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_cached_answer_ends_with_the_next_commit_of_anyone() {
+        let d = std::env::temp_dir().join(format!("wl-cache-{}", std::process::id()));
+        let open = || Layer::open_upper(&d.join("u.redb"), Some(d.join("u")), true).unwrap();
+        let (a, b) = (open(), open());
+        let put = |l: &Layer, name: &[u8], mode| {
+            let make = |w: &mut Writer| {
+                let ino = w.alloc_ino()?;
+                w.put_inode(ino, &Inode::dir(mode))?;
+                w.set_dirent(ROOT_INO, name, ino)
+            };
+            l.write(make).unwrap();
+        };
+        let mode = |l: &Layer, name| {
+            let found = l.lookup_inode(ROOT_INO, name).unwrap();
+            found.map(|(_, i)| i.unwrap().mode & 0o777)
+        };
+        for i in 0..50 {
+            assert_eq!(mode(&b, b"x"), (i > 0).then_some(0o700 + i - 1), "cached");
+            put(&a, b"x", 0o700 + i);
+            assert_eq!(mode(&b, b"x"), Some(0o700 + i));
+            assert_eq!(b.lookup(ROOT_INO, b"y").unwrap(), None);
+        }
+        // a writer that fails changes nothing; one that is killed leaves an odd count
+        let e = a.write(|_| Err::<(), _>(io::Error::other("no")));
+        assert!(e.is_err() && mode(&b, b"x") == Some(0o700 + 49));
+        let n = a.gate.as_ref().unwrap().commits();
+        n.fetch_add(1, SeqCst);
+        assert_eq!(mode(&b, b"x"), Some(0o700 + 49));
+        assert_eq!(n.load(SeqCst) % 2, 0);
+        n.fetch_add(1, SeqCst);
+        put(&a, b"y", 0o711);
+        assert_eq!((mode(&b, b"y"), n.load(SeqCst) % 2), (Some(0o711), 0));
+        drop((a, b));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}

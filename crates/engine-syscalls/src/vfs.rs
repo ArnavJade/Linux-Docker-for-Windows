@@ -828,7 +828,7 @@ impl Vfs {
         owner: (u32, u32),
     ) -> R<Node> {
         let now = now_secs();
-        let n = self.ov.create(
+        let n = self.ov.create_to_open(
             parent,
             name,
             Inode {
