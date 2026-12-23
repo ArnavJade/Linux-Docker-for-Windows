@@ -359,7 +359,13 @@ fn deliver(p: &Process, n: Note) {
     } else if n.how == SIGEV_SIGNAL && n.signo != 0 {
         let uid = p.cred.lock().unwrap().uid[0];
         if !me {
-            let _ = crate::sigbox::send_mesgq(p, n.pid, n.signo, uid, n.value);
+            let info = crate::signal::SigInfo {
+                code: SI_MESGQ,
+                uid,
+                value: n.value,
+                ..crate::signal::SigInfo::user(n.signo, p.pid)
+            };
+            let _ = crate::sigbox::post_info(&p.hostname, n.pid, info);
             return;
         }
         // the container's init only gets signals it has a handler for, or blocks
@@ -368,7 +374,7 @@ fn deliver(p: &Process, n: Note) {
             && !p.blocked_everywhere(n.signo);
         if !ignored {
             let mut info = crate::signal::SigInfo::user(n.signo, p.pid);
-            (info.code, info.status, info.value) = (SI_MESGQ, uid as i32, n.value);
+            (info.code, info.uid, info.value) = (SI_MESGQ, uid, n.value);
             p.raise(info);
         }
     }

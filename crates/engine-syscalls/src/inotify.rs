@@ -564,7 +564,11 @@ impl Inotify {
             if crate::signal::interrupted() {
                 return Err(EINTR);
             }
-            crate::waiter::sleep(&[], Some(Instant::now() + Duration::from_millis(2)));
+            crate::waiter::sleep_or_look(
+                &[],
+                None,
+                Some(Instant::now() + Duration::from_millis(2)),
+            );
         }
     }
 }

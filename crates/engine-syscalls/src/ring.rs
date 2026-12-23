@@ -389,8 +389,9 @@ fn nap(ev: &Handle, death: Option<HANDLE>) -> R<()> {
         return Err(EINTR);
     }
     let hs = [Some(ev.0), death].map(|h| h.unwrap_or(std::ptr::null_mut()));
-    crate::waiter::sleep(
+    crate::waiter::sleep_or_look(
         &hs[..1 + death.is_some() as usize],
+        None,
         Some(Instant::now() + LOOK),
     );
     Ok(())

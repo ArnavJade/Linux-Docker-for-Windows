@@ -113,6 +113,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-debian-pipeline' '^there$' { & $wl run debian:bookworm-slim bash -c 'echo hello-world | sed s/world/there/ | cut -d- -f2 | cat' }
     Invoke-Expect 's3-sigpipe' '^y$' { & $wl run alpine:3.20 sh -c 'yes | head -1' }
     Invoke-Expect 's3-net-fixture' '^net OK$' { & $wl run --host-elf target/fixtures/net alpine:3.20 }
+    Invoke-Expect 's3-sockets-fixture' '^sockets OK$' { & $wl run --host-elf target/fixtures/sockets alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
     # madvise/mprotect/mincore/mlock/msync semantics (D-G3..D-G11)
@@ -120,11 +121,16 @@ if ($Stage -ge 0) {
     # one [stack] line, no guard/MAP_STACK duplicates: musl Ruby reads the first (D94)
     Invoke-Expect 's3-maps-stack' '^1$' { & $wl run alpine:3.20 sh -c 'grep -c stack /proc/self/maps' }
     Invoke-Expect 's3-epoll-fixture' '^epoll OK$' { & $wl run --host-elf target/fixtures/epoll alpine:3.20 }
+    Invoke-Expect 's3-sleeps-fixture' '^sleeps OK$' { & $wl run --host-elf target/fixtures/sleeps alpine:3.20 }
     Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
     Invoke-Expect 's3-restart-fixture' '^restart OK$' { & $wl run --host-elf target/fixtures/restart alpine:3.20 }
     Invoke-Expect 's3-locks-fixture' '^locks OK$' { & $wl run --host-elf target/fixtures/locks alpine:3.20 }
     # wait/auto-reap/pgrp selectors, signal right after fork, init survives kill -9, FIN at exit
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }
+    # zombies and S state in /proc, subreaper/orphans, CLONE_PARENT, kill permissions
+    Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --host-elf target/fixtures/procs alpine:3.20 }
+    # core-dump bit, SIGSEGV for an unwritable frame, queued signals and argument checks
+    Invoke-Expect 's3-sigerrs-fixture' '^sigerrs OK$' { & $wl run --host-elf target/fixtures/sigerrs alpine:3.20 }
     # job control: SIGSTOP/SIGCONT, wait4 WUNTRACED/WCONTINUED, SIGTERM held while stopped
     Invoke-Expect 's3-jobctl-fixture' '^jobctl OK$' { & $wl run --host-elf target/fixtures/jobctl alpine:3.20 }
     # software ptys (E1): ldisc, ctty, ^C/SIGWINCH/SIGHUP, EIO

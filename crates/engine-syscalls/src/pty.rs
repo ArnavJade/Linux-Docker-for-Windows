@@ -459,7 +459,7 @@ impl Pty {
             let look = Instant::now() + LOOK;
             let hs = [ev, death.unwrap_or(ev)];
             let n = 1 + death.is_some() as usize;
-            crate::waiter::sleep(&hs[..n], Some(deadline.map_or(look, |d| d.min(look))));
+            crate::waiter::sleep_or_look(&hs[..n], deadline, Some(look));
         }
     }
 
@@ -477,7 +477,7 @@ impl Pty {
             // SAFETY: our own event handle.
             unsafe { ResetEvent(self.ev[0]) };
         }
-        crate::waiter::sleep(&[self.ev[0]], Some(Instant::now() + LOOK));
+        crate::waiter::sleep_or_look(&[self.ev[0]], None, Some(Instant::now() + LOOK));
     }
 
     pub fn read(&self, buf: &mut [u8], nonblock: bool) -> R<usize> {

@@ -4,8 +4,8 @@
 //! (setpgid/setsid/getpgid/getsid, kill(-pgid), kill(0), kill(-1)) and the
 //! console's foreground process group. Each process writes only its own slot
 //! (setpgid also writes a child's pgid); readers check liveness through the
-//! Windows process, so a slot of a killed process is reclaimed lazily.
-//! shortcut: exited-but-unreaped children vanish at once (no zombie 'Z' rows).
+//! Windows process. An exited process keeps its row (a zombie, state Z) until
+//! its parent reaps it or ends; `orphan` moves children to the nearest subreaper.
 use crate::Process;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::*;
 
 const SLOTS: usize = 1024;
-const CMDLINE: usize = 432;
+const CMDLINE: usize = 416;
 
 #[repr(C)]
 struct Slot {
@@ -35,10 +35,31 @@ struct Slot {
     /// Job-control event for the parent's wait4: seq << 16 | kind << 8 | sig
     /// (kind JOB_STOPPED / JOB_CONTINUED; 0 = none yet).
     job: AtomicU32,
-    /// The main thread sleeps in a syscall (state S in /proc).
-    asleep: AtomicU32,
-    _pad: [u8; 12],
+    /// sched_setaffinity mask; 0 = all CPUs.
+    affinity: AtomicU64,
+    /// Real and saved uid (`uid` is the effective one): who may signal us.
+    ruid: AtomicU32,
+    suid: AtomicU32,
+    /// Bits below.
+    state: AtomicU32,
+    /// Windows exit code, valid with EXITED.
+    status: AtomicU32,
+    /// nice + 20 | policy << 8 (see `Info::nice`).
+    sched: AtomicU32,
+    ioprio: AtomicU32,
 }
+
+/// The process has exited.
+pub const EXITED: u32 = 1;
+pub const SUBREAPER: u32 = 2;
+/// The main thread sleeps in a blocking call.
+const SLEEPING: u32 = 4;
+/// Reparented: the new parent has not taken it yet (`take_orphans`).
+const ORPHAN: u32 = 8;
+/// Has done execve (setpgid by the parent is then EACCES).
+pub const EXECED: u32 = 16;
+/// `sched` of a new process: nice 0, SCHED_OTHER.
+const SCHED0: u32 = 20;
 const _: () = assert!(size_of::<Slot>() == 512);
 
 /// A snapshot of one process's row.
@@ -57,7 +78,13 @@ pub struct Info {
     pub cmdline: Vec<u8>,
     /// See `Slot::job`.
     pub job: u32,
-    pub asleep: bool,
+    pub ruid: u32,
+    pub suid: u32,
+    pub state: u32,
+    pub status: u32,
+    pub sched: u32,
+    pub affinity: u64,
+    pub ioprio: u32,
     /// Full credentials: only known for the calling process.
     pub cred: Option<crate::Cred>,
 }
@@ -117,19 +144,37 @@ impl Slot {
             comm: comm.split(|&b| b == 0).next().unwrap_or(&[]).to_vec(),
             cmdline: get(&self.cmdline, clen),
             job: self.job.load(SeqCst),
-            asleep: self.asleep.load(SeqCst) != 0,
+            ruid: self.ruid.load(SeqCst),
+            suid: self.suid.load(SeqCst),
+            state: self.state.load(SeqCst),
+            status: self.status.load(SeqCst),
+            sched: self.sched.load(SeqCst),
+            affinity: self.affinity.load(SeqCst),
+            ioprio: self.ioprio.load(SeqCst),
             cred: None,
         }
     }
 
-    /// The row, if its process still runs (else the slot is freed).
-    fn live(&self) -> Option<Info> {
+    fn running(&self) -> bool {
+        self.state.load(SeqCst) & EXITED == 0 && alive(self.winpid.load(SeqCst))
+    }
+
+    /// The row, if its process runs or is a zombie (else the slot is freed).
+    fn live(&self, all: &[Slot]) -> Option<Info> {
         let pid = self.pid.load(SeqCst);
-        if pid == 0 {
+        if pid == 0 || pid == u32::MAX {
             return None;
         }
-        let i = self.info();
-        if alive(i.winpid) {
+        let mut i = self.info();
+        if i.state & EXITED == 0 && alive(i.winpid) {
+            return Some(i);
+        }
+        // gone: a zombie as long as its parent runs
+        let parent = all.iter().find(|s| s.pid.load(SeqCst) == i.ppid);
+        if i.ppid != 0 && parent.is_some_and(Slot::running) {
+            i.state = i.state & !SLEEPING | EXITED;
+            i.threads = 1;
+            i.cmdline.clear();
             return Some(i);
         }
         let _ = self.pid.compare_exchange(pid, 0, SeqCst, SeqCst);
@@ -159,7 +204,7 @@ pub fn peek(host: &[u8]) -> Vec<Info> {
         let mut out = Vec::new();
         if !v.Value.is_null() {
             let slots = std::slice::from_raw_parts(v.Value as *const Slot, SLOTS);
-            out.extend(slots.iter().filter_map(Slot::live));
+            out.extend(slots.iter().filter_map(|s| s.live(slots)));
             UnmapViewOfFile(v);
         }
         CloseHandle(h);
@@ -168,23 +213,8 @@ pub fn peek(host: &[u8]) -> Vec<Info> {
     }
 }
 
-thread_local! {
-    static MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// The calling thread goes to sleep or woke up. Only the main thread's state is shown.
-pub fn sleeping(on: bool) {
-    if MAIN.get()
-        && let Some(s) = my_slot()
-    {
-        s.asleep.store(on as u32, SeqCst);
-    }
-}
-
-/// Opens (or creates) the table and claims this process's slot. Once per OS process, on
-/// its main thread.
+/// Opens (or creates) the table and claims this process's slot. Once per OS process.
 pub fn register(p: &Process) {
-    MAIN.set(true);
     let t = TABLE.get_or_init(|| {
         let name = section_name(&p.hostname);
         let size = SLOTS * size_of::<Slot>();
@@ -241,22 +271,141 @@ pub fn register_child(p: &Process, pid: u32) {
     claim(t, p, pid, pid, p.pid, my_ids(p));
 }
 
+/// `register_child` for CLONE_PARENT: the child belongs to our parent, which
+/// takes it like an orphan.
+pub fn register_sibling(p: &Process, pid: u32, parent: u32) {
+    let Some(t) = table() else { return };
+    claim(t, p, pid, pid, parent, my_ids(p));
+    set_bit(pid, ORPHAN);
+}
+
+fn slot(pid: u32) -> Option<&'static Slot> {
+    table()?.slots.iter().find(|s| s.pid.load(SeqCst) == pid)
+}
+
+fn set_bit(pid: u32, bit: u32) {
+    if let Some(s) = slot(pid) {
+        s.state.fetch_or(bit, SeqCst);
+    }
+}
+
+/// Frees the row of a fork that failed, or of a reaped child.
+pub fn free(pid: u32) {
+    if let Some(s) = slot(pid).filter(|s| !s.running()) {
+        let _ = s.pid.compare_exchange(pid, 0, SeqCst, SeqCst);
+    }
+}
+
+/// Records how `pid` ended (the first one to say so wins: itself, its killer,
+/// its parent).
+pub fn set_exited(pid: u32, code: u32) {
+    if let Some(s) = slot(pid)
+        && s.state.load(SeqCst) & EXITED == 0
+    {
+        s.status.store(code, SeqCst);
+        s.state.fetch_or(EXITED, SeqCst);
+    }
+}
+
+/// The children of the ending process `dead` go to its nearest running subreaper
+/// ancestor, else to init. Returns that parent if there were any.
+pub fn orphan(dead: u32) -> Option<u32> {
+    let t = table()?;
+    let mut a = slot(dead).map_or(1, |s| s.ppid.load(SeqCst));
+    for _ in 0..64 {
+        let Some(s) = slot(a).filter(|_| a > 1) else {
+            a = 1;
+            break;
+        };
+        if s.state.load(SeqCst) & SUBREAPER != 0 && s.running() {
+            break;
+        }
+        a = s.ppid.load(SeqCst);
+    }
+    let mut any = false;
+    for s in t.slots {
+        let pid = s.pid.load(SeqCst);
+        if pid != 0 && pid != dead && pid != a && s.ppid.load(SeqCst) == dead {
+            s.ppid.store(a, SeqCst);
+            s.state.fetch_or(ORPHAN, SeqCst);
+            any = true;
+        }
+    }
+    any.then_some(a)
+}
+
+/// The rows reparented to `me` since the last call (zombies among them).
+pub fn take_orphans(me: u32) -> Vec<Info> {
+    let Some(t) = table() else { return Vec::new() };
+    t.slots
+        .iter()
+        .filter(|s| s.pid.load(SeqCst) != 0 && s.ppid.load(SeqCst) == me)
+        .filter(|s| s.state.fetch_and(!ORPHAN, SeqCst) & ORPHAN != 0)
+        .map(Slot::info)
+        .collect()
+}
+
+/// PR_SET_CHILD_SUBREAPER, execve.
+pub fn set_state(bit: u32, on: bool) {
+    if let Some(s) = my_slot() {
+        if on {
+            s.state.fetch_or(bit, SeqCst);
+        } else {
+            s.state.fetch_and(!bit, SeqCst);
+        }
+    }
+}
+
+/// Around every blocking wait: /proc shows S while the main thread is in one.
+pub fn sleeping(on: bool) {
+    if my_slot().is_some_and(|s| s.pid.load(SeqCst) == crate::current_tid()) {
+        set_state(SLEEPING, on);
+    }
+}
+
+/// The main thread of `pid` sleeps in a blocking call.
+pub fn sleeps(pid: u32) -> bool {
+    slot(pid).is_some_and(|s| s.state.load(SeqCst) & SLEEPING != 0)
+}
+
+/// The scheduling words of `pid` (0 = this process), read and written by any
+/// process of the container: (sched, affinity, ioprio).
+pub fn sched(pid: u32) -> Option<(&'static AtomicU32, &'static AtomicU64, &'static AtomicU32)> {
+    let s = if pid == 0 { my_slot() } else { slot(pid) }?;
+    Some((&s.sched, &s.affinity, &s.ioprio))
+}
+
 /// Claims a free (or dead) slot for `winpid`, filled from `p` (the process itself,
 /// or the parent whose state a fork child copies).
 fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): (u32, u32)) {
     let me = std::process::id();
+    // a fork child starts with the parent's scheduling values
+    let inherit = my_slot().map_or((SCHED0, 0, 0), |s| {
+        (
+            s.sched.load(SeqCst),
+            s.affinity.load(SeqCst),
+            s.ioprio.load(SeqCst),
+        )
+    });
     for (i, s) in t.slots.iter().enumerate() {
-        let cur = s.pid.load(SeqCst);
-        let free = cur == 0
-            || (cur != u32::MAX && s.winpid.load(SeqCst) != me && !alive(s.winpid.load(SeqCst)));
-        if free
+        let mut cur = s.pid.load(SeqCst);
+        // `live` frees the row of a process nobody will reap
+        let dead = |w: u32| w != me && !alive(w);
+        if cur != 0 && cur != u32::MAX && dead(s.winpid.load(SeqCst)) && s.live(t.slots).is_none() {
+            cur = 0;
+        }
+        if cur == 0
             && s.pid
                 .compare_exchange(cur, u32::MAX, SeqCst, SeqCst)
                 .is_ok()
         {
             s.winpid.store(winpid, SeqCst);
             s.job.store(0, SeqCst);
-            s.asleep.store(0, SeqCst);
+            s.state.store(0, SeqCst);
+            s.status.store(0, SeqCst);
+            s.sched.store(inherit.0, SeqCst);
+            s.affinity.store(inherit.1, SeqCst);
+            s.ioprio.store(inherit.2, SeqCst);
             s.ppid.store(ppid, SeqCst);
             s.pgid.store(pgid, SeqCst);
             s.sid.store(sid, SeqCst);
@@ -287,6 +436,8 @@ pub fn update(p: &Process) {
 fn fill(s: &Slot, p: &Process) {
     let c = p.cred.lock().unwrap();
     s.uid.store(c.uid[1], SeqCst);
+    s.ruid.store(c.uid[0], SeqCst);
+    s.suid.store(c.uid[2], SeqCst);
     s.gid.store(c.gid[1], SeqCst);
     drop(c);
     s.threads
@@ -315,12 +466,24 @@ impl Info {
         self.job >> 8 & 0xff == JOB_STOPPED
     }
 
-    /// The state letter with its meaning.
-    fn state(&self) -> &'static str {
-        match (self.stopped(), self.asleep) {
-            (true, _) => "T (stopped)",
-            (_, true) => "S (sleeping)",
-            _ => "R (running)",
+    pub fn zombie(&self) -> bool {
+        self.state & EXITED != 0
+    }
+
+    pub fn nice(&self) -> i32 {
+        (self.sched & 0xff) as i32 - 20
+    }
+
+    /// The state letter of /proc/<pid>/stat and its name in status.
+    fn run_state(&self) -> (char, &'static str) {
+        if self.zombie() {
+            ('Z', "zombie")
+        } else if self.stopped() {
+            ('T', "stopped")
+        } else if self.state & SLEEPING != 0 {
+            ('S', "sleeping")
+        } else {
+            ('R', "running")
         }
     }
 }
@@ -328,10 +491,11 @@ impl Info {
 /// Live rows, ordered by pid.
 pub fn list() -> Vec<Info> {
     let Some(t) = table() else { return Vec::new() };
-    let mut v: Vec<Info> = t.slots.iter().filter_map(Slot::live).collect();
+    let mut v: Vec<Info> = t.slots.iter().filter_map(|s| s.live(t.slots)).collect();
     v.sort_by_key(|i| i.pid);
-    // orphans are reparented to init, as on Linux
-    let live: std::collections::BTreeSet<u32> = v.iter().map(|i| i.pid).collect();
+    // a parent that ended and has not moved its children yet: init
+    let live: std::collections::BTreeSet<u32> =
+        v.iter().filter(|i| !i.zombie()).map(|i| i.pid).collect();
     for i in &mut v {
         if i.ppid > 1 && !live.contains(&i.ppid) {
             i.ppid = 1;
@@ -343,18 +507,14 @@ pub fn list() -> Vec<Info> {
 /// The row of `pid`, if it runs.
 pub fn get(pid: u32) -> Option<Info> {
     let mut i = raw_get(pid)?;
-    if i.ppid > 1 && raw_get(i.ppid).is_none() {
+    if i.ppid > 1 && !slot(i.ppid).is_some_and(Slot::running) {
         i.ppid = 1; // orphan: reparented to init
     }
     Some(i)
 }
 
 fn raw_get(pid: u32) -> Option<Info> {
-    table()?
-        .slots
-        .iter()
-        .find(|s| s.pid.load(SeqCst) == pid)
-        .and_then(Slot::live)
+    slot(pid)?.live(table()?.slots)
 }
 
 /// pgid of `pid`'s row even after the process exited (rows of dead processes are
@@ -368,12 +528,14 @@ pub fn pgid_of(pid: u32) -> Option<u32> {
         .map(|s| s.pgid.load(SeqCst))
 }
 
-/// getppid(): the parent, or init once the parent is gone.
+/// getppid(): the parent (maybe one that adopted us), or init while nobody has.
 pub fn ppid(p: &Process) -> u32 {
-    if p.ppid > 1 && table().is_some() && raw_get(p.ppid).is_none() {
+    let Some(s) = my_slot() else { return p.ppid };
+    let pp = s.ppid.load(SeqCst);
+    if pp > 1 && !slot(pp).is_some_and(Slot::running) {
         1
     } else {
-        p.ppid
+        pp
     }
 }
 
@@ -393,7 +555,8 @@ pub fn pgrp_orphaned(p: &Process) -> bool {
         all.iter()
             .any(|i| i.pid == ppid && i.pgid != pgid && i.sid == sid)
     };
-    !all.iter().any(|i| i.pgid == pgid && minder(i.ppid))
+    !all.iter()
+        .any(|i| i.pgid == pgid && !i.zombie() && minder(i.ppid))
 }
 
 /// setpgid(pid, pgid) after the caller checked permissions.
@@ -434,14 +597,16 @@ pub fn stat_line(i: &Info, vsize: u64) -> String {
         (0, -1)
     };
     format!(
-        "{} ({}) {} {} {} {} {tty} {tpgid} 4194560 0 0 0 0 {ut} {st} 0 0 20 0 {} 0 {start} {vsize} {} \
+        "{} ({}) {} {} {} {} {tty} {tpgid} 4194560 0 0 0 0 {ut} {st} 0 0 {} {} {} 0 {start} {vsize} {} \
          18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
         i.pid,
         String::from_utf8_lossy(&i.comm),
-        &i.state()[..1],
+        i.run_state().0,
         i.ppid,
         i.pgid,
         i.sid,
+        20 + i.nice(),
+        i.nice(),
         i.threads.max(1),
         rss / 4096,
     )
@@ -478,7 +643,7 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
     let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
     let kb = |b: u64| b / 1024;
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{}\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
+        "Name:\t{}\nUmask:\t0022\nState:\t{} ({})\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
          TracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n\
          VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t{:8} kB\nVmPin:\t       0 kB\nVmHWM:\t{:8} kB\n\
          VmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\n\
@@ -489,7 +654,8 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
          NoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed_list:\t0-{}\n\
          voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         String::from_utf8_lossy(&i.comm),
-        i.state(),
+        i.run_state().0,
+        i.run_state().1,
         i.ppid,
         u[0],
         u[1],

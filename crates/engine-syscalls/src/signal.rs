@@ -54,6 +54,8 @@ pub struct ThreadSig {
     pub mask: AtomicU64,
     /// Ends the thread's `waiter::sleep`.
     pub wake: Arc<crate::waiter::Wake>,
+    /// Payload of pending thread signals that have one (rt_tgsigqueueinfo, timers).
+    pub queued: std::sync::Mutex<std::collections::BTreeMap<u32, SigInfo>>,
 }
 
 impl Default for ThreadSig {
@@ -62,6 +64,7 @@ impl Default for ThreadSig {
             pending: 0.into(),
             mask: 0.into(),
             wake: crate::waiter::Wake::thread(),
+            queued: Default::default(),
         }
     }
 }
@@ -122,11 +125,9 @@ impl SigInfo {
         if self.code == crate::timer::SI_TIMER {
             put(24, &self.pid.to_le_bytes()); // ssi_tid = timer id
             put(32, &(self.status as u32).to_le_bytes()); // ssi_overrun
-        } else if self.code == crate::mqueue::SI_MESGQ {
-            put(12, &self.pid.to_le_bytes());
-            put(16, &self.status.to_le_bytes()); // ssi_uid
         } else {
             put(12, &self.pid.to_le_bytes());
+            put(16, &self.uid.to_le_bytes());
             put(40, &self.status.to_le_bytes());
         }
         put(44, &(self.value as i32).to_le_bytes()); // ssi_int
@@ -222,8 +223,8 @@ pub enum Delivery {
     /// A handler frame was set up in the thread context.
     Handler,
     Ignored,
-    /// Default action terminates the process.
-    Fatal,
+    /// This signal's default action terminates the process.
+    Fatal(u32),
 }
 
 /// Linux siginfo_t (128 bytes) with the fields we fill.
@@ -236,12 +237,13 @@ pub struct SigInfo {
     pub addr: u64,
     /// si_value (POSIX timers, sigqueue)
     pub value: u64,
+    /// si_uid: the sender's real uid (the child's for SIGCHLD).
+    pub uid: u32,
 }
 
 impl SigInfo {
     /// A thread-directed signal: tgkill/tkill => SI_TKILL with si_pid = our tgid (glibc's
     /// pthread_cancel and SIGSETXID handlers check both); the kernel's own SIGPIPE is SI_USER.
-    /// shortcut: si_uid stays 0, until signals carry the sender's credentials.
     pub fn tkill(sig: u32, pid: u32) -> SigInfo {
         SigInfo {
             code: if sig == 13 { 0 } else { -6 },
@@ -257,6 +259,7 @@ impl SigInfo {
             status: 0,
             addr: 0,
             value: 0,
+            uid: 0,
         } // SI_USER
     }
     pub(crate) fn bytes(&self) -> [u8; SIGINFO_SIZE as usize] {
@@ -265,11 +268,6 @@ impl SigInfo {
         b[8..12].copy_from_slice(&self.code.to_le_bytes());
         if self.code == crate::timer::SI_TIMER {
             // si_tid, si_overrun, si_value
-            b[16..20].copy_from_slice(&self.pid.to_le_bytes());
-            b[20..24].copy_from_slice(&self.status.to_le_bytes());
-            b[24..32].copy_from_slice(&self.value.to_le_bytes());
-        } else if self.code == crate::mqueue::SI_MESGQ {
-            // si_pid, si_uid (kept in `status`), si_value
             b[16..20].copy_from_slice(&self.pid.to_le_bytes());
             b[20..24].copy_from_slice(&self.status.to_le_bytes());
             b[24..32].copy_from_slice(&self.value.to_le_bytes());
@@ -283,7 +281,12 @@ impl SigInfo {
             b[16..24].copy_from_slice(&self.addr.to_le_bytes()); // si_addr (SIGSEGV/SIGBUS/SIGILL/SIGFPE)
         } else {
             b[16..20].copy_from_slice(&self.pid.to_le_bytes());
-            b[24..28].copy_from_slice(&self.status.to_le_bytes());
+            b[20..24].copy_from_slice(&self.uid.to_le_bytes());
+            if self.value != 0 {
+                b[24..32].copy_from_slice(&self.value.to_le_bytes());
+            } else {
+                b[24..28].copy_from_slice(&self.status.to_le_bytes());
+            }
         }
         b
     }
@@ -321,6 +324,11 @@ impl Process {
 
     /// tgkill/tkill to thread `tid` of this process.
     pub fn raise_tid(&self, tid: u32, sig: u32) -> R<()> {
+        self.raise_tid_info(tid, sig, None)
+    }
+
+    /// `raise_tid` with a siginfo (rt_tgsigqueueinfo, SIGEV_THREAD_ID timers).
+    pub fn raise_tid_info(&self, tid: u32, sig: u32, info: Option<SigInfo>) -> R<()> {
         self.job_generate(sig);
         if self.discards(sig, Some(tid)) {
             return if tid == crate::current_tid()
@@ -332,11 +340,17 @@ impl Process {
             };
         }
         if tid == crate::current_tid() {
+            if let Some(info) = info {
+                TSIG.with(|t| t.queued.lock().unwrap().insert(sig, info));
+            }
             raise_thread(sig);
             return Ok(());
         }
         let g = self.gthreads.lock().unwrap();
         let t = g.get(&tid).ok_or(engine_abi::errno::ESRCH)?;
+        if let Some(info) = info {
+            t.sig.queued.lock().unwrap().insert(sig, info);
+        }
         t.sig.pending.fetch_or(bit(sig), Ordering::SeqCst);
         drop(g);
         self.kick(sig, Some(tid));
@@ -482,6 +496,9 @@ impl Process {
         use engine_cpu::cpu::{Kick, interrupt};
         let me = crate::current_tid();
         // First those that sleep in a syscall, blocked signals too: sigwait and signalfd.
+        if tid.is_none() && self.offer_main(sig) {
+            return;
+        }
         for (t, e) in self.gthreads.lock().unwrap().iter() {
             if tid.is_none_or(|x| x == *t) {
                 e.sig.wake.set();
@@ -523,13 +540,41 @@ impl Process {
         }
     }
 
+    /// A process signal goes to the main thread if that one waits and does not block
+    /// it (Linux): wake it alone and give it a moment. True if the signal was taken.
+    fn offer_main(&self, sig: u32) -> bool {
+        if crate::current_tid() == self.pid || !crate::proctab::sleeps(self.pid) {
+            return false;
+        }
+        match self.gthreads.lock().unwrap().get(&self.pid) {
+            Some(m) if m.sig.mask.load(Ordering::SeqCst) & bit(sig) == 0 => m.sig.wake.set(),
+            _ => return false,
+        }
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            if self.sig_pending.load(Ordering::SeqCst) & bit(sig) == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The payload of thread signal `sig`, just taken: what was queued, else a tkill.
+    fn thread_info(&self, sig: u32) -> SigInfo {
+        TSIG.with(|t| t.queued.lock().unwrap().remove(&sig))
+            .unwrap_or_else(|| SigInfo {
+                uid: self.cred.lock().unwrap().uid[0],
+                ..SigInfo::tkill(sig, self.pid)
+            })
+    }
+
     /// Claims a pending signal in `set` without running its handler (sigtimedwait).
     pub fn take_pending(&self, set: u64) -> Option<SigInfo> {
         let tp = tp() & set;
         if tp != 0 {
             let sig = tp.trailing_zeros() + 1;
             tp_clear(sig);
-            return Some(SigInfo::tkill(sig, self.pid));
+            return Some(self.thread_info(sig));
         }
         loop {
             let pp = self.sig_pending.load(Ordering::SeqCst) & set;
@@ -563,26 +608,25 @@ impl Process {
         loop {
             let tp = tp() & !mask();
             let pp = self.sig_pending.load(Ordering::SeqCst) & !mask();
-            let (sig, info) = if tp != 0 {
+            let info = if tp != 0 {
                 let sig = tp.trailing_zeros() + 1;
                 tp_clear(sig);
-                (sig, SigInfo::tkill(sig, self.pid))
+                self.thread_info(sig)
             } else if pp != 0 {
                 let sig = pp.trailing_zeros() + 1;
                 if self.sig_pending.fetch_and(!bit(sig), Ordering::SeqCst) & bit(sig) == 0 {
                     continue; // another thread took it
                 }
-                let info = self.sig_info.lock().unwrap()[sig as usize]
+                self.sig_info.lock().unwrap()[sig as usize]
                     .take()
-                    .unwrap_or(SigInfo::user(sig, 0));
-                (sig, info)
+                    .unwrap_or(SigInfo::user(sig, 0))
             } else {
                 return None;
             };
             match self.deliver(ctx, info) {
                 Delivery::Handler => return None,
                 Delivery::Ignored => continue,
-                Delivery::Fatal => return Some(sig),
+                Delivery::Fatal(by) => return Some(by),
             }
         }
     }
@@ -593,7 +637,7 @@ impl Process {
             let mut s = self.sig.lock().unwrap();
             let a = s.actions[sig as usize];
             if a.handler > 1 && a.flags & SA_RESETHAND != 0 {
-                s.actions[sig as usize] = KSigaction::default();
+                s.actions[sig as usize].handler = 0; // flags and mask stay
             }
             a
         };
@@ -605,15 +649,24 @@ impl Process {
                 self.do_stop(sig);
                 return Delivery::Ignored;
             }
-            0 => return Delivery::Fatal,
+            0 => return Delivery::Fatal(sig),
             _ => {}
         }
         if act.flags & SA_RESTORER == 0 {
-            return Delivery::Fatal; // no way back from the handler
+            return Delivery::Fatal(sig); // no way back from the handler
         }
         match self.build_frame(ctx, &act, info) {
             Ok(()) => Delivery::Handler,
-            Err(_) => Delivery::Fatal, // could not write the frame: kernel forces SIGSEGV
+            // could not write the frame: the kernel forces SIGSEGV, whose handler
+            // may well run (it need not use the same stack)
+            Err(_) if sig != 11 && mask() & bit(11) == 0 => self.deliver(
+                ctx,
+                SigInfo {
+                    code: crate::timer::SI_KERNEL,
+                    ..SigInfo::user(11, 0)
+                },
+            ),
+            Err(_) => Delivery::Fatal(11),
         }
     }
 
@@ -741,6 +794,10 @@ pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
         }
         let n: [u64; 3] = read_val(&p.mem, ss)?;
         let fl = n[1] as i32;
+        // SS_AUTODISARM (bit 31) is accepted and ignored
+        if !matches!(fl & i32::MAX, 0 | SS_ONSTACK | SS_DISABLE) {
+            return Err(EINVAL);
+        }
         if fl & SS_DISABLE != 0 {
             ALTSTACK.set((0, 0, SS_DISABLE));
         } else {

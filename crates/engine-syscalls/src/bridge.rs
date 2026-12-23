@@ -261,8 +261,27 @@ fn may_reach(me: Ipv4Addr, to: Option<Ipv4Addr>) -> bool {
 
 /// Does a live container have `ip`?
 fn claimed(ip: Ipv4Addr) -> bool {
+    held(&format!("Local\\winlinux-ip-{ip}"))
+}
+
+/// Holds `name` along with whoever else holds it.
+pub(crate) fn hold(name: &str) -> Option<Claim> {
+    let name = engine_vfs::sandbox::wide(name);
+    // SAFETY: NUL-terminated name; the handle is closed by the Claim.
+    let h = unsafe {
+        windows_sys::Win32::System::Threading::CreateMutexW(
+            engine_vfs::sandbox::shared(),
+            0,
+            name.as_ptr(),
+        )
+    };
+    (!h.is_null()).then(|| Claim(h as usize))
+}
+
+/// Does anyone hold `name`?
+pub(crate) fn held(name: &str) -> bool {
     use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
-    let name = engine_vfs::sandbox::wide(format!("Local\\winlinux-ip-{ip}"));
+    let name = engine_vfs::sandbox::wide(name);
     // SAFETY: NUL-terminated name; the handle is closed by the Claim.
     let h = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };
     !h.is_null() && {
