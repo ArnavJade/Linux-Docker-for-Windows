@@ -178,7 +178,9 @@ broke a library once (F67). Better: start from known function starts (`.eh_frame
 symbols, relocations) and follow the code; patch only what was reached. `plan.rs` caches the result; its key
 contains the source, so old plans expire by themselves.
 
-**B4, faults on the guest stack: DONE for Go** (D144). Other programs with small stacks and handlers on another one could need the same (`elf::is_go` decides).
+**B4, faults on the guest stack: DONE** (D144). Every process with a SIGSEGV or SIGBUS handler with SA_ONSTACK, or a
+MAP_GROWSDOWN mapping, is watched (`watch_faults`): Go, Rust programs, CPython's faulthandler; not HotSpot. Costs
+4 ms at start and 40 us for each thread made and ended; switches and computation are as before.
 
 **D6, vDSO (2.11).** An ELF image with `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
 `__vdso_getcpu`, version `LINUX_2.6`, announced by `AT_SYSINFO_EHDR` (orig). Go needs `DT_VERDEF`. Clock from
@@ -193,8 +195,13 @@ a free register two instructions.
 Fix them when an image or [5] shows the need. "Note" = section of that name in the file of the area.
 
 **I/O and network** (`A-io-ipc.md`)
-- UDPLITE is not supported (224 errors in CPython's test_socket). F_NOTIFY is missing.
-- Data that was received before a reset is lost: Winsock drops it (test_ssl). Bridge network has no IPv6.
+- UDPLITE: EPROTONOSUPPORT, as Linux without it (7.1 removed it); CPython skips on that, older CPython fails 224 tests.
+  Plain UDP underneath would not reach a real UDP-Lite peer.
+- Data that was received before a reset is lost (test_ssl test_preauth_data_to_tls_*). Linux keeps it: recv gives the
+  data, then ECONNRESET. Winsock drops it when the RST arrives, so the receiver cannot keep it, and the sender cannot
+  know whether it was read: to match, every abortive close would have to become a FIN with a "was reset" mark in a
+  shared section, and data still on its way to the closed socket would still draw a Windows RST. Not done. Bridge
+  network has no IPv6.
 - A7 socket options: done but for IP_RECVERR / MSG_ERRQUEUE (session 14). Winsock gives
   datagrams of a shared port to one socket only, and its SO_REUSEADDR allows stealing a port (orig).
 - A socket bound to a multicast group also gets unicast to its port, as Winsock cannot bind to a group. TCP_DEFER_ACCEPT does nothing.
@@ -205,8 +212,9 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
   by Windows are silent. pidfd_getfd works for the own process only.
 
 **Processes, signals** (`B-process-signals.md`)
-- A handler on another stack does not run after a stack overflow, except in Go programs (faulthandler, JVMs with deep recursion): give `faults.rs` more programs, or a guard.
-- A profile of many busy threads is 50 % short (SIGPROF coalesces).
+- MAP_GROWSDOWN grows on a fault of guest code only: a system call buffer below the mapping is EFAULT.
+- setitimer(ITIMER_PROF) with many busy threads gives at most about 500 signals a second (Go uses per-thread
+  timers, which are right). kcmp is EPERM, also with --cap-add SYS_PTRACE.
 - Robust futexes of a process killed with SIGKILL stay locked (F110).
 - /proc/PID/fd/N of another process can be read as a link, not opened (procask.rs).
 - B12 ptrace: done (D142), only on x86-64, without: hardware breakpoints (debug registers; gdb needs `set can-use-hw-watchpoints 0`), PTRACE_O_TRACESECCOMP,
