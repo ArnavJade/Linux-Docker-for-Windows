@@ -415,11 +415,6 @@ pub fn sleeping(on: bool) {
     }
 }
 
-/// The main thread of `pid` sleeps in a blocking call.
-pub fn sleeps(pid: u32) -> bool {
-    slot(pid).is_some_and(|s| s.state.load(SeqCst) & SLEEPING != 0)
-}
-
 /// The scheduling words of `pid` (0 = this process), read and written by any
 /// process of the container: (sched, affinity, ioprio).
 pub fn sched(pid: u32) -> Option<(&'static AtomicU32, &'static AtomicU64, &'static AtomicU32)> {
@@ -531,12 +526,11 @@ pub fn files(pid: u32) -> Option<Files> {
 }
 
 fn fill(s: &Slot, p: &Process) {
-    let c = p.cred.lock().unwrap();
+    let c = p.cred.leader();
     s.uid.store(c.uid[1], SeqCst);
     s.ruid.store(c.uid[0], SeqCst);
     s.suid.store(c.uid[2], SeqCst);
     s.gid.store(c.gid[1], SeqCst);
-    drop(c);
     s.threads
         .store(p.threads.load(SeqCst).max(1) as u32, SeqCst);
     let comm = p.comm.lock().unwrap().clone();

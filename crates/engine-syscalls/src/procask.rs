@@ -1,6 +1,7 @@
 //! /proc/<pid>/{maps,smaps,auxv,fd,fdinfo,task} and prlimit64 of another process: only that
 //! one knows, so its mailbox listener is asked. The question and the answer are in a section of the one
 //! who asks, `Local\winlinux-ask-<container>-<number>`.
+use crate::vfs::OpenFile;
 use crate::vfs::VNode;
 use crate::{Process, R};
 use engine_abi::Rlimit;
@@ -118,6 +119,34 @@ const PROC: u32 = 0;
 /// Question: prlimit64 with a new limit, {resource, soft, hard, the asker's capabilities}. The
 /// answer's kind is an errno, its bytes the limit that was.
 const LIMIT: u32 = 1;
+/// Question: open file {fd}. The answer's kind is an errno, its bytes our Windows pid and the
+/// file as SCM_RIGHTS sends one.
+const FILE: u32 = 2;
+
+/// Process `pid`'s open file `fd`, the same open file description.
+pub fn file(p: &Process, pid: u32, fd: u64) -> R<Arc<OpenFile>> {
+    let (e, b) = question(&p.hostname, pid, FILE, &fd.to_le_bytes())?;
+    if e != 0 {
+        return Err(e as i32);
+    }
+    let (win, blob) = b.split_at_checked(4).ok_or(ENOENT)?;
+    let win = u32::from_le_bytes(win.try_into().unwrap());
+    crate::unix::take_fds(p, win, blob).pop().ok_or(EBADF)
+}
+
+// shortcut: the handles stay behind if the asker gave up meanwhile. Its Stdio files are the
+// asker's own host streams, which differ under `docker exec`.
+fn answer_file(p: &Process, q: &[u8]) -> (u32, Vec<u8>) {
+    let fd = <[u8; 8]>::try_from(q).map(u64::from_le_bytes);
+    match fd.map_err(|_| EINVAL).and_then(|fd| p.fd(fd)) {
+        Ok(f) => {
+            let mut b = std::process::id().to_le_bytes().to_vec();
+            b.extend(crate::unix::give_fds(&[f]));
+            (0, b)
+        }
+        Err(e) => (e as u32, vec![]),
+    }
+}
 
 /// Sets a limit of process `pid`.
 pub fn set_limit(host: &[u8], pid: u32, res: u64, new: Rlimit, caps: u64) -> R<Rlimit> {
@@ -160,6 +189,12 @@ pub fn ask(host: &[u8], pid: u32, tail: &[&[u8]]) -> R<VNode> {
     match kind {
         1 => Ok(VNode::File(b)),
         2 => Ok(VNode::Symlink(b)),
+        4 => {
+            let fd = tail
+                .last()
+                .and_then(|n| std::str::from_utf8(n).ok()?.parse().ok());
+            Ok(VNode::FdLink((pid, fd.ok_or(ENOENT)?), b))
+        }
         // each entry: type, name, 0
         3 => Ok(VNode::Dir(
             (b.split(|&c| c == 0))
@@ -178,6 +213,7 @@ pub fn answer(p: &Arc<Process>, id: u64) {
     let (kind, b) = page.take();
     let (kind, b) = match kind {
         LIMIT => answer_limit(p, &b),
+        FILE => answer_file(p, &b),
         _ => answer_proc(p, &b),
     };
     page.put(kind, &b);
@@ -190,7 +226,8 @@ fn answer_proc(p: &Process, path: &[u8]) -> (u32, Vec<u8>) {
     rest.extend(path.split(|&c| c == b'/').map(<[u8]>::to_vec));
     match crate::vfs::virt_lookup(b"proc", &rest, &p.proc_info()) {
         Ok(VNode::File(b)) => (1, b),
-        Ok(VNode::Symlink(b) | VNode::FdLink(_, b)) => (2, b),
+        Ok(VNode::Symlink(b)) => (2, b),
+        Ok(VNode::FdLink(_, b)) => (4, b),
         Ok(VNode::Dir(l)) => {
             let line = |(name, ty): (Vec<u8>, u8)| [&[ty], &name[..], &[0]].concat();
             (3, l.into_iter().flat_map(line).collect())

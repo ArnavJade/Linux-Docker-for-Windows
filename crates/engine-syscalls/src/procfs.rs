@@ -170,6 +170,9 @@ fn sysctl(key: &str, hostname: &[u8]) -> Option<String> {
             "net/core/somaxconn" => "4096".into(),
             "net/core/rmem_max" | "net/core/wmem_max" => "212992".into(),
             "net/ipv4/ip_local_port_range" => "32768\t60999".into(),
+            // as Docker sets them: every port and ping are for everybody
+            "net/ipv4/ip_unprivileged_port_start" => "0".into(),
+            "net/ipv4/ping_group_range" => "0\t2147483647".into(),
             "net/ipv4/ip_forward" => "1".into(),
             "net/ipv4/tcp_syncookies" => "1".into(),
             "net/ipv4/tcp_fin_timeout" => "60".into(),
@@ -251,6 +254,8 @@ const SYSCTL_KEYS: &[&str] = &[
     "net/core/rmem_max",
     "net/core/wmem_max",
     "net/ipv4/ip_local_port_range",
+    "net/ipv4/ip_unprivileged_port_start",
+    "net/ipv4/ping_group_range",
     "net/ipv4/ip_forward",
     "net/ipv4/tcp_syncookies",
     "net/ipv4/tcp_fin_timeout",

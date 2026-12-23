@@ -323,8 +323,9 @@ impl Futexes {
 
     /// FUTEX_LOCK_PI / TRYLOCK_PI (`try_only`): take the lock word for the calling
     /// thread (keeping FUTEX_OWNER_DIED, which glibc turns into EOWNERDEAD) or sleep
-    /// with FUTEX_WAITERS set until `unlock_pi` hands it over. `owner_alive` (private
-    /// futexes) gives ESRCH for an owner tid that does not exist, as Linux does.
+    /// with FUTEX_WAITERS set until `unlock_pi` hands it over. `owner_alive` gives ESRCH
+    /// for an owner tid that does not exist, as Linux does; an owner that dies while we
+    /// wait for it (shared futexes) leaves the lock to us, with FUTEX_OWNER_DIED.
     /// No priority inheritance: Windows thread priorities are left alone.
     /// shortcut: a signal does not interrupt the wait (Linux restarts LOCK_PI after the
     /// handler anyway); it is delivered once the lock is taken. `aborted` ends it (exec).
@@ -335,7 +336,7 @@ impl Futexes {
         word: &AtomicU32,
         deadline: Option<Instant>,
         try_only: bool,
-        owner_alive: Option<&dyn Fn(u32) -> bool>,
+        owner_alive: &dyn Fn(u32) -> bool,
         aborted: &dyn Fn() -> bool,
         cross: Option<Cross>,
     ) -> Result<(), i32> {
@@ -364,7 +365,7 @@ impl Futexes {
                         }
                         continue;
                     }
-                    if owner_alive.is_some_and(|f| !f(owner)) {
+                    if !owner_alive(owner) {
                         return Err(ESRCH);
                     }
                     if try_only {
@@ -385,11 +386,24 @@ impl Futexes {
                 }
                 enqueue(&mut q, addr, !0, true)
             };
-            // An owner in another process unlocks without seeing our queue.
-            let free = || word.load(Ordering::SeqCst) & FUTEX_TID_MASK == 0;
+            // An owner in another process unlocks, or dies, without seeing our queue.
+            let gone = |v: u32| v & FUTEX_TID_MASK != 0 && !owner_alive(v & FUTEX_TID_MASK);
+            let free = || {
+                let v = word.load(Ordering::SeqCst);
+                v & FUTEX_TID_MASK == 0 || gone(v)
+            };
             self.sleep(&w, deadline, aborted, cross, &free)?;
-            if word.load(Ordering::SeqCst) & FUTEX_TID_MASK == me {
+            let v = word.load(Ordering::SeqCst);
+            if v & FUTEX_TID_MASK == me {
                 return Ok(()); // handed over by unlock_pi
+            }
+            let mine = me | FUTEX_OWNER_DIED | FUTEX_WAITERS;
+            if gone(v)
+                && word
+                    .compare_exchange(v, mine, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                return Ok(());
             }
         }
     }

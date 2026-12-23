@@ -1176,6 +1176,11 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 let f = OpenFile::new(FileKind::Netlink(n), O_RDWR | (ty & O_NONBLOCK));
                 return ok(p.fds.lock().unwrap().insert(f, ty & O_CLOEXEC != 0)?);
             }
+            const CAP_NET_RAW: u32 = 13;
+            let raw = ty & 0xf == 3 && a[2] as i32 > 0 && matches!(a[0], AF_INET | AF_INET6);
+            if raw && !p.cred.lock().unwrap().cap(CAP_NET_RAW) {
+                return Err(EPERM); // whatever Windows thinks of us
+            }
             let s = Sock::new(a[0], ty, a[2] as i32)?;
             let f = OpenFile::new(FileKind::Socket(s), O_RDWR | (ty & O_NONBLOCK));
             ok(p.fds.lock().unwrap().insert(f, ty & O_CLOEXEC != 0)?)

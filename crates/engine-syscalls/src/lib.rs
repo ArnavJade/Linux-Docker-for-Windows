@@ -4,6 +4,7 @@ pub mod aio;
 pub mod arm64;
 pub mod bridge;
 pub mod cgroup;
+mod cred;
 mod dest;
 mod eventfd;
 pub mod events;
@@ -95,11 +96,13 @@ pub struct Caps {
     /// Securebits: `SEC_*` and their locks (the bit above each).
     pub sec: u32,
     pub nnp: bool,
+    /// The set the container was made with (--cap-add, --cap-drop, --privileged).
+    pub container: u64,
 }
 
-impl Default for Caps {
-    fn default() -> Self {
-        let c = DOCKER_CAPS;
+impl Caps {
+    /// Root's, in a container made with the set `c`.
+    pub fn of(c: u64) -> Caps {
         Caps {
             eff: c,
             perm: c,
@@ -108,7 +111,14 @@ impl Default for Caps {
             amb: 0,
             sec: 0,
             nnp: false,
+            container: c,
         }
+    }
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Caps::of(DOCKER_CAPS)
     }
 }
 
@@ -118,7 +128,7 @@ pub const SEC_KEEP_CAPS: u32 = 1 << 4;
 pub const SEC_NO_AMBIENT_RAISE: u32 = 1 << 6;
 
 /// [real, effective, saved] uid and gid + supplementary groups.
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Cred {
     pub uid: [u32; 3],
     pub gid: [u32; 3],
@@ -268,7 +278,7 @@ pub struct Process {
     pub umask: AtomicU32,
     /// Credentials. shortcut: tracked and reported only; file permission checks are
     /// not enforced (every process acts as root on the overlay).
-    pub cred: Mutex<Cred>,
+    pub cred: cred::Creds,
     pub sig: Mutex<Signals>,
     pub hostname: Vec<u8>,
     /// prctl(PR_SET_PDEATHSIG) signal (0 = none); not inherited by fork.
@@ -291,6 +301,8 @@ pub struct Process {
     pub hard_exit: fn(Exit) -> !,
     /// Process-directed pending signals (bit sig-1) and their siginfo.
     pub sig_pending: std::sync::atomic::AtomicU64,
+    /// Those of them that the main thread takes (`reserve_for_leader`).
+    sig_reserved: std::sync::atomic::AtomicU64,
     pub sig_info: Mutex<signal::Queue>,
     pub timers: timer::Timers,
     /// Live guest threads by tid (signal targeting, async injection).
@@ -371,7 +383,7 @@ impl Process {
             comm: Mutex::new(Vec::new()),
             environ: Mutex::new(Vec::new()),
             umask: AtomicU32::new(0o022),
-            cred: Mutex::new(Cred::default()),
+            cred: Default::default(),
             sig: Mutex::new(Signals {
                 actions: [KSigaction::default(); 65],
             }),
@@ -389,6 +401,7 @@ impl Process {
 
             hard_exit: exit_docker,
             sig_pending: Default::default(),
+            sig_reserved: Default::default(),
             sig_info: Default::default(),
             timers: Default::default(),
             gthreads: Default::default(),
@@ -535,7 +548,7 @@ impl Process {
             }
         }
         sigs[0] = tids.get(&self.pid).map_or(0, |t| t.blocked);
-        let c = self.cred.lock().unwrap();
+        let c = self.cred.leader();
         let me = crate::proctab::Info {
             pid: self.pid,
             winpid: std::process::id(),
@@ -554,7 +567,6 @@ impl Process {
             sigs,
             ..row
         };
-        drop(c);
         ProcInfo {
             me,
             vsize,
@@ -713,19 +725,21 @@ impl Process {
         flags: u32,
     ) -> R<(Program, Vec<u8>, engine_vfs::inode::Inode)> {
         use engine_abi::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
-        let of_fd = |fd: i32| match self.fd_node(fd as u64) {
+        let of_node = |n| match n {
             Ok((comps, node)) => Ok(Target::Ov { comps, node }),
             Err(EPERM) => Err(EACCES), // not a regular file
             Err(e) => Err(e),
         };
         let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
         let target = match path {
-            b"" if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD => of_fd(dirfd)?,
+            b"" if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD => {
+                of_node(self.fd_node(dirfd as u64))?
+            }
             _ => match self.lookup(dirfd, path, follow)? {
                 Target::Virt {
                     node: vfs::VNode::FdLink(fd, _),
                     ..
-                } if follow => of_fd(fd)?,
+                } if follow => of_node(self.file_node(&*self.link_file(fd)?))?,
                 t => t,
             },
         };
@@ -841,6 +855,7 @@ impl Process {
         // Point of no return: end the other threads (Linux de_thread), then tear
         // down the old image they could still be running in.
         self.zap_other_threads();
+        self.cred.exec();
         *self.loan.lock().unwrap() = None; // the parent goes on
         for (s, v) in self.mem.vmas() {
             self.cpu().on_code_invalidate(s, v.end - s);
@@ -981,6 +996,7 @@ impl Process {
     /// Runs the guest's main thread until the process exits; returns how it ended.
     pub fn run(self: &Arc<Self>, ctx: Box<ThreadCtx>) -> Exit {
         TID.set(self.pid);
+        self.cred.set_leader(self.pid);
         self.threads.fetch_add(1, Ordering::SeqCst);
         crate::tty::attach(self);
         crate::sigbox::listen(self);
@@ -1054,6 +1070,29 @@ impl Process {
                 .is_ok_and(|n| self.may(&n.inode, perm::MAY_WRITE).is_ok())
     }
 
+    /// Kicks the other threads out of guest code; `ENDING` parks them there.
+    fn stop_others(&self) {
+        let me = TID.get();
+        for _ in 0..50 {
+            let mut retry = false;
+            let Ok(g) = self.gthreads.try_lock() else {
+                return;
+            };
+            for (_, e) in g.iter().filter(|(t, _)| **t != me) {
+                // SAFETY: entries are removed (under this lock) before their thread exits
+                // or frees its ctx, so handle and ctx are live.
+                let k =
+                    unsafe { engine_cpu::cpu::interrupt(e.handle as _, e.ctx as *mut ThreadCtx) };
+                retry |= k == engine_cpu::cpu::Kick::Retry;
+            }
+            drop(g);
+            if !retry {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Ends the whole process from any thread (exit_group with other threads alive,
     /// fatal signal). Closes the fds first: Windows resets sockets left open at
     /// ExitProcess (peer sees RST and loses unread data) instead of sending FIN (B-G10).
@@ -1064,6 +1103,8 @@ impl Process {
             std::thread::sleep(std::time::Duration::from_secs(5));
         }
         ENDER.set(true);
+        // as on Linux, the threads stop before what they hold is let go of
+        self.stop_others();
         // Another thread may hold the table: give up after ~100 ms, never deadlock.
         for _ in 0..100 {
             let fds = match self.fds.try_lock() {
@@ -1098,6 +1139,7 @@ impl Process {
         let comm = self.comm_of(current_tid());
         let epoch = EPOCH.get();
         self.threads.fetch_add(1, Ordering::SeqCst);
+        self.cred.born(tid);
         std::thread::Builder::new()
             .name(format!("guest-{tid}"))
             .stack_size(1 << 20)
@@ -1116,6 +1158,7 @@ impl Process {
             .map(|_| ())
             .map_err(|_| {
                 self.threads.fetch_sub(1, Ordering::SeqCst);
+                self.cred.gone(tid);
                 EAGAIN
             })
     }
@@ -1135,6 +1178,7 @@ impl Process {
         if ct != 0 && guest::write_val(&self.mem, ct, &0u32).is_ok() {
             let _ = self.futex.wake(ct, 1, !0);
         }
+        self.cred.gone(TID.get());
         self.threads.fetch_sub(1, Ordering::SeqCst);
     }
 

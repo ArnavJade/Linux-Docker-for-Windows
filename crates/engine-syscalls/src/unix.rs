@@ -2242,7 +2242,7 @@ fn last_handle(h: HANDLE) -> bool {
 }
 
 /// SCM_RIGHTS receive side: pulls the handles out of the sender (Windows pid `win_pid`).
-fn take_fds(p: &Process, win_pid: u32, blob: &[u8]) -> Vec<Arc<OpenFile>> {
+pub(crate) fn take_fds(p: &Process, win_pid: u32, blob: &[u8]) -> Vec<Arc<OpenFile>> {
     // SAFETY: plain process open; the handle is closed below.
     let src = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, win_pid) };
     let _src = (!src.is_null()).then(|| Handle(src));

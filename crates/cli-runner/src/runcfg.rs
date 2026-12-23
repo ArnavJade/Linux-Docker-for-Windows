@@ -23,6 +23,93 @@ pub fn merge_cmd(
     }
 }
 
+/// CAP_n by number.
+const CAPS: [&str; 41] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "SETPCAP",
+    "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE",
+    "NET_BROADCAST",
+    "NET_ADMIN",
+    "NET_RAW",
+    "IPC_LOCK",
+    "IPC_OWNER",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_CHROOT",
+    "SYS_PTRACE",
+    "SYS_PACCT",
+    "SYS_ADMIN",
+    "SYS_BOOT",
+    "SYS_NICE",
+    "SYS_RESOURCE",
+    "SYS_TIME",
+    "SYS_TTY_CONFIG",
+    "MKNOD",
+    "LEASE",
+    "AUDIT_WRITE",
+    "AUDIT_CONTROL",
+    "SETFCAP",
+    "MAC_OVERRIDE",
+    "MAC_ADMIN",
+    "SYSLOG",
+    "WAKE_ALARM",
+    "BLOCK_SUSPEND",
+    "AUDIT_READ",
+    "PERFMON",
+    "BPF",
+    "CHECKPOINT_RESTORE",
+];
+
+/// The container's capability set from `--cap-add`, `--cap-drop` and `--privileged`, as
+/// Docker computes it (moby's TweakCapabilities).
+pub fn cap_set(add: &[String], drop: &[String], privileged: bool) -> Result<u64, String> {
+    const ALL: u64 = (1 << CAPS.len()) - 1;
+    let set = |names: &[String]| {
+        names.iter().try_fold((0u64, false), |(set, all), n| {
+            let n = n.to_ascii_uppercase();
+            let n = n.strip_prefix("CAP_").unwrap_or(&n);
+            if n == "ALL" {
+                return Ok((set, true));
+            }
+            let i = CAPS.iter().position(|c| *c == n);
+            let i = i.ok_or_else(|| format!("unknown capability: {n}"))?;
+            Ok::<_, String>((set | 1 << i, all))
+        })
+    };
+    let ((add, add_all), (drop, drop_all)) = (set(add)?, set(drop)?);
+    Ok(if privileged {
+        ALL
+    } else if add_all {
+        ALL & !drop
+    } else if drop_all {
+        add
+    } else {
+        engine_syscalls::DOCKER_CAPS & !drop | add
+    })
+}
+
+/// False with `--security-opt seccomp=unconfined`. Other options of Docker's are not acted on.
+pub fn confined(security_opt: &[String]) -> Result<bool, String> {
+    let mut confined = true;
+    for o in security_opt {
+        match o.split_once(['=', ':']) {
+            Some(("seccomp", "unconfined")) => confined = false,
+            Some(("seccomp", "builtin")) => confined = true,
+            Some(("seccomp", _)) => return Err("custom seccomp profiles are not supported".into()),
+            _ => {}
+        }
+    }
+    Ok(confined)
+}
+
 fn key(e: &str) -> &str {
     e.split_once('=').map_or(e, |(k, _)| k)
 }
@@ -175,6 +262,29 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn capability_sets_follow_docker() {
+        let set = |add: &[&str], drop: &[&str], p| cap_set(&v(add), &v(drop), p);
+        let default = engine_syscalls::DOCKER_CAPS;
+        assert_eq!(set(&[], &[], false), Ok(default));
+        assert_eq!(
+            set(&["sys_admin"], &["CAP_CHOWN"], false),
+            Ok(default & !1 | 1 << 21)
+        );
+        assert_eq!(set(&["CAP_KILL"], &["all"], false), Ok(1 << 5));
+        assert_eq!(set(&["ALL"], &["CHOWN"], false), Ok((1 << 41) - 2));
+        assert_eq!(set(&[], &["ALL"], true), Ok((1 << 41) - 1));
+        assert!(set(&["NOPE"], &[], false).is_err());
+    }
+
+    #[test]
+    fn security_opt_lifts_the_seccomp_profile() {
+        let of = |o: &[&str]| confined(&v(o));
+        assert_eq!(of(&["no-new-privileges"]), Ok(true));
+        assert_eq!(of(&["seccomp:unconfined"]), Ok(false));
+        assert!(of(&["seccomp=profile.json"]).is_err());
     }
 
     #[test]

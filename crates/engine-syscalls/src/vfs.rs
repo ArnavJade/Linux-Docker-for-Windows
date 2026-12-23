@@ -32,6 +32,9 @@ pub enum Stdio {
     Err,
 }
 
+/// The descriptor behind a /proc/<pid>/fd link: (pid, or 0 for our own; fd).
+pub type FdRef = (u32, i32);
+
 /// A virtual (synthesized) filesystem object.
 #[derive(Clone, Debug)]
 pub enum VNode {
@@ -40,7 +43,7 @@ pub enum VNode {
     Symlink(Vec<u8>),
     Dev(Dev),
     /// /proc/self/fd/N: reads as a symlink to `path`, opens as the fd's open file.
-    FdLink(i32, Vec<u8>),
+    FdLink(FdRef, Vec<u8>),
     /// /dev/ptmx (opens a new pty master) and /dev/pts/N, N >= 1 (pty.rs).
     Ptmx,
     Pts(u32),
@@ -1450,7 +1453,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"fd", n] => {
                     let fd = fd_name(n).ok_or(ENOENT)?;
                     VNode::FdLink(
-                        fd,
+                        (0, fd),
                         pi.fd_paths
                             .iter()
                             .find(|(f, _)| *f == fd)
@@ -1670,7 +1673,24 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
         [b"mountinfo"] => VNode::File(mountinfo(&pi.mounts).into_bytes()),
         [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
         [b"statm"] => VNode::File(crate::proctab::statm(&i, 0).into_bytes()),
-        [b"status"] => VNode::File(crate::proctab::status(&i, 0, 0).into_bytes()),
+        [b"status"] => {
+            // shortcut: the container's set for another root process, none otherwise
+            let mut i = i.clone();
+            if let Some(me) = &pi.me.cred {
+                let mut caps = crate::Caps::of(me.caps.container);
+                if i.uid != 0 {
+                    (caps.eff, caps.perm) = (0, 0);
+                }
+                let (uid, gid, caps) = ([i.uid; 3], [i.gid; 3], caps);
+                i.cred = Some(crate::Cred {
+                    uid,
+                    gid,
+                    caps,
+                    ..Default::default()
+                });
+            }
+            VNode::File(crate::proctab::status(&i, 0, 0).into_bytes())
+        }
         [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
         [b"cmdline"] => VNode::File(i.cmdline),
         [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),

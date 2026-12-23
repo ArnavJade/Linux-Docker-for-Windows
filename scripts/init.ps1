@@ -113,7 +113,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-debian-pipeline' '^there$' { & $wl run debian:bookworm-slim bash -c 'echo hello-world | sed s/world/there/ | cut -d- -f2 | cat' }
     Invoke-Expect 's3-sigpipe' '^y$' { & $wl run alpine:3.20 sh -c 'yes | head -1' }
     Invoke-Expect 's3-net-fixture' '^net OK$' { & $wl run --host-elf target/fixtures/net alpine:3.20 }
-    Invoke-Expect 's3-sockets-fixture' '^sockets OK$' { & $wl run --host-elf target/fixtures/sockets alpine:3.20 }
+    Invoke-Expect 's3-sockets-fixture' '^sockets OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/sockets alpine:3.20 }
     Invoke-Expect 's3-inet-fixture' '^inet OK$' { & $wl run --host-elf target/fixtures/inet alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
@@ -129,7 +129,7 @@ if ($Stage -ge 0) {
     # wait/auto-reap/pgrp selectors, signal right after fork, init survives kill -9, FIN at exit
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }
     # zombies and S state in /proc, subreaper/orphans, CLONE_PARENT, kill permissions
-    Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --host-elf target/fixtures/procs alpine:3.20 }
+    Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/procs alpine:3.20 }
     # faults and signals on small stacks (Go) write nothing below the stack pointer
     Invoke-Expect 's3-gostack-fixture' '^gostack OK$' { & $wl run --host-elf target/fixtures/gostack alpine:3.20 }
     # a used-up stack still reaches the SIGSEGV handler on the alternate stack
@@ -145,7 +145,7 @@ if ($Stage -ge 0) {
     # seccomp filters (D99): nnp/EACCES, ERRNO, TRAP siginfo, KILL_PROCESS, fork inheritance, strict
     Invoke-Expect 's3-seccomp-fixture' '^seccomp OK$' { & $wl run --host-elf target/fixtures/seccomp alpine:3.20 }
     Invoke-Expect 's3-splice-fixture' '^splice OK$' { & $wl run --host-elf target/fixtures/splice alpine:3.20 }
-    Invoke-Expect 's3-fileops-fixture' '^fileops OK$' { & $wl run --host-elf target/fixtures/fileops alpine:3.20 }
+    Invoke-Expect 's3-fileops-fixture' '^fileops OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/fileops alpine:3.20 }
     Invoke-Expect 's3-fsem-fixture' '^fsem OK$' { & $wl run --host-elf target/fixtures/fsem alpine:3.20 }
     Invoke-Expect 's3-memfd-fixture' '^memfd OK$' { & $wl run --host-elf target/fixtures/memfd alpine:3.20 }
     # MariaDB 11: entrypoint init (temp server), InnoDB redo log via MAP_SHARED_VALIDATE mmap, gosu
@@ -160,9 +160,13 @@ if ($Stage -ge 0) {
     # chroot(2): absolute paths, .. and symlinks stay inside; inherited by fork
     Invoke-Expect 's3-chroot-fixture' '^chroot OK$' { & $wl run --host-elf target/fixtures/chroot alpine:3.20 }
     Invoke-Expect 's3-perm-fixture' '^perm OK$' { & $wl run --host-elf target/fixtures/perm alpine:3.20 }
+    # --cap-drop / --cap-add as in docker: the sets of root and what hangs on them
+    Invoke-Expect 's3-cap-options' '^0000000000000001-chowned-denied$' { & $wl run --cap-drop ALL --cap-add CHOWN alpine:3.20 sh -c 'printf %s- $(awk ''/CapEff/ {print $2}'' /proc/self/status); touch /tmp/a; chown 5:5 /tmp/a && printf chowned-; chmod 0 /tmp/a 2>/dev/null || echo denied' }
+    # what Docker's default seccomp profile refuses (the fixtures above that call such run without it)
+    Invoke-Expect 's3-seccomp-profile' '^conform OK$' { & $wl run --host-elf target/fixtures/conform alpine:3.20 /conform profile }
     Invoke-Expect 's3-dac-nobody' '^denied-denied-ok$' { & $wl run --user nobody alpine:3.20 sh -c 'cat /etc/shadow 2>/dev/null || printf denied-; touch /x 2>/dev/null || printf denied-; touch /tmp/y && echo ok' }
     # pidfd_open/send_signal/waitid(P_PIDFD), clone3 thread + fork + CLONE_PIDFD (B7/B8)
-    Invoke-Expect 's3-pidfd-fixture' '^pidfd OK$' { & $wl run --host-elf target/fixtures/pidfd alpine:3.20 }
+    Invoke-Expect 's3-pidfd-fixture' '^pidfd OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/pidfd alpine:3.20 }
     # shared memory at any page, files that change size under a mapping, mlock, mseal (D1, D2)
     Invoke-Expect 's3-mapping-fixture' '^mapping OK$' { & $wl run --host-elf target/fixtures/mapping alpine:3.20 }
     # SysV semaphores and message queues; shared memory outlives its creator (A15)
@@ -176,7 +180,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-rlimits-fixture' '^rlimits OK$' { & $wl run --host-elf target/fixtures/rlimits alpine:3.20 }
     Invoke-Expect 's3-futex-ops-fixture' '^futex_ops OK$' { & $wl run --host-elf target/fixtures/futex_ops alpine:3.20 }
     # flags, errors and order of checks in open/exec/clone/futex/wait/mmap, fault siginfo
-    Invoke-Expect 's3-conform-fixture' '^conform OK$' { & $wl run --host-elf target/fixtures/conform alpine:3.20 }
+    Invoke-Expect 's3-conform-fixture' '^conform OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/conform alpine:3.20 }
     Invoke-Expect 's3-ptrace-fixture' '^ptrace OK$' { & $wl run --host-elf target/fixtures/ptrace alpine:3.20 }
     Invoke-Expect 's3-fdident-fixture' '^fdident OK$' { & $wl run --host-elf target/fixtures/fdident alpine:3.20 }
     Invoke-Expect 's3-inotify-fixture' '^inotify OK$' { & $wl run --host-elf target/fixtures/inotify alpine:3.20 }

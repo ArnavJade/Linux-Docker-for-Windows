@@ -213,7 +213,7 @@ impl Process {
             Target::Virt {
                 node: VNode::FdLink(fd, _),
                 ..
-            } if follow => Ok(self.fstat_file(&*self.fd(fd as u64)?)),
+            } if follow => Ok(self.fstat_file(&*self.link_file(fd)?)),
             Target::Virt { path, node } => Ok(virt_stat(&path, &node)),
         }
     }
@@ -258,7 +258,22 @@ impl Process {
 
     /// The overlay object of an fd (as it is now), for fchmod/fchown/futimens.
     pub(crate) fn fd_node(&self, fd: u64) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
-        let f = self.fd(fd)?;
+        self.file_node(&*self.fd(fd)?)
+    }
+
+    /// The file behind a /proc/<pid>/fd link; another process's takes ptrace access.
+    pub(crate) fn link_file(&self, (pid, fd): crate::vfs::FdRef) -> R<Arc<OpenFile>> {
+        if pid == 0 {
+            return self.fd(fd as u64);
+        }
+        let i = crate::proctab::get(pid).ok_or(ENOENT)?;
+        if !crate::procself::may_access(self, &i) {
+            return Err(EACCES);
+        }
+        crate::procask::file(self, pid, fd as u64)
+    }
+
+    pub(crate) fn file_node(&self, f: &OpenFile) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
         if let Some((comps, node)) = f.fifo.get() {
             let live = self.vfs.ov.refresh(comps, node);
             return Ok((comps.clone(), live.unwrap_or_else(|| node.clone())));
@@ -306,7 +321,7 @@ impl Process {
             Target::Virt {
                 node: VNode::FdLink(fd, _),
                 ..
-            } if follow => self.fd_node(fd as u64),
+            } if follow => self.file_node(&*self.link_file(fd)?),
             Target::Virt { .. } => Err(EPERM),
         }
     }
@@ -485,7 +500,7 @@ impl Process {
                 node: VNode::FdLink(fd, _),
                 ..
             } => {
-                let f = self.fd(fd as u64)?;
+                let f = self.link_file(fd)?;
                 if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
                     return Err(ELOOP);
                 }
@@ -503,7 +518,7 @@ impl Process {
                 if f.seals.is_some() && flags & O_PATH == 0 {
                     crate::memfd::reopen(self, &f, flags)?
                 } else if flags & O_PATH == 0
-                    && let Ok((comps, node)) = self.fd_node(fd as u64)
+                    && let Ok((comps, node)) = self.file_node(&f)
                 {
                     if node.inode.is_symlink() {
                         return Err(ELOOP);
@@ -1234,6 +1249,14 @@ pub(crate) fn console_size() -> (u16, u16) {
 
 /// prlimit64/getrlimit/setrlimit on this process; `pid` 0 = self.
 /// clock_gettime of clock `id`.
+/// The _ALARM clocks wake a suspended machine, which takes CAP_WAKE_ALARM.
+fn wake_alarm(p: &Process, clock: u32) -> R<()> {
+    if matches!(clock, 8 | 9) && !p.cred.lock().unwrap().cap(crate::perm::CAP_WAKE_ALARM) {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
 pub(crate) fn clock_time(p: &Process, id: u32) -> R<std::time::Duration> {
     Ok(match id {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE | 8 | 11 => now(), // _ALARM, TAI
@@ -1726,7 +1749,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             // is behind it is the C library's), THREAD_ID 4
             match a[0] as u32 {
                 4..=6 => return Err(EOPNOTSUPP),
-                c => _ = clock_time(p, c)?,
+                c => {
+                    _ = clock_time(p, c)?;
+                    wake_alarm(p, c)?;
+                }
             }
             let (sig, value, tid) = if a[1] == 0 {
                 (14, None, None)
@@ -1780,6 +1806,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             {
                 return Err(EINVAL);
             }
+            wake_alarm(p, a[0] as u32)?;
             let t = crate::timer::TimerFd::new(a[0] as u32);
             let f = OpenFile::new(FileKind::TimerFd(t), O_RDWR | (a[1] as u32 & O_NONBLOCK));
             ok(p.fds
@@ -1890,9 +1917,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         424 => ok(crate::sigsend::pidfd_send_signal(
             p, a[0], a[1], a[2], a[3],
         )?),
-        // shortcut: pidfd_getfd (needs a handle-level fd transfer between processes), until asked for.
-        // pidfd_getfd. shortcut: only from ourselves; from another process it needs
-        // that process to hand the file over, as SCM_RIGHTS does
+        // pidfd_getfd: the same open file description, as SCM_RIGHTS passes it
         438 => {
             let f = p.fd(a[0])?;
             let FileKind::PidFd(q) = &f.kind else {
@@ -1904,10 +1929,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if q.exited() {
                 return Err(ESRCH);
             }
-            if q.pid != p.pid {
-                return Err(EPERM);
-            }
-            let file = p.fd(a[1])?;
+            let other = if q.pid == p.pid { 0 } else { q.pid };
+            let file = p.link_file((other, a[1] as i32)).map_err(|e| match e {
+                EACCES => EPERM,
+                e => e,
+            })?;
             ok(p.fds.lock().unwrap().insert(file, true)?)
         }
         22 | 293 => {
@@ -2978,6 +3004,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 _ => {}
             }
             let d = read_ts(p, a[2])?;
+            wake_alarm(p, a[0] as u32)?;
             let d = if a[1] & 1 != 0 {
                 // TIMER_ABSTIME
                 let base = if a[0] as u32 == CLOCK_REALTIME {
@@ -3512,10 +3539,21 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         // SAFETY: aligned and mapped writable (checked above), accessed atomically.
         Ok(unsafe { AtomicU32::from_ptr(a[4] as *mut u32) })
     };
-    // PI owner check: a private futex's owner tid must be one of our threads.
+    // PI owner check: a private futex's owner tid must be one of our threads. A shared one's
+    // may be anywhere, and of another process only the main thread can be looked up.
     let alive = |t: u32| p.gthreads.lock().unwrap().contains_key(&t);
-    let owner_alive =
-        |cross: Option<Cross>| cross.is_none().then_some(&alive as &dyn Fn(u32) -> bool);
+    let alive_shared = |t: u32| {
+        alive(t)
+            || !t.is_multiple_of(4) // shortcut: another process's thread is taken as alive
+            || crate::proctab::get(t).is_some_and(|i| !i.zombie())
+    };
+    let owner_alive = |cross: Option<Cross>| -> &dyn Fn(u32) -> bool {
+        if cross.is_none() {
+            &alive
+        } else {
+            &alive_shared
+        }
+    };
     match op & 0x7f {
         0 | 9 => {
             let bitset = if op & 0x7f == 9 { a[5] as u32 } else { !0 };
@@ -3687,7 +3725,7 @@ pub(crate) fn xattr_node(
         Target::Virt {
             node: VNode::FdLink(fd, _),
             ..
-        } if variant == 0 => p.fd_node(fd as u64).map_err(|_| EOPNOTSUPP),
+        } if variant == 0 => p.file_node(&*p.link_file(fd)?).map_err(|_| EOPNOTSUPP),
         Target::Virt { .. } => Err(EOPNOTSUPP),
     }
 }

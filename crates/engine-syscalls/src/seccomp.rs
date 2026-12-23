@@ -8,7 +8,7 @@
 //! NEW_LISTENER is EINVAL). Upgrade when a workload installs per-thread filters.
 use crate::R;
 use engine_abi::errno::*;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
@@ -36,6 +36,53 @@ pub struct Insn {
 /// 0 = disabled, 1 = strict, 2 = filter (PR_GET_SECCOMP).
 static MODE: AtomicU8 = AtomicU8::new(0);
 static FILTERS: RwLock<Vec<Arc<Vec<Insn>>>> = RwLock::new(Vec::new());
+/// The capability set of a container under Docker's default profile, or `UNCONFINED`.
+static PROFILE: AtomicU64 = AtomicU64::new(UNCONFINED);
+const UNCONFINED: u64 = u64::MAX;
+
+/// Puts the process, and its children, under Docker's default profile. `caps` is the set the
+/// container was made with: Docker writes the profile for it, whatever a thread drops later.
+pub fn confine(caps: u64) {
+    PROFILE.store(caps, Ordering::Relaxed);
+}
+
+/// The error Docker's default profile (moby: seccomp/default.json) has for a call, only for
+/// those that would be answered differently without it.
+fn profile(x86: u64, args: &[u64; 6]) -> Option<i32> {
+    use crate::perm::CAP_SYS_ADMIN;
+    const CAP_SYS_PTRACE: u32 = 19;
+    const CAP_SYS_NICE: u32 = 23;
+    let caps = PROFILE.load(Ordering::Relaxed);
+    if caps == UNCONFINED {
+        return None;
+    }
+    let lacks = |c: u32| caps & (1 << c) == 0;
+    let refused = match x86 {
+        // uselib ustat sysfs _sysctl create_module get_kernel_syms query_module nfsservctl
+        // getpmsg putpmsg afs_syscall tuxcall security vserver migrate_pages move_pages
+        134 | 136 | 139 | 156 | 174 | 177 | 178 | 180..=185 | 236 | 256 | 279 => true,
+        // mbind set_mempolicy get_mempolicy set_mempolicy_home_node
+        237..=239 | 450 => lacks(CAP_SYS_NICE),
+        // pidfd_getfd process_madvise
+        438 | 440 => lacks(CAP_SYS_PTRACE),
+        // lookup_dcookie unshare lsm_get_self_attr lsm_set_self_attr lsm_list_modules
+        212 | 272 | 459..=461 => lacks(CAP_SYS_ADMIN),
+        // clone with a new namespace
+        56 => args[0] & 0x7e02_0000 != 0 && lacks(CAP_SYS_ADMIN),
+        // clone3, whose flags a filter cannot see: the C library goes on with clone
+        435 => return lacks(CAP_SYS_ADMIN).then_some(ENOSYS),
+        // personality
+        135 => !matches!(args[0], 0 | 8 | 0x20000 | 0x20008 | 0xffff_ffff),
+        // socket, by address family
+        41 => {
+            !matches!(args[0], 0..=2 | 7..=10 | 13..=18 | 21 | 22 | 24 | 26..=33 | 35 | 36 | 39 | 41..=45)
+        }
+        // socketpair
+        53 => !matches!(args[0], 1 | 30),
+        _ => false,
+    };
+    refused.then_some(EPERM)
+}
 
 pub enum Verdict {
     Allow,
@@ -53,6 +100,14 @@ pub fn mode() -> u8 {
 
 /// `nr` is the number the program used (arm64 has its own), `x86` the same call's.
 pub fn check(arm: bool, nr: u64, x86: u64, ip: u64, args: &[u64; 6]) -> Verdict {
+    match own(arm, nr, x86, ip, args) {
+        Verdict::Allow => profile(x86, args).map_or(Verdict::Allow, Verdict::Errno),
+        v => v,
+    }
+}
+
+/// What the program's own strict mode or filters say.
+fn own(arm: bool, nr: u64, x86: u64, ip: u64, args: &[u64; 6]) -> Verdict {
     match mode() {
         0 => return Verdict::Allow,
         1 => {
@@ -236,6 +291,7 @@ pub fn action_avail(act: u32) -> R<()> {
 /// Fork snapshot: mode, then each filter as (len, sock_filter bytes).
 pub fn save() -> Vec<u8> {
     let mut o = vec![mode()];
+    o.extend(PROFILE.load(Ordering::Relaxed).to_le_bytes());
     for f in FILTERS.read().unwrap().iter() {
         o.extend((f.len() as u32).to_le_bytes());
         for i in f.iter() {
@@ -248,9 +304,13 @@ pub fn save() -> Vec<u8> {
 }
 
 pub fn load(b: &[u8]) {
-    let Some((&m, mut rest)) = b.split_first() else {
+    let Some((&m, rest)) = b.split_first() else {
         return;
     };
+    let Some((caps, mut rest)) = rest.split_first_chunk() else {
+        return;
+    };
+    confine(u64::from_le_bytes(*caps));
     let mut f = FILTERS.write().unwrap();
     while rest.len() >= 4 {
         let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize * 8;
