@@ -116,6 +116,7 @@ fn encode_file<T: Write>(
             o.u64(mtx)?;
             // OFD/flock locks belong to the description, which the receiver shares
             o.u64(f.lock.share(child))?;
+            o.u64(f.seals.as_ref().map_or(0, |s| put_h(s.handle())))?;
         }
         FileKind::Dir { comps, .. } => {
             o.u64(1)?;
@@ -286,8 +287,15 @@ fn decode_file<T: Read>(
             };
             // shortcut: a handle that could not be duplicated (SCM_RIGHTS sender already
             // gone) falls back to re-opening by path; an unlinked file is then lost.
-            let f = f.or_else(|| reopen(&path));
+            let mut f = f.or_else(|| reopen(&path));
             let desc = i.u64().map_err(e)?;
+            // the sender's section: its file may be closed by now
+            let seals = crate::memfd::Seals::from_handle(get_h(i.u64().map_err(e)?));
+            if let Some(f) = f.as_mut().and_then(Arc::get_mut)
+                && seals.is_some()
+            {
+                f.seals = seals;
+            }
             if let Some(f) = &f {
                 f.lock.adopt(desc);
             }

@@ -366,7 +366,9 @@ impl Process {
             } => {
                 let f = self.fd(fd as u64)?;
                 // /proc/self/fd/N of an O_PATH descriptor is opened anew, with these flags
-                if f.is_path() && flags & O_PATH == 0 {
+                if f.seals.is_some() && flags & O_PATH == 0 {
+                    crate::memfd::reopen(self, &f, flags)?
+                } else if f.is_path() && flags & O_PATH == 0 {
                     let (comps, node) = self.fd_node(fd as u64)?;
                     if node.inode.is_symlink() {
                         return Err(ELOOP);
@@ -686,7 +688,8 @@ impl Process {
                 FileKind::Pipe(h) => ok(h.capacity()),
                 _ => Err(EBADF),
             },
-            1033 | 1034 => ok(0), // F_ADD_SEALS / F_GET_SEALS: shortcut: seals are not enforced
+            1033 => crate::memfd::add(self, &f, arg).and(ok(0)),
+            1034 => ok(f.seals.as_ref().ok_or(EINVAL)?.get()),
             // F_SETOWN/F_GETOWN/F_SETSIG/F_GETSIG/F_SETOWN_EX/F_GETOWN_EX. shortcut: no
             // SIGIO/SIGURG delivery for O_ASYNC, so the owner is not recorded.
             8 | 10 | 15 => ok(0),
@@ -1808,23 +1811,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             )?;
             ok(0)
         }
-        319 => {
-            // memfd_create: an unlinked file in /dev/shm (MFD_CLOEXEC = 1).
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let dir = vec![b"dev".to_vec(), b"shm".to_vec()];
-            let name = format!(
-                ".memfd-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            )
-            .into_bytes();
-            let node = p.vfs.create_file(&dir, &name, 0o600, p.owner())?;
-            let mut comps = dir.clone();
-            comps.push(name.clone());
-            let f = p.vfs.open_node(comps, node, O_RDWR)?;
-            p.vfs.ov.remove(&dir, &name, false)?;
-            ok(p.fds.lock().unwrap().insert(f, a[1] & 1 != 0)?)
-        }
+        319 => crate::memfd::create(p, a),
         84 | 87 | 263 => {
             let (d, pp, dir) = match nr {
                 84 => (AT_FDCWD as u64, a[0], true),
@@ -1912,6 +1899,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 }
             };
             let bits = p.chmod_bits(&node.inode, mode as u32)?;
+            if nr == 91
+                && (p.fd(a[0])?.seals.as_ref())
+                    .is_some_and(|s| s.get() & crate::memfd::SEAL_EXEC != 0)
+                && (bits ^ node.inode.mode) & 0o111 != 0
+            {
+                return Err(EPERM);
+            }
             p.vfs
                 .ov
                 .set_meta_node(&comps, &node, |i| i.mode = (i.mode & S_IFMT) | bits)?;
@@ -2980,6 +2974,14 @@ pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
             comps,
             quota,
         } if f.writable() => {
+            if let Some(s) = &f.seals {
+                let (s, size) = (s.get(), f.size());
+                if len < size && s & crate::memfd::SEAL_SHRINK != 0
+                    || len > size && s & crate::memfd::SEAL_GROW != 0
+                {
+                    return Err(EPERM);
+                }
+            }
             crate::rlimit::check_fsize(len)?;
             if let Some(q) = quota {
                 q.resize(f.size(), len)?;

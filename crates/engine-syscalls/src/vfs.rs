@@ -118,6 +118,8 @@ pub struct OpenFile {
     edges: [AtomicU32; 2],
     /// Threads waiting for a change that only this process makes.
     pub waiters: Arc<crate::waiter::Waiters>,
+    /// Seals of a memfd (memfd.rs).
+    pub seals: Option<crate::memfd::Seals>,
     /// Identity for OFD/flock locks (locks.rs).
     pub lock: crate::locks::Desc,
 }
@@ -150,11 +152,12 @@ impl Drop for OpenFile {
 impl OpenFile {
     pub fn new(kind: FileKind, flags: u32) -> Arc<OpenFile> {
         Arc::new(OpenFile {
-            kind,
             flags: AtomicU32::new(flags),
             pos: crate::fpos::Pos::new(0),
             edges: Default::default(),
             waiters: Default::default(),
+            seals: crate::memfd::Seals::of(&kind),
+            kind,
             lock: Default::default(),
         })
     }
@@ -327,6 +330,11 @@ impl OpenFile {
                     off.unwrap_or(*pos)
                 };
                 let mut buf = buf;
+                if let Some(s) = &self.seals {
+                    let size = file.metadata().map_or(0, |m| m.len());
+                    let from = if append { size } else { at };
+                    buf = &buf[..s.clip(from, buf.len(), size)?];
+                }
                 if crate::rlimit::fsize() != u64::MAX {
                     // regular files only: write what fits, EFBIG + SIGXFSZ when nothing does
                     let end = if at == u64::MAX {

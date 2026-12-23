@@ -133,6 +133,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-seccomp-fixture' '^seccomp OK$' { & $wl run --host-elf target/fixtures/seccomp alpine:3.20 }
     Invoke-Expect 's3-splice-fixture' '^splice OK$' { & $wl run --host-elf target/fixtures/splice alpine:3.20 }
     Invoke-Expect 's3-fileops-fixture' '^fileops OK$' { & $wl run --host-elf target/fixtures/fileops alpine:3.20 }
+    Invoke-Expect 's3-memfd-fixture' '^memfd OK$' { & $wl run --host-elf target/fixtures/memfd alpine:3.20 }
     # MariaDB 11: entrypoint init (temp server), InnoDB redo log via MAP_SHARED_VALIDATE mmap, gosu
     Invoke-Step 'pull-mariadb' { & $wl pull mariadb:11 }
     Invoke-Expect 's3-mariadb' '^2-a,b-0$' { & $wl run -e MARIADB_ROOT_PASSWORD=pw mariadb:11 bash -c 'docker-entrypoint.sh mariadbd > /tmp/db.log 2>&1 & for i in $(seq 1 150); do [ $(grep -c ready.for.connections /tmp/db.log) -ge 2 ] && break; sleep 1; done; r=$(mariadb -uroot -ppw -N -e ''create database t; create table t.x(a int primary key, b text) engine=InnoDB; insert into t.x values (1,0x61),(2,0x62); select concat(count(*),0x2d,group_concat(b)) from t.x''); echo $r-$(grep -ci .error. /tmp/db.log); mariadb-admin -uroot -ppw shutdown; wait' }

@@ -12,6 +12,7 @@ pub mod futex_shared;
 pub mod guest;
 pub mod inotify;
 pub mod locks;
+mod memfd;
 pub mod memory;
 pub mod mqueue;
 pub mod net;
@@ -436,7 +437,10 @@ impl Process {
     pub fn file_path(&self, f: &OpenFile) -> Vec<u8> {
         match &f.kind {
             FileKind::Host { comps, node, .. } | FileKind::Empty { comps, node } => {
-                let mut p = join(comps);
+                let mut p = match memfd::name_of(comps) {
+                    Some(n) => [b"/memfd:", n].concat(),
+                    None => join(comps),
+                };
                 // the path no longer names this inode (unlinked, or replaced): as Linux
                 if !matches!(self.vfs.ov.walk(comps), Ok(n) if (n.layer, n.ino) == (node.layer, node.ino))
                 {
