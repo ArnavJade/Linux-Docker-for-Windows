@@ -24,7 +24,7 @@ counter = itertools.count()
 def start(image, *args):
     name = 'gv%d-%d' % (os.getpid(), next(counter))
     cmd = (['docker', 'run', '--rm', '--name', name, '--security-opt', 'seccomp=unconfined']
-           if RUNNER == 'docker' else [RUNNER, 'run'])
+           if RUNNER == 'docker' else [RUNNER, 'run', '--security-opt', 'seccomp=unconfined'])
     p = subprocess.Popen(cmd + [image, 'sh', '-c', SHELL, '_', *args], stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     def kill():

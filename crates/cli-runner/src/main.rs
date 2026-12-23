@@ -118,6 +118,9 @@ enum Cmd {
         /// Every capability
         #[arg(long)]
         privileged: bool,
+        /// `seccomp=unconfined` lifts the default profile
+        #[arg(long)]
+        security_opt: Vec<String>,
         /// Internal (winlinux-dockerd): force the container id / hostname
         #[arg(long, hide = true)]
         cid: Option<String>,
@@ -602,7 +605,11 @@ fn launch(
         c.gid = [xu.gid; 3];
         c.groups = xu.groups;
         let caps = spec["caps"].as_u64();
-        c.caps = engine_syscalls::Caps::of(caps.unwrap_or(engine_syscalls::DOCKER_CAPS));
+        let caps = caps.unwrap_or(engine_syscalls::DOCKER_CAPS);
+        c.caps = engine_syscalls::Caps::of(caps);
+        if spec["confined"] != false {
+            engine_syscalls::seccomp::confine(caps);
+        }
     }
     // Like runc: a bare command name is looked up in the container's PATH.
     let mut exe = cmd[0].clone();
@@ -711,7 +718,7 @@ fn run_container(
     limits: Limits,
     cid: Option<String>,
     nw: Network,
-    caps: u64,
+    (caps, confined): (u64, bool),
 ) -> Result<i32, String> {
     let rec = load_image(store, image).map_err(|e| e.to_string())?;
     if !sandbox::active() {
@@ -832,6 +839,7 @@ fn run_container(
             .unwrap_or_default(),
         "user": user.unwrap_or_else(|| cfg["User"].as_str().unwrap_or("").to_string()),
         "caps": caps,
+        "confined": confined,
     });
     // `winlinux exec` joins the container from this
     std::fs::write(store.container_dir(&id).join("run.json"), spec.to_string())
@@ -957,6 +965,7 @@ fn run(cli: Cli) -> Result<(), String> {
             cap_add,
             cap_drop,
             privileged,
+            security_opt,
             cid,
             image,
         } => {
@@ -968,6 +977,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Err("minimum memory limit allowed is 6MB".into());
             }
             let caps = runcfg::cap_set(&cap_add, &cap_drop, privileged)?;
+            let confined = runcfg::confined(&security_opt)? && !privileged;
             let limits = Limits {
                 storage: storage_opt,
                 memory,
@@ -985,8 +995,23 @@ fn run(cli: Cli) -> Result<(), String> {
                 hostname,
             };
             let code = run_container(
-                &store, image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
-                volume, tmpfs, limits, cid, nw, caps,
+                &store,
+                image,
+                cmd,
+                env,
+                workdir,
+                user,
+                entrypoint,
+                tty,
+                host_elf,
+                strace,
+                keep,
+                volume,
+                tmpfs,
+                limits,
+                cid,
+                nw,
+                (caps, confined),
             )
             .unwrap_or_else(fail_code);
             use std::io::Write;

@@ -93,6 +93,7 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - tmpfs (`--tmpfs`, `Mounts` type tmpfs): the same kind of filesystem in `containers/<cid>/tmpfs/<n>`, made
   anew at every start.
 - HostConfig.Memory / NanoCpus (or CpuQuota/CpuPeriod) / PidsLimit -> `--memory/--cpus/--pids-limit`.
+- HostConfig.CapAdd / CapDrop / Privileged -> the same flags; SecurityOpt `seccomp=unconfined` -> `--security-opt`.
 - Build (`build.rs`, `dockerfile.rs`): `docker build`, `docker compose build` and buildx with its docker driver work without
   settings. `buildkit.rs` speaks BuildKit's protocol (gRPC over `POST /grpc` and `POST /session`, D140) and lets the
   same builder do the work as the classic API (`POST /build`, `DOCKER_BUILDKIT=0`). All instructions, multi-stage, `--target`, build args, ONBUILD, `ADD` of tar files. The

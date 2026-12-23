@@ -96,6 +96,20 @@ pub fn cap_set(add: &[String], drop: &[String], privileged: bool) -> Result<u64,
     })
 }
 
+/// False with `--security-opt seccomp=unconfined`. Other options of Docker's are not acted on.
+pub fn confined(security_opt: &[String]) -> Result<bool, String> {
+    let mut confined = true;
+    for o in security_opt {
+        match o.split_once(['=', ':']) {
+            Some(("seccomp", "unconfined")) => confined = false,
+            Some(("seccomp", "builtin")) => confined = true,
+            Some(("seccomp", _)) => return Err("custom seccomp profiles are not supported".into()),
+            _ => {}
+        }
+    }
+    Ok(confined)
+}
+
 fn key(e: &str) -> &str {
     e.split_once('=').map_or(e, |(k, _)| k)
 }
@@ -263,6 +277,14 @@ mod tests {
         assert_eq!(set(&["ALL"], &["CHOWN"], false), Ok((1 << 41) - 2));
         assert_eq!(set(&[], &["ALL"], true), Ok((1 << 41) - 1));
         assert!(set(&["NOPE"], &[], false).is_err());
+    }
+
+    #[test]
+    fn security_opt_lifts_the_seccomp_profile() {
+        let of = |o: &[&str]| confined(&v(o));
+        assert_eq!(of(&["no-new-privileges"]), Ok(true));
+        assert_eq!(of(&["seccomp:unconfined"]), Ok(false));
+        assert!(of(&["seccomp=profile.json"]).is_err());
     }
 
     #[test]

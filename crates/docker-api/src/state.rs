@@ -290,6 +290,13 @@ impl Container {
                 a.extend([flag.into(), c]);
             }
         }
+        // the docker CLI sends a profile file's content: those stay unapplied, as before
+        if strs(&hc["SecurityOpt"])
+            .iter()
+            .any(|o| o == "seccomp=unconfined")
+        {
+            a.extend(["--security-opt".into(), "seccomp=unconfined".into()]);
+        }
         if hc["Privileged"].as_bool() == Some(true) {
             a.push("--privileged".into());
         }

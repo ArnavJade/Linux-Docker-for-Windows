@@ -860,7 +860,31 @@ fn caps() {
     assert_eq!(st, 0, "{st:x}");
 }
 
+/// `conform profile`: what Docker's default seccomp profile answers (not for unconfined runs).
+fn profile() {
+    // uselib and sysfs are not in it
+    assert_eq!((sc(134, &[0]), sc(139, &[3])), (Err(1), Err(1)));
+    // unshare(CLONE_FS), clone(CLONE_NEWUTS) and clone3 take CAP_SYS_ADMIN
+    assert_eq!(sc(272, &[0x200]), Err(1));
+    assert_eq!(sc(56, &[0x0400_0011, 0, 0, 0, 0]), Err(1));
+    assert_eq!(sc(435, &[0, 0]), Err(38));
+    // get_mempolicy takes CAP_SYS_NICE; personality(), socket(AF_ALG), socketpair(AF_INET)
+    assert_eq!(sc(239, &[0, 0, 0, 0, 0]), Err(1));
+    assert_eq!((sc(135, &[0x40000]), sc(135, &[0xffff_ffff])), (Err(1), Ok(0)));
+    assert_eq!(sc(41, &[38, 5, 0]), Err(1));
+    let mut fds = [0i32; 2];
+    assert_eq!(sc(53, &[2, 1, 0, fds.as_mut_ptr() as usize]), Err(1));
+    // threads and forks go on, and a child is under it too
+    std::thread::spawn(|| ()).join().unwrap();
+    assert_eq!(child(|| (sc(139, &[3]) != Err(1)) as i32), 0);
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("profile") {
+        profile();
+        println!("conform OK");
+        return;
+    }
     caps();
     std::fs::create_dir_all("/tmp/c/d").unwrap();
     let only = std::env::var("ONLY").unwrap_or_default();
