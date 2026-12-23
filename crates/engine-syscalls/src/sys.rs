@@ -396,7 +396,8 @@ impl Process {
             .insert(file, flags & O_CLOEXEC != 0)?)
     }
 
-    fn getdents64(&self, fd: u64, buf: u64, count: u64) -> R<Flow> {
+    /// getdents64 and, with `old`, getdents: d_type in the last byte of the record.
+    fn getdents(&self, fd: u64, buf: u64, count: u64, old: bool) -> R<Flow> {
         let f = self.fd(fd)?;
         if f.is_path() {
             return Err(EBADF);
@@ -416,7 +417,8 @@ impl Process {
         let mut w = 0usize;
         while (*pos as usize) < ents.len() {
             let (name, ino, t) = &ents[*pos as usize];
-            let reclen = (DIRENT64_NAME_OFFSET + name.len() + 1 + 7) & !7;
+            let at = DIRENT64_NAME_OFFSET - usize::from(old);
+            let reclen = (at + name.len() + 1 + usize::from(old) + 7) & !7;
             if w + reclen > out.len() {
                 if w == 0 {
                     return Err(EINVAL);
@@ -428,8 +430,8 @@ impl Process {
             e[0..8].copy_from_slice(&ino.to_le_bytes());
             e[8..16].copy_from_slice(&(*pos as i64 + 1).to_le_bytes());
             e[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-            e[18] = *t;
-            e[DIRENT64_NAME_OFFSET..DIRENT64_NAME_OFFSET + name.len()].copy_from_slice(name);
+            e[if old { reclen - 1 } else { 18 }] = *t;
+            e[at..at + name.len()].copy_from_slice(name);
             w += reclen;
             *pos += 1;
         }
@@ -439,15 +441,26 @@ impl Process {
 
     fn lseek(&self, fd: u64, off: i64, whence: u32) -> R<Flow> {
         let f = self.fd(fd)?;
+        if f.is_path() {
+            return Err(EBADF);
+        }
+        if whence > 4 {
+            return Err(EINVAL);
+        }
         match &f.kind {
             FileKind::Stdio(_) if !f.is_tty() => return Err(ESPIPE),
             FileKind::Pipe(_) => return Err(ESPIPE),
             FileKind::Stdio(_) | FileKind::Dev(_) => return ok(0),
             FileKind::Dir { snap, .. } => {
-                if whence != SEEK_SET || off < 0 {
+                let off = match whence {
+                    SEEK_SET => off,
+                    SEEK_CUR => *f.pos.lock().unwrap() as i64 + off,
+                    _ => return Err(EINVAL),
+                };
+                if off < 0 {
                     return Err(EINVAL);
                 }
-                if off == 0 {
+                if off == 0 && whence == SEEK_SET {
                     *snap.lock().unwrap() = None;
                 }
                 *f.pos.lock().unwrap() = off as u64;
@@ -736,14 +749,14 @@ impl Process {
         ok(n)
     }
 
-    fn set_times(&self, (comps, node): (Vec<Vec<u8>>, engine_vfs::Node), times: u64) -> R<Flow> {
+    fn set_times(
+        &self,
+        (comps, node): (Vec<Vec<u8>>, engine_vfs::Node),
+        times: Option<[Timespec; 2]>,
+    ) -> R<Flow> {
         let n = now();
         let now = Some((n.as_secs() as i64, n.subsec_nanos()));
-        let [atime, mtime] = if times == 0 {
-            self.may_touch(&node.inode)?;
-            [now, now]
-        } else {
-            let t: [Timespec; 2] = read_val(&self.mem, times)?;
+        let [atime, mtime] = if let Some(t) = times {
             // explicit times: owner/CAP_FOWNER; only NOW/OMIT: write access suffices
             match (t[0].tv_nsec, t[1].tv_nsec) {
                 (UTIME_OMIT, UTIME_OMIT) => {}
@@ -757,6 +770,9 @@ impl Process {
                 _ => Err(EINVAL),
             };
             [stamp(&t[0])?, stamp(&t[1])?]
+        } else {
+            self.may_touch(&node.inode)?;
+            [now, now]
         };
         if atime.is_some() || mtime.is_some() {
             self.vfs.ov.set_meta_node(&comps, &node, |i| {
@@ -1776,8 +1792,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             } else {
                 (a[0], a[1], a[2], a[3], if nr == 316 { a[4] } else { 0 })
             };
-            if fl & !1 != 0 {
-                return Err(EINVAL); // only RENAME_NOREPLACE
+            // RENAME_NOREPLACE 1 or RENAME_EXCHANGE 2
+            if fl & !3 != 0 || fl == 3 {
+                return Err(EINVAL);
             }
             let (sp, sn, sexists) = p.parent_of(od, op)?;
             if !sexists {
@@ -1787,6 +1804,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let (dp, dn, dexists) = p.parent_of(nd, np)?;
             if dexists {
                 p.may_delete(&dp, &dn)?;
+            } else if fl == 2 {
+                return Err(ENOENT);
             } else {
                 p.may_dir(&dp)?;
             }
@@ -1794,8 +1813,14 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 crate::inotify::probe(&sp, &sn),
                 crate::inotify::probe(&dp, &dn),
             );
-            p.vfs.ov.rename(&sp, &sn, &dp, &dn, fl & 1 != 0)?;
-            crate::inotify::renamed(&sp, &sn, &dp, &dn, src, dst);
+            if fl == 2 {
+                p.vfs.ov.exchange(&sp, &sn, &dp, &dn)?;
+                crate::inotify::renamed(&sp, &sn, &dp, &dn, src, None);
+                crate::inotify::renamed(&dp, &dn, &sp, &sn, dst, None);
+            } else {
+                p.vfs.ov.rename(&sp, &sn, &dp, &dn, fl & 1 != 0)?;
+                crate::inotify::renamed(&sp, &sn, &dp, &dn, src, dst);
+            }
             ok(0)
         }
         83 | 258 => {
@@ -2342,7 +2367,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         },
         191..=193 => {
             let name = cstr(m, a[1], 255)?;
-            let node = xattr_node(p, nr - 191, a[0])?;
+            let node = xattr_node(p, nr - 191, a[0])?.1;
             let v = node
                 .inode
                 .xattrs
@@ -2359,7 +2384,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(v.len())
         }
         194..=196 => {
-            let node = xattr_node(p, nr - 194, a[0])?;
+            let node = xattr_node(p, nr - 194, a[0])?.1;
             let list: Vec<u8> = node
                 .inode
                 .xattrs
@@ -2374,7 +2399,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(list.len())
         }
-        188..=190 | 197..=199 => Err(EOPNOTSUPP),
+        188..=190 | 197..=199 => crate::xattr::change(p, nr, a),
         201 => {
             let t = now().as_secs();
             if a[0] != 0 {
@@ -2399,7 +2424,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             write(m, a[2], &mask)?;
             ok(size)
         }
-        217 => p.getdents64(a[0], a[1], a[2]),
+        78 | 217 => p.getdents(a[0], a[1], a[2], nr == 78),
         218 => {
             crate::set_clear_tid(a[0]);
             ok(crate::current_tid())
@@ -2489,27 +2514,36 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         235 | 261 | 280 => {
             // utimes / futimesat (timeval) or utimensat (timespec)
-            if nr == 280 {
-                let t = p.ov_node(a[0], a[1], a[3] as u32 & AT_SYMLINK_NOFOLLOW == 0, true)?;
-                p.set_times(t, a[2])
-            } else {
-                let (d, pp, tv) = if nr == 235 {
-                    (AT_FDCWD as u64, a[0], a[1])
-                } else {
-                    (a[0], a[1], a[2])
-                };
-                let (comps, node) = p.ov_node(d, pp, true, false)?;
-                if tv == 0 {
-                    return p.set_times((comps, node), 0);
+            let (d, pp, tv, fl) = match nr {
+                235 => (AT_FDCWD as u64, a[0], a[1], 0),
+                261 => (a[0], a[1], a[2], 0),
+                _ => (a[0], a[1], a[2], a[3] as u32),
+            };
+            let times: Option<[Timespec; 2]> = match tv {
+                0 => None,
+                _ if nr == 280 => Some(read_val(m, tv)?),
+                _ => {
+                    let t: [Timeval; 2] = read_val(m, tv)?;
+                    if t.iter().any(|t| !(0..1_000_000).contains(&t.tv_usec)) {
+                        return Err(EINVAL);
+                    }
+                    Some(t.map(|t| Timespec {
+                        tv_sec: t.tv_sec,
+                        tv_nsec: t.tv_usec * 1000,
+                    }))
                 }
-                let t: [Timeval; 2] = read_val(m, tv)?;
-                p.may_own(&node.inode)?;
-                p.vfs.ov.set_meta_node(&comps, &node, |i| {
-                    (i.mtime, i.mtime_nsec) = (t[1].tv_sec, t[1].tv_usec as u32 * 1000)
-                })?;
-                crate::inotify::attrib(&comps);
-                ok(0)
+            };
+            // a null path means the file behind `d`
+            if pp == 0 {
+                if d as i32 == AT_FDCWD {
+                    return Err(EFAULT);
+                }
+                if p.fd(d)?.is_path() {
+                    return Err(EBADF);
+                }
             }
+            let t = p.ov_node(d, pp, fl & AT_SYMLINK_NOFOLLOW == 0, true)?;
+            p.set_times(t, times)
         }
         273 => ok(0),
         213 | 291 => {
@@ -2987,19 +3021,23 @@ pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
 }
 
 /// Node for the xattr calls: variant 0 = path (follow), 1 = lpath, 2 = fd.
-fn xattr_node(p: &Process, variant: u64, arg: u64) -> R<engine_vfs::Node> {
+pub(crate) fn xattr_node(
+    p: &Process,
+    variant: u64,
+    arg: u64,
+) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
     if variant == 2 {
         if p.fd(arg)?.is_path() {
             return Err(EBADF);
         }
-        return p.fd_node(arg).map(|t| t.1).map_err(|e| match e {
+        return p.fd_node(arg).map_err(|e| match e {
             EPERM => ENODATA,
             e => e,
         });
     }
     let path = p.path_arg(arg)?;
     match p.lookup(AT_FDCWD, &path, variant == 0)? {
-        Target::Ov { node, .. } => Ok(node),
+        Target::Ov { comps, node } => Ok((comps, node)),
         Target::OvMissing { .. } => Err(ENOENT),
         Target::Virt { .. } => Err(EOPNOTSUPP),
     }

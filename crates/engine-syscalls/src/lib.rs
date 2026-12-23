@@ -42,6 +42,7 @@ pub mod tty;
 pub mod unix;
 pub mod vfs;
 pub mod waiter;
+mod xattr;
 
 use engine_abi::KSigaction;
 use engine_abi::errno::*;

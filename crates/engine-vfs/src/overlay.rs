@@ -1066,6 +1066,67 @@ impl Overlay {
         })
     }
 
+    /// renameat2(RENAME_EXCHANGE): two existing names swap what they point to.
+    pub fn exchange(&self, ap: &[Vec<u8>], an: &[u8], bp: &[Vec<u8>], bn: &[u8]) -> Res<()> {
+        let (a, b) = (self.host_target(ap, an)?, self.host_target(bp, bn)?);
+        if a.is_some() || b.is_some() {
+            return Err(EINVAL); // NTFS has no atomic swap
+        }
+        match (self.vol_target(ap, an)?, self.vol_target(bp, bn)?) {
+            (Some((ka, v, ap)), Some((kb, _, bp))) if ka == kb => {
+                return v.ov.exchange(ap, an, bp, bn);
+            }
+            (None, None) => {}
+            _ => return Err(EXDEV),
+        }
+        self.optimistic(|| {
+            let (apn, bpn) = (self.walk(ap)?, self.walk(bp)?);
+            let a = self.lookup(&apn, an)?.ok_or(ENOENT)?;
+            let b = self.lookup(&bpn, bn)?.ok_or(ENOENT)?;
+            let under = |dir: &[Vec<u8>], p: &[Vec<u8>], n: &[u8]| {
+                dir.starts_with(&[p, &[n.to_vec()]].concat())
+            };
+            for x in [&a, &b] {
+                if x.inode.is_dir() && x.dirs.iter().any(|&(l, _)| l != 0) {
+                    return Err(EXDEV);
+                }
+            }
+            if ap == bp && an == bn {
+                return Ok(());
+            }
+            if under(bp, ap, an) || under(ap, bp, bn) {
+                return Err(EINVAL);
+            }
+            let aup = self.ensure_upper(ap, apn)?;
+            let au = self.up_child(&aup, an)?;
+            let bup = self.ensure_upper(bp, bpn)?;
+            let bu = self.up_child(&bup, bn)?;
+            // a directory moving onto a name of a lower layer must not merge with it
+            let hide_a = au.inode.is_dir() && self.lower_has(&bup, bn)?;
+            let hide_b = bu.inode.is_dir() && self.lower_has(&aup, an)?;
+            self.layers[0]
+                .write(|w| {
+                    unchanged(w, aup.ino, an, Some(&au))?;
+                    unchanged(w, bup.ino, bn, Some(&bu))?;
+                    for (hide, ino) in [(hide_a, au.ino), (hide_b, bu.ino)] {
+                        if hide && let Some(mut i) = w.inode(ino)? {
+                            i.opaque = true;
+                            w.put_inode(ino, &i)?;
+                        }
+                    }
+                    w.set_dirent(aup.ino, an, bu.ino)?;
+                    w.set_dirent(bup.ino, bn, au.ino)?;
+                    touch(w, aup.ino, true)?;
+                    if bup.ino != aup.ino {
+                        touch(w, bup.ino, true)?;
+                    }
+                    touch(w, au.ino, false)?;
+                    touch(w, bu.ino, false)
+                })
+                .map_err(ioe)
+        })
+    }
+
     /// Hard link: `target` (non-dir) gets a new name `dn` in `dp`.
     pub fn link(&self, target: &[Vec<u8>], dp: &[Vec<u8>], dn: &[u8]) -> Res<()> {
         let (tp, tn) = target.split_at(target.len().saturating_sub(1));
