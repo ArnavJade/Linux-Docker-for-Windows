@@ -113,6 +113,11 @@ pub fn start(p: &Arc<Process>) {
     }
 }
 
+/// RLIMIT_SIGPENDING soft limit.
+pub fn sigpending() -> u64 {
+    LIMITS.lock().unwrap()[11].rlim_cur
+}
+
 /// RLIMIT_FSIZE soft limit.
 pub fn fsize() -> u64 {
     LIMITS.lock().unwrap()[FSIZE].rlim_cur

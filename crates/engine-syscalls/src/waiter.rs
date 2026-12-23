@@ -220,8 +220,10 @@ pub fn sleep_or_look(
         v[all] = timer(t);
         all += 1;
     }
+    crate::proctab::sleeping(true);
     // SAFETY: `all` live handles.
     let r = unsafe { WaitForMultipleObjects(all as u32, v.as_ptr(), 0, INFINITE) };
+    crate::proctab::sleeping(false);
     match r as usize {
         i @ 1.. if i <= n => Some(i - 1),
         i if i < all => {
