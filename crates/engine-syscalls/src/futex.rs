@@ -54,7 +54,13 @@ impl Cross {
 
     /// FUTEX_[CMP_]REQUEUE: this process woke and moved `ours` of its own waiters, of `n` to
     /// wake and `n2` to move; the rest is for those of other processes.
-    pub fn requeue_more(cross: Option<Cross>, to: Option<Cross>, ours: u32, n: u32, n2: u32) -> u32 {
+    pub fn requeue_more(
+        cross: Option<Cross>,
+        to: Option<Cross>,
+        ours: u32,
+        n: u32,
+        n2: u32,
+    ) -> u32 {
         let woke = ours.min(n);
         match (cross, to) {
             (
