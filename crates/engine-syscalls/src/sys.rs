@@ -159,7 +159,11 @@ impl Process {
             FileKind::Pty(t) => virt_stat(&self.file_path(f), &VNode::Pts(t.n)),
             FileKind::Unix(_) | FileKind::Socket(_) | FileKind::Netlink(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
-                s.st_mode = S_IFSOCK | 0o777;
+                s.st_mode = S_IFSOCK
+                    | match &f.kind {
+                        FileKind::Unix(u) => u.mode.load(Ordering::Relaxed),
+                        _ => 0o777,
+                    };
                 s
             }
             FileKind::Epoll(_)
@@ -2218,6 +2222,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let ((comps, node), mode) = match nr {
                 90 => (p.ov_node(AT_FDCWD as u64, a[0], true, false)?, a[1]),
                 91 if p.fd(a[0])?.is_path() => return Err(EBADF),
+                91 if matches!(p.fd(a[0])?.kind, FileKind::Unix(_)) => {
+                    if let FileKind::Unix(u) = &p.fd(a[0])?.kind {
+                        u.mode.store(a[1] as u32 & 0o7777, Ordering::Relaxed);
+                    }
+                    return ok(0);
+                }
                 91 => (p.fd_node(a[0])?, a[1]),
                 _ => {
                     let follow = fl & AT_SYMLINK_NOFOLLOW == 0;
@@ -2540,6 +2550,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                         comps,
                         ..
                     } => of_node(node, comps),
+                    // SOCKFS_MAGIC
+                    FileKind::Unix(_) | FileKind::Socket(_) | FileKind::Netlink(_) => {
+                        (0x534F_434B, 0, 0)
+                    }
                     _ => virt(&p.file_path(&f)),
                 }
             };
@@ -2629,7 +2643,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 if k.sec & SEC_KEEP_CAPS << 1 != 0 {
                     return Err(EPERM); // locked
                 }
-                k.sec = k.sec & !SEC_KEEP_CAPS | a[1] as u32 * SEC_KEEP_CAPS;
+                k.sec = k.sec & !SEC_KEEP_CAPS | (a[1] as u32 * SEC_KEEP_CAPS);
                 ok(0)
             }
             23 if a[1] <= CAP_LAST => ok((p.cred.lock().unwrap().caps.bnd >> a[1]) & 1),
