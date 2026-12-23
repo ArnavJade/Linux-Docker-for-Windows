@@ -1283,7 +1283,7 @@ impl Process {
                         _ => PROT_READ | PROT_WRITE | PROT_EXEC,
                     };
                     let past_eof = match code {
-                        0xC000_0005 => self.mem.fault_in(addr, need),
+                        0xC000_0005 => self.mem.fault_in(addr, need, rip),
                         _ => None,
                     };
                     let (sig, si_code) = match past_eof {

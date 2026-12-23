@@ -459,6 +459,17 @@ pub fn register_ud2_site(rip: u64) {
     g().ud2_sites.write().unwrap().insert(rip);
 }
 
+/// Forgets the ud2 sites that start in [lo, hi) and returns them.
+pub fn take_ud2_sites(lo: u64, hi: u64) -> Vec<u64> {
+    let here = |a: &u64| (lo..hi).contains(a);
+    let sites = &g().ud2_sites;
+    let found: Vec<u64> = sites.read().unwrap().iter().copied().filter(here).collect();
+    if !found.is_empty() {
+        sites.write().unwrap().retain(|a| !here(a));
+    }
+    found
+}
+
 /// Name of the VMAs holding rewriter stubs (see `mem.rs`, which registers them here).
 pub const STUB_VMA: &str = "[syscall stubs]";
 
