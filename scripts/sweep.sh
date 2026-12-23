@@ -71,7 +71,7 @@ fluentbit|40|"message"=>"dummy"|fluent/fluent-bit:3.2-debug||timeout 5 /fluent-b
 telegraf|60|^> mem,|telegraf:1.33-alpine||telegraf --test --input-filter mem:cpu --config /etc/telegraf/telegraf.conf
 s6nginx|120|Welcome to our server|linuxserver/nginx||@80 /
 drupal|90|Drupal|drupal:11-apache||@80 /core/install.php
-nextcloud|240|<title>|nextcloud:30-apache||@80 /
+nextcloud|560|<title>|nextcloud:30-apache||@80 /
 neo4j|150|neo4j_version|neo4j:5|-e NEO4J_AUTH=none -e NEO4J_server_memory_heap_max__size=512m|@7474 /
 cockroach|120|^ *42$|cockroachdb/cockroach:v24.3.1||cd /cockroach; (./cockroach start-single-node --insecure --store=/tmp/c >/tmp/l 2>&1 &); for i in $(seq 60); do ./cockroach sql --insecure -e 'select 1' >/dev/null 2>&1 && break; sleep 1; done; ./cockroach sql --insecure -e 'select 6*7'; tail -3 /tmp/l
 n8n|200|<title>n8n|n8nio/n8n||@5678 /
