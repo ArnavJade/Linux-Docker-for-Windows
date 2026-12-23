@@ -42,6 +42,8 @@ unsafe extern "C" {
     fn getauxval(kind: u64) -> *const u8;
     fn mmap(at: usize, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u32;
     fn __errno_location() -> *mut i32;
+    fn mprotect(at: *mut u32, len: usize, prot: i32) -> i32;
+    fn munmap(at: *mut u32, len: usize) -> i32;
 }
 
 fn errno() -> i32 {
@@ -233,6 +235,75 @@ fn jit() {
     }
 }
 
+/// Code that changes where an emulator has already joined it up: a callee in another page
+/// (patched, replaced by a new mapping, made executable again) and the next instructions.
+#[cfg(target_arch = "aarch64")]
+fn patched_code() {
+    /// What a program must do after it wrote code.
+    unsafe fn sync(p: *mut u32) {
+        // SAFETY: cache maintenance on a mapped address.
+        unsafe {
+            asm!("dc cvau, {p}", "dsb ish", "ic ivau, {p}", "dsb ish", "isb", p = in(reg) p)
+        };
+    }
+    unsafe fn put(p: *mut u32, value: u32) {
+        // SAFETY: the caller's writable page.
+        unsafe {
+            p.cast::<[u32; 2]>().write_volatile(code(value));
+            sync(p);
+        }
+    }
+    // SAFETY: two pages of our own; every word that is run was written and synced.
+    unsafe {
+        let a = mmap(0, 8192, 7, 0x22, -1, 0);
+        assert!(a as isize > 0);
+        let b = a.add(1024);
+        a.write_volatile(0x1400_0400); // b .+4096
+        sync(a);
+        let call: extern "C" fn() -> u32 = std::mem::transmute(a);
+        put(b, 1);
+        for _ in 0..100 {
+            assert_eq!(call(), 1);
+        }
+        put(b, 2);
+        assert_eq!(call(), 2);
+        // gone, and other code at the same address
+        assert_eq!(munmap(b, 4096), 0);
+        assert_eq!(mmap(b as usize, 4096, 3, 0x32, -1, 0), b); // MAP_FIXED
+        put(b, 3);
+        assert_eq!(mprotect(b, 4096, 5), 0);
+        assert_eq!(call(), 3);
+        assert_eq!(mprotect(b, 4096, 3), 0);
+        put(b, 4);
+        assert_eq!(mprotect(b, 4096, 5), 0);
+        assert_eq!(call(), 4);
+        // the instructions after the store, in the same straight run of code
+        let f = a.add(16);
+        // str w1, [x0, #28]; add x2, x0, #28; dc cvau, x2; dsb ish; ic ivau, x2; dsb ish;
+        // isb; mov w0, #1 (w1 is written over it); ret
+        let own = [
+            0xb900_1c01u32,
+            0x9100_7002,
+            0xd50b_7b22,
+            0xd503_3b9f,
+            0xd50b_7522,
+            0xd503_3b9f,
+            0xd503_3fdf,
+            0x5280_0020,
+            0xd65f_03c0,
+        ];
+        for (k, w) in own.iter().enumerate() {
+            f.add(k).write_volatile(*w);
+        }
+        sync(f);
+        let patch: extern "C" fn(*mut u32, u32) -> u32 = std::mem::transmute(f);
+        for value in [7u32, 8, 9] {
+            assert_eq!(patch(f, code(value)[0]), value);
+        }
+        assert_eq!(munmap(a, 8192), 0);
+    }
+}
+
 fn main() {
     names();
     files();
@@ -243,5 +314,7 @@ fn main() {
     #[cfg(target_arch = "aarch64")]
     no_restorer();
     jit();
+    #[cfg(target_arch = "aarch64")]
+    patched_code();
     println!("arch OK");
 }

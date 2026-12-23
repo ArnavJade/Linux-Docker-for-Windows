@@ -9,7 +9,7 @@ $sources = Get-ChildItem (Join-Path $root 'tests/fixtures/*.rs')
 if ($Arch -eq 'aarch64') {
   $out = Join-Path $root 'target/fixtures-arm64'
   # the others use x86-64 system call numbers, flag values or layouts
-  $arm = 'arch', 'children', 'epoll', 'fork_pipe', 'forklow', 'hello', 'inet', 'jobctl', 'net',
+  $arm = 'a64bench', 'arch', 'children', 'epoll', 'fork_pipe', 'forklow', 'hello', 'inet', 'jobctl', 'net',
          'pipes', 'pty', 'restart', 'signals', 'threads', 'tmpfs'
   $sources = $sources | Where-Object { $arm -contains $_.BaseName }
 }

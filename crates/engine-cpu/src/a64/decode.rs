@@ -113,6 +113,18 @@ pub enum Op {
     SimdSingle,
     Fp,
     Simd,
+    // the frequent forms of the above, without their run-time choices
+    LdrX,
+    LdrW,
+    LdrB,
+    StrX,
+    StrW,
+    StrB,
+    LdpX,
+    StpX,
+    // SUBS and the B.cond behind it, as one: made by `fuse`
+    SubsImmB,
+    SubsRegB,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,6 +161,22 @@ fn sext(v: u64, bits: u32) -> u64 {
 
 pub(super) fn ones(n: u32) -> u64 {
     if n >= 64 { !0 } else { (1 << n) - 1 }
+}
+
+/// `b` is a B.cond right after `a`: the two as one instruction, if `a` is a SUBS or CMP.
+/// Condition in `size`, the branch offset (from `b`) in the upper half of `imm`.
+pub fn fuse(a: &Insn, b: &Insn) -> Option<Insn> {
+    let op = match a.op {
+        Op::SubsImm => Op::SubsImmB,
+        Op::SubsReg => Op::SubsRegB,
+        _ => return None,
+    };
+    (b.op == Op::Bcond).then_some(Insn {
+        op,
+        size: b.x,
+        imm: a.imm & 0xffff_ffff | b.imm << 32,
+        ..*a
+    })
 }
 
 /// DecodeBitMasks of the logical immediates.
@@ -588,6 +616,9 @@ fn decode_ldst(w: u32, i: &mut Insn) {
                 i.op = if load { Op::Ldp } else { Op::Stp };
                 i.rd = if load { zd(d) } else { z(d) };
                 i.ra = if load { zd(i.ra) } else { z(i.ra) };
+                if i.x == mode::OFFSET && i.size == 8 {
+                    i.op = if load { Op::LdpX } else { Op::StpX };
+                }
             }
         }
         0b111 => {
@@ -674,6 +705,17 @@ fn decode_ldst(w: u32, i: &mut Insn) {
             }
             if signed {
                 i.x |= mode::SIGNED;
+            }
+            if i.x == mode::OFFSET {
+                i.op = match (i.op, i.size) {
+                    (Op::Load, 8) => Op::LdrX,
+                    (Op::Load, 4) => Op::LdrW,
+                    (Op::Load, 1) => Op::LdrB,
+                    (Op::Store, 8) => Op::StrX,
+                    (Op::Store, 4) => Op::StrW,
+                    (Op::Store, 1) => Op::StrB,
+                    (op, _) => op,
+                };
             }
         }
         _ => {}

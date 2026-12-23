@@ -17,6 +17,7 @@ use decode::{Insn, Op, SP};
 use std::arch::asm;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::Memory::*;
@@ -265,13 +266,30 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-const FAST: usize = 8192;
+/// Slots of the direct-mapped table in front of the block map.
+const FAST: usize = 1 << 14;
 const BLOCK_MAX: usize = 64;
+
+/// A block address needs no SipHash.
+#[derive(Default)]
+struct PcHash(u64);
+
+impl Hasher for PcHash {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 keys");
+    }
+    fn write_u64(&mut self, pc: u64) {
+        self.0 = pc.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(32);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 struct Cache {
     changes: u64,
     fast: Vec<(u64, u32)>,
-    map: HashMap<u64, u32>,
+    map: HashMap<u64, u32, BuildHasherDefault<PcHash>>,
     blocks: Vec<Box<[Insn]>>,
     /// Pages found executable, in DECODED since then.
     pages: HashSet<u64>,
@@ -282,7 +300,7 @@ impl Cache {
         Cache {
             changes: 0,
             fast: vec![(!0, 0); FAST],
-            map: HashMap::new(),
+            map: HashMap::default(),
             blocks: Vec::new(),
             pages: HashSet::new(),
         }
@@ -348,17 +366,19 @@ impl Cache {
                 Err(_) => break,
             };
             let insn = decode::decode(word);
-            block.push(insn);
             at += 4;
+            // a conditional branch does not end the block: a taken one just leaves it
+            // (the B.cond keeps its slot and is stepped over)
+            if let Some(last) = block.last_mut()
+                && let Some(both) = decode::fuse(last, &insn)
+            {
+                *last = both;
+            }
+            block.push(insn);
             if matches!(
                 insn.op,
                 Op::B
                     | Op::Bl
-                    | Op::Bcond
-                    | Op::Cbz
-                    | Op::Cbnz
-                    | Op::Tbz
-                    | Op::Tbnz
                     | Op::Br
                     | Op::Blr
                     | Op::Svc
@@ -417,46 +437,56 @@ fn blocks(s: &mut State, cache: &mut Cache) -> CpuStopReason {
             cache.changes = changes;
         }
         let r = &mut s.regs;
-        let mut at = r.pc;
+        let at = r.pc;
         let i = match cache.find(at) {
             Ok(i) => i,
             Err(f) => return faulted(f, at),
         };
-        let mut jumped = false;
-        for insn in cache.blocks[i as usize].iter() {
-            match exec::exec(r, insn, at) {
-                Ok(exec::Step::Next) => at += 4,
-                Ok(exec::Step::Jump) => {
-                    jumped = true;
-                    break;
-                }
-                Ok(exec::Step::End) => {
-                    at += 4;
-                    break;
-                }
-                Ok(exec::Step::Svc) => {
-                    r.pc = at + 4;
-                    r.orig_x0 = r.x[0];
-                    let mut args = [0; 6];
-                    args.copy_from_slice(&r.x[..6]);
-                    return CpuStopReason::Syscall { nr: r.x[8], args };
-                }
-                Err(f) => {
-                    r.pc = at;
-                    if f.code == exec::ILLEGAL {
-                        eprintln!(
-                            "winlinux: unimplemented arm64 instruction {:#010x} at {at:#x}",
-                            mem::load32(at).unwrap_or(0)
-                        );
-                    }
-                    return faulted(f, at);
-                }
-            }
-        }
-        if !jumped {
-            r.pc = at;
+        if let Some(stop) = one_block(r, &cache.blocks[i as usize], at) {
+            return stop;
         }
     }
+}
+
+/// Runs the instructions from `at` and leaves `pc` at what comes next; a function of its own
+/// so that the loop has the host's registers to itself.
+#[inline(never)]
+fn one_block(r: &mut Regs, block: &[Insn], mut at: u64) -> Option<CpuStopReason> {
+    // a slot per guest word
+    let mut insns = block.iter();
+    while let Some(insn) = insns.next() {
+        match exec::exec(r, insn, at) {
+            Ok(exec::Step::Next) => at += 4,
+            Ok(exec::Step::Skip) => {
+                insns.next();
+                at += 8;
+            }
+            Ok(exec::Step::Jump) => return None,
+            Ok(exec::Step::End) => {
+                at += 4;
+                break;
+            }
+            Ok(exec::Step::Svc) => {
+                r.pc = at + 4;
+                r.orig_x0 = r.x[0];
+                let mut args = [0; 6];
+                args.copy_from_slice(&r.x[..6]);
+                return Some(CpuStopReason::Syscall { nr: r.x[8], args });
+            }
+            Err(f) => {
+                r.pc = at;
+                if f.code == exec::ILLEGAL {
+                    eprintln!(
+                        "winlinux: unimplemented arm64 instruction {:#010x} at {at:#x}",
+                        mem::load32(at).unwrap_or(0)
+                    );
+                }
+                return Some(faulted(f, at));
+            }
+        }
+    }
+    r.pc = at;
+    None
 }
 
 /// Runs the thread until a system call, a fault or `interrupt`.

@@ -669,3 +669,47 @@ fn gcm_test_case_2() {
         0xab6e47d4_2cec13bd_f53a67b2_1257bddf
     );
 }
+
+/// CMP or SUBS joined with its B.cond does what the two do.
+#[test]
+fn fused_compare_and_branch() {
+    use super::decode::fuse;
+    let values = [
+        0u64,
+        1,
+        5,
+        0x7fff_ffff,
+        0x8000_0000,
+        0xffff_ffff,
+        1 << 63,
+        u64::MAX,
+    ];
+    // subs x0, x1, x2 / w0, w1, w2 / x0, x1, x2, asr #3 / cmp x1, #5 / subs w0, w1, #1, lsl #12
+    for word in [
+        0xeb02_0020u32,
+        0x6b02_0020,
+        0xeb82_0c20,
+        0xf100_143f,
+        0x7140_0420,
+    ] {
+        for cond in 0..16 {
+            let (a, b) = (decode(word), decode(0x54ff_ffc0 | cond)); // b.cond .-8
+            let both = fuse(&a, &b).expect("fusible");
+            for x1 in values {
+                for x2 in values {
+                    let mut two = Regs::default();
+                    (two.x[1], two.x[2]) = (x1, x2);
+                    let mut one = two.clone();
+                    step(&mut two, word);
+                    let taken = matches!(exec::exec(&mut two, &b, 0x1004), Ok(exec::Step::Jump));
+                    let fused = matches!(exec::exec(&mut one, &both, 0x1000), Ok(exec::Step::Jump));
+                    assert_eq!(
+                        (fused, one.pc, one.x, one.nzcv),
+                        (taken, two.pc, two.x, two.nzcv),
+                        "{word:#x} cond {cond} x1={x1:#x} x2={x2:#x}"
+                    );
+                }
+            }
+        }
+    }
+}
