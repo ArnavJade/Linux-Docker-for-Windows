@@ -376,7 +376,24 @@ fn protection_up_to_a_hole() {
     assert_eq!(mprotect(a + 3 * PG, 1, R), -ENOMEM);
 }
 
+/// A hint is taken wherever it is free, so what is mapped without one stays out of it
+/// (Go's TestMemmoveOverflow unmaps a hinted range and maps into it again).
+fn hints() {
+    for at in [0xa0_i64 << 32, 0x31 << 32] {
+        assert_eq!(mmap(at, 16, RW, PRIVATE | ANON, -1, 0), at, "hint");
+        let other = anon(16, PRIVATE);
+        assert!(!(at..at + 16 * PG).contains(&other), "{other:#x} at a hint");
+        assert_ne!(mmap(at, 1, RW, PRIVATE | ANON, -1, 0), at, "a taken hint");
+        assert_eq!(munmap(at, 16), 0);
+        let next = anon(16, PRIVATE);
+        assert!(!(at..at + 16 * PG).contains(&next), "{next:#x} in the hole");
+        assert_eq!(mmap(at, 16, RW, SHARED | ANON, -1, 0), at, "shared hint");
+        assert_eq!(munmap(at, 16), 0);
+    }
+}
+
 fn main() {
+    hints();
     shared_at_any_page();
     split_and_move();
     file_changes_size();

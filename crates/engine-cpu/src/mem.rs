@@ -384,13 +384,9 @@ impl Inner {
                 }
                 return Err(ENOMEM);
             }
-            At::Hint(a)
-                if page_down(a) >= self.arena.0
-                    && page_down(a).saturating_add(len) <= self.arena.1
-                    && !self.overlaps(page_down(a), page_down(a) + len) =>
-            {
-                page_down(a)
-            }
+            // Taken wherever it is free: a program that unmaps a range it hinted counts
+            // on mappings without a hint staying out of it.
+            At::Hint(a) if self.hint_free(page_down(a), len) => page_down(a),
             // Without the window (the host has something there) the arena will do.
             At::Any | At::Hint(_) => (shared && self.window())
                 .then(|| self.find_free_shared(len))
@@ -400,6 +396,12 @@ impl Inner {
         };
         self.ensure_reserved(start, start + len)?;
         Ok(start)
+    }
+
+    /// Nothing is at [a, a + len), ours or the host's; the range is then reserved.
+    fn hint_free(&mut self, a: u64, len: u64) -> bool {
+        let end = a.checked_add(len).filter(|&e| a >= GRAN && e <= 1 << 47);
+        end.is_some_and(|e| !self.overlaps(a, e) && self.ensure_reserved(a, e).is_ok())
     }
 
     fn window(&mut self) -> bool {
