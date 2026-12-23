@@ -879,6 +879,76 @@ fn options_and_edges() {
     close_fd(b);
 }
 
+/// Shutdown on datagram and packet pairs, and what wakes a poll() that waits for it.
+fn packet_shutdowns() {
+    const OUT: i32 = 4;
+    const HUP: i32 = 0x10;
+    const RDHUP: i32 = 0x2000;
+    // revents of a poll() in another thread while `trigger` runs
+    let blocked = |fd: i32, events: i32, trigger: &dyn Fn()| {
+        let t = std::thread::spawn(move || revents(fd, events, 1000));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        trigger();
+        t.join().unwrap()
+    };
+    // SAFETY: our fds.
+    let down = |fd: i32, how: i32| unsafe { assert_eq!(shutdown(fd, how), 0) };
+    for ty in [2, 5] {
+        let [a, b] = pair(ty);
+        down(a, 2);
+        assert_eq!(revents(a, IN | OUT | RDHUP, 0), IN | OUT | RDHUP | HUP, "type {ty}");
+        close_fd(a);
+        close_fd(b);
+        let [a, b] = pair(ty);
+        assert_eq!(blocked(a, 0, &|| down(a, 2)), HUP, "type {ty}: own shutdown");
+        close_fd(a);
+        close_fd(b);
+        let [a, b] = pair(ty);
+        assert_eq!(blocked(a, RDHUP, &|| down(a, 0)), RDHUP, "type {ty}: own SHUT_RD");
+        close_fd(a);
+        close_fd(b);
+        let [a, b] = pair(ty);
+        let seen = blocked(a, RDHUP, &|| down(b, 1));
+        assert_eq!(seen, if ty == 5 { RDHUP } else { 0 }, "type {ty}: peer's SHUT_WR");
+        // nothing to read: a packet socket sees the end, a datagram socket does not
+        for fl in [0, PEEK, TRUNC, PEEK | TRUNC] {
+            let want = if ty == 5 { (Ok(0), 0) } else { (Err(EAGAIN), 0) };
+            assert_eq!(peek_len(a, 0, fl | DONTWAIT), want, "type {ty}, flags {fl:#x}");
+        }
+        close_fd(a);
+        close_fd(b);
+        // empty messages are messages
+        let [a, b] = pair(ty);
+        for _ in 0..2 {
+            // SAFETY: a zero length send touches no buffer.
+            assert_eq!(unsafe { send(b, std::ptr::null(), 0, 0) }, 0);
+        }
+        assert_eq!(peek_len(a, 1, DONTWAIT).0, Ok(0));
+        assert_eq!(peek_len(a, 1, DONTWAIT).0, Ok(0));
+        assert_eq!(peek_len(a, 1, DONTWAIT).0, Err(EAGAIN));
+        close_fd(a);
+        close_fd(b);
+    }
+    // a full datagram sender is not writable after SHUT_WR either, only once read
+    let [a, b] = pair(2);
+    let buf = [b'x'; 4096];
+    // SAFETY: a valid buffer.
+    let fill = || unsafe { send(a, buf.as_ptr().cast(), buf.len(), DONTWAIT) };
+    let mut sent = 0;
+    while fill() > 0 {
+        sent += 1;
+        assert!(sent < 1 << 16);
+    }
+    assert_eq!(errno(), EAGAIN);
+    assert_eq!(revents(a, OUT, 0), 0, "full");
+    down(a, 1);
+    assert_eq!(revents(a, OUT, 0), 0, "full, shut down");
+    while peek_len(b, 4096, DONTWAIT).0.is_ok() {}
+    assert_eq!(revents(a, OUT, 0), OUT, "drained");
+    close_fd(a);
+    close_fd(b);
+}
+
 /// listen(), credentials and what a listener's close does to those still waiting.
 fn listeners() {
     let name = b"\0winlinux-fixture-listen";
@@ -1025,6 +1095,7 @@ fn main() {
     send_buffer();
     peer_end();
     options_and_edges();
+    packet_shutdowns();
     listeners();
     prefork();
     unreceived_fds();
