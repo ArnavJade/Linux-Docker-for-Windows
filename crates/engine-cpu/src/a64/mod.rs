@@ -15,7 +15,8 @@ use crate::mem::GuestMemory;
 use decode::{Insn, Op, SP};
 use std::arch::asm;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::Memory::*;
 
@@ -228,11 +229,23 @@ impl State {
     }
 }
 
-/// Code has changed somewhere: every thread decodes anew.
+/// Decoded code has changed: every thread decodes anew.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
+/// The pages (address >> 12) that some thread has decoded from.
+static DECODED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
-pub fn invalidate() {
-    CHANGES.fetch_add(1, Ordering::SeqCst);
+/// [addr, addr+len) was unmapped, newly made executable, or written and `IC IVAU`ed. Most
+/// such ranges never held code that was decoded, and then nothing happens.
+pub fn invalidate(addr: u64, len: u64) {
+    let mut pages = DECODED.lock().unwrap();
+    let range = addr >> 12..(addr.saturating_add(len)).div_ceil(1 << 12);
+    let hit: Vec<u64> = pages.range(range).copied().collect();
+    if !hit.is_empty() {
+        for p in hit {
+            pages.remove(&p);
+        }
+        CHANGES.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -247,7 +260,7 @@ pub fn active() -> bool {
     ACTIVE.load(Ordering::Relaxed)
 }
 
-const FAST: usize = 4096;
+const FAST: usize = 8192;
 const BLOCK_MAX: usize = 64;
 
 struct Cache {
@@ -255,6 +268,8 @@ struct Cache {
     fast: Vec<(u64, u32)>,
     map: HashMap<u64, u32>,
     blocks: Vec<Box<[Insn]>>,
+    /// Pages found executable, in DECODED since then.
+    pages: HashSet<u64>,
 }
 
 impl Cache {
@@ -264,6 +279,7 @@ impl Cache {
             fast: vec![(!0, 0); FAST],
             map: HashMap::new(),
             blocks: Vec::new(),
+            pages: HashSet::new(),
         }
     }
 
@@ -271,6 +287,21 @@ impl Cache {
         self.fast.fill((!0, 0));
         self.map.clear();
         self.blocks.clear();
+        self.pages.clear();
+    }
+
+    /// May code be run at `addr`? Its page is registered before it is read.
+    fn code_page(&mut self, addr: u64) -> bool {
+        let page = addr >> 12;
+        if self.pages.contains(&page) {
+            return true;
+        }
+        DECODED.lock().unwrap().insert(page);
+        let ok = executable(addr);
+        if ok {
+            self.pages.insert(page);
+        }
+        ok
     }
 
     #[inline]
@@ -300,7 +331,7 @@ impl Cache {
         let mut at = pc;
         while block.len() < BLOCK_MAX {
             // a block must not run on into memory that may not be executed
-            if (at == pc || at & 0xfff == 0) && !executable(at) {
+            if (at == pc || at & 0xfff == 0) && !self.code_page(at) {
                 if at == pc {
                     return Err(fetch_fault(pc, 0xC000_0005));
                 }
@@ -439,13 +470,13 @@ pub fn run(s: &mut State) -> CpuStopReason {
 pub struct Arm64Backend;
 
 impl CpuBackend for Arm64Backend {
-    fn on_exec_mapping(&self, _mem: &GuestMemory, _addr: u64, _len: u64) -> Result<(), String> {
-        invalidate();
+    fn on_exec_mapping(&self, _mem: &GuestMemory, addr: u64, len: u64) -> Result<(), String> {
+        invalidate(addr, len);
         Ok(())
     }
 
-    fn on_code_invalidate(&self, _addr: u64, _len: u64) {
-        invalidate();
+    fn on_code_invalidate(&self, addr: u64, len: u64) {
+        invalidate(addr, len);
     }
 
     fn run_thread(&self, ctx: &mut ThreadCtx) -> CpuStopReason {

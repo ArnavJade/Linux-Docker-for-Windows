@@ -214,7 +214,7 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
             }
         }
         Op::IcIvau => {
-            super::invalidate();
+            super::invalidate(c.x(i.rn) & !63, 64);
             return Ok(Step::End);
         }
         Op::B => {
