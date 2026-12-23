@@ -175,7 +175,61 @@ fn read_u64(fd: i32) -> (isize, u64) {
     (n, v)
 }
 
+static IO: AtomicI32 = AtomicI32::new(0);
+extern "C" fn on_io(sig: i32) {
+    IO.store(sig, SeqCst);
+}
+
+/// Errors of the clock calls, and SIGIO with its owner.
+fn clocks_and_sigio() {
+    // SAFETY: plain libc calls on valid local buffers.
+    unsafe {
+        let err = || *__errno_location();
+        let mut t = Ts::default();
+        for bad in [-1, 10, 100] {
+            assert_eq!((syscall(229, bad as i64, &mut t), err()), (-1, 22), "getres {bad}");
+            assert_eq!((syscall(228, bad as i64, &mut t), err()), (-1, 22), "gettime {bad}");
+        }
+        for ok in [0, 1, 2, 3, 4, 7, 11] {
+            assert_eq!(syscall(229, ok as i64, &mut t), 0, "getres {ok}");
+            assert_eq!(syscall(228, ok as i64, &mut t), 0, "gettime {ok}");
+        }
+        let short = Ts { s: 0, ns: 1 };
+        for c in [3i64, 4, 5, 6] {
+            assert_eq!((syscall(230, c, 0, &short, 0usize), err()), (-1, 95), "nanosleep {c}");
+        }
+        // SIGEV_THREAD_ID must name a thread of ours
+        let mut ev = SigEvent { value: 0, signo: 10, notify: 4, pad: [999_999; 6] };
+        let mut id = 0usize;
+        assert_eq!((syscall(222, 1i64, &mut ev, &mut id), err()), (-1, 22));
+        assert_eq!((syscall(273, &t, 23usize), err()), (-1, 22), "set_robust_list");
+
+        let mut fd = [0i32; 2];
+        assert_eq!(pipe(&mut fd), 0);
+        let r = fd[0] as i64;
+        let fc = |cmd: i64, arg: i64| syscall(72, r, cmd, arg);
+        let me = getpid() as i64;
+        assert_eq!((fc(9, 0), fc(11, 0)), (0, 0), "no owner, SIGIO");
+        assert_eq!((fc(10, 65), err()), (-1, 22));
+        assert_eq!((fc(8, me), fc(9, 0)), (0, me));
+        let mut own = [0i32; 2];
+        assert_eq!((fc(16, own.as_mut_ptr() as i64), own), (0, [1, me as i32]));
+        handle(29, on_io as extern "C" fn(i32) as usize, 0);
+        assert_eq!(fc(4, 0x2000), 0, "O_ASYNC");
+        assert!(fc(3, 0) & 0x2000 != 0);
+        assert_eq!(write(fd[1], b"x".as_ptr(), 1), 1);
+        let end = ms(mono()) + 2000;
+        while IO.load(SeqCst) == 0 {
+            assert!(ms(mono()) < end, "no SIGIO");
+            usleep(1000);
+        }
+        assert_eq!(IO.load(SeqCst), 29);
+        assert_eq!(fc(4, 0), 0);
+    }
+}
+
 fn main() {
+    clocks_and_sigio();
     // SAFETY: plain libc calls on valid local buffers throughout.
     unsafe {
         // 1. alarm + pause -> EINTR after the handler ran; alarm(0) returns the rest.

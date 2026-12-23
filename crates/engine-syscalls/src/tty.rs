@@ -158,6 +158,20 @@ pub fn fg_pgrp() -> u32 {
     fg_cell().map_or(0, |c| c.load(std::sync::atomic::Ordering::SeqCst))
 }
 
+/// Line speed of the CBAUD bits of `cflag`. shortcut: BOTHER (a custom speed) reads as
+/// 38400; neither a console nor a pty has a line speed.
+pub fn baud(cflag: u32) -> u32 {
+    const LOW: [u32; 16] = [
+        0, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400,
+    ];
+    const HIGH: [u32; 16] = [
+        38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000, 1152000, 1500000,
+        2000000, 2500000, 3000000, 3500000, 4000000,
+    ];
+    let table = if cflag & 0o10000 != 0 { HIGH } else { LOW };
+    table[cflag as usize & 0o17]
+}
+
 /// TIOCSPGRP
 pub fn set_fg_pgrp(pgrp: u32) {
     if let Some(c) = fg_cell() {

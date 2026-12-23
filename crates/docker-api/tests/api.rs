@@ -590,9 +590,10 @@ fn build_multi_stage_with_cache() {
     let d = Daemon::start();
     let tag = format!("wlbuild{}", std::process::id());
     let inner = tar_of(&[("in/x", b"packed")]);
-    let file = br#"ARG BASE=alpine:3.20
+    let file = r#"ARG BASE=alpine:3.20
 FROM $BASE AS one
 ARG WHO=nobody
+LABEL run=RUN
 ENV GREETING="hello $WHO"
 WORKDIR /w
 COPY *.txt sub/ ./
@@ -606,10 +607,12 @@ RUN test ! -e /w && test -e /etc/motd
 EXPOSE 80
 USER nobody
 CMD ["sh", "-c", "id -u; cat /copied/L /bin/tool.sh; stat -c '%u:%g %N' /copied/L; ls /copied"]
-"#;
+"#
+    // of this run only: a run that failed leaves its steps in the cache
+    .replace("run=RUN", &format!("run={tag}"));
     let files = |a: &'static [u8]| {
         vec![
-            ("Dockerfile", &file[..]),
+            ("Dockerfile", file.as_bytes()),
             ("a.txt", a),
             ("b.txt", b"B"),
             ("sub/c", b"C"),
@@ -661,7 +664,7 @@ CMD ["sh", "-c", "id -u; cat /copied/L /bin/tool.sh; stat -c '%u:%g %N' /copied/
         ("FROM alpine:3.20\nRUN --security=insecure ls", "BuildKit"),
         (
             "FROM alpine:3.20\nRUN --mount=type=secret,id=s,required ls",
-            "BuildKit",
+            "the client has no secret",
         ),
         ("RUN x", "no build stage"),
     ] {
@@ -931,6 +934,9 @@ fn registry() -> u16 {
                 "HTTP/1.1 {st}\r\nContent-Length: {n}\r\nConnection: close\r\n{more}\r\n"
             );
             let _ = (&s).write_all(if method == "HEAD" { b"" } else { &out });
+            // closing with bytes unread would reset the connection under the client's hands
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
         }
     });
     port

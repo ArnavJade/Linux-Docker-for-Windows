@@ -390,6 +390,22 @@ CMD ["sh", "-c", "echo $(cat /out)-$(stat -c %U /out)-$(id -un)"]
         "$before+$(Db run --rm gatebuild)"
         Db rmi gatebuild | Out-Null
       }
+      # what `docker build` does by default (buildx, BuildKit's protocol): secret, .dockerignore,
+      # a Dockerfile on stdin, exit code of a failed step
+      Set-Content -Path (Join-Path $bd '.dockerignore') -Encoding ascii -Value '*.tar'
+      Set-Content -Path (Join-Path $bd 'bk.sh') -Encoding ascii -NoNewline -Value ((@'
+set -e
+printf 'FROM alpine:3.20\nWORKDIR /w\nCOPY . .\nRUN --mount=type=secret,id=s echo $(cat sub/a.txt)-$(cat /run/secrets/s)-$(ls | grep -c tar) > out\nCMD cat out\n' > /tmp/D
+echo tok > /tmp/s; touch no.tar
+docker build -q --no-cache -t gatebk --secret id=s,src=/tmp/s -f - . < /tmp/D
+docker run --rm gatebk
+docker rmi gatebk > /dev/null
+printf 'FROM alpine:3.20\nRUN exit 7\n' | docker build - > /tmp/log 2>&1 || echo failed-$(grep -c 'non-zero code: 7' /tmp/log)
+'@) -replace "`r")
+      Invoke-Expect 's5-cli-buildkit' '^ctx-tok-0 failed-[1-9]' {
+        $o = & $wl run -v "${bd}:/work" -w /work -e DOCKER_HOST=tcp://127.0.0.1:23750 docker:cli sh /work/bk.sh
+        "$($o[-2]) $($o[-1])"
+      }
       $cd = Join-Path $root '.harness/tmp/s5-compose'
       New-Item -ItemType Directory -Force $cd | Out-Null
       Set-Content -Path (Join-Path $cd 'compose.yaml') -Encoding ascii -Value @'

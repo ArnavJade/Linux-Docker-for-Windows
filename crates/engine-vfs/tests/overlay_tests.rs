@@ -1018,3 +1018,20 @@ fn planted_links_are_refused() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(secret.join(name.file_name().unwrap()).exists());
 }
+
+/// An unlinked file that is still open keeps its record and data until `release`.
+#[test]
+fn unlinked_open_file_stays_until_its_last_close() {
+    let s = tmp_store();
+    let o = mount(&s, &[tar_bytes(&[E::Dir("d")])]);
+    let n = o.create(&comps("d"), b"f", reg()).unwrap();
+    let held = o.open_data(&n, true).unwrap().unwrap();
+    let data = o.data_path(&n).unwrap();
+    o.remove(&comps("d"), b"f", false).unwrap();
+    assert!(found(&o, "/d/f").is_none() && data.exists());
+    assert_eq!(o.refresh(&comps("d/f"), &n).unwrap().inode.nlink, 0);
+    assert!(!o.release(&n), "still open");
+    drop(held);
+    assert!(o.release(&n));
+    assert!(!data.exists() && o.refresh(&comps("d/f"), &n).is_none());
+}

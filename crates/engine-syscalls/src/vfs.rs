@@ -118,8 +118,12 @@ pub struct OpenFile {
     edges: [AtomicU32; 2],
     /// Threads waiting for a change that only this process makes.
     pub waiters: Arc<crate::waiter::Waiters>,
+    /// Inode of the directory the file was opened in, once inotify asked (io_event).
+    parent_key: std::sync::OnceLock<u64>,
     /// Our own shutdown(SHUT_RD) of this socket.
     pub rd_shut: std::sync::atomic::AtomicBool,
+    /// Who gets SIGIO (sigsend.rs).
+    pub sigio: crate::sigsend::Sigio,
     /// Seals of a memfd (memfd.rs).
     pub seals: Option<crate::memfd::Seals>,
     /// Identity for OFD/flock locks (locks.rs).
@@ -148,6 +152,15 @@ impl Drop for OpenFile {
             key,
             dir,
         );
+        // the handle goes first: only then may this be the last close of an unlinked file
+        if let FileKind::Host { file, node, .. } =
+            std::mem::replace(&mut self.kind, FileKind::Dev(Dev::Null))
+        {
+            drop(file);
+            if process().is_some_and(|p| p.vfs.ov.release(&node)) {
+                emit_self(IN_DELETE_SELF, node.st_ino());
+            }
+        }
     }
 }
 
@@ -158,7 +171,9 @@ impl OpenFile {
             pos: crate::fpos::Pos::new(0),
             edges: Default::default(),
             waiters: Default::default(),
+            parent_key: Default::default(),
             rd_shut: Default::default(),
+            sigio: Default::default(),
             seals: crate::memfd::Seals::of(&kind),
             kind,
             lock: Default::default(),
@@ -209,12 +224,8 @@ impl OpenFile {
                     .seek_read(buf, at)
                     .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
                 if n > 0 {
-                    crate::inotify::event_at(
-                        crate::inotify::IN_ACCESS,
-                        comps,
-                        node.st_ino(),
-                        false,
-                    );
+                    let mask = crate::inotify::IN_ACCESS;
+                    crate::inotify::io_event(mask, comps, node.st_ino(), &self.parent_key);
                 }
                 n
             }
@@ -381,11 +392,11 @@ impl OpenFile {
                     *pos = at + n as u64;
                 }
                 if n > 0 {
-                    crate::inotify::event_at(
+                    crate::inotify::io_event(
                         crate::inotify::IN_MODIFY,
                         comps,
                         node.st_ino(),
-                        false,
+                        &self.parent_key,
                     );
                 }
                 return Ok(n);
@@ -606,7 +617,7 @@ impl Vfs {
         follow: bool,
         pi: &dyn Fn() -> ProcInfo,
     ) -> R<Target> {
-        self.resolve_as(&[], base, path, follow, pi, &|_| Ok(()))
+        self.resolve_as(&[], base, path, follow, pi, &|_| Ok(()), 0)
     }
 
     /// `resolve` below the chroot `root`, with a search-permission check on every
@@ -619,15 +630,33 @@ impl Vfs {
         follow: bool,
         pi: &dyn Fn() -> ProcInfo,
         search: &dyn Fn(&engine_vfs::inode::Inode) -> R<()>,
+        resolve: u64,
     ) -> R<Target> {
+        use engine_vfs::overlay::{
+            RESOLVE_BENEATH, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS,
+        };
+        let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
+        // every link of a virtual mount counts as a magic link
+        let virt_link = if resolve & (RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS) != 0 {
+            Err(ELOOP)
+        } else if scoped {
+            Err(EXDEV)
+        } else {
+            Ok(())
+        };
         let mut path = path.to_vec();
         let mut base = base.to_vec();
         let mut root = root;
         for _ in 0..8 {
-            match self
-                .ov
-                .resolve_as(root, &base, &path, follow, &Self::is_mount, search)?
-            {
+            match self.ov.resolve_as(
+                root,
+                &base,
+                &path,
+                follow,
+                &Self::is_mount,
+                search,
+                resolve,
+            )? {
                 Resolved::Found { comps, node } => return Ok(Target::Ov { comps, node }),
                 Resolved::Missing { parent, name, .. } => {
                     return Ok(Target::OvMissing { parent, name });
@@ -635,6 +664,9 @@ impl Vfs {
                 Resolved::Mount { at, rest } => {
                     let full: Vec<u8> = join(&[at.clone(), rest.clone()].concat());
                     let inner = [&at[1..], &rest[..]].concat();
+                    if scoped && rest.iter().any(|c| c == b"..") {
+                        return Err(EXDEV);
+                    }
                     let info = pi();
                     let node = virt_lookup(&at[0], &inner, &info);
                     // A symlink on the way (/dev/fd/63, /proc/self/cwd/x) is followed first.
@@ -646,6 +678,7 @@ impl Vfs {
                             }
                         })
                     {
+                        virt_link?;
                         path = [&t, &b"/"[..], &inner[k..].join(&b'/')].concat();
                         base = Vec::new();
                         root = &[];
@@ -655,11 +688,15 @@ impl Vfs {
                         // Symlinks inside virtual mounts (/proc/self/exe, /dev/stdout) restart
                         // resolution from the root when followed.
                         VNode::Symlink(t) if follow => {
+                            virt_link?;
                             path = t;
                             base = Vec::new();
                             root = &[]; // these targets are container-wide paths
                         }
                         n => {
+                            if follow && matches!(n, VNode::FdLink(..)) {
+                                virt_link?;
+                            }
                             return Ok(Target::Virt {
                                 path: full,
                                 node: n,

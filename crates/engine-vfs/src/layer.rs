@@ -1,6 +1,7 @@
 //! One filesystem layer = a redb B+tree of POSIX inodes + directory entries.
 //! Lower (image) layers are immutable and opened read-only; the container upper
 //! layer uses the same schema and is writable (file bytes in `upper/<ino_hex>`).
+use crate::inode::Sha256;
 use crate::inode::{Data, Inode};
 use crate::store::Store;
 use engine_abi::flags::*;
@@ -455,7 +456,44 @@ pub fn extract_tar(store: &Store, stream: impl Read, db_path: &Path) -> io::Resu
     Ok(stats)
 }
 
+/// Files up to this size are written by helper threads: making a file takes longer than
+/// everything else that is done for a small one.
+const SMALL: u64 = 1 << 20;
+const WRITERS: usize = 6;
+
 fn extract_into(store: &Store, stream: impl Read, w: &mut Writer) -> io::Result<ExtractStats> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Sha256, Vec<u8>)>(64);
+    // owned by the threads, so that `tx` fails when all have ended with an error
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    std::thread::scope(|s| {
+        let threads: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                let rx = rx.clone();
+                s.spawn(move || -> io::Result<()> {
+                    loop {
+                        let next = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok((h, data)) = next else { return Ok(()) };
+                        store.put_hashed(&h, &data)?;
+                    }
+                })
+            })
+            .collect();
+        drop(rx);
+        let r = extract_entries(store, stream, w, &tx);
+        drop(tx);
+        for t in threads {
+            t.join().expect("a blob writer does not panic")?;
+        }
+        r
+    })
+}
+
+fn extract_entries(
+    store: &Store,
+    stream: impl Read,
+    w: &mut Writer,
+    small: &std::sync::mpsc::SyncSender<(Sha256, Vec<u8>)>,
+) -> io::Result<ExtractStats> {
     let mut st = ExtractStats::default();
     let mut ar = tar::Archive::new(stream);
     for ent in ar.entries()? {
@@ -544,7 +582,15 @@ fn extract_into(store: &Store, stream: impl Read, w: &mut Writer) -> io::Result<
                 node.mode = S_IFREG | perm;
                 node.size = hdr.size()?;
                 if node.size > 0 {
-                    let (h, n) = store.put_blob(&mut ent)?;
+                    let (h, n) = if node.size <= SMALL {
+                        let mut data = Vec::with_capacity(node.size as usize);
+                        ent.read_to_end(&mut data)?;
+                        let (h, n) = (crate::store::sha256_bytes(&data), data.len() as u64);
+                        small.send((h, data)).map_err(io::Error::other)?;
+                        (h, n)
+                    } else {
+                        store.put_blob(&mut ent)?
+                    };
                     node.data = Data::Blob(h);
                     node.size = n;
                     st.bytes += n;

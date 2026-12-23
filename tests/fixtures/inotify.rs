@@ -202,6 +202,28 @@ fn more() {
     open.write_all(b"x").unwrap();
     expect(drain(fd), vec![]);
 
+    drop(open);
+    // unlinked but open: the watched file goes with the last descriptor
+    fs::write("/tmp/more/held", "x").unwrap();
+    drain(fd);
+    let h = watch(fd, "/tmp/more/held", 0xfff);
+    let held = fs::File::open("/tmp/more/held").unwrap();
+    fs::remove_file("/tmp/more/held").unwrap();
+    assert_eq!(watch(fd, "/tmp/more", 0xfff), d);
+    let got = drain(fd);
+    assert!(!got.contains(&ev(h, IN_DELETE_SELF, "")), "{got:?}");
+    drop(held);
+    expect(
+        drain(fd),
+        vec![
+            ev(d, NOWRITE, "held"),
+            ev(h, NOWRITE, ""),
+            ev(h, IN_DELETE_SELF, ""),
+            ev(h, IN_IGNORED, ""),
+        ],
+    );
+    assert_eq!(watch(fd, "/tmp/more", IN_MODIFY), d);
+
     // execve opens, reads and closes the program
     fs::copy("/proc/self/exe", "/tmp/more/prog").unwrap();
     drain(fd);
@@ -217,10 +239,39 @@ fn more() {
     assert!(got.contains(&ev(p, NOWRITE, "")), "{got:?}");
 }
 
+/// An unlinked file (here: replaced by a rename) stays for a child that holds it after the
+/// parent closed it. (Not in fileops: run_fixtures cannot fork.)
+fn held_by_child() {
+    use std::io::{Read, Seek};
+    use std::os::unix::fs::PermissionsExt;
+    fs::write("/tmp/old", "old").unwrap();
+    fs::write("/tmp/new", "new").unwrap();
+    let mut old = fs::File::open("/tmp/old").unwrap();
+    fs::rename("/tmp/new", "/tmp/old").unwrap();
+    // SAFETY: the child sleeps, reads, checks and exits.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        // SAFETY: waits for the parent to close its descriptor.
+        unsafe { usleep(200_000) };
+        let mut s = String::new();
+        old.rewind().unwrap();
+        old.read_to_string(&mut s).unwrap();
+        let chmod = old.set_permissions(fs::Permissions::from_mode(0o600));
+        // SAFETY: ends the child.
+        unsafe { _exit((s != "old" || chmod.is_err()) as i32) };
+    }
+    drop(old);
+    let mut st = 0;
+    // SAFETY: plain call.
+    assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+    assert_eq!(st, 0);
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("exit") {
         return;
     }
+    held_by_child();
     more();
     fs::create_dir_all("/tmp/w").unwrap();
     // SAFETY: plain syscall.

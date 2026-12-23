@@ -212,12 +212,13 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 **I/O and network** (`A-io-ipc.md`)
 - A7 socket options: most done in session 13; ignored: multicast, IP_RECVERR. Winsock gives
   datagrams of a shared port to one socket only, and its SO_REUSEADDR allows stealing a port (orig).
-- A8 SIGIO is never sent (agent A works on it, session 13). A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
+- A8 SIGIO: done (session 13), without `si_fd`. A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
 - A11 descriptors are lost when they arrive through plain `read()` or their sender has exited.
 - splice drops bytes when the output fails. inotify: mmap writes, fallocate and changes made
   by Windows are silent. pidfd_getfd gives EPERM.
 
 **Processes, signals** (`B-process-signals.md`)
+- Robust futexes of a process killed with SIGKILL stay locked (F110).
 - /proc/PID of another process: no fd/ and maps; task/ lists only its main thread (F107).
 - B6 ITIMER_VIRTUAL/PROF count wall time; SIGEV_THREAD_ID goes to the process.
 - B12 ptrace missing (strace, gdb): the note has a staged subset.
@@ -229,7 +230,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 **Files** (`C-filesystem.md`)
 - C6 a layer's hard link to a file of a lower layer is skipped (about 80 lines, see note).
 - C8 device nodes: EPERM. C11 directory positions are per process after fork; directory fds are
-  re-opened by path. fchmod/fchown of an unlinked open file: ENOENT.
+  re-opened by path. `/proc/self/fd/N` of a file shares its position.
 - C13 root directory without `./` in the tar shows 1970. C15 /proc, /dev, /sys must exist in the image.
 - C16 redb hang between processes (F31), avoided by `gate.rs`: experiment "E1" of the note opens a second
   handle for the locks. Without the gate, lookups of one container would run in parallel.
@@ -242,8 +243,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 **Terminal, capabilities, registry** (`E-F-tty-containment.md`)
 - E2 console: VMIN/VTIME ignored, Ctrl-Z does not send SIGTSTP. B15 extra empty line after Ctrl-C. Both
   end with the pty's line discipline used for the console (note 2.1.5).
-- pty: no packet mode, flow control or TOSTOP; no checks for background reads and writes; no SIGHUP when
-  the last master is killed.
+- pty: no flow control (TCOOFF), no ONOCR, BOTHER speeds read as 38400.
 - F3 capabilities are enforced for files, uid/gid changes, chroot and limits; not CAP_NET_BIND_SERVICE,
   CAP_KILL and others (table in note 2.3.3). No ambient set.
 - F5 registry: done (D130). Left: a partial blob is not kept for the next pull; push sends layers of the same registry again.

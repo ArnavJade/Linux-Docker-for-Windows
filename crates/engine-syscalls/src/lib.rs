@@ -30,6 +30,7 @@ pub mod relay;
 pub mod ring;
 pub mod rlimit;
 pub mod rusage;
+mod sched;
 pub mod seccomp;
 pub mod shm;
 pub mod sigbox;
@@ -485,10 +486,18 @@ impl Process {
 
     /// Resolves `path` relative to `dirfd` (AT_FDCWD = cwd).
     pub fn lookup(&self, dirfd: i32, path: &[u8], follow: bool) -> R<Target> {
+        self.lookup_resolve(dirfd, path, follow, 0)
+    }
+
+    /// `lookup` under the `resolve` bits of openat2.
+    pub fn lookup_resolve(&self, dirfd: i32, path: &[u8], follow: bool, resolve: u64) -> R<Target> {
+        use engine_vfs::overlay::{RESOLVE_BENEATH, RESOLVE_IN_ROOT};
         if path.is_empty() {
             return Err(ENOENT);
         }
-        let base = if path[0] == b'/' {
+        // a scoped walk starts at `dirfd` even for an absolute path, and may not leave it
+        let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
+        let base = if path[0] == b'/' && !scoped {
             Vec::new()
         } else if dirfd == engine_abi::flags::AT_FDCWD {
             self.cwd.lock().unwrap().clone()
@@ -509,9 +518,13 @@ impl Process {
             Some(c) => c.may(i, crate::perm::MAY_EXEC),
             None => Ok(()),
         };
-        let root = self.root.lock().unwrap().clone();
+        let root = match scoped {
+            true => base.clone(),
+            false => self.root.lock().unwrap().clone(),
+        };
+        let info = || self.proc_info();
         self.vfs
-            .resolve_as(&root, &base, path, follow, &|| self.proc_info(), &search)
+            .resolve_as(&root, &base, path, follow, &info, &search, resolve)
     }
 
     /// An executable's bytes, canonical path and inode (for set-id bits).
@@ -723,6 +736,18 @@ impl Process {
     /// The process is about to end with `e`: its row becomes a zombie that knows why, and
     /// its children go to their new parent.
     fn ending(&self, mut e: Exit) -> Exit {
+        self.robust_exit();
+        // the other threads end with this one; their locks may be shared with other processes
+        let others: Vec<_> = match self.gthreads.try_lock() {
+            Ok(t) => t.iter().map(|(&tid, g)| (tid, g.sig.clone())).collect(),
+            Err(_) => vec![],
+        };
+        for (tid, sig) in others {
+            let head = sig.robust.swap(0, Ordering::SeqCst);
+            if head != 0 {
+                sys::robust_exit(self, tid, head);
+            }
+        }
         if let Exit::Signal(s) = e
             && self.dumps_core(s)
         {
@@ -802,8 +827,17 @@ impl Process {
             })
     }
 
+    /// Lets go of the robust futexes of the calling thread.
+    fn robust_exit(&self) {
+        let head = signal::thread_sig().robust.swap(0, Ordering::SeqCst);
+        if head != 0 {
+            sys::robust_exit(self, TID.get(), head);
+        }
+    }
+
     /// CLONE_CHILD_CLEARTID handling + live-thread accounting for an exiting thread.
     fn thread_exit(&self) {
+        self.robust_exit();
         let ct = CLEAR_TID.get();
         if ct != 0 && guest::write_val(&self.mem, ct, &0u32).is_ok() {
             self.futex.wake(ct, 1, !0);
@@ -833,6 +867,7 @@ impl Process {
         loop {
             if self.zapped() {
                 CLEAR_TID.set(0); // the old image's memory is going away
+                signal::thread_sig().robust.store(0, Ordering::SeqCst);
                 return ThreadEnd::Zapped(0);
             }
             match self.cpu.run_thread(&mut ctx) {
@@ -926,6 +961,7 @@ impl Process {
                             reg.1 = self.pid;
                             TID.set(self.pid);
                             CLEAR_TID.set(0);
+                            signal::thread_sig().robust.store(0, Ordering::SeqCst);
                             ctx = new; // the old ctx is freed after the registry moved on
                         }
                     }

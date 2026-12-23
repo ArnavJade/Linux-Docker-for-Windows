@@ -1355,6 +1355,7 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
         }
         48 => {
             u.shutdown(a[1])?;
+            f.waiters.notify(); // it may be HUP now
             ok(0)
         }
         49 => {

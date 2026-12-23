@@ -369,7 +369,7 @@ fn reason(s: u16) -> &'static str {
 
 fn head(status: u16, ctype: &str, extra: &str) -> String {
     format!(
-        "HTTP/1.1 {status} {}\r\nApi-Version: 1.45\r\nDocker-Experimental: false\r\nOstype: linux\r\nServer: winlinux\r\nContent-Type: {ctype}\r\n{extra}\r\n",
+        "HTTP/1.1 {status} {}\r\nApi-Version: 1.45\r\nBuilder-Version: 2\r\nDocker-Experimental: false\r\nOstype: linux\r\nServer: winlinux\r\nContent-Type: {ctype}\r\n{extra}\r\n",
         reason(status)
     )
 }

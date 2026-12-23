@@ -57,7 +57,8 @@ const MAX_QUEUED: usize = 16384;
 // ---- shared ring ----
 
 const NSLOT: usize = 2048;
-const HDR: usize = 64;
+const KEYS: usize = 512;
+const HDR: usize = 64 + 4 * KEYS;
 const SLOT: usize = 288; // seq u64, key u64, mask u32, cookie u32, len u32, pad u32, name[256]
 const NAME: usize = 256;
 
@@ -71,6 +72,8 @@ struct Hdr {
     /// Every mask any watch has asked for: reads and opens nobody wants cost one load
     /// and do not fill the ring.
     wanted: AtomicU32,
+    /// Watches per hash of the watched inode: nothing is published about the others.
+    keys: [AtomicU32; KEYS],
 }
 
 struct Ring(*mut u8);
@@ -105,7 +108,16 @@ impl Ring {
         // SAFETY: slot offset 0 is an 8-aligned u64 inside the permanent view.
         unsafe { &*(s as *const AtomicU64) }
     }
+    fn key(&self, key: u64) -> &AtomicU32 {
+        &self.hdr().keys[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) as usize % KEYS]
+    }
+    fn watched(&self, key: u64) -> bool {
+        self.key(key).load(Relaxed) > 0
+    }
     fn push(&self, key: u64, mask: u32, cookie: u32, name: &[u8]) {
+        if !self.watched(key) {
+            return;
+        }
         let i = self.hdr().head.fetch_add(1, AcqRel);
         let s = self.slot(i);
         let n = name.len().min(NAME - 1);
@@ -157,6 +169,11 @@ pub fn host() -> &'static [u8] {
 
 pub fn set_host(h: &[u8]) {
     let _ = HOST.set(String::from_utf8_lossy(h).into_owned());
+}
+
+/// This process, once it runs.
+pub(crate) fn process() -> Option<Arc<Process>> {
+    PROC.get()?.upgrade()
 }
 
 /// Called when a process starts running: from now on its mutations publish events.
@@ -226,6 +243,20 @@ pub fn emit_self(mask: u32, key: u64) {
     }
 }
 
+/// ACCESS or MODIFY of an open file, the events a hot loop makes: no path walk unless a
+/// watch is on the file or its directory. `parent` caches the directory's inode.
+pub fn io_event(mask: u32, comps: &[Vec<u8>], self_key: u64, parent: &OnceLock<u64>) {
+    let wanted = |r: &&Ring| r.hdr().wanted.load(Relaxed) & mask != 0;
+    let Some(r) = active().filter(wanted) else {
+        return;
+    };
+    let dir = &comps[..comps.len().saturating_sub(1)];
+    let parent = *parent.get_or_init(|| key_of(dir).map_or(0, |k| k.0));
+    if r.watched(self_key) || r.watched(parent) {
+        event_at(mask, comps, self_key, false);
+    }
+}
+
 /// `mask` for an existing object at `comps` (MODIFY, ATTRIB, OPEN, CLOSE_*).
 pub fn event_at(mask: u32, comps: &[Vec<u8>], self_key: u64, dir: bool) {
     let Some((name, parent)) = comps.split_last() else {
@@ -282,28 +313,46 @@ pub fn created(parent: &[Vec<u8>], name: &[u8], dir: bool) {
 }
 
 /// What an unlink/rename is about to affect: (st_ino, is_dir, nlink).
-#[derive(Clone, Copy)]
-pub struct Probe(u64, bool, u32);
+#[derive(Clone)]
+pub struct Probe(u64, bool, u32, engine_vfs::Node);
 
 pub fn probe(parent: &[Vec<u8>], name: &[u8]) -> Option<Probe> {
     active()?;
     let p = PROC.get()?.upgrade()?;
     let n = p.vfs.ov.lookup(&p.vfs.ov.walk(parent).ok()?, name).ok()??;
-    Some(Probe(n.st_ino(), n.inode.is_dir(), n.inode.nlink))
+    Some(Probe(n.st_ino(), n.inode.is_dir(), n.inode.nlink, n))
+}
+
+/// Unlinked but open: the last close sends IN_DELETE_SELF (OpenFile's drop).
+fn still_open(p: &Probe) -> bool {
+    let now = process().and_then(|me| me.vfs.ov.refresh(&[], &p.3));
+    !p.1 && now.is_some_and(|n| n.inode.nlink == 0)
+}
+
+/// One watch on `key` more or less, container-wide.
+fn account(key: u64, on: bool) {
+    let Some(r) = ring() else { return };
+    for n in [&r.hdr().nwatch, r.key(key)] {
+        if on {
+            n.fetch_add(1, Relaxed);
+        } else {
+            let _ = n.try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+        }
+    }
 }
 
 /// The object's own events, in Linux's order around the parent's IN_DELETE: a directory
 /// says goodbye first, a file says that its link count changed and goes afterwards.
-fn gone(p: Probe, before: bool) {
+fn gone(p: &Probe, before: bool) {
     if before && !p.1 {
         emit_self(IN_ATTRIB, p.0);
-    } else if before == p.1 && (p.1 || p.2 <= 1) {
+    } else if before == p.1 && (p.1 || p.2 <= 1) && !still_open(p) {
         emit_self(IN_DELETE_SELF, p.0);
     }
 }
 
 pub fn removed(parent: &[Vec<u8>], name: &[u8], pre: Option<Probe>) {
-    let Some(p) = pre else { return };
+    let Some(p) = &pre else { return };
     gone(p, true);
     emit(
         IN_DELETE | if p.1 { IN_ISDIR } else { 0 },
@@ -326,7 +375,7 @@ pub fn renamed(
     let (Some(s), Some(r)) = (src, active()) else {
         return;
     };
-    if (sp, sn) == (dp, dn) || dst.is_some_and(|d| d.0 == s.0) {
+    if (sp, sn) == (dp, dn) || dst.as_ref().is_some_and(|d| d.0 == s.0) {
         return;
     }
     let d = if s.1 { IN_ISDIR } else { 0 };
@@ -335,8 +384,8 @@ pub fn renamed(
     emit(IN_MOVED_TO | d, dp, dn, 0, cookie);
     emit_self(IN_MOVE_SELF, s.0);
     if let Some(v) = dst {
-        gone(v, true);
-        gone(v, false);
+        gone(&v, true);
+        gone(&v, false);
     }
 }
 
@@ -422,13 +471,8 @@ impl St {
     }
 
     fn drop_watch(&mut self, wd: i32) {
-        if self.watches.remove(&wd).is_some() {
-            if let Some(r) = ring() {
-                let _ = r
-                    .hdr()
-                    .nwatch
-                    .try_update(Relaxed, Relaxed, |n| n.checked_sub(1));
-            }
+        if let Some(w) = self.watches.remove(&wd) {
+            account(w.key, false);
             self.queue(Ev {
                 wd,
                 mask: IN_IGNORED,
@@ -510,9 +554,7 @@ impl Inotify {
         s.next = next;
         for (wd, key, mask) in ws {
             s.watches.insert(wd, Watch { key, mask });
-        }
-        if let Some(r) = ring() {
-            r.hdr().nwatch.fetch_add(s.watches.len() as u32, Relaxed);
+            account(key, true);
         }
         drop(s);
         i
@@ -538,9 +580,7 @@ impl Inotify {
         let wd = s.next;
         s.next += 1;
         s.watches.insert(wd, Watch { key, mask });
-        if let Some(r) = ring() {
-            r.hdr().nwatch.fetch_add(1, Relaxed);
-        }
+        account(key, true);
         Ok(wd)
     }
 
@@ -612,12 +652,8 @@ impl Inotify {
 
 impl Drop for Inotify {
     fn drop(&mut self) {
-        let n = self.0.get_mut().map_or(0, |s| s.watches.len()) as u32;
-        if let Some(r) = ring() {
-            let _ = r
-                .hdr()
-                .nwatch
-                .try_update(Relaxed, Relaxed, |c| Some(c.saturating_sub(n)));
+        if let Ok(s) = self.0.get_mut() {
+            s.watches.values().for_each(|w| account(w.key, false));
         }
     }
 }

@@ -52,6 +52,9 @@ const ECHONL: u32 = 0o100;
 const NOFLSH: u32 = 0o200;
 const ECHOCTL: u32 = 0o1000;
 const ECHOKE: u32 = 0o4000;
+const TOSTOP: u32 = 0o400;
+const IXON: u32 = 0o2000;
+const IUTF8: u32 = 0o40000;
 const IEXTEN: u32 = 0o100000;
 // c_cc indexes
 const VINTR: usize = 0;
@@ -126,6 +129,9 @@ struct Shared {
     sid: u32,
     /// A slave was opened at least once (master reads EIO only after that).
     slave_seen: u32,
+    /// TIOCPKT on the master, and what its next read reports (`TIOCPKT_*`).
+    packet: u32,
+    pktstatus: u32,
     /// Complete canonical lines (delim/eof slots) in `inq`.
     lines: u32,
     canon_len: u32,
@@ -489,18 +495,26 @@ impl Pty {
         }
         if self.master {
             return self.wait(false, nonblock, None, |s, _| {
-                let n = s.outq.len().min(buf.len());
+                if s.packet != 0 && s.pktstatus != 0 {
+                    buf[0] = std::mem::take(&mut s.pktstatus) as u8;
+                    return Some(Ok(1));
+                }
+                // packet mode: a zero byte before the data
+                let skip = (s.packet != 0) as usize;
+                let n = s.outq.len().min(buf.len() - skip);
                 if n > 0 {
-                    for b in &mut buf[..n] {
+                    buf[0] = 0;
+                    for b in &mut buf[skip..skip + n] {
                         *b = s.outq.front().0;
                         s.outq.pop();
                     }
-                    return Some(Ok(n));
+                    return Some(Ok(skip + n));
                 }
                 // Linux: EIO once every slave is closed (after one was opened)
                 (s.slave_seen != 0 && !self.peer_alive()).then_some(Err(EIO))
             });
         }
+        self.background(SIGTTIN)?;
         let t = self.lock().termios;
         let (vmin, vtime) = (t.c_cc[VMIN] as usize, t.c_cc[VTIME] as u64);
         let limit =
@@ -555,6 +569,9 @@ impl Pty {
             return Ok(0);
         }
         if !self.master {
+            if self.lock().termios.c_lflag & TOSTOP != 0 {
+                self.background(SIGTTOU)?;
+            }
             return self.wait(true, nonblock, None, |s, _| {
                 if !self.peer_alive() {
                     return Some(Err(EIO)); // hung up
@@ -597,6 +614,47 @@ impl Pty {
         self.state(&self.lock()) & (events | 0x10)
     }
 
+    /// Job control of the controlling terminal (tty_check_change): a background group gets
+    /// `sig` instead of reading (SIGTTIN), writing with TOSTOP or changing it (SIGTTOU).
+    fn background(&self, sig: u32) -> R<()> {
+        let Some(p) = crate::signal::bound() else {
+            return Ok(());
+        };
+        let (pgid, sid) = crate::proctab::my_ids(p);
+        let (tsid, fg) = {
+            let s = self.lock();
+            (s.sid, s.fg)
+        };
+        if self.master || tsid != sid || fg == 0 || fg == pgid {
+            return Ok(());
+        }
+        if p.sig.lock().unwrap().actions[sig as usize].handler == 1
+            || crate::signal::mask() & crate::signal::bit(sig) != 0
+        {
+            return if sig == SIGTTIN { Err(EIO) } else { Ok(()) };
+        }
+        if crate::proctab::pgrp_orphaned(p) {
+            return Err(EIO);
+        }
+        for i in crate::proctab::list() {
+            if i.pgid == pgid && i.pid != p.pid {
+                let _ = crate::sigbox::post(&self.host, std::process::id(), i.pid, sig, 0);
+            }
+        }
+        // ourselves at once, or the call would run again before the signal arrives
+        p.raise(crate::signal::SigInfo::user(sig, p.pid));
+        Err(EINTR)
+    }
+
+    /// Something for a master in packet mode to report.
+    fn report(&self, s: &mut Shared, clear: u32, set: u32) {
+        if !self.master && s.packet != 0 {
+            s.pktstatus = s.pktstatus & !clear | set;
+            // SAFETY: the master's read event, our own handle.
+            unsafe { SetEvent(self.ev[0]) };
+        }
+    }
+
     /// Wake up when one of `want` comes up, which was not there a moment ago.
     pub fn arm(&self, want: u32, owner: &Arc<crate::vfs::OpenFile>, wait: &mut WaitSet) {
         let death = crate::futex_shared::death_event();
@@ -630,7 +688,12 @@ impl Pty {
         } else {
             !self.peer_alive()
         };
-        (rd || hup) as u32 | (room as u32) << 2 | (hup as u32) << 4
+        // a hung-up slave reads end of file at once; a master has nothing to read
+        let pri = self.master && s.packet != 0 && s.pktstatus != 0;
+        (rd || pri || hup && !self.master) as u32
+            | (pri as u32) << 1
+            | (room as u32) << 2
+            | (hup as u32) << 4
     }
 
     /// Bytes a read would return now (FIONREAD).
@@ -795,6 +858,13 @@ fn input(s: &mut Shared, mut c: u8) -> Option<u32> {
     }
     if is(VERASE) {
         if s.canon_len > 0 {
+            // IUTF8: a whole character, not its last byte
+            while t.c_iflag & IUTF8 != 0
+                && s.canon_len > 1
+                && s.canon[s.canon_len as usize - 1] & 0xc0 == 0x80
+            {
+                s.canon_len -= 1;
+            }
             s.canon_len -= 1;
             if lf & ECHO != 0 && lf & ECHOE != 0 {
                 erase_echo(s, 1);
@@ -862,6 +932,15 @@ const TIOCGWINSZ: u32 = 0x5413;
 const TIOCSWINSZ: u32 = 0x5414;
 const FIONREAD: u32 = 0x541B;
 const TIOCPKT: u32 = 0x5420;
+const TIOCGPKT: u32 = 0x8004_5438;
+const SIGTTIN: u32 = 21;
+const SIGTTOU: u32 = 22;
+const PKT_FLUSHREAD: u32 = 1;
+const PKT_FLUSHWRITE: u32 = 2;
+const PKT_STOP: u32 = 4;
+const PKT_START: u32 = 8;
+const PKT_NOSTOP: u32 = 16;
+const PKT_DOSTOP: u32 = 32;
 const TIOCNOTTY: u32 = 0x5422;
 const TCSBRKP: u32 = 0x5425;
 const TIOCGSID: u32 = 0x5429;
@@ -878,6 +957,12 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
     }
     let m = &p.mem;
     Some((|| -> R<u64> {
+        if matches!(
+            req,
+            TCSETS | TCSETSW | TCSETSF | TCFLSH | TCXONC | TIOCSPGRP
+        ) {
+            t.background(SIGTTOU)?;
+        }
         match req {
             TCGETS => write_val(m, arg, &t.lock().termios)?,
             TCSETS | TCSETSW | TCSETSF => {
@@ -886,6 +971,23 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
                 if req == TCSETSF {
                     s.inq.tail = s.inq.head;
                     s.lines = 0;
+                    t.report(&mut s, 0, PKT_FLUSHREAD);
+                }
+                // ^S / ^Q flow control, which a packet-mode master does for the slave
+                let flow = |m: &Termios| m.c_iflag & IXON != 0 && m.c_cc[8..10] == [17, 19];
+                if flow(&s.termios) != flow(&new) {
+                    let set = if flow(&new) { PKT_DOSTOP } else { PKT_NOSTOP };
+                    t.report(&mut s, PKT_DOSTOP | PKT_NOSTOP, set);
+                }
+                // back to canonical mode: what is queued makes one line
+                if s.termios.c_lflag & ICANON == 0 && new.c_lflag & ICANON != 0 {
+                    let (tail, len) = (s.inq.tail as usize, s.inq.len());
+                    for k in 0..len {
+                        let i = (tail + k) % RING;
+                        Ring::set(&mut s.inq.delim, i, k + 1 == len);
+                        Ring::set(&mut s.inq.eof, i, false);
+                    }
+                    s.lines = (len > 0) as u32;
                 }
                 // leaving canonical mode: the pending partial line becomes readable
                 if s.termios.c_lflag & ICANON != 0 && new.c_lflag & ICANON == 0 {
@@ -971,6 +1073,8 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
                 if out {
                     s.outq.tail = s.outq.head;
                 }
+                let flushed = if inp { PKT_FLUSHREAD } else { 0 };
+                t.report(&mut s, 0, flushed | if out { PKT_FLUSHWRITE } else { 0 });
             }
             FIONREAD => write_val(m, arg, &(t.readable() as i32))?,
             TIOCOUTQ => {
@@ -979,13 +1083,23 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
                 drop(s);
                 write_val(m, arg, &(q as i32))?
             }
-            TCSBRK | TCSBRKP | TCXONC | TIOCEXCL | TIOCNXCL => {}
-            // shortcut: packet mode is not implemented; only "off" is accepted.
-            TIOCPKT => {
-                if read_val::<i32>(m, arg)? != 0 {
-                    return Err(EINVAL);
+            TCSBRK | TCSBRKP | TIOCEXCL | TIOCNXCL => {}
+            // TCOOFF, TCOON; shortcut: output is not held back
+            TCXONC => match arg {
+                0 => t.report(&mut t.lock(), PKT_START, PKT_STOP),
+                1 => t.report(&mut t.lock(), PKT_STOP, PKT_START),
+                2 | 3 => {}
+                _ => return Err(EINVAL),
+            },
+            TIOCPKT if t.master => {
+                let on = (read_val::<i32>(m, arg)? != 0) as u32;
+                let mut s = t.lock();
+                if on > s.packet {
+                    s.pktstatus = 0;
                 }
+                s.packet = on;
             }
+            TIOCGPKT if t.master => write_val(m, arg, &(t.lock().packet as i32))?,
             TIOCGPTN if t.master => write_val(m, arg, &t.n)?,
             TIOCSPTLCK if t.master => {
                 let on: i32 = read_val(m, arg)?;

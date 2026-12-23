@@ -2,7 +2,7 @@
 use crate::http::*;
 use crate::images::{self, find_image, has_label};
 use crate::state::*;
-use crate::{build, events, exec, extra, netvol};
+use crate::{build, buildkit, events, exec, extra, netvol};
 use engine_vfs::creds::Auth;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -73,6 +73,8 @@ pub fn route(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
             images::save(d, &[&rest.join("/")], conn)
         }
         ("POST", ["build"]) => build::build(d, req, conn),
+        ("POST", ["session"]) => buildkit::session(req, conn),
+        ("POST", ["grpc"]) => buildkit::grpc(d, req, conn),
         ("POST", ["build", "prune"]) => build::prune(d),
         ("POST", ["commit"]) => build::commit(d, req),
         ("GET", ["images", rest @ .., "json"]) if !rest.is_empty() => {

@@ -325,7 +325,7 @@ pub fn arm(f: &Arc<OpenFile>, want: u32, set: &mut WaitSet) {
         FileKind::Socket(s) => s.arm(want, set),
         FileKind::Pipe(h) => h.arm(want, set),
         FileKind::Pty(t) => t.arm(want, f, set),
-        FileKind::Unix(u) if input => u.arm(set),
+        FileKind::Unix(u) => u.arm(input, set),
         FileKind::TimerFd(t) if input => {
             if let Some(t) = t.next() {
                 set.by(t);
@@ -333,8 +333,7 @@ pub fn arm(f: &Arc<OpenFile>, want: u32, set: &mut WaitSet) {
         }
         FileKind::PidFd(pf) if input => set.object(f.clone(), pf.h.0),
         FileKind::EventFd(e) => e.arm(want, f, set),
-        FileKind::Unix(_)
-        | FileKind::TimerFd(_)
+        FileKind::TimerFd(_)
         | FileKind::PidFd(_)
         | FileKind::Netlink(_)
         | FileKind::Epoll(_)
