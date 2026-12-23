@@ -16,7 +16,7 @@ use engine_abi::errno::*;
 use engine_abi::flags::*;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::System::Memory::*;
 
@@ -198,6 +198,9 @@ struct Inner {
 /// be such memory, nor Go's 64 MiB arenas, in which its small stacks are.
 const LAZY: u64 = 128 << 20;
 const TOUCH: u64 = 4 << 20;
+/// There was no memory for a page that was touched: the container is at its limit, or
+/// Windows has no more. Linux's OOM killer would end the process, and so does `Process`.
+pub static STARVED: AtomicBool = AtomicBool::new(false);
 
 /// What fork has to know of the map.
 pub struct Frozen {
@@ -404,7 +407,8 @@ impl Inner {
         let (lo, hi) = (lo & !(TOUCH - 1), hi.next_multiple_of(TOUCH));
         for (a, b) in self.untouched_in(lo, hi) {
             for (_, a, b, v) in self.pieces(a, b) {
-                self.commit(a, b, v.prot)?;
+                self.commit(a, b, v.prot)
+                    .inspect_err(|_| STARVED.store(true, Ordering::Relaxed))?;
             }
         }
         Ok(())
@@ -869,8 +873,7 @@ impl GuestMemory {
     /// other fault. Also in private code that the instruction at `rip` runs or changes.
     /// The same for private memory that was `untouched`.
     /// shortcut: only guest instructions get here; a syscall buffer in such a page of a
-    /// shared mapping is EFAULT until the guest has touched it. Where Windows has no more
-    /// memory for an untouched page, the guest gets SIGSEGV; Linux would kill a process.
+    /// shared mapping is EFAULT until the guest has touched it.
     pub fn fault_in(&self, addr: u64, need: u32, rip: u64) -> Option<bool> {
         let mut m = self.inner.lock().unwrap();
         let (_, v) = m.vmas.range(..=addr).next_back()?;

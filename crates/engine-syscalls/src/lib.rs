@@ -1231,6 +1231,10 @@ impl Process {
                 signal::thread_sig().robust.store(0, Ordering::SeqCst);
                 return ThreadEnd::Zapped(0);
             }
+            if engine_cpu::mem::STARVED.load(Ordering::Relaxed) {
+                eprintln!("winlinux: out of memory, process {} killed", self.pid);
+                return ThreadEnd::Group(Exit::Signal(signal::SIGKILL as i32));
+            }
             self.trace_step(ctx);
             match self.cpu().run_thread(ctx) {
                 CpuStopReason::Syscall { mut nr, mut args } => {
@@ -1372,6 +1376,9 @@ impl Process {
                         0xC000_0005 => self.mem.fault_in(addr, need, rip),
                         _ => None,
                     };
+                    if engine_cpu::mem::STARVED.load(Ordering::Relaxed) {
+                        continue; // to its end
+                    }
                     if code == 0xC000_0005 && past_eof.is_none() {
                         let limit = rlimit::get(3).map_or(0, |r| r.rlim_cur); // RLIMIT_STACK
                         if self.mem.grow_down(addr, limit) {

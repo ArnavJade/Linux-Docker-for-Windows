@@ -299,7 +299,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     # S4-01: resource limits via the container job object (--memory/--cpus/--pids-limit)
     Invoke-Expect 's4-cgroup-limits' '^134217728 5 50000 100000$' { & $wl run --memory=128m --pids-limit 5 --cpus 0.5 alpine:3.20 sh -c 'cd /sys/fs/cgroup; echo $(cat memory.max) $(cat pids.max) $(cat cpu.max)' }
     Invoke-Expect 's4-cgroup-unlimited' '^max max max 100000$' { & $wl run alpine:3.20 sh -c 'cd /sys/fs/cgroup; echo $(cat memory.max) $(cat pids.max) $(cat cpu.max)' }
-    Invoke-Expect 's4-mem-limit' '^50ok MemoryError$' { & $wl run --memory=128m python:3.12-alpine python3 -c 'b=bytearray(50*2**20); print(''50ok'',end='' ''); exec(''try:\n bytearray(300*2**20); print(\''touched\'')\nexcept MemoryError: print(\''MemoryError\'')'')' }
+    Invoke-Expect 's4-mem-limit' '^50ok MemoryError 9 9$' { & $wl run --memory=128m -v ('{0}:/t:ro' -f (Join-Path $root 'tests/fixtures')) python:3.12-alpine python3 /t/oom.py }
     Invoke-Expect 's4-pids-limit' "can't fork|Resource temporarily unavailable" { & $wl run --pids-limit 5 alpine:3.20 sh -c 'sh -c \"for i in 1 2 3 4 5 6 7 8; do sleep 2 & done; wait\"; true' }
     # cpu cap: informational only (timing-sensitive), never fails the gate
     Invoke-Step 's4-cpu-cap-info' { $t = Measure-Command { & $wl run --cpus 0.5 alpine:3.20 sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done' }; $t2 = Measure-Command { & $wl run alpine:3.20 sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done' }; "cpus=0.5: {0:n1}s unlimited: {1:n1}s" -f $t.TotalSeconds, $t2.TotalSeconds }
