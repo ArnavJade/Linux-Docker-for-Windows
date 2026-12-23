@@ -2986,16 +2986,20 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             write_val(m, a[4], &stat_to_statx(&s))?;
             ok(0)
         }
-        235 | 261 | 280 => {
-            // utimes / futimesat (timeval) or utimensat (timespec)
+        132 | 235 | 261 | 280 => {
+            // utime (seconds), utimes / futimesat (timeval) or utimensat (timespec)
             let (d, pp, tv, fl) = match nr {
-                235 => (AT_FDCWD as u64, a[0], a[1], 0),
+                132 | 235 => (AT_FDCWD as u64, a[0], a[1], 0),
                 261 => (a[0], a[1], a[2], 0),
                 _ => (a[0], a[1], a[2], a[3] as u32),
             };
             let times: Option<[Timespec; 2]> = match tv {
                 0 => None,
                 _ if nr == 280 => Some(read_val(m, tv)?),
+                _ if nr == 132 => Some(read_val::<[i64; 2]>(m, tv)?.map(|s| Timespec {
+                    tv_sec: s,
+                    tv_nsec: 0,
+                })),
                 _ => {
                     let t: [Timeval; 2] = read_val(m, tv)?;
                     if t.iter().any(|t| !(0..1_000_000).contains(&t.tv_usec)) {
@@ -3242,6 +3246,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             })?)
         }
         436 => crate::files::close_range(p, a),
+        // What Docker's seccomp profile keeps from a container without capabilities: syslog,
+        // acct, swapon/off, reboot, set{host,domain}name, iopl, ioperm, modules, quotactl,
+        // clock_settime, keys, kexec, perf, fanotify, bpf, userfaultfd, io_uring, mounts
+        103 | 163 | 167..=173 | 175 | 176 | 179 | 227 | 246 | 248..=250 | 298 | 300 | 301 | 313
+        | 320 | 321 | 323 | 425..=433 | 442 | 443 => Err(EPERM),
         _ => {
             if p.strace || std::env::var_os("WINLINUX_WARN").is_some() {
                 eprintln!(

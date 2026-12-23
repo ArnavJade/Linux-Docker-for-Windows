@@ -834,6 +834,11 @@ pub fn call(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
     adopt(p);
     match req {
         0 => {
+            // Nobody traces a process that has threads already. ClickHouse asks to learn
+            // whether a debugger is why its code is not that of the file: we changed it.
+            if p.threads.load(SeqCst) > 1 {
+                return Err(EPERM);
+            }
             if mine().is_some() {
                 return Err(EPERM);
             }

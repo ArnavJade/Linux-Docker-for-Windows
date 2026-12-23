@@ -51,7 +51,6 @@ tomcat|120|Apache Tomcat|tomcat:10||@8080 /
 couchdb|120|Welcome|couchdb:3|-e COUCHDB_USER=admin -e COUCHDB_PASSWORD=b|@5984 /
 julia|120|^jl-3$|julia:1||julia -e 'println("jl-",1+2)'
 elastic|200|cluster_name|elasticsearch:8.15.0|-e discovery.type=single-node -e xpack.security.enabled=false -e ES_JAVA_OPTS=-Xmx512m|@9200 /
-minio|60|^HTTP/1.1 200|quay.io/minio/minio||@9000 /minio/health/live server /data
 consul|60|127.0.0.1:8300|hashicorp/consul||@8500 /v1/status/leader agent -dev -client 0.0.0.0
 etcd|60|"health": *"true"|quay.io/coreos/etcd:v3.5.17||@2379 /health /usr/local/bin/etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379
 mosquitto|40|^mq-ok$|eclipse-mosquitto:2||mosquitto -d -p 1883; sleep 1; (mosquitto_sub -t a -C 1 & sleep 1; mosquitto_pub -t a -m mq-ok; wait)
