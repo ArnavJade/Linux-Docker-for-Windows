@@ -614,8 +614,9 @@ pub fn semctl(p: &Process, id: i32, num: i32, cmd: u64, arg: u64) -> R<u64> {
         return Ok(g.t.sets.iter().rposition(|s| s.p.id != 0).unwrap_or(0) as u64);
     }
     let i = match cmd {
-        18 | 20 => Some(id as usize)
-            .filter(|&i| i < SETS && g.t.sets[i].p.id != 0)
+        // the index, or an id: Linux takes the index part of what it gets
+        18 | 20 => Some(id as usize % SETS)
+            .filter(|&i| id >= 0 && g.t.sets[i].p.id != 0)
             .ok_or(EINVAL)?,
         _ => g.set(id)?,
     };
@@ -887,8 +888,8 @@ pub fn msgctl(p: &Process, id: i32, cmd: u64, buf: u64) -> R<u64> {
         return Ok(g.t.queues.iter().rposition(|q| q.p.id != 0).unwrap_or(0) as u64);
     }
     let i = match cmd {
-        11 | 13 => Some(id as usize)
-            .filter(|&i| i < QUEUES && g.t.queues[i].p.id != 0)
+        11 | 13 => Some(id as usize % QUEUES)
+            .filter(|&i| id >= 0 && g.t.queues[i].p.id != 0)
             .ok_or(EINVAL)?,
         _ => g.queue(id)?,
     };

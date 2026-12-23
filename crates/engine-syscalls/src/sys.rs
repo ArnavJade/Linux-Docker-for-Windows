@@ -1654,6 +1654,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         28 => memory::madvise(p, a[0], a[1], a[2] as i32),
+        // kcmp, as under Docker's default seccomp profile
+        // shortcut: also with --cap-add SYS_PTRACE, which would allow it there
+        312 => Err(EPERM),
         324 => memory::membarrier(a[0], a[1]),
         462 => memory::mseal(p, a[0], a[1], a[2]),
         32 | 33 | 292 => crate::files::dup(p, nr, a),
