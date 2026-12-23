@@ -94,11 +94,13 @@ pub struct Caps {
     /// Securebits: `SEC_*` and their locks (the bit above each).
     pub sec: u32,
     pub nnp: bool,
+    /// The set the container was made with (--cap-add, --cap-drop, --privileged).
+    pub container: u64,
 }
 
-impl Default for Caps {
-    fn default() -> Self {
-        let c = DOCKER_CAPS;
+impl Caps {
+    /// Root's, in a container made with the set `c`.
+    pub fn of(c: u64) -> Caps {
         Caps {
             eff: c,
             perm: c,
@@ -107,7 +109,14 @@ impl Default for Caps {
             amb: 0,
             sec: 0,
             nnp: false,
+            container: c,
         }
+    }
+}
+
+impl Default for Caps {
+    fn default() -> Self {
+        Caps::of(DOCKER_CAPS)
     }
 }
 

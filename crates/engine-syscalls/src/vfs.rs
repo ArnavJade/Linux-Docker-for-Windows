@@ -1670,7 +1670,24 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
         [b"mountinfo"] => VNode::File(mountinfo(&pi.mounts).into_bytes()),
         [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
         [b"statm"] => VNode::File(crate::proctab::statm(&i, 0).into_bytes()),
-        [b"status"] => VNode::File(crate::proctab::status(&i, 0, 0).into_bytes()),
+        [b"status"] => {
+            // shortcut: the container's set for another root process, none otherwise
+            let mut i = i.clone();
+            if let Some(me) = &pi.me.cred {
+                let mut caps = crate::Caps::of(me.caps.container);
+                if i.uid != 0 {
+                    (caps.eff, caps.perm) = (0, 0);
+                }
+                let (uid, gid, caps) = ([i.uid; 3], [i.gid; 3], caps);
+                i.cred = Some(crate::Cred {
+                    uid,
+                    gid,
+                    caps,
+                    ..Default::default()
+                });
+            }
+            VNode::File(crate::proctab::status(&i, 0, 0).into_bytes())
+        }
         [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
         [b"cmdline"] => VNode::File(i.cmdline),
         [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),

@@ -160,6 +160,8 @@ if ($Stage -ge 0) {
     # chroot(2): absolute paths, .. and symlinks stay inside; inherited by fork
     Invoke-Expect 's3-chroot-fixture' '^chroot OK$' { & $wl run --host-elf target/fixtures/chroot alpine:3.20 }
     Invoke-Expect 's3-perm-fixture' '^perm OK$' { & $wl run --host-elf target/fixtures/perm alpine:3.20 }
+    # --cap-drop / --cap-add as in docker: the sets of root and what hangs on them
+    Invoke-Expect 's3-cap-options' '^0000000000000001-chowned-denied$' { & $wl run --cap-drop ALL --cap-add CHOWN alpine:3.20 sh -c 'printf %s- $(awk ''/CapEff/ {print $2}'' /proc/self/status); touch /tmp/a; chown 5:5 /tmp/a && printf chowned-; chmod 0 /tmp/a 2>/dev/null || echo denied' }
     Invoke-Expect 's3-dac-nobody' '^denied-denied-ok$' { & $wl run --user nobody alpine:3.20 sh -c 'cat /etc/shadow 2>/dev/null || printf denied-; touch /x 2>/dev/null || printf denied-; touch /tmp/y && echo ok' }
     # pidfd_open/send_signal/waitid(P_PIDFD), clone3 thread + fork + CLONE_PIDFD (B7/B8)
     Invoke-Expect 's3-pidfd-fixture' '^pidfd OK$' { & $wl run --host-elf target/fixtures/pidfd alpine:3.20 }

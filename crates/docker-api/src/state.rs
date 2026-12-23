@@ -285,6 +285,14 @@ impl Container {
         if let Some(p) = hc["PidsLimit"].as_i64().filter(|p| *p > 0) {
             a.extend(["--pids-limit".into(), p.to_string()]);
         }
+        for (flag, key) in [("--cap-add", "CapAdd"), ("--cap-drop", "CapDrop")] {
+            for c in strs(&hc[key]) {
+                a.extend([flag.into(), c]);
+            }
+        }
+        if hc["Privileged"].as_bool() == Some(true) {
+            a.push("--privileged".into());
+        }
         Ok(a)
     }
 

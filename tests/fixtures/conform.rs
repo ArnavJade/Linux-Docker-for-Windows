@@ -834,7 +834,34 @@ fn grants() {
     assert_eq!((ready(), ready()), (1, 0));
 }
 
+/// Capabilities that Docker's set lacks, or that are dropped here.
+fn caps() {
+    // timerfd_create(CLOCK_REALTIME_ALARM): no CAP_WAKE_ALARM in the default set
+    assert_eq!(sc(283, &[8, 0]), Err(1));
+    let st = child(|| {
+        // capset: without CAP_NET_RAW (13) and CAP_SETFCAP (31)
+        let (hdr, mut set) = ([0x2008_0522u32, 0], [0u32; 6]);
+        let at = [hdr.as_ptr() as usize, set.as_mut_ptr() as usize];
+        sc(125, &at).unwrap();
+        set[0] &= !(1 << 13 | 1 << 31);
+        set[1] &= !(1 << 13 | 1 << 31);
+        sc(126, &[at[0], set.as_ptr() as usize]).unwrap();
+        // socket(AF_INET, SOCK_RAW, IPPROTO_ICMP)
+        assert_eq!(sc(41, &[2, 3, 1]), Err(1));
+        std::fs::write("/tmp/fcap", b"x").unwrap();
+        // setxattr of a file capability
+        let value = [0x0200_0000u32, 0, 0, 0, 0];
+        let (path, name) = (c"/tmp/fcap".as_ptr(), c"security.capability".as_ptr());
+        let r = sc(188, &[path as usize, name as usize, value.as_ptr() as usize, 20, 0]);
+        assert_eq!(r, Err(1));
+        std::fs::remove_file("/tmp/fcap").unwrap();
+        0
+    });
+    assert_eq!(st, 0, "{st:x}");
+}
+
 fn main() {
+    caps();
     std::fs::create_dir_all("/tmp/c/d").unwrap();
     let only = std::env::var("ONLY").unwrap_or_default();
     for (name, f) in [

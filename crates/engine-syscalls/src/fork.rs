@@ -794,6 +794,7 @@ fn write_snapshot<T: Write>(
             k.amb,
             k.sec as u64,
             k.nnp as u64,
+            k.container,
         ] {
             o.u64(v)?;
         }
@@ -1274,11 +1275,11 @@ pub fn child_main(
             .map(|_| i.u64().map(|g| g as u32))
             .collect::<Result<_, _>>()
             .map_err(e)?;
-        let mut v = [0u64; 7];
+        let mut v = [0u64; 8];
         for x in &mut v {
             *x = i.u64().map_err(e)?;
         }
-        let [eff, perm, inh, bnd, amb, sec, nnp] = v;
+        let [eff, perm, inh, bnd, amb, sec, nnp, container] = v;
         c.caps = crate::Caps {
             eff,
             perm,
@@ -1287,6 +1288,7 @@ pub fn child_main(
             amb,
             sec: sec as u32,
             nnp: nnp != 0,
+            container,
         };
         for f in &mut c.fs {
             *f = u32::try_from(i.u64().map_err(e)?).ok();

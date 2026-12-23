@@ -109,6 +109,15 @@ enum Cmd {
         /// Container host name (default: its id)
         #[arg(long)]
         hostname: Option<String>,
+        /// Add a Linux capability (NET_ADMIN, CAP_SYS_PTRACE, ALL, ...)
+        #[arg(long)]
+        cap_add: Vec<String>,
+        /// Drop a Linux capability (or ALL)
+        #[arg(long)]
+        cap_drop: Vec<String>,
+        /// Every capability
+        #[arg(long)]
+        privileged: bool,
         /// Internal (winlinux-dockerd): force the container id / hostname
         #[arg(long, hide = true)]
         cid: Option<String>,
@@ -592,6 +601,8 @@ fn launch(
         c.uid = [xu.uid; 3];
         c.gid = [xu.gid; 3];
         c.groups = xu.groups;
+        let caps = spec["caps"].as_u64();
+        c.caps = engine_syscalls::Caps::of(caps.unwrap_or(engine_syscalls::DOCKER_CAPS));
     }
     // Like runc: a bare command name is looked up in the container's PATH.
     let mut exe = cmd[0].clone();
@@ -700,6 +711,7 @@ fn run_container(
     limits: Limits,
     cid: Option<String>,
     nw: Network,
+    caps: u64,
 ) -> Result<i32, String> {
     let rec = load_image(store, image).map_err(|e| e.to_string())?;
     if !sandbox::active() {
@@ -819,6 +831,7 @@ fn run_container(
             .or_else(|| cfg["WorkingDir"].as_str().map(String::from))
             .unwrap_or_default(),
         "user": user.unwrap_or_else(|| cfg["User"].as_str().unwrap_or("").to_string()),
+        "caps": caps,
     });
     // `winlinux exec` joins the container from this
     std::fs::write(store.container_dir(&id).join("run.json"), spec.to_string())
@@ -941,6 +954,9 @@ fn run(cli: Cli) -> Result<(), String> {
             add_host,
             dns,
             hostname,
+            cap_add,
+            cap_drop,
+            privileged,
             cid,
             image,
         } => {
@@ -951,6 +967,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if memory.is_some_and(|m| m < 6 << 20) {
                 return Err("minimum memory limit allowed is 6MB".into());
             }
+            let caps = runcfg::cap_set(&cap_add, &cap_drop, privileged)?;
             let limits = Limits {
                 storage: storage_opt,
                 memory,
@@ -969,7 +986,7 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             let code = run_container(
                 &store, image, cmd, env, workdir, user, entrypoint, tty, host_elf, strace, keep,
-                volume, tmpfs, limits, cid, nw,
+                volume, tmpfs, limits, cid, nw, caps,
             )
             .unwrap_or_else(fail_code);
             use std::io::Write;

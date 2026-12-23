@@ -56,7 +56,11 @@ pub fn change(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             }
         }
         b"trusted" | b"security" => {
-            if !p.cred.lock().unwrap().cap(CAP_SYS_ADMIN) && name != b"security.capability" {
+            let need = match &name[..] {
+                b"security.capability" => crate::perm::CAP_SETFCAP,
+                _ => CAP_SYS_ADMIN,
+            };
+            if !p.cred.lock().unwrap().cap(need) {
                 return Err(EPERM);
             }
             p.may_own(i)?;

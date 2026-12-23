@@ -1234,6 +1234,14 @@ pub(crate) fn console_size() -> (u16, u16) {
 
 /// prlimit64/getrlimit/setrlimit on this process; `pid` 0 = self.
 /// clock_gettime of clock `id`.
+/// The _ALARM clocks wake a suspended machine, which takes CAP_WAKE_ALARM.
+fn wake_alarm(p: &Process, clock: u32) -> R<()> {
+    if matches!(clock, 8 | 9) && !p.cred.lock().unwrap().cap(crate::perm::CAP_WAKE_ALARM) {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
 pub(crate) fn clock_time(p: &Process, id: u32) -> R<std::time::Duration> {
     Ok(match id {
         CLOCK_REALTIME | CLOCK_REALTIME_COARSE | 8 | 11 => now(), // _ALARM, TAI
@@ -1726,7 +1734,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             // is behind it is the C library's), THREAD_ID 4
             match a[0] as u32 {
                 4..=6 => return Err(EOPNOTSUPP),
-                c => _ = clock_time(p, c)?,
+                c => {
+                    _ = clock_time(p, c)?;
+                    wake_alarm(p, c)?;
+                }
             }
             let (sig, value, tid) = if a[1] == 0 {
                 (14, None, None)
@@ -1780,6 +1791,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             {
                 return Err(EINVAL);
             }
+            wake_alarm(p, a[0] as u32)?;
             let t = crate::timer::TimerFd::new(a[0] as u32);
             let f = OpenFile::new(FileKind::TimerFd(t), O_RDWR | (a[1] as u32 & O_NONBLOCK));
             ok(p.fds
@@ -2978,6 +2990,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 _ => {}
             }
             let d = read_ts(p, a[2])?;
+            wake_alarm(p, a[0] as u32)?;
             let d = if a[1] & 1 != 0 {
                 // TIMER_ABSTIME
                 let base = if a[0] as u32 == CLOCK_REALTIME {
