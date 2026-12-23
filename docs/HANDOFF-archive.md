@@ -2426,3 +2426,28 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
   coalesces when several periods pass while all processors are busy).
   CPython 3.12 on Alpine, about 45 modules: all pass but `test_fcntl_64_bit` (F_NOTIFY), test_socket (UDPLITE missing: 224 errors; not run again after the network fixes), two of test_ssl (Winsock drops data that is still queued when a reset comes), `test_stack_overflow` of
   faulthandler (Windows cannot write its exception record on a full stack, so the handler on the other stack never runs), and three that also fail on real Alpine (musl, patched ctypes; the agent's judgement). multiprocessing: `test_misc` and `test_processes` ran into 200 s per file.
+
+### Session 14, third part: small files, arm64 crypto and speed, stack overflows
+
+**D149** Small files are in the layer's database (`engine-vfs/src/body.rs`). Each NTFS file that is created or opened costs 1 to 1.5 ms (virus scanner), a commit 0.3 ms, a read of the database 40 us.
+- *Image layers* have a table `small` with a second copy of each file up to 16 KiB beside its blob. Layers of older versions get it at the first `run` of the image (`upgrade`, `add_small`, into a copy of the database that is renamed over the old one, because
+  running containers have that open); the image record then says `"small": true`. n8n took 190 s once on a busy machine, python 5 s.
+- *New files* have their bytes in the inode record (`Data::Inline`, until now only for symlinks and links to lower layers) until they are larger than 16 KiB, one open file wrote for the third time (a commit per write is slower than a write to a file), or somebody needs a handle
+  (shared mapping, memfd): `Layer::spill` writes the file and changes the record to `Data::Upper` in one transaction. There is no way back. `Body` hides all this: `file()`, `small()`, `write_at()`, `resize()`.
+- An unlink must know that a small file is open, without a file handle to look for: each `Body` holds a named event (`Gate::hold`), handed on in fork and SCM_RIGHTS.
+- Layers with a size limit (tmpfs size=, `--storage-opt`) keep all files on disk: `Quota::measure` counts them there. `Overlay::create` (used by tests and set-up) also makes a file at once, only `create_to_open` does not.
+- A process keeps its metadata cache over its own commits (`Writer::changed`); before, each commit made the next path lookup go to the database (rsync: 6 commits a file).
+- Quiet machine, before and after: create 1474 -> 311 us, open+write of a small file 286 (create+write in one was 1867), `cp -r` 4300 -> 1300 a file, first read of an image's file 1089 -> 231, next ones 33, unlink 1419 -> 285, python with asyncio, http.server and sqlite3 1.0 s (under load 1.95 -> 1.42 s).
+**F116** A file that is replaced by rename while another process opens it gave ENOENT or EACCES (lookup and open are two steps, and the unlink opens the file alone for a moment). `openat` looks the name up again (`REPLACED`). The `fsem` fixture counts: 131 of 240 opens failed on the old build.
+**D150** Every process with a SIGSEGV or SIGBUS handler with SA_ONSTACK is watched by the supervisor as debugger (`watch_faults`, was: only Go), so that handlers run after a stack overflow; also with a MAP_GROWSDOWN mapping. That includes all Rust programs: 4 ms at start, 40 to 50 us a thread.
+  Single steps stay with the in-process handler (ptrace hung otherwise). cdb cannot attach to a watched process.
+**F117** Windows suspends a thread that waits for a processor only when it runs again: 11 ms for whoever sends it a signal, so timers of busy programs were far too slow (12 % of the SIGPROF, now 97 to 99 %). `cpu::interrupt` raises its priority first and always sets it back to normal
+  (what it read could come from another `interrupt` at the same time).
+* arm64 (agent): AES, SHA-1, SHA-256, PMULL, dot product in software, checked against FIPS 197, FIPS 180-4 and a GCM vector, and OpenSSL digests and ciphers against the amd64 container (not AES-GCM). Conditional branches do not end a block, CMP and B.cond are one step:
+  a python workload 47.9 -> 32.9 s. Indirect calls are no faster. `docker build --platform linux/arm64`, classic and BuildKit, tested with the real CLI; TARGETARCH and `FROM --platform=` too.
+* Syscalls (agent): MAP_GROWSDOWN, F_NOTIFY, membarrier GLOBAL (runs on each processor once), `*_STAT` with an id, FUTEX_CMP_REQUEUE between processes, kcmp EPERM as Docker's profile. LTP's kcmp01 to 03 skip only on ENOSYS, so they may now count as failures.
+- `copy_up` of a small file puts the bytes into the record too, read from the image layer's table: first write to an image file 7.7 -> 0.96 ms (compared with a build without small files).
+**F118** The gate failed once in `mqueue`: the parent was starved for more than 150 ms, so a message was there before its 30 ms alarm rang. No signal was lost (it came later). Both waits of the test are longer now. Git Bash itself can hang when it starts many processes on a loaded machine:
+  use `.harness/tmp/hang.py` style drivers (Python, `subprocess`) to look for hangs, not a shell loop.
+* The sweep's `fluentbit` failed once with a timeout: its limit of 40 s included the one-time copy of 23 198 small files of an image pulled before D149 (14 s on a quiet machine).
+* State `d8bc8a9`: gate `-Stage 6` ALL GREEN (142 steps), sweep 66 of 66; nextcloud 260 -> 149 s, n8n 39 s. Nothing pushed: no LTP, gVisor or real-Linux run of session 14 yet.

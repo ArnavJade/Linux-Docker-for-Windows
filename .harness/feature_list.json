@@ -497,7 +497,7 @@
    "verify_commands": [],
    "passes": true,
    "verified_commit": "d8dce54",
-   "notes": "interpreter engine-cpu/src/a64, D146; never compared with real arm64 yet (arm64-reference.yml)"
+   "notes": "interpreter engine-cpu/src/a64, D146, with AES/SHA/PMULL/dot product; docker build --platform; never compared with real arm64 yet (arm64-reference.yml)"
   },
   {
    "id": "S6-03",

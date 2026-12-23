@@ -160,9 +160,8 @@ the `mov eax` before it. Programs that compare their own code with their file se
 
 ## 8. linux/arm64 images (S6-02): DONE as an interpreter (D146)
 
-Left, by use: speed (180 million instructions/s, 5 to 10 times slower than x86-64 here; blocks average 4.3 instructions, so linking blocks and fusing compare and
-branch come first, a JIT to x86-64 behind the same decoder second); `--platform` in `docker build` and the containerd shim; AES, SHA and
-PMULL (OpenSSL is slow without them); ptrace; FP16 and dot product; about 20 fixtures with x86 numbers. Read the first run of
+Left, by use: speed (blocks average 7 instructions; next direct links between blocks, then a JIT to x86-64 behind the same decoder); `--platform` in the
+containerd shim; ptrace; FP16; about 20 fixtures with x86 numbers. Read the first run of
 `arm64-reference.yml` before you change semantics.
 
 ## 9. Memory and CPU correctness
@@ -226,7 +225,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - RLIMIT_STACK, MEMLOCK and RSS are only stored.
 
 **Files** (`C-filesystem.md`)
-- **Next for speed:** each upper file is an NTFS file, 1 to 1.5 ms per create or open (virus scanner). Idea: data of files up to some KiB in the database, moved out when they grow or are mapped; open files are shared between processes, so the content needs a named section.
+- Small files are in the database (D149). Next for speed: fewer commits (rsync makes 6 a file: a chmod that changes nothing could wait for the next one).
 - C8 device nodes: made with CAP_MKNOD, only the usual ones (null, zero, tty ...) can be opened. C11 directory positions are per process after fork; directory fds are
   re-opened by path. `/proc/self/fd/N` of a file shares its position.
 - C13 root directory without `./` in the tar shows 1970. C15 /proc, /dev, /sys must exist in the image.
