@@ -1428,6 +1428,13 @@ impl Process {
                             })
                             .unwrap_or_else(|| "unmapped".into())
                     };
+                    if engine_cpu::a64::active()
+                        && code == 0xC000_001D
+                        && let Ok(i) = guest::read_val::<u32>(&self.mem, rip)
+                    {
+                        // programs also try such ones and handle the signal
+                        eprintln!("winlinux: unknown arm64 instruction {i:#010x}");
+                    }
                     eprintln!(
                         "winlinux: guest fault {code:#x} ({}) addr {addr:#x} [{}] at rip {rip:#x} [{}] (tid {})",
                         ["read", "write", "?", "?", "?", "?", "?", "?", "exec"]

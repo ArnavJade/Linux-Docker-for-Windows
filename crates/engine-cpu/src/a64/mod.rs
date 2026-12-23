@@ -491,15 +491,6 @@ fn blocks(s: &mut State, cache: &mut Cache) -> CpuStopReason {
     }
 }
 
-fn report(f: &mem::Fault, at: u64) {
-    if f.code == exec::ILLEGAL {
-        eprintln!(
-            "winlinux: unimplemented arm64 instruction {:#010x} at {at:#x}",
-            mem::load32(at).unwrap_or(0)
-        );
-    }
-}
-
 /// Runs the instructions from `at` and leaves `pc` at what comes next; a function of its own
 /// so that the loop has the host's registers to itself.
 #[inline(never)]
@@ -527,7 +518,7 @@ fn one_block(r: &mut Regs, block: &[Insn], mut at: u64) -> Option<CpuStopReason>
             }
             Err(f) => {
                 r.pc = at;
-                report(&f, at);
+
                 return Some(faulted(f, at));
             }
         }

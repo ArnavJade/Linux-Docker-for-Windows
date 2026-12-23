@@ -273,6 +273,8 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     # a large program is shown from the image file: mapped, written to, forked, debugged (D151)
     Invoke-Expect 's3-bigfile-fixture' '^bigfile OK$' { & $wl run -v "$PWD/target/fixtures:/fx" --entrypoint /fx/bigfile node:22-alpine /usr/local/bin/node }
     Invoke-Expect 's3-node-ifaces' '^lo 127\.0\.0\.1$' { & $wl run node:22-alpine node -e 'const o=require(`os`).networkInterfaces();console.log(`lo`,o.lo[0].address)' }
+    # stdin redirected from a file is a pipe for the guest: watched with epoll, read without waiting
+    Invoke-Expect 's3-node-stdin-file' '^from a file$' { cmd /c "`"$wl`" run -i node:22-alpine node - < tests\fixtures\stdin.js" }
     Invoke-Expect 's3-node-child' '^exit 4$' { & $wl run node:22-alpine node -e 'require(`child_process`).spawn(`sh`,[`-c`,`exit 4`]).on(`exit`,x=>console.log(`exit`,x))' }
     # host bind mounts (C4, -v HOST:GUEST[:ro]): the guest reads/writes/renames/unlinks in a host dir
     $bm = Join-Path $root '.harness/tmp/bind'

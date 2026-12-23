@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
 
 pub const EPOLLIN: u32 = 0x1;
 pub const EPOLLOUT: u32 = 0x4;
@@ -233,21 +232,17 @@ pub fn ctl(p: &Process, a: [u64; 6]) -> R<Flow> {
         read_val(&p.mem, a[3])?
     };
     let (ep, target) = (p.fd(a[0])?, p.fd(fd as u64)?);
-    // files without a poll method (regular files, dirs, /dev/null|zero|full, stdio
-    // redirected from a disk file) cannot be watched: EPERM, which libuv & co. use to pick
-    // a fallback. (/proc files stay allowed: some, like mountinfo, are pollable.)
-    let disk_stdio = matches!(&target.kind, FileKind::Stdio(s)
-        // SAFETY: GetFileType on our own std handle.
-        if unsafe { GetFileType(std_handle(*s)) } == FILE_TYPE_DISK);
-    if disk_stdio
-        || matches!(
-            target.kind,
-            FileKind::Host { .. }
-                | FileKind::Empty { .. }
-                | FileKind::Dir { .. }
-                | FileKind::Dev(Dev::Null | Dev::Zero | Dev::Full)
-        )
-    {
+    // files without a poll method (regular files, dirs, /dev/null|zero|full) cannot be
+    // watched: EPERM, which libuv & co. use to pick a fallback. (/proc files stay allowed:
+    // some, like mountinfo, are pollable. So does stdio redirected to a disk file: it is a
+    // pipe for the guest, as Docker's.)
+    if matches!(
+        target.kind,
+        FileKind::Host { .. }
+            | FileKind::Empty { .. }
+            | FileKind::Dir { .. }
+            | FileKind::Dev(Dev::Null | Dev::Zero | Dev::Full)
+    ) {
         return Err(EPERM);
     }
     let FileKind::Epoll(e) = &ep.kind else {

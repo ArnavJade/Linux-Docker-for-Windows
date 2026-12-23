@@ -4,7 +4,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 use engine_abi::errno::*;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType, ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
@@ -213,8 +213,9 @@ fn read_any(h: HANDLE, buf: &mut [u8], nonblock: bool, ov: bool) -> Result<usize
     if nonblock {
         match available(h) {
             Some(0) => return Err(EAGAIN),
-            None => return Ok(0),
-            Some(_) => {}
+            // SAFETY: plain call. Stdio redirected to a file is no pipe and never waits.
+            None if unsafe { GetFileType(h) } == FILE_TYPE_PIPE => return Ok(0),
+            _ => {}
         }
     }
     // A pending read lowers the writer's WriteQuotaAvailable by its size: cap it so a

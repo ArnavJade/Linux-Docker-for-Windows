@@ -495,7 +495,6 @@ impl Jit {
             _ => {
                 let [addr, kind] = r.jit_fault;
                 let f = mem::fault(addr, kind);
-                super::report(&f, r.pc);
                 Some(super::faulted(f, r.pc))
             }
         }
