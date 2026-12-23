@@ -1078,6 +1078,8 @@ pub fn call(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
 }
 
 /// Writes to the memory of a tracee, read-only pages as well (breakpoints).
+/// shortcut: where the tracee shows a file of the image, a child it forks later sees the
+/// file's bytes again; send such pages in fork.rs when a debugger needs them there.
 fn poke(p: &Process, pid: u32, addr: u64, b: &[u8]) -> R<()> {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         FlushInstructionCache, WriteProcessMemory,
@@ -1099,8 +1101,11 @@ fn poke(p: &Process, pid: u32, addr: u64, b: &[u8]) -> R<()> {
         let mut old = 0;
         // SAFETY: changes the protection of guest pages of a stopped tracee, and back.
         unsafe {
+            // the second for pages shown from a file: they become the tracee's own
             let done = put()
-                || VirtualProtectEx(h, addr as _, b.len(), PAGE_EXECUTE_READWRITE, &mut old) != 0
+                || [PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY]
+                    .iter()
+                    .any(|&prot| VirtualProtectEx(h, addr as _, b.len(), prot, &mut old) != 0)
                     && {
                         let r = put();
                         VirtualProtectEx(h, addr as _, b.len(), old, &mut old);

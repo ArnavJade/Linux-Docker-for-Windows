@@ -30,6 +30,9 @@ pub struct Object {
     pub size: u64,
     pub write: bool,
     pub exec: bool,
+    /// A file that never changes, for private mappings: they show it where nothing was
+    /// written yet (`GuestMemory::map_image`).
+    pub image: bool,
 }
 
 impl Drop for Object {
@@ -52,6 +55,7 @@ impl Object {
             size: 0,
             write,
             exec: false,
+            image: false,
         })?;
         if exec {
             o.with_exec()
@@ -77,6 +81,13 @@ impl Object {
         })
     }
 
+    /// The program or library `f`, which nobody may ever write to.
+    pub fn image(f: &File) -> Option<Arc<Object>> {
+        let mut o = Self::file(f, false, true)?;
+        Arc::get_mut(&mut o)?.image = true;
+        Some(o)
+    }
+
     /// Bytes behind the mapping now; an access to a page beyond them is SIGBUS.
     pub fn len(&self) -> u64 {
         if self.ino == 0 {
@@ -99,6 +110,7 @@ impl Object {
 
     fn protection(&self) -> u32 {
         match (self.write, self.exec) {
+            _ if self.image => PAGE_EXECUTE_WRITECOPY, // debuggers write to code
             (true, true) => PAGE_EXECUTE_READWRITE,
             (true, false) => PAGE_READWRITE,
             (false, true) => PAGE_EXECUTE_READ,
@@ -112,6 +124,53 @@ impl Object {
             // SAFETY: our own file handle.
             unsafe { FlushFileBuffers(self.handle as _) };
         }
+    }
+}
+
+/// All bytes of an `Object::image`, read-only and outside the guest's memory.
+pub struct Bytes {
+    at: *const u8,
+    len: usize,
+}
+
+impl Bytes {
+    pub fn of(o: &Object) -> Option<Bytes> {
+        let len = o.len() as usize;
+        // SAFETY: a section and a view of our own open file, which never changes; the view
+        // keeps the section alive.
+        let at = unsafe {
+            let s = CreateFileMappingW(
+                o.handle as _,
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            );
+            let v = MapViewOfFile(s, FILE_MAP_READ, 0, 0, 0);
+            CloseHandle(s);
+            v.Value as *const u8
+        };
+        (!at.is_null()).then_some(Bytes { at, len })
+    }
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the view made in `of` has `len` bytes and lives as long as this.
+        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+    }
+}
+
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        // SAFETY: our own view.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.at as _,
+            })
+        };
     }
 }
 
@@ -182,7 +241,8 @@ impl View {
                     // exact bytes: a view may not exceed a section that ends mid-page
                     bytes as usize,
                     MEM_REPLACE_PLACEHOLDER,
-                    prot,
+                    // commit is charged for each page that may be written
+                    if o.image { PAGE_EXECUTE_READ } else { prot },
                     std::ptr::null_mut(),
                     0,
                 )

@@ -266,6 +266,8 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     Invoke-Expect 's3-node-hello' '^42 v22' { & $wl run node:22-alpine node -e 'console.log(6*7, process.version)' }
     Invoke-Expect 's3-node-http-loopback' '^got hi$' { & $wl run node:22-alpine node -e 'const h=require(`http`);const s=h.createServer((q,r)=>r.end(`hi`)).listen(0,()=>h.get(`http://127.0.0.1:`+s.address().port,r=>{r.on(`data`,d=>{console.log(`got `+d);s.close()})}))' }
     # netlink (S3-02): getifaddrs via RTM_GETLINK/GETADDR dumps
+    # a large program is shown from the image file: mapped, written to, forked, debugged (D151)
+    Invoke-Expect 's3-bigfile-fixture' '^bigfile OK$' { & $wl run -v "$PWD/target/fixtures:/fx" --entrypoint /fx/bigfile node:22-alpine /usr/local/bin/node }
     Invoke-Expect 's3-node-ifaces' '^lo 127\.0\.0\.1$' { & $wl run node:22-alpine node -e 'const o=require(`os`).networkInterfaces();console.log(`lo`,o.lo[0].address)' }
     Invoke-Expect 's3-node-child' '^exit 4$' { & $wl run node:22-alpine node -e 'require(`child_process`).spawn(`sh`,[`-c`,`exit 4`]).on(`exit`,x=>console.log(`exit`,x))' }
     # host bind mounts (C4, -v HOST:GUEST[:ro]): the guest reads/writes/renames/unlinks in a host dir

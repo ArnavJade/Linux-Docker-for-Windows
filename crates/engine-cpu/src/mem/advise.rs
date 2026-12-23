@@ -19,7 +19,7 @@ impl Vma {
 
     /// Memory with contents from a file.
     fn file_like(&self) -> bool {
-        self.backing.is_some() || self.name.starts_with('/') || self.name == "[image]"
+        self.backing.is_some() || self.name.starts_with('/')
     }
 }
 
@@ -138,7 +138,8 @@ impl GuestMemory {
             // back raw syscalls, so it (and files whose backing is unknown) keeps its bytes.
             // shortcut: no backing after fork => contents kept, not re-read.
             let refile = v.backing.as_ref().filter(|_| v.prot & PROT_EXEC == 0);
-            if v.shared || v.file_like() && refile.is_none() {
+            // What an image shows was never written to, so it is still the file.
+            if v.shared || v.file_like() && refile.is_none() || !m.view_parts(a, b).is_empty() {
                 return Ok(());
             }
             m.decommit(a, b)?;

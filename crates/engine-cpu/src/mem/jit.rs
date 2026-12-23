@@ -26,7 +26,7 @@ fn has_syscall(b: &[u8]) -> bool {
         .any(|(a, n)| (a.iter().zip(n)).fold(false, |f, (x, y)| f | ((*x == 0x0F) & (*y == 0x05))))
 }
 
-fn host_prot(page: u64) -> u32 {
+pub(super) fn host_prot(page: u64) -> u32 {
     let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: querying our own address range into a local struct.
     unsafe { VirtualQuery(page as _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };

@@ -63,6 +63,8 @@ use engine_abi::flags::{
 pub use engine_cpu::ThreadCtx;
 use engine_cpu::a64::{self, Arm64Backend};
 use engine_cpu::elf::{self, brk_base_after, build_stack, load_elf};
+use engine_cpu::mem::FileId;
+use engine_cpu::section::{Bytes, Object};
 use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend};
 use engine_vfs::Overlay;
 use engine_vfs::overlay::Comps;
@@ -674,6 +676,34 @@ impl Process {
             .resolve_as(&root, &base, path, follow, &info, &search, resolve)
     }
 
+    fn program(&self, node: &engine_vfs::Node, path: &[u8]) -> R<Program> {
+        let ov = &self.vfs.ov;
+        let path = String::from_utf8_lossy(path).into_owned();
+        let id = FileId {
+            dev: Overlay::device(node),
+            ino: node.st_ino(),
+            offset: 0,
+        };
+        if node.inode.size >= memory::LARGE
+            && let Some((f, hash)) = ov.image_file(node)?
+            && let Some(o) = Object::image(&f)
+            && let Some(b) = Bytes::of(&o)
+        {
+            return Ok(Program {
+                bytes: Box::new(b),
+                image: Some((o, hash)),
+                path,
+                id,
+            });
+        }
+        Ok(Program {
+            bytes: Box::new(ov.read_data(node)?),
+            image: None,
+            path,
+            id,
+        })
+    }
+
     /// An executable's bytes, canonical path and inode (for set-id bits). `flags`: as
     /// execveat's.
     fn read_whole(
@@ -681,7 +711,7 @@ impl Process {
         dirfd: i32,
         path: &[u8],
         flags: u32,
-    ) -> R<(Vec<u8>, Vec<u8>, engine_vfs::inode::Inode)> {
+    ) -> R<(Program, Vec<u8>, engine_vfs::inode::Inode)> {
         use engine_abi::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
         let of_fd = |fd: i32| match self.fd_node(fd as u64) {
             Ok((comps, node)) => Ok(Target::Ov { comps, node }),
@@ -708,12 +738,13 @@ impl Process {
                     return Err(EACCES);
                 }
                 self.may(&node.inode, crate::perm::MAY_EXEC)?;
-                let data = self.vfs.ov.read_data(&node)?;
+                let path = join(&comps);
+                let data = self.program(&node, &path)?;
                 use crate::inotify::*;
                 for mask in [IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE] {
                     event_at(mask, &comps, node.st_ino(), false);
                 }
-                Ok((data, join(&comps), node.inode.clone()))
+                Ok((data, path, node.inode.clone()))
             }
             Target::OvMissing { .. } => Err(ENOENT),
             Target::Virt { .. } => Err(EACCES),
@@ -820,10 +851,10 @@ impl Process {
         }
         sysvshm::sync(self);
         timing("exec: files read");
-        let main = load_elf(&self.mem, self.cpu(), &data, true)?;
+        let main = load_elf(&self.mem, self.cpu(), &data.source(), true)?;
         timing("exec: main ELF loaded + rewritten");
         let interp = match &interp_data {
-            Some(d) => Some(load_elf(&self.mem, self.cpu(), d, false)?),
+            Some(d) => Some(load_elf(&self.mem, self.cpu(), &d.source(), false)?),
             None => None,
         };
         self.mem.set_brk_base(brk_base_after(&self.mem, main.hi));
@@ -1395,6 +1426,34 @@ pub fn current_tid() -> u32 {
 
 pub fn set_clear_tid(addr: u64) {
     CLEAR_TID.set(addr);
+}
+
+/// A program file.
+struct Program {
+    bytes: Box<dyn std::ops::Deref<Target = [u8]>>,
+    /// Large and part of an image: never changes, so it need not be copied. With the hash
+    /// of its blob.
+    image: Option<(Arc<Object>, [u8; 32])>,
+    path: String,
+    id: FileId,
+}
+
+impl Program {
+    fn source(&self) -> elf::Source<'_> {
+        elf::Source {
+            data: self,
+            name: &self.path,
+            id: self.id,
+            image: self.image.as_ref().map(|(o, h)| (o, h)),
+        }
+    }
+}
+
+impl std::ops::Deref for Program {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 fn exit_docker(e: Exit) -> ! {

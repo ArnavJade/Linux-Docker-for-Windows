@@ -38,6 +38,10 @@ const MAP_OLD: u32 = MAP_SHARED
     | MAP_HUGETLB
     | 0x3f << 26; // huge page size
 
+/// Files and mappings from this size on are shown instead of copied, if they are part of an
+/// image: opening a file for that costs 10 ms and more (virus scanners).
+pub const LARGE: u64 = 16 << 20;
+
 fn ok() -> R<Flow> {
     Ok(Flow::Ret(0))
 }
@@ -137,6 +141,7 @@ fn map_zero(p: &Process, at: At, len: u64, prot: u32, write: bool, name: &str) -
         size,
         write,
         exec: true,
+        image: false,
     });
     p.mem.map_shared(at, len, prot, &obj, 0, name)
 }
@@ -166,6 +171,16 @@ fn map_file(
     // Code of a read-only file has its system calls rewritten, so it is a private copy.
     // shortcut: later changes of the file do not show there.
     let copy = prot & PROT_EXEC != 0 && !f.writable();
+    let of_file = |start: u64| {
+        if let FileKind::Host { node, .. } = &f.kind {
+            let id = mem::FileId {
+                dev: engine_vfs::Overlay::device(node),
+                ino: node.st_ino(),
+                offset: off,
+            };
+            p.mem.set_file(start, start + page_up(len), id);
+        }
+    };
     match &f.kind {
         FileKind::Dev(Dev::Zero) if shared => {
             return map_zero(p, at, len, prot, f.writable(), &name);
@@ -180,19 +195,42 @@ fn map_file(
                 return Err(EPERM);
             }
             let obj = Object::file(file.file()?, f.writable() && !sealed, exec).ok_or(EACCES)?;
-            return p.mem.map_shared(at, len, prot, &obj, off, &name);
+            let start = p.mem.map_shared(at, len, prot, &obj, off, &name)?;
+            of_file(start);
+            return Ok(start);
         }
         _ => {} // shortcut: shared mappings of virtual files are private copies
     }
-    let start = p.mem.map_at(at, len, PROT_READ | PROT_WRITE, &name)?;
+    // whole pages of a large file of the image are shown, until they are written to
+    let whole = page_down(f.size().saturating_sub(off).min(len));
+    let image = match &f.kind {
+        FileKind::Host { node, .. } if whole >= LARGE && prot & (PROT_WRITE | PROT_EXEC) == 0 => p
+            .vfs
+            .ov
+            .image_file(node)
+            .ok()
+            .flatten()
+            .and_then(|(f, _)| Object::image(&f)),
+        _ => None,
+    };
+    let shown = image.and_then(|o| {
+        let shown = [(0, whole)];
+        p.mem.map_image(at, len, &name, &o, off, &shown).ok()
+    });
+    let done = shown.map_or(0, |_| whole);
+    let start = match shown {
+        Some(a) => a,
+        None => p.mem.map_at(at, len, PROT_READ | PROT_WRITE, &name)?,
+    };
     if matches!(f.kind, FileKind::Host { .. }) {
         let backing = Backing {
             file: f.clone(),
             offset: off,
         };
         p.mem.set_backing(start, backing);
+        of_file(start);
     }
-    load(p, f, off, start, len)?;
+    load(p, f, off + done, start + done, len - done)?;
     if prot & PROT_EXEC != 0 {
         rewrite_exec(p, start, page_up(len), Some((f, off))).map_err(|e| {
             eprintln!("winlinux: rewrite of {name} failed: {e}");
@@ -580,15 +618,21 @@ pub fn maps(mem: &mem::GuestMemory, smaps: bool) -> String {
         } else {
             &v.name
         };
-        let _ = writeln!(
-            out,
-            "{s:x}-{:x} {}{}{}{} 00000000 00:00 0 {name}",
+        let (dev, ino) = (v.file.dev, v.file.ino);
+        let line = format!(
+            "{s:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {ino}",
             v.end,
             p(PROT_READ, 'r'),
             p(PROT_WRITE, 'w'),
             p(PROT_EXEC, 'x'),
             if v.shared { 's' } else { 'p' },
+            v.file.offset,
+            dev >> 8 & 0xfff,
+            dev & 0xff,
         );
+        // names begin in column 73
+        let width = if name.is_empty() { 0 } else { 72 };
+        let _ = writeln!(out, "{line:width$} {name}");
         if smaps {
             let has = |b: bool, n: u64| if b { n / 1024 } else { 0 };
             let locked = v.flags & mem::LOCKED != 0;

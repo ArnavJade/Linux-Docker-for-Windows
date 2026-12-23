@@ -17,6 +17,7 @@ use engine_cpu::mem::{self, PAGE, Vma};
 use engine_cpu::section::{Object, View};
 use engine_vfs::Overlay;
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::ops::Range;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -925,7 +926,8 @@ fn snapshot_memory<T: Write>(
     o.u64(bc)?;
     o.u64(arena)?;
     o.u64(crate::memory::BARRIER.load(Ordering::SeqCst) as u64)?;
-    // MAP_SHARED views: the child maps the same sections at the same bases.
+    // MAP_SHARED views and what is shown of images: the child maps the same at the same bases.
+    // shortcut: what a debugger wrote into code that is shown stays with the parent.
     let mut objs: Vec<&Arc<Object>> = Vec::new();
     for (_, v) in &views {
         if !objs.iter().any(|o| Arc::ptr_eq(o, &v.obj)) {
@@ -949,7 +951,8 @@ fn snapshot_memory<T: Write>(
                 DUPLICATE_SAME_ACCESS,
             );
         }
-        for x in [h as u64, v.ino, v.size, v.write as u64, v.exec as u64] {
+        let flags = [v.write, v.exec, v.image].map(u64::from);
+        for x in [h as u64, v.ino, v.size].into_iter().chain(flags) {
             o.u64(x)?;
         }
     }
@@ -986,6 +989,8 @@ fn snapshot_memory<T: Write>(
         o.u64(h)?;
     }
     let mut direct = false;
+    let images = views.iter().filter(|(_, v)| v.obj.image);
+    let shown: Vec<_> = images.map(|(b, v)| *b..b + v.size).collect();
     o.u64(vmas.len() as u64)?;
     for (start, v) in vmas {
         o.u64(start)?;
@@ -994,6 +999,9 @@ fn snapshot_memory<T: Write>(
         o.bytes(v.name.as_bytes())?;
         o.u64((v.flags & !mem::LOCKED) as u64)?;
         o.u64(v.shm as u64)?;
+        for x in [v.file.dev, v.file.ino, v.file.offset] {
+            o.u64(x)?;
+        }
         o.u64(v.shared as u64)?;
         if v.shared {
             continue; // the child maps the view itself
@@ -1006,7 +1014,12 @@ fn snapshot_memory<T: Write>(
         // produces write-only or execute-only pages); the map is frozen by the caller.
         let mem =
             unsafe { std::slice::from_raw_parts(start as *const u8, (v.end - start) as usize) };
-        let runs = nonzero_runs(mem);
+        let inside = shown.iter().filter(|r| r.end > start && r.start < v.end);
+        let skip = inside.map(|r| {
+            let at = |a: u64| a.saturating_sub(start) as usize;
+            at(r.start)..at(r.end)
+        });
+        let runs = nonzero_runs(mem, &skip.collect::<Vec<_>>());
         o.u64(runs.len() as u64)?;
         for (a, b) in runs {
             let own = b - a < DIRECT || done.is_none();
@@ -1031,12 +1044,16 @@ fn snapshot_memory<T: Write>(
     Ok(())
 }
 
-/// Page-granular [start, end) runs of pages that are not all zero.
-fn nonzero_runs(mem: &[u8]) -> Vec<(usize, usize)> {
+/// Page-granular [start, end) runs of pages that are not all zero, nor in `skip`: ranges,
+/// ascending.
+fn nonzero_runs(mem: &[u8], skip: &[Range<usize>]) -> Vec<(usize, usize)> {
     const ZERO: [u8; PAGE as usize] = [0; PAGE as usize];
     let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut skip = skip.iter().peekable();
     for (i, pg) in mem.chunks(PAGE as usize).enumerate() {
-        if *pg == ZERO {
+        let at = i * PAGE as usize;
+        while skip.next_if(|r| r.end <= at).is_some() {}
+        if skip.peek().is_some_and(|r| r.contains(&at)) || *pg == ZERO {
             continue;
         }
         let (a, b) = (i * PAGE as usize, i * PAGE as usize + pg.len());
@@ -1401,7 +1418,7 @@ pub fn child_main(
     let n = i.u64().map_err(e)?;
     let mut objs = Vec::new();
     for _ in 0..n {
-        let mut x = [0u64; 5];
+        let mut x = [0u64; 6];
         for v in x.iter_mut() {
             *v = i.u64().map_err(e)?;
         }
@@ -1411,6 +1428,7 @@ pub fn child_main(
             size: x[2],
             write: x[3] != 0,
             exec: x[4] != 0,
+            image: x[5] != 0,
         }));
     }
     let n = i.u64().map_err(e)?;
@@ -1448,6 +1466,11 @@ pub fn child_main(
         let name = String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned();
         let len = end - start;
         let (flags, shm) = (i.u64().map_err(e)? as u32, i.u64().map_err(e)? as i32);
+        let file = mem::FileId {
+            dev: i.u64().map_err(e)?,
+            ino: i.u64().map_err(e)?,
+            offset: i.u64().map_err(e)?,
+        };
         if i.u64().map_err(e)? != 0 {
             let v = Vma {
                 end,
@@ -1455,6 +1478,7 @@ pub fn child_main(
                 name,
                 shared: true,
                 shm,
+                file,
                 ..Default::default()
             };
             p.mem
@@ -1471,6 +1495,7 @@ pub fn child_main(
         p.mem
             .map(start, len, initial, true, false, &name)
             .map_err(|en| format!("fork: map {start:#x}+{len:#x}: errno {en}"))?;
+        p.mem.set_file(start, end, file);
         let runs = i.u64().map_err(e)?;
         for _ in 0..runs {
             let (off, n) = (i.u64().map_err(e)?, i.u64().map_err(e)?);

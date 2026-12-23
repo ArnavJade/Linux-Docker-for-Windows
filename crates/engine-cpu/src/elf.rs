@@ -1,10 +1,14 @@
 //! ELF64 loader + initial System V stack / auxv (design doc §2.1).
 use crate::backend::CpuBackend;
-use crate::mem::{GuestMemory, PAGE, page_down, page_up};
+use crate::mem::{At, FileId, GuestMemory, PAGE, page_down, page_up};
+use crate::section::Object;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use goblin::elf::{Elf, header, program_header as ph};
 use std::collections::HashSet;
+use std::sync::Arc;
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 #[derive(Debug, Clone, Default)]
 pub struct LoadedElf {
@@ -60,15 +64,44 @@ fn segments<'a>(elf: &'a Elf) -> Result<Vec<&'a goblin::elf::ProgramHeader>, i32
     Ok(loads)
 }
 
+/// The file of a program or library.
+pub struct Source<'a> {
+    pub data: &'a [u8],
+    /// Its path, for /proc/PID/maps.
+    pub name: &'a str,
+    pub id: FileId,
+    /// An `Object::image` with the same bytes, and the hash of the blob it is: what stays as
+    /// it is there needs no memory of its own.
+    pub image: Option<(&'a Arc<Object>, &'a [u8; 32])>,
+}
+
+/// Smallest part that is shown from the file instead of copied: each is a view of its own,
+/// also in every fork child, and costs about 30 us there.
+const MIN_SHOWN: u64 = 128 << 10;
+
+/// The parts of [lo, hi) that are at least `MIN_SHOWN` long and have none of `pages` (sorted).
+fn untouched(lo: u64, hi: u64, pages: &[u64]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut from = lo;
+    for &p in pages.iter().filter(|p| (lo..hi).contains(p)).chain([&hi]) {
+        if p >= from + MIN_SHOWN {
+            out.push((from, p));
+        }
+        from = p + PAGE;
+    }
+    out
+}
+
 /// Maps an ELF64 image that `check` accepted. `main` = PIE main executable (placed bottom-up so the
 /// brk heap can follow it); other ET_DYN images (the interpreter) go top-down. What the file does not have
 /// reads as zeroes.
 pub fn load_elf(
     mem: &GuestMemory,
     cpu: &dyn CpuBackend,
-    data: &[u8],
+    src: &Source,
     main: bool,
 ) -> Result<LoadedElf, i32> {
+    let (data, name) = (src.data, src.name);
     let elf = Elf::parse(data).map_err(|_| ENOEXEC)?;
     let is_dyn = elf.header.e_type == header::ET_DYN;
     let loads = segments(&elf)?;
@@ -82,44 +115,20 @@ pub fn load_elf(
     );
     let span = max - min;
     let bias = if !is_dyn {
-        mem.map(min, span, PROT_NONE, true, false, "[image]")?;
+        mem.map(min, span, PROT_NONE, true, false, name)?;
         0
     } else {
         let base = if main {
             mem.find_free_bottom_up(span)?
         } else {
-            mem.map(0, span, PROT_NONE, false, false, "[image]")?
+            mem.map(0, span, PROT_NONE, false, false, name)?
         };
         if main {
-            mem.map(base, span, PROT_NONE, true, false, "[image]")?;
+            mem.map(base, span, PROT_NONE, true, false, name)?;
         }
         base - min
     };
-    // Map RW and copy; pages shared by two segments are mapped once.
-    let mut mapped_to = 0u64;
-    for p in &loads {
-        let (s, e) = (
-            page_down(bias + p.p_vaddr),
-            page_up(bias + p.p_vaddr + p.p_memsz),
-        );
-        let from = s.max(mapped_to);
-        if e > from {
-            mem.map(
-                from,
-                e - from,
-                PROT_READ | PROT_WRITE,
-                true,
-                false,
-                "[image]",
-            )?;
-            mapped_to = e;
-        }
-        let (off, n) = (p.p_offset as usize, p.p_filesz as usize);
-        let src = &data[off.min(data.len())..(off + n).min(data.len())];
-        let to = (bias + p.p_vaddr) as *mut u8;
-        // SAFETY: [bias+vaddr, +filesz) lies inside the RW pages mapped just above.
-        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), to, src.len()) };
-    }
+
     // Known function entry points stay patch-window boundaries for the rewriter.
     let mut funcs = HashSet::new();
     for s in elf.syms.iter().chain(elf.dynsyms.iter()) {
@@ -142,6 +151,11 @@ pub fn load_elf(
         .map(|h| (h.sh_addr, h.sh_addr + h.sh_size))
         .collect();
     let interpreted = elf.header.e_machine == header::EM_AARCH64; // nothing to rewrite
+    let bytes = |at: u64, len: u64| {
+        let end = at.saturating_add(len).min(data.len() as u64);
+        &data[at.min(end) as usize..end as usize]
+    };
+    let mut patches = Vec::new();
     for p in (loads.iter()).filter(|p| p.p_flags & ph::PF_X != 0 && !interpreted) {
         let (lo, hi) = (p.p_vaddr, p.p_vaddr + p.p_filesz);
         let mut parts: Vec<(u64, u64)> = code
@@ -153,13 +167,77 @@ pub fn load_elf(
             parts.push((lo, hi));
         }
         for (a, b) in parts {
-            crate::rewrite::rewrite_region_with(mem, bias + a, b - a, &funcs).map_err(|e| {
+            let offset = p.p_offset + (a - lo);
+            let code = bytes(offset, b - a);
+            let from = src
+                .image
+                .map(|(_, blob)| crate::plan::part(blob, offset, code.len() as u64));
+            let r = crate::rewrite::prepare(mem, code, bias + a, &funcs, from);
+            patches.push(r.map_err(|e| {
                 eprintln!("winlinux: rewrite failed: {e}");
                 ENOEXEC
-            })?;
+            })?);
         }
         cpu.on_code_invalidate(0, 0);
     }
+    let mut touched: Vec<u64> = patches.iter().flat_map(|p| p.pages()).collect();
+    touched.sort_unstable();
+    // Map RW and copy; pages shared by two segments are mapped once.
+    let mut mapped_to = 0u64;
+    for (k, p) in loads.iter().enumerate() {
+        let at = bias + p.p_vaddr;
+        let (s, e) = (page_down(at), page_up(at + p.p_memsz));
+        let from = s.max(mapped_to);
+        let b = bytes(p.p_offset, p.p_filesz);
+        // the next segment is copied too, wherever it begins
+        let next = loads.get(k + 1).map_or(u64::MAX, |n| bias + n.p_vaddr);
+        let have = page_down((at + b.len() as u64).min(next));
+        let mut shown = match p.p_flags & ph::PF_W {
+            0 if src.image.is_some() => untouched(page_up(at).max(from), have, &touched),
+            _ => vec![],
+        };
+        if e > from {
+            let rel: Vec<_> = shown.iter().map(|(a, b)| (a - from, b - from)).collect();
+            let to = At::Fixed(from);
+            let offset = p.p_offset.wrapping_add(from.wrapping_sub(at));
+            // pages behind those of the file are anonymous
+            let end = page_up(at + p.p_filesz).clamp(from, e);
+            let image = src.image.filter(|_| !rel.is_empty());
+            let map = |(o, _)| mem.map_image(to, end - from, name, o, offset, &rel);
+            let rw = PROT_READ | PROT_WRITE;
+            if !image.is_some_and(|o| map(o).is_ok()) {
+                shown.clear();
+                if end > from {
+                    mem.map_at(to, end - from, rw, name)?;
+                }
+            }
+            if end > from {
+                mem.set_file(from, end, FileId { offset, ..src.id });
+            }
+            if e > end {
+                mem.map_at(At::Fixed(end), e - end, rw, "")?;
+            }
+            mapped_to = e;
+        }
+        let mut cur = at;
+        for &(a, next) in shown.iter().chain([&(at + b.len() as u64, 0)]) {
+            // SAFETY: the part of [at, + filesz) in front of `a` lies inside the RW pages
+            // mapped just above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    b.as_ptr().add((cur - at) as usize),
+                    cur as *mut u8,
+                    (a - cur) as usize,
+                )
+            };
+            cur = next;
+        }
+    }
+    for p in patches {
+        p.apply();
+    }
+    // SAFETY: flushing our own process's instruction cache for ranges we wrote.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), (bias + min) as _, span as usize) };
     // Final protections; a page shared by adjacent segments gets the union.
     let mut ranges: Vec<(u64, u64, u32)> = Vec::new();
     for p in &loads {

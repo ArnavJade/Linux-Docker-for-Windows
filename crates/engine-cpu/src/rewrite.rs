@@ -24,7 +24,8 @@
 //! as `syscall` would be patched (corrupting the data), and a real syscall hidden
 //! by a misaligned sweep would run unpatched. The Stage 6 DBT backend closes this.
 use crate::cpu;
-use crate::mem::{GuestMemory, PAGE};
+use crate::mem::{GuestMemory, PAGE, page_down};
+use crate::plan::Part;
 use engine_abi::flags::*;
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, Encoder, FlowControl,
@@ -242,28 +243,81 @@ pub fn build_stub(
     (out.len() <= STUB_MAX).then_some(out)
 }
 
+/// Changes to be made to code; the stubs they jump to exist already.
+#[derive(Default)]
+pub struct Patches {
+    stats: RewriteStats,
+    /// (address, bytes)
+    jumps: Vec<(u64, Vec<u8>)>,
+    /// `syscall`s that become ud2
+    ud2: Vec<u64>,
+}
+
+impl Patches {
+    /// The pages they change.
+    pub fn pages(&self) -> impl Iterator<Item = u64> + '_ {
+        let ends = |at: u64, len: u64| [page_down(at), page_down(at + len - 1)];
+        let jumps = self
+            .jumps
+            .iter()
+            .map(move |(a, b)| ends(*a, b.len() as u64));
+        jumps
+            .chain(self.ud2.iter().map(move |a| ends(*a, 2)))
+            .flatten()
+    }
+
+    /// The code must be in place, and its `pages` writable.
+    pub fn apply(self) -> RewriteStats {
+        for (site, p) in self.jumps {
+            // SAFETY: the site lies in the caller's writable code.
+            unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), site as *mut u8, p.len()) };
+        }
+        for site in self.ud2 {
+            cpu::register_ud2_site(site);
+            // SAFETY: as above; overwrite the 2-byte syscall with ud2.
+            unsafe { std::ptr::copy_nonoverlapping([0x0F, 0x0B].as_ptr(), site as *mut u8, 2) };
+        }
+        self.stats
+    }
+}
+
 /// Rewrites all syscalls in [start, start+len). The range must currently be writable.
-/// `extra_targets`: known entry points (e.g. ELF symbols) that must stay patch boundaries.
-pub fn rewrite_region_with(
-    mem: &GuestMemory,
-    start: u64,
-    len: u64,
-    extra_targets: &HashSet<u64>,
-) -> Result<RewriteStats, String> {
+pub fn rewrite_region(mem: &GuestMemory, start: u64, len: u64) -> Result<RewriteStats, String> {
     // SAFETY: caller guarantees [start, start+len) is mapped and readable.
     let code = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) };
+    let st = prepare(mem, code, start, &HashSet::new(), None)?.apply();
+    // SAFETY: flushing our own process's instruction cache for a range we wrote.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), start as _, len as usize) };
+    Ok(st)
+}
+
+/// Makes the stubs for `code`, which is or will be at `start`.
+/// `extra_targets`: known entry points (e.g. ELF symbols) that must stay patch boundaries.
+/// `from`: which part of a blob the code is; most of it is not read then.
+pub fn prepare(
+    mem: &GuestMemory,
+    code: &[u8],
+    start: u64,
+    extra_targets: &HashSet<u64>,
+    from: Option<Part>,
+) -> Result<Patches, String> {
+    let len = code.len() as u64;
     let mut st = RewriteStats::default();
-    if !code.windows(2).any(|w| w == [0x0F, 0x05]) && !code.contains(&0x64) {
-        return Ok(st);
+    if from.is_none() && !code.windows(2).any(|w| w == [0x0F, 0x05]) && !code.contains(&0x64) {
+        return Ok(Patches::default());
     }
     if len > u32::MAX as u64 {
         return Err(format!("code region of {len:#x} bytes"));
     }
-    let plan = crate::plan::plan(code, start, extra_targets);
+    let plan = crate::plan::plan(code, start, extra_targets, from);
     st.syscalls = plan.syscalls as usize;
     st.fs_sites = plan.fs_sites as usize;
     if plan.patches.is_empty() {
-        return Ok(st); // 0F 05 / 64 bytes only inside other instructions / data
+        // 0F 05 / 64 bytes only inside other instructions / data
+        return Ok(Patches {
+            stats: st,
+            ..Default::default()
+        });
     }
     let entry = cpu::syscall_entry_stub();
     let stub_len = (plan.patches.len() * STUB_MAX) as u64;
@@ -278,7 +332,7 @@ pub fn rewrite_region_with(
         .map_err(|e| format!("no stub memory near {start:#x}: errno {e}"))?;
     let mut stub_ip = stub_base;
     let mut ud2 = Vec::new();
-    let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut jumps: Vec<(u64, Vec<u8>)> = Vec::new();
     for &(off, wlen) in &plan.patches {
         let site = start + off as u64;
         if wlen == 0 {
@@ -304,34 +358,22 @@ pub fn rewrite_region_with(
         // SAFETY: stub memory was mapped RW above with room for STUB_MAX per patch.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), stub_ip as *mut u8, bytes.len()) };
         stub_ip += bytes.len().next_multiple_of(16) as u64;
-        patches.push((site, p));
+        jumps.push((site, p));
         st.jmp_patched += ins.iter().filter(sys).count();
         st.fs_patched += ins.iter().filter(|i| is_fs_site(i)).count();
     }
     st.ud2_patched = ud2.len();
-    for (site, p) in patches {
-        // SAFETY: site lies in the caller's writable code range.
-        unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), site as *mut u8, p.len()) };
-    }
-    for site in ud2 {
-        cpu::register_ud2_site(site);
-        // SAFETY: as above; overwrite the 2-byte syscall with ud2.
-        unsafe { std::ptr::copy_nonoverlapping([0x0F, 0x0B].as_ptr(), site as *mut u8, 2) };
-    }
     let used = (stub_ip - stub_base).max(1).next_multiple_of(PAGE);
     if used < stub_len.next_multiple_of(PAGE) {
         let _ = mem.unmap(stub_base + used, stub_len.next_multiple_of(PAGE) - used);
     }
     mem.protect(stub_base, used, PROT_READ | PROT_EXEC)
         .map_err(|e| format!("protect stubs: errno {e}"))?;
-    // SAFETY: flushing our own process's instruction cache for ranges we wrote.
-    unsafe {
-        FlushInstructionCache(GetCurrentProcess(), start as _, len as usize);
-        FlushInstructionCache(GetCurrentProcess(), stub_base as _, used as usize);
-    }
-    Ok(st)
-}
-
-pub fn rewrite_region(mem: &GuestMemory, start: u64, len: u64) -> Result<RewriteStats, String> {
-    rewrite_region_with(mem, start, len, &HashSet::new())
+    // SAFETY: flushing our own process's instruction cache for a range we wrote.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), stub_base as _, used as usize) };
+    Ok(Patches {
+        stats: st,
+        jumps,
+        ud2,
+    })
 }

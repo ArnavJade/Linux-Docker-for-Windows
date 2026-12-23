@@ -740,6 +740,18 @@ impl Overlay {
         .transpose()
     }
 
+    /// The file with the bytes of `n` and their hash, if nobody can ever change them: a blob
+    /// of the image.
+    pub fn image_file(&self, n: &Node) -> Res<Option<(std::fs::File, [u8; 32])>> {
+        if let Some((_, v)) = self.vol_node(n) {
+            return v.ov.image_file(&untag(n));
+        }
+        match n.inode.data {
+            Data::Blob(h) => Ok(self.open_data(n, false)?.map(|f| (f, h))),
+            _ => Ok(None),
+        }
+    }
+
     /// A regular file's bytes.
     pub fn read_data(&self, n: &Node) -> Res<Vec<u8>> {
         let mut b = Vec::new();

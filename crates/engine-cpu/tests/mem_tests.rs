@@ -2,7 +2,7 @@
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_cpu::GuestMemory;
-use engine_cpu::mem::{At, Backing, reserve_early};
+use engine_cpu::mem::{At, Backing, PAGE, reserve_early};
 use engine_cpu::section::Object;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use windows_sys::Win32::System::Memory::*;
@@ -156,6 +156,7 @@ fn section(size: u64) -> Arc<Object> {
         size,
         write: true,
         exec: false,
+        image: false,
     })
 }
 
@@ -388,4 +389,49 @@ fn reserve_early_reports_a_taken_range() {
     m.map(at + 0x5000, 0x2000, PROT_READ | PROT_WRITE, true, false, "")
         .unwrap();
     bytes(at + 0x5000, 0x2000).fill(1);
+}
+
+#[test]
+fn image_is_shown_until_written() {
+    let path = std::env::temp_dir().join(format!("wl-image-{}", std::process::id()));
+    let n = 8u64;
+    let bytes: Vec<u8> = (0..n * PAGE).map(|i| (i / PAGE) as u8 + 1).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let o = Object::image(&std::fs::File::open(&path).unwrap()).unwrap();
+    let m = mem();
+    // pages 1 to 7 of the file, of which all but the third are shown
+    let shown = [(0, 2 * PAGE), (3 * PAGE, 7 * PAGE)];
+    let at = m
+        .map_image(At::Any, 7 * PAGE, "/f", &o, PAGE, &shown)
+        .unwrap();
+    let all = |at: u64| (0..7).map(|k| page(at + k * PAGE)).collect::<Vec<_>>();
+    assert_eq!(all(at), [2, 3, 0, 5, 6, 7, 8]);
+    m.protect(at, 7 * PAGE, PROT_READ | PROT_EXEC).unwrap();
+    assert!(m.check(at, 7 * PAGE, PROT_READ) && !m.check(at, 1, PROT_WRITE));
+    assert_eq!(m.shared_offset(at), None);
+    assert_eq!(m.vma_at(at).unwrap().1.end, at + 7 * PAGE, "one mapping");
+    // writing takes the pages out of the file, and no others
+    m.protect(at + 4 * PAGE, 2 * PAGE, RW).unwrap();
+    // SAFETY: a page of ours, writable now.
+    unsafe { ((at + 4 * PAGE) as *mut u8).write(99) };
+    assert_eq!(all(at), [2, 3, 0, 5, 99, 7, 8]);
+    m.protect(at + 4 * PAGE, 2 * PAGE, PROT_NONE).unwrap();
+    m.protect(at, 7 * PAGE, PROT_READ).unwrap();
+    assert_eq!(all(at), [2, 3, 0, 5, 99, 7, 8]);
+    // moved, cut and replaced like any private memory
+    let to = m.remap(at, 7 * PAGE, 9 * PAGE, 1, 0);
+    let at = match to {
+        Ok(a) => a,
+        Err(e) => panic!("remap {e}"),
+    };
+    m.unmap(at + PAGE, PAGE).unwrap();
+    m.map(at + 3 * PAGE, PAGE, RW, true, false, "").unwrap();
+    assert_eq!(
+        (page(at), page(at + 3 * PAGE), page(at + 6 * PAGE)),
+        (2, 0, 8)
+    );
+    m.clear();
+    drop((m, o));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_file(&path).unwrap();
 }

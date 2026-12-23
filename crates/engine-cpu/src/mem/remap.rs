@@ -140,6 +140,7 @@ impl Inner {
         if let Some(b) = &mut v.backing {
             b.offset += at - start;
         }
+        v.file.skip(at - start);
         self.vmas.insert(lo, v);
         Ok(())
     }

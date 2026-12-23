@@ -12,6 +12,7 @@ use crate::sandbox::{self, Launcher, Owned, wide};
 use engine_abi::errno::*;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -142,9 +143,30 @@ pub fn open(path: &[u8], write: bool) -> Res<File> {
     Ok(unsafe { File::from_raw_handle(handle_value(&r, 0)? as _) })
 }
 
-/// The patch plan of `code` with these entry points (engine-cpu, plan.rs `ASK`).
-pub fn plan(targets: &[u8], code: &[u8]) -> Option<Vec<u8>> {
-    call(&[b"plan", targets, code]).ok()?.pop()
+/// The patch plan of `code`, or of `part`, with these entry points (engine-cpu, plan.rs `ASK`).
+pub fn plan(targets: &[u8], code: &[u8], part: &[u8]) -> Option<Vec<u8>> {
+    call(&[b"plan", targets, code, part]).ok()?.pop()
+}
+
+/// The bytes of `part` (engine-cpu, plan.rs `Part`) from the store.
+fn read_part(part: &[u8]) -> Option<Vec<u8>> {
+    let part: &[u8; 48] = part.try_into().ok()?;
+    let (hash, at) = part.split_first_chunk::<32>()?;
+    let n = |i: usize| u64::from_le_bytes(at[i..i + 8].try_into().unwrap());
+    let f = File::open(crate::Store::open_default().ok()?.blob_path(hash)).ok()?;
+    let len = n(8).min(f.metadata().ok()?.len().checked_sub(n(0))?);
+    if len > MAX as u64 {
+        return None;
+    }
+    let mut b = vec![0; len as usize];
+    let mut done = 0;
+    while done < b.len() {
+        match f.seek_read(&mut b[done..], n(0) + done as u64).ok()? {
+            0 => return None,
+            k => done += k,
+        }
+    }
+    Some(b)
 }
 
 /// Starts `winlinux.exe __fork H`, where H is `pipe` as the child sees it; the child
@@ -165,6 +187,9 @@ pub fn settings() -> Res<serde_json::Value> {
     serde_json::from_slice(r.first().ok_or(EIO)?).map_err(|_| EIO)
 }
 
+/// engine-cpu, plan.rs `serve`: entry points, code, where it is from.
+pub type Plan = fn(&[u8], &[u8], &[u8]) -> Option<Vec<u8>>;
+
 /// The supervisor's side.
 pub struct Broker {
     pub launcher: Launcher,
@@ -172,8 +197,8 @@ pub struct Broker {
     pub settings: String,
     /// Answers `net`: the host's adapters (engine-syscalls, netlink.rs).
     pub net: fn() -> Msg,
-    /// Answers `plan` (entry points, code): engine-cpu, plan.rs.
-    pub plan: fn(&[u8], &[u8]) -> Option<Vec<u8>>,
+    /// Answers `plan`.
+    pub plan: Plan,
 }
 
 /// Serves container `cid` until this process ends.
@@ -307,8 +332,17 @@ fn answer(b: &Broker, client: &Owned, m: &Msg) -> Res<Msg> {
         }
         b"net" => Ok((b.net)()),
         b"plan" => {
-            let (t, code) = (m.get(1).ok_or(EINVAL)?, m.get(2).ok_or(EINVAL)?);
-            Ok(vec![(b.plan)(t, code).ok_or(EINVAL)?])
+            let [_, t, code, part] = &m[..] else {
+                return Err(EINVAL);
+            };
+            // one at a time: a short request makes us hold a whole program
+            static ONE: Mutex<()> = Mutex::new(());
+            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let read = (!part.is_empty()).then(|| read_part(part).ok_or(EINVAL));
+            let read = read.transpose()?;
+            Ok(vec![
+                (b.plan)(t, read.as_ref().unwrap_or(code), part).ok_or(EINVAL)?,
+            ])
         }
         b"settings" => Ok(vec![b.settings.clone().into_bytes()]),
         _ => hostfs::serve(&b.mounts, m),

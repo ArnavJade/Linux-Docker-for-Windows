@@ -275,6 +275,7 @@ pub fn shmat(p: &Process, id: i32, addr: u64, flags: u64) -> R<u64> {
         size,
         write: !ro,
         exec: true,
+        image: false,
     });
     let prot = 1 | if ro { 0 } else { 2 } | if exec { 4 } else { 0 };
     let name = format!("/SYSV{:08x} (deleted)", s.p.key as u32);
