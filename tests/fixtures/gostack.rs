@@ -98,6 +98,26 @@ fn main() {
     });
     let mut near = vec![0xa5u8; 64 << 10];
     let sp = (near.as_mut_ptr() as usize + near.len() - 64) & !15;
+    // a fault keeps the vector registers too, also those Windows calls its own
+    for i in 0..200 {
+        let mark = 0x0fed_cba9_0000 + i;
+        let (low, high): (u64, u64);
+        // SAFETY: the handler skips the load; AVX is there on every machine we run on.
+        unsafe {
+            asm!(
+                "vmovq xmm0, {m}", "vmovq xmm5, {m}",
+                "vinsertf128 ymm1, ymm1, xmm0, 1",
+                "mov rax, [rax]",
+                "vextractf128 xmm2, ymm1, 1",
+                "vmovq {low}, xmm5", "vmovq {high}, xmm2",
+                "vzeroupper",
+                m = in(reg) mark, low = out(reg) low, high = out(reg) high,
+                inout("rax") 0u64 => _, out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm5") _,
+            );
+        }
+        assert_eq!((low, high), (mark, mark), "vector registers after fault {i}");
+    }
+    FAULTS.store(0, SeqCst);
     for i in 0..ROUNDS {
         assert_eq!(fault_at(sp, 0x1234_5678_0000 + i as u64), 0x1234_5678_0000 + i as u64);
         // SAFETY: reads our own buffer, which the compiler does not know to have a stack in it.
