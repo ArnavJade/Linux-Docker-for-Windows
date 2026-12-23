@@ -383,10 +383,13 @@ impl Drop for Unix {
             if let Some(m) = &rx.raw {
                 close_fds(m);
             }
-            while pipe::available(h.0).is_some_and(|n| n > 0) {
+            // only what is queued now: a sender that waits for room would go on for ever
+            let mut queued = pipe::available(h.0).unwrap_or(0) as usize;
+            while queued > 0 {
                 let Ok(Some(m)) = read_msg(h.0, true) else {
                     break;
                 };
+                queued = queued.saturating_sub(m.len());
                 close_fds(&m);
             }
         }
