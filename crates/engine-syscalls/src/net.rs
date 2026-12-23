@@ -8,6 +8,7 @@
 use crate::bridge::{ip_of, port_of, with_port};
 use crate::events::{EPOLLIN, EPOLLOUT};
 use crate::guest::{copy, fill, read_val, slice, slice_mut, write, write_val};
+use crate::tcp::{LISTENING, WSAEWOULDBLOCK};
 use crate::vfs::{FileKind, OpenFile};
 use crate::waiter::*;
 use crate::{Flow, Process, R};
@@ -32,32 +33,49 @@ const MSG_MORE: u32 = 0x8000;
 /// What MSG_MORE and TCP_CORK hold back at most.
 const CORK_MAX: usize = 1 << 16;
 const WSAEACCES: i32 = 10013;
-const WSAEWOULDBLOCK: i32 = 10035;
-const WSAEALREADY: i32 = 10037;
-const WSAEISCONN: i32 = 10056;
 const WSAEADDRINUSE: i32 = 10048;
 
 /// Readiness of `socks` in one call. HUP and ERR come unasked, as in Linux; a peer that only
 /// closed its sending side is IN and RDHUP, and HUP once we have closed ours too.
 pub fn poll_many(socks: &[(&Sock, u32)]) -> Vec<u32> {
-    if socks.is_empty() {
-        return Vec::new();
-    }
+    let known: Vec<_> = socks.iter().map(|(s, _)| s.known_bits()).collect();
     let mut fds: Vec<_> = socks
         .iter()
-        .map(|(s, _)| ws::WSAPOLLFD {
-            fd: s.s,
+        .zip(&known)
+        .map(|((s, _), known)| ws::WSAPOLLFD {
+            // the call skips those that are not sockets
+            fd: known.map_or(s.s(), |_| ws::INVALID_SOCKET),
             // both, always: a failed connect shows only under WRNORM
             events: ws::POLLRDNORM | ws::POLLWRNORM,
             revents: 0,
         })
         .collect();
-    // SAFETY: a valid array of WSAPOLLFD.
-    if unsafe { ws::WSAPoll(fds.as_mut_ptr(), fds.len() as u32, 0) } <= 0 {
-        return vec![0; socks.len()];
+    if known.iter().any(|k| k.is_none()) {
+        // SAFETY: a valid array of WSAPOLLFD.
+        unsafe { ws::WSAPoll(fds.as_mut_ptr(), fds.len() as u32, 0) };
     }
-    let bits = |(fd, (s, events)): (&ws::WSAPOLLFD, &(&Sock, u32))| {
+    let bits = |((fd, (s, events)), known): ((&ws::WSAPOLLFD, &(&Sock, u32)), &Option<u32>)| {
         let (r, mut out) = (fd.revents, 0);
+        let mut known = *known;
+        if known.is_none() && s.ty == 1 && r & ws::POLLERR != 0 {
+            known = s.state_bits(s.settle());
+        }
+        if let Some(b) = known {
+            return b & (events | 8 | 0x10);
+        }
+        let (rd_shut, shut_wr) = (
+            s.conn.rd_shut.load(Ordering::Relaxed),
+            s.conn.shut_wr.load(Ordering::Relaxed),
+        );
+        if rd_shut {
+            out |= 1 | 0x2000;
+        }
+        if shut_wr {
+            out |= 4;
+        }
+        if rd_shut && shut_wr {
+            out |= 0x10;
+        }
         if r & ws::POLLRDNORM != 0 {
             out |= 1;
         }
@@ -66,7 +84,7 @@ pub fn poll_many(socks: &[(&Sock, u32)]) -> Vec<u32> {
         }
         if r & ws::POLLHUP != 0 {
             out |= 1 | 0x2000;
-            if r & ws::POLLERR != 0 || s.shut_wr.load(Ordering::Relaxed) {
+            if r & ws::POLLERR != 0 || shut_wr {
                 out |= 0x10;
             }
         }
@@ -75,15 +93,14 @@ pub fn poll_many(socks: &[(&Sock, u32)]) -> Vec<u32> {
         }
         out & (events | 8 | 0x10)
     };
-    fds.iter().zip(socks).map(bits).collect()
+    fds.iter().zip(socks).zip(&known).map(bits).collect()
 }
 
 pub struct Sock {
-    pub s: ws::SOCKET,
-    /// See `base()`.
-    base: std::sync::OnceLock<usize>,
-    /// We closed our sending side.
-    shut_wr: std::sync::atomic::AtomicBool,
+    pub(crate) h: crate::tcp::Handle,
+    /// See `base()`; 0 = not asked yet.
+    pub(crate) base: crate::tcp::Handle,
+    pub(crate) conn: crate::tcp::Conn,
     /// Linux SOCK_STREAM(1) / SOCK_DGRAM(2) / SOCK_RAW(3)
     pub ty: u32,
     pub family: u16,
@@ -100,9 +117,9 @@ pub struct Sock {
     /// Named mutex serializing accept() on this listening address across the
     /// container's processes (created on first accept), see `accept_lock`.
     acc: std::sync::OnceLock<usize>,
-    /// Bridge network: the address the guest passed to bind (getsockname).
+    /// The address the guest passed to bind (bridge network: for getsockname).
     /// shortcut: not passed on to forked children, which see the container's address.
-    bound: std::sync::Mutex<Option<Vec<u8>>>,
+    pub(crate) bound: std::sync::Mutex<Option<Vec<u8>>>,
     /// Bridge network: the registration of the bound port (ports.rs).
     port: std::sync::Mutex<Option<crate::ports::Reg>>,
 }
@@ -119,8 +136,10 @@ impl Drop for Sock {
             // SAFETY: mutex handle owned by this socket.
             unsafe { windows_sys::Win32::Foundation::CloseHandle(m as _) };
         }
-        // SAFETY: we own the socket.
-        unsafe { ws::closesocket(self.s) };
+        if !self.leave() {
+            // SAFETY: we own the socket.
+            unsafe { ws::closesocket(self.s()) };
+        }
     }
 }
 
@@ -266,7 +285,7 @@ impl Sock {
         if s == ws::INVALID_SOCKET {
             return Err(map_err(last()));
         }
-        let sock = Sock::wrap(s, base, domain as u16);
+        let sock = Sock::wrap(s, base, domain as u16, crate::tcp::NEW);
         if base == 2 {
             // Windows reports an ICMP port-unreachable as WSAECONNRESET on the
             // next recvfrom of an *unconnected* UDP socket; Linux never does (musl's
@@ -306,14 +325,21 @@ impl Sock {
         Ok(sock)
     }
 
-    pub(crate) fn wrap(s: ws::SOCKET, ty: u32, family: u16) -> Sock {
+    pub fn s(&self) -> ws::SOCKET {
+        self.h.load(Ordering::Relaxed)
+    }
+
+    /// `state`: see tcp.rs.
+    pub(crate) fn wrap(s: ws::SOCKET, ty: u32, family: u16, state: u8) -> Sock {
+        let conn = crate::tcp::Conn::default();
+        conn.set(state);
         let mut on = 1u32;
         // SAFETY: valid socket.
         unsafe { ws::ioctlsocket(s, ws::FIONBIO, &mut on) };
         Sock {
-            s,
+            h: s.into(),
             base: Default::default(),
-            shut_wr: Default::default(),
+            conn,
             ty,
             family,
             rcvtimeo_ms: AtomicU64::new(0),
@@ -336,8 +362,6 @@ impl Sock {
     }
 
     /// The driver's events that announce `want` (see `poll_many` for the bits).
-    /// shortcut: HUP caused by our own shutdown() is seen by a thread that waits already
-    /// only at its next wake-up.
     pub fn driver_events(&self, want: u32) -> u32 {
         let mut ev = 0;
         if want & (1 | 0x2000) != 0 {
@@ -346,7 +370,7 @@ impl Sock {
         if want & 4 != 0 {
             ev |= AFD_SEND;
         }
-        if want & 0x10 != 0 && self.shut_wr.load(Ordering::Relaxed) {
+        if want & 0x10 != 0 && self.conn.shut_wr.load(Ordering::Relaxed) {
             ev |= AFD_DISCONNECT;
         }
         if want & (1 | 4 | 0x10) != 0 {
@@ -363,6 +387,9 @@ impl Sock {
     pub fn arm(&self, want: u32, set: &mut WaitSet) {
         // whoever waits for an answer must have sent the question
         let _ = self.flush();
+        if let Some(d) = self.redial() {
+            return set.within(d);
+        }
         let ev = self.driver_events(want);
         if ev != 0 {
             set.socket(self.base(), ev);
@@ -371,29 +398,33 @@ impl Sock {
 
     /// The driver's own handle, below any layered provider.
     pub fn base(&self) -> usize {
-        *self.base.get_or_init(|| {
-            let (mut b, mut n) = (self.s, 0u32);
-            // SAFETY: valid socket; the output is one SOCKET.
-            unsafe {
-                ws::WSAIoctl(
-                    self.s,
-                    ws::SIO_BASE_HANDLE,
-                    std::ptr::null(),
-                    0,
-                    (&raw mut b).cast(),
-                    size_of_val(&b) as u32,
-                    &mut n,
-                    std::ptr::null_mut(),
-                    None,
-                )
-            };
-            b
-        })
+        let known = self.base.load(Ordering::Relaxed);
+        if known != 0 {
+            return known;
+        }
+        let (mut b, mut n) = (self.s(), 0u32);
+        // SAFETY: valid socket; the output is one SOCKET.
+        unsafe {
+            ws::WSAIoctl(
+                self.s(),
+                ws::SIO_BASE_HANDLE,
+                std::ptr::null(),
+                0,
+                (&raw mut b).cast(),
+                size_of_val(&b) as u32,
+                &mut n,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        self.base.store(b, Ordering::Relaxed);
+        b
     }
 
     /// Runs `op` until it stops returning WSAEWOULDBLOCK (unless non-blocking), waiting
-    /// for `ev` (EPOLLIN or EPOLLOUT) and giving up with EINTR on a pending signal.
-    fn block<T>(
+    /// for `ev` (EPOLLIN or EPOLLOUT) and giving up with EINTR on a pending signal. A negative
+    /// error is Linux's.
+    pub(crate) fn block<T>(
         &self,
         nonblock: bool,
         ev: u32,
@@ -405,9 +436,11 @@ impl Sock {
         let deadline = crate::signal::deadline(limit);
         let mut pace = crate::waiter::Pace::default();
         loop {
+            let epoch = self.conn.epoch.load(Ordering::SeqCst);
             match op() {
                 Ok(v) => return Ok(v),
                 Err(WSAEWOULDBLOCK) if !nonblock => {}
+                Err(e @ ..0) => return Err(-e),
                 Err(e) => return Err(map_err(e)),
             }
             if crate::signal::interrupted() {
@@ -417,6 +450,10 @@ impl Sock {
                 return Err(EAGAIN);
             }
             let mut set = WaitSet::default();
+            set.on(&self.conn.wake);
+            if self.conn.epoch.load(Ordering::SeqCst) != epoch {
+                continue; // shut down meanwhile
+            }
             self.arm(ev, &mut set);
             pace.wait(set, deadline);
         }
@@ -462,7 +499,7 @@ impl Sock {
                 // SAFETY: buffers are valid for the given lengths.
                 let n = unsafe {
                     ws::recvfrom(
-                        self.s,
+                        self.s(),
                         buf.as_mut_ptr(),
                         len,
                         wflags,
@@ -472,7 +509,13 @@ impl Sock {
                 };
                 match (n, if n == -1 { last() } else { 0 }) {
                     (-1, 10040) if self.ty == 2 => Ok(len as usize), // WSAEMSGSIZE: datagram truncated
-                    (-1, 10058) => Ok(0), // WSAESHUTDOWN after shutdown(SHUT_RD): Linux reads EOF
+                    (-1, 10022) if self.ty == 2 => Err(WSAEWOULDBLOCK), // not bound yet
+                    (-1, WSAEWOULDBLOCK)
+                        if self.ty == 2 && !nb && self.conn.rd_shut.load(Ordering::SeqCst) =>
+                    {
+                        Ok(0)
+                    }
+                    (-1, e) if self.ty == 1 => self.tcp_error(e, true),
                     (-1, e) => Err(e),
                     (n, _) => Ok(n as usize),
                 }
@@ -548,16 +591,21 @@ impl Sock {
             EPOLLOUT,
             self.sndtimeo_ms.load(Ordering::Relaxed),
             || {
+                if self.ty == 2 && self.conn.shut_wr.load(Ordering::Relaxed) {
+                    let peer = to.is_some() || self.conn.get() == crate::tcp::UP;
+                    return Err(-if peer { EPIPE } else { EDESTADDRREQ });
+                }
                 let (tp, tl) = to.map_or((std::ptr::null(), 0), |t| (t.as_ptr(), t.len() as i32));
                 // SAFETY: buffers are valid for the given lengths.
-                match unsafe { ws::sendto(self.s, buf.as_ptr(), len, wflags, tp as _, tl) } {
+                match unsafe { ws::sendto(self.s(), buf.as_ptr(), len, wflags, tp as _, tl) } {
+                    -1 if self.ty == 1 => self.tcp_error(last(), false),
                     -1 => Err(last()),
                     n => Ok(n as usize),
                 }
             },
         );
         match sent {
-            Err(ENOTCONN) if self.ty == 1 => Err(EPIPE), // never connected: Linux's word
+            Err(ENOTCONN) => Err(EDESTADDRREQ), // no peer given
             r => r,
         }
     }
@@ -566,13 +614,25 @@ impl Sock {
     pub fn available(&self) -> u64 {
         let mut n = 0u32;
         // SAFETY: valid socket.
-        unsafe { ws::ioctlsocket(self.s, ws::FIONREAD, &mut n) };
+        unsafe { ws::ioctlsocket(self.s(), ws::FIONREAD, &mut n) };
         n as u64
     }
 
     /// getsockname / getpeername in guest terms.
     pub(crate) fn name(&self, peer: bool) -> R<Vec<u8>> {
-        let raw = self.raw_name(peer)?;
+        // a connection that is gone has no peer
+        if peer && self.ty == 1 && !matches!(self.tcp_state(), 1 | 3..=5 | 8..=11) {
+            return Err(ENOTCONN);
+        }
+        let raw = match self.raw_name(peer) {
+            // no name yet
+            Err(EINVAL) if !peer => {
+                let mut a = vec![0u8; if self.is_v6() { 28 } else { 16 }];
+                a[0] = if self.is_v6() { 10 } else { 2 };
+                return Ok(a);
+            }
+            r => r?,
+        };
         let Some(n) = crate::bridge::net() else {
             return Ok(from_win(raw));
         };
@@ -592,10 +652,10 @@ impl Sock {
 
     /// Bridge network: binds to `a` on the container's own address and registers the
     /// port. A port Windows refuses (a host service has it) is served by a free one.
-    fn bind_port(&self, a: Vec<u8>, loopback: bool) -> R<()> {
+    pub(crate) fn bind_port(&self, a: Vec<u8>, loopback: bool) -> R<()> {
         let bind = |a: &[u8]| {
             // SAFETY: valid socket and sockaddr buffer.
-            match unsafe { ws::bind(self.s, a.as_ptr() as _, a.len() as i32) } {
+            match unsafe { ws::bind(self.s(), a.as_ptr() as _, a.len() as i32) } {
                 0 => Ok(()),
                 _ => Err(last()),
             }
@@ -656,9 +716,11 @@ impl Sock {
 
     /// Bridge network: an unnamed socket talking to another container, or
     /// listening, gets the container's own address first (fails harmlessly if bound).
-    fn bind_own(&self) {
-        let Some(n) = crate::bridge::net() else {
-            return;
+    fn bind_own(&self, listen: bool) {
+        let own = match crate::bridge::net() {
+            Some(n) => n.host_ip(),
+            None if listen => std::net::Ipv4Addr::UNSPECIFIED,
+            None => return,
         };
         let any = if self.family as u64 == AF_INET {
             vec![0; 16]
@@ -668,20 +730,20 @@ impl Sock {
         let fam = if any.len() == 16 { 2 } else { WIN_AF_INET6 };
         let mut a = any;
         a[..2].copy_from_slice(&fam.to_le_bytes());
-        let a = crate::bridge::with_ip(a, n.host_ip());
+        let a = crate::bridge::with_ip(a, own);
         // SAFETY: valid socket and sockaddr buffer.
-        unsafe { ws::bind(self.s, a.as_ptr() as _, a.len() as i32) };
+        unsafe { ws::bind(self.s(), a.as_ptr() as _, a.len() as i32) };
     }
 
-    fn raw_name(&self, peer: bool) -> R<Vec<u8>> {
+    pub(crate) fn raw_name(&self, peer: bool) -> R<Vec<u8>> {
         let mut a = [0u8; 128];
         let mut l = 128i32;
         // SAFETY: valid buffer.
         let r = unsafe {
             if peer {
-                ws::getpeername(self.s, a.as_mut_ptr() as _, &mut l)
+                ws::getpeername(self.s(), a.as_mut_ptr() as _, &mut l)
             } else {
-                ws::getsockname(self.s, a.as_mut_ptr() as _, &mut l)
+                ws::getsockname(self.s(), a.as_mut_ptr() as _, &mut l)
             }
         };
         if r != 0 {
@@ -713,12 +775,29 @@ impl Sock {
         })
     }
 
+    /// Holds the lock of `accept_lock`.
+    pub(crate) fn lock_accept(&self) -> impl Drop + use<> {
+        use windows_sys::Win32::System::Threading::{ReleaseMutex, WaitForSingleObject};
+        struct Held(usize);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                // SAFETY: taken by this thread; 0 = there is none.
+                unsafe { ReleaseMutex(self.0 as _) };
+            }
+        }
+        let lock = self.accept_lock();
+        // SAFETY: a mutex handle that lives as long as the socket (0 fails); abandoned = its
+        // holder died: fine.
+        unsafe { WaitForSingleObject(lock as _, u32::MAX) };
+        Held(lock)
+    }
+
     /// Serialized WSAPROTOCOL_INFOW for `pid` (fork inheritance).
     pub fn duplicate_for(&self, pid: u32) -> Option<Vec<u8>> {
         // SAFETY: info is plain data filled by Winsock.
         unsafe {
             let mut info: ws::WSAPROTOCOL_INFOW = std::mem::zeroed();
-            if ws::WSADuplicateSocketW(self.s, pid, &mut info) != 0 {
+            if ws::WSADuplicateSocketW(self.s(), pid, &mut info) != 0 {
                 return None;
             }
             let p = &info as *const _ as *const u8;
@@ -743,12 +822,12 @@ impl Sock {
                 ws::WSA_FLAG_OVERLAPPED | ws::WSA_FLAG_NO_HANDLE_INHERIT,
             )
         };
-        (s != ws::INVALID_SOCKET).then(|| Sock::wrap(s, ty, family))
+        (s != ws::INVALID_SOCKET).then(|| Sock::wrap(s, ty, family, crate::tcp::NEW))
     }
 }
 
 /// Windows-format sockaddr is 127.0.0.0/8, ::1 or v4-mapped 127.x.
-fn is_loopback(a: &[u8]) -> bool {
+pub(crate) fn is_loopback(a: &[u8]) -> bool {
     match u16::from_le_bytes([a[0], a[1]]) {
         2 => a.get(4) == Some(&127),
         WIN_AF_INET6 if a.len() >= 24 => {
@@ -953,8 +1032,12 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let f = p.fd(a[0])?;
             let s = sock_of(&f)?;
             let addr = read_dest(p, s, a[1], a[2])?;
+            if addr[..2] == [0, 0] && s.ty == 1 {
+                s.hang_up(&f);
+                return ok(0);
+            }
             if is_loopback(&addr) {
-                s.bind_own(); // the peer sees which container calls
+                s.bind_own(false); // the peer sees which container calls
             }
             if s.ty == 1 && is_loopback(&addr) {
                 // Linux fails a connect to a closed local port at once; Windows retries
@@ -967,7 +1050,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 // SAFETY: valid socket; input buffer is the documented struct.
                 unsafe {
                     ws::WSAIoctl(
-                        s.s,
+                        s.s(),
                         ws::SIO_TCP_INITIAL_RTO,
                         &rto as *const _ as _,
                         std::mem::size_of_val(&rto) as u32,
@@ -979,26 +1062,21 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                     )
                 };
             }
-            // SAFETY: valid socket and sockaddr buffer.
-            let r = unsafe { ws::connect(s.s, addr.as_ptr() as _, addr.len() as i32) };
-            if r == 0 {
+            if s.ty == 1 {
+                s.dial(&f, addr)?;
                 return ok(0);
             }
-            match last() {
-                WSAEWOULDBLOCK if f.nonblock() => Err(EINPROGRESS),
-                WSAEISCONN if crate::signal::redone() => ok(0),
-                e if e == WSAEWOULDBLOCK || e == WSAEALREADY && !f.nonblock() => {
-                    s.block(false, EPOLLOUT, 0, || match s.poll_now(4 | 1) {
-                        0 => Err(WSAEWOULDBLOCK),
-                        _ => Ok(()),
-                    })?;
-                    match s.getopt(1, 4)?.as_slice() {
-                        [0, 0, 0, 0] => ok(0),
-                        e => Err(i32::from_le_bytes(e.try_into().unwrap())),
-                    }
-                }
-                e => Err(map_err(e)),
+            // SAFETY: valid socket and sockaddr buffer.
+            if unsafe { ws::connect(s.s(), addr.as_ptr() as _, addr.len() as i32) } != 0 {
+                return Err(map_err(last()));
             }
+            let peer = addr[..2] != [0, 0];
+            s.conn.set(if peer {
+                crate::tcp::UP
+            } else {
+                crate::tcp::NEW
+            });
+            ok(0)
         }
         43 | 288 => {
             let f = p.fd(a[0])?;
@@ -1010,35 +1088,24 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             if s.ty != 1 {
                 return Err(EOPNOTSUPP);
             }
-            if s.win_get(0xffff, 2)? == 0 {
-                return Err(EINVAL); // not listening
-            }
             let mut addr = [0u8; 128];
             let mut alen = 128i32;
-            let lock = s.accept_lock();
             let ns = s.block(f.nonblock(), EPOLLIN, 0, || {
-                use windows_sys::Win32::System::Threading::{ReleaseMutex, WaitForSingleObject};
-                // SAFETY: lock is a mutex handle owned by `s` (or 0 = none); the
-                // socket and buffer are valid; the mutex is released before return.
-                unsafe {
-                    if lock != 0 {
-                        WaitForSingleObject(lock as _, u32::MAX); // abandoned = holder died: fine
-                        if s.poll_now(1) == 0 {
-                            ReleaseMutex(lock as _);
-                            return Err(WSAEWOULDBLOCK);
-                        }
-                    }
-                    let r = match ws::accept(s.s, addr.as_mut_ptr() as _, &mut alen) {
-                        ws::INVALID_SOCKET => Err(last()),
-                        n => Ok(n),
-                    };
-                    if lock != 0 {
-                        ReleaseMutex(lock as _);
-                    }
-                    r
+                // a child that shares the socket may have called listen()
+                if s.conn.get() != LISTENING && s.win_get(0xffff, 2).unwrap_or(0) == 0 {
+                    return Err(-EINVAL);
+                }
+                let _lock = s.lock_accept();
+                if s.poll_now(1) & 1 == 0 {
+                    return Err(WSAEWOULDBLOCK);
+                }
+                // SAFETY: valid socket and buffer.
+                match unsafe { ws::accept(s.s(), addr.as_mut_ptr() as _, &mut alen) } {
+                    ws::INVALID_SOCKET => Err(last()),
+                    n => Ok(n),
                 }
             })?;
-            let ns = Sock::wrap(ns, s.ty, s.family);
+            let ns = Sock::wrap(ns, s.ty, s.family, crate::tcp::UP);
             ns.inherit(s);
             let from = crate::bridge::peer(addr[..alen as usize].to_vec(), false);
             put_addr(p, a[1], a[2], &from_win(from))?;
@@ -1110,17 +1177,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                     if a[1] as u32 > 2 {
                         return Err(EINVAL);
                     }
-                    if a[1] != 0 {
-                        s.flush()?;
-                    }
-                    // SAFETY: valid socket; SHUT_RD/WR/RDWR == SD_RECEIVE/SEND/BOTH.
-                    if unsafe { ws::shutdown(s.s, a[1] as i32) } != 0 {
-                        return Err(map_err(last()));
-                    }
-                    if a[1] != 0 {
-                        s.shut_wr.store(true, Ordering::Relaxed);
-                        f.waiters.notify(); // it may be HUP now
-                    }
+                    s.shut(&f, a[1])?;
                     ok(0)
                 }
                 _ => Err(ENOTSOCK),
@@ -1141,6 +1198,9 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 addr[..2].copy_from_slice(&WIN_AF_INET6.to_le_bytes());
                 addr[23] = 1;
             }
+            if s.left_behind(&addr) {
+                return Err(EADDRINUSE);
+            }
             let loopback = ip_of(&asked).is_some_and(|i| i.is_loopback());
             s.bind_shared(&addr.clone(), || s.bind_port(addr, loopback))?;
             *s.bound.lock().unwrap() = Some(from_win(asked));
@@ -1149,13 +1209,25 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         50 => {
             let f = p.fd(a[0])?;
             let s = sock_of(&f)?;
-            if s.bound.lock().unwrap().is_none() {
-                s.bind_own();
+            if s.ty != 1 {
+                return Err(EOPNOTSUPP);
             }
+            if !matches!(s.settle(), crate::tcp::NEW | LISTENING) {
+                return Err(EINVAL);
+            }
+            if s.bound.lock().unwrap().is_none() {
+                s.bind_own(true);
+            }
+            // Linux queues one more than it was told, Windows exactly that many; more than 200
+            // only as a "hint", a negative number
+            let queue = (a[1] as u32).min(4096) as i32 + 1;
+            let queue = if queue > 200 { -queue } else { queue };
             // SAFETY: valid socket.
-            if unsafe { ws::listen(s.s, (a[1] as i32).clamp(1, 4096)) } != 0 {
+            if unsafe { ws::listen(s.s(), queue) } != 0 {
                 return Err(map_err(last()));
             }
+            s.conn.set(LISTENING);
+            f.waiters.notify();
             if s.guest_port() == 0 {
                 s.register_port(0, false);
             }
@@ -1452,24 +1524,24 @@ mod tests {
         let any = to_win(vec![2, 0, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         // SAFETY: valid socket + sockaddr.
         unsafe {
-            assert_eq!(ws::bind(l.s, any.as_ptr() as _, 16), 0);
-            assert_eq!(ws::listen(l.s, 4), 0);
+            assert_eq!(ws::bind(l.s(), any.as_ptr() as _, 16), 0);
+            assert_eq!(ws::listen(l.s(), 4), 0);
         }
         let addr = to_win(l.name(false).unwrap()).unwrap();
         let c = Sock::new(AF_INET, 1, 0).unwrap();
         // SAFETY: valid socket + sockaddr; non-blocking connect.
-        unsafe { ws::connect(c.s, addr.as_ptr() as _, 16) };
+        unsafe { ws::connect(c.s(), addr.as_ptr() as _, 16) };
         let mut a = [0u8; 128];
         let mut al = 128;
         let srv = l
             .block(false, EPOLLIN, 2000, || {
-                match unsafe { ws::accept(l.s, a.as_mut_ptr() as _, &mut al) } {
+                match unsafe { ws::accept(l.s(), a.as_mut_ptr() as _, &mut al) } {
                     ws::INVALID_SOCKET => Err(last()),
                     n => Ok(n),
                 }
             })
             .unwrap();
-        let srv = Sock::wrap(srv, 1, 2);
+        let srv = Sock::wrap(srv, 1, 2, crate::tcp::UP);
         assert_eq!(c.send(b"ping", 0, false, None).unwrap(), 4);
         let mut b = [0u8; 8];
         assert_eq!(srv.recv(&mut b, 0, false, None).unwrap(), 4);
