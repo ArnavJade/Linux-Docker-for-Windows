@@ -882,7 +882,7 @@ const PER_OP: u32 = 150;
 /// Forms that random words hardly find.
 fn rare_word(rng: &mut Rng) -> u32 {
     let (d, n) = (rng.next() as u32 & 31, rng.next() as u32 & 31);
-    match rng.next() % 9 {
+    match rng.next() % 10 {
         0 => 0xd61f_0000 | n << 5, // br
         1 => 0xd63f_0000 | n << 5, // blr
         2 => 0xd503_201f,          // nop
@@ -890,6 +890,12 @@ fn rare_word(rng: &mut Rng) -> u32 {
         4 => 0xd53b_d040 | d,      // mrs xd, tpidr_el0
         5 => 0xd400_0001,          // svc
         6 => 0xd420_0000,          // brk
+        // add / adds / sub / subs with a byte of x0..x3, which are in host registers
+        8 => {
+            let extend = [0, 4][rng.next() as usize % 2];
+            let rm = rng.next() as u32 & 3;
+            0x8b20_0000 | (rng.next() as u32 & 0xe000_1c00) | extend << 13 | rm << 16 | n << 5 | d
+        }
         // mov xd, xm / mov wd, wm
         7 => 0x2a00_03e0 | (rng.next() as u32 & 0x801f_0000) | d,
         _ => 0x9bc0_7c00 | (rng.next() as u32 & 0x001f_03ff), // umulh
@@ -1171,4 +1177,25 @@ fn compiled_loops_can_be_interrupted() {
         assert_eq!(stop, CpuStopReason::Interrupted);
         assert!(cache.blocks.iter().any(|b| b.code != 0));
     }
+}
+
+/// A full buffer says so, and is as good as new after `clear`.
+#[test]
+fn compiled_code_is_thrown_away_when_full() {
+    let block = [decode::decode(0x9100_0400); 64]; // add x0, x0, #1
+    let mut jit = jit::Jit::new().unwrap();
+    let mut pc = 0;
+    while jit.compile(&block, pc).is_some() {
+        pc += 0x100;
+        assert!(pc < 0x100 << 20, "the buffer never fills");
+    }
+    jit.clear();
+    let code = jit.compile(&block, pc).unwrap();
+    let mut r = Regs::default();
+    let changes = super::CHANGES.load(Ordering::SeqCst);
+    assert_eq!(
+        jit.run(&mut r, &AtomicBool::new(false), changes, pc, code),
+        None
+    );
+    assert_eq!((r.x[0], r.pc), (64, pc + 0x100));
 }

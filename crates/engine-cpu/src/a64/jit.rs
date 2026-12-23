@@ -1,5 +1,6 @@
-//! A baseline JIT for the blocks that run often: A64 to x86-64, one instruction at a time,
-//! the guest's registers stay in `Regs` (r15 points to it). What it has no code for calls the
+//! A baseline JIT for the blocks that run often: A64 to x86-64, one instruction at a time.
+//! The guest's registers stay in `Regs` (r15 points to it), except the few of `PINNED`, which
+//! are in host registers while compiled code runs. What it has no code for calls the
 //! interpreter's `exec`. `WINLINUX_NO_JIT=1` turns it off. Each thread has its own code,
 //! thrown away with its decoded blocks and when the buffer is full.
 //!
@@ -30,11 +31,28 @@ const FAULT: u64 = 3;
 const RAX: u8 = 0;
 const RCX: u8 = 1;
 const RDX: u8 = 2;
+const RBX: u8 = 3;
+const RBP: u8 = 5;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
 const R8: u8 = 8;
 const R9: u8 = 9;
 const R10: u8 = 10;
 const R11: u8 = 11;
+const R12: u8 = 12;
 const R15: u8 = 15;
+
+/// (guest register, host register): the ones that compiled C and CPython's loop use most. The
+/// same in every block, so that a link needs to move nothing.
+const PINNED: [(u8, u8); 7] = [
+    (0, RBX),
+    (1, RBP),
+    (2, RSI),
+    (3, R11),
+    (19, R12),
+    (20, R10),
+    (31, RDI), // sp
+];
 
 // x86 condition codes
 const CARRY: u8 = 2;
@@ -69,6 +87,11 @@ const NZCV: i32 = offset_of!(Regs, nzcv) as i32;
 const TPIDR: i32 = offset_of!(Regs, tpidr) as i32;
 const FAULTED: i32 = offset_of!(Regs, jit_fault) as i32;
 
+/// The host register of the guest register at `[r15 + disp]`.
+fn pinned(disp: i32) -> Option<u8> {
+    PINNED.iter().find(|p| x(p.0) == disp).map(|p| p.1)
+}
+
 /// The forms of x86-64 that are used here. `[base + disp]` never has rsp or r12 as base.
 struct Asm {
     code: Vec<u8>,
@@ -89,8 +112,21 @@ impl Asm {
             self.code.push(r);
         }
     }
-    /// An instruction with the operands `reg` (or an opcode extension) and `[base + disp]`.
+    /// An instruction with the operands `reg` (or an opcode extension) and `[base + disp]`,
+    /// or the host register that holds what is there.
     fn mem(&mut self, w: bool, op: &[u8], reg: u8, base: u8, disp: i32) {
+        if base == R15
+            && let Some(host) = pinned(disp)
+        {
+            // without a REX prefix, byte registers 4 to 7 would be ah to bh
+            if matches!(op, [0x0F, 0xB6 | 0xBE]) && !w && reg < 8 && (4..8).contains(&host) {
+                self.code.push(0x40);
+            }
+            return self.reg(w, op, reg, host);
+        }
+        self.in_memory(w, op, reg, base, disp);
+    }
+    fn in_memory(&mut self, w: bool, op: &[u8], reg: u8, base: u8, disp: i32) {
         self.rex(w, reg, base);
         self.put(op);
         let short = i8::try_from(disp).is_ok();
@@ -113,6 +149,19 @@ impl Asm {
         self.rex(w, reg, rm);
         self.put(op);
         self.code.push(0xC0 | (reg & 7) << 3 | rm & 7);
+    }
+
+    /// The pinned registers to `Regs`.
+    fn spill(&mut self) {
+        for (guest, host) in PINNED {
+            self.in_memory(true, &[0x89], host, R15, x(guest));
+        }
+    }
+    /// And back; leaves eax and the flags.
+    fn reload(&mut self) {
+        for (guest, host) in PINNED {
+            self.in_memory(true, &[0x8B], host, R15, x(guest));
+        }
     }
 
     /// Guest state into a host register; 32 bits zero the upper half.
@@ -284,15 +333,19 @@ impl Jit {
             at: base as u64,
         };
         // enter(rcx = regs, rdx = kick, r8 = changes, r9 = code); rsp is 16-aligned inside
-        a.put(&[0x41, 0x55, 0x41, 0x56, 0x41, 0x57]); // push r13, r14, r15
-        a.put(&[0x48, 0x83, 0xEC, 0x20]); // sub rsp, 32
+        a.put(&[0x53, 0x55, 0x56, 0x57]); // push rbx, rbp, rsi, rdi
+        a.put(&[0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57]); // push r12, r13, r14, r15
+        a.put(&[0x48, 0x83, 0xEC, 0x28]); // sub rsp, 40
         a.mov(true, R15, RCX);
         a.mov(true, 14, RDX);
         a.mov(true, 13, R8);
+        a.reload();
         a.put(&[0x41, 0xFF, 0xE1]); // jmp r9
         jit.exit = a.at + a.code.len() as u64;
-        a.put(&[0x48, 0x83, 0xC4, 0x20]); // add rsp, 32
-        a.put(&[0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0xC3]); // pop r15, r14, r13; ret
+        a.spill();
+        a.put(&[0x48, 0x83, 0xC4, 0x28]); // add rsp, 40
+        a.put(&[0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C]); // pop r15, r14, r13, r12
+        a.put(&[0x5F, 0x5E, 0x5D, 0x5B, 0xC3]); // pop rdi, rsi, rbp, rbx; ret
         jit.go = a.at + a.code.len() as u64;
         a.store(true, PC, RAX);
         a.imm(RAX, RESUME);
@@ -475,11 +528,13 @@ impl Block<'_> {
 
     fn call_exec(&mut self, i: &Insn, pc: u64) {
         let a = &mut self.a;
+        a.spill();
         a.mov(true, RCX, R15);
         a.imm(RDX, i as *const Insn as u64);
         a.imm(R8, pc);
         a.imm(RAX, helper as *const () as u64);
         a.put(&[0xFF, 0xD0]); // call rax
+        a.reload();
         a.put(&[0x85, 0xC0]); // test eax, eax
         let p = a.jcc(NOT_ZERO);
         a.bind(p, self.jit.exit);
@@ -1008,10 +1063,10 @@ impl Block<'_> {
             Op::LdpV => {
                 self.address(i);
                 self.read_v(pc, RDX, RCX, 0, i.size);
-                self.read_v(pc, R10, R11, i.size as i32, i.size);
+                self.read_v(pc, R8, R9, i.size as i32, i.size);
                 self.write_back(i);
                 self.set_v(i.rd, RDX, RCX, i.size);
-                self.set_v(i.ra, R10, R11, i.size);
+                self.set_v(i.ra, R8, R9, i.size);
             }
             Op::StpV => {
                 self.address(i);
