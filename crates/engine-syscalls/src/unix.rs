@@ -815,6 +815,12 @@ fn open_server(p: &Process, name: &str, nonblock: bool, by: Option<Instant>) -> 
             Ok(h) => return Ok(h),
             // instances of accepted connections outlive their listener
             Err(ERROR_PIPE_BUSY) if bound(name) => {}
+            // the listener moves to a child that has not started to serve it yet
+            Err(ERROR_FILE_NOT_FOUND)
+                if bound(name) && Queue::open(name).is_some_and(|q| q.cred().is_some()) =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             Err(_) => return Err(ECONNREFUSED),
         }
         if by.is_some_and(|t| Instant::now() >= t) {
@@ -2140,6 +2146,10 @@ impl Unix {
                 st.opts.insert(u32_at(opts, 0), v);
                 opts = &opts[end..];
             }
+        }
+        // a listener accepts in every process that holds it, also once the others closed it
+        if u.ty != DGRAM {
+            u.pump();
         }
         Some(u)
     }
