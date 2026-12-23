@@ -274,6 +274,27 @@ fn vfork_memory() {
     });
 }
 
+/// While a process ends, its other threads do not go on and see its files closed.
+fn exit_with_threads() {
+    for i in 0..30 {
+        let c = spawn(|| {
+            for _ in 0..3 {
+                std::thread::spawn(|| loop {
+                    // SAFETY: F_GETFD (72, 1) and exit_group with scalar arguments.
+                    unsafe {
+                        if syscall(72, 1, 1) < 0 {
+                            syscall(231, 2);
+                        }
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(3));
+            0
+        });
+        assert_eq!(wait(c), (c, 0), "round {i}");
+    }
+}
+
 fn who_may_signal() {
     let target = spawn(|| {
         // SAFETY: plain syscall.
@@ -532,6 +553,7 @@ fn main() {
     clone_parent();
     parent_settid();
     vfork_memory();
+    exit_with_threads();
     who_may_signal();
     id_checks();
     other_processes();

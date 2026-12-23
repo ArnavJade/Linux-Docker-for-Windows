@@ -66,7 +66,7 @@ use engine_vfs::Overlay;
 use engine_vfs::overlay::Comps;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use vfs::{FdTable, FileKind, OpenFile, ProcInfo, Stdio, Target, VNode, Vfs, join};
 
 pub type R<T> = Result<T, i32>;
@@ -996,6 +996,12 @@ impl Process {
     /// fatal signal). Closes the fds first: Windows resets sockets left open at
     /// ExitProcess (peer sees RST and loses unread data) instead of sending FIN (B-G10).
     pub fn exit_now(&self, e: Exit) -> ! {
+        if ENDING.swap(true, Ordering::SeqCst) && !ENDER.get() {
+            // Another thread is at it, and its `e` counts. shortcut: 5 s for that, so that
+            // SIGKILL still ends a process whose exit hangs.
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+        ENDER.set(true);
         // Another thread may hold the table: give up after ~100 ms, never deadlock.
         for _ in 0..100 {
             let fds = match self.fds.try_lock() {
@@ -1105,7 +1111,15 @@ impl Process {
         {
             return ThreadEnd::Group(Exit::Signal(sig as i32));
         }
+        // While another thread ends the process this one must not go on: it would see its
+        // files closed (Go's sysmon then aborts, and that exit code could win).
+        let halt = || {
+            while ENDING.load(Ordering::Relaxed) {
+                std::thread::park();
+            }
+        };
         loop {
+            halt();
             if self.zapped() {
                 CLEAR_TID.set(0); // the old image's memory is going away
                 signal::thread_sig().robust.store(0, Ordering::SeqCst);
@@ -1114,6 +1128,7 @@ impl Process {
             self.trace_step(ctx);
             match self.cpu.run_thread(ctx) {
                 CpuStopReason::Syscall { mut nr, mut args } => {
+                    halt();
                     if ptrace::any() {
                         (nr, args) = self.trace_entry(ctx, nr);
                     }
@@ -1324,7 +1339,11 @@ enum ThreadEnd {
     Group(Exit),
 }
 
+/// A thread is in `exit_now`; `ENDER` on that thread.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
+    static ENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CLEAR_TID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
