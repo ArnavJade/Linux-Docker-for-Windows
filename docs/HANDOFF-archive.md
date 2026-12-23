@@ -2329,6 +2329,9 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
   lock while it opens (`c7300f4`).
 * **F109** The `sleeps` fixture failed twice (`late: poll`, `late: epoll_wait`) while the machine was at 100 % CPU, and passed 16 of 16
   times afterwards. Time-measuring fixtures need a machine without other builds.
+  The same with `epoll` ("idle costs 62.5ms"): the waiter looks every 500 ms and Windows bills whole ticks of 15.6 ms, so 4 ticks are possible; 48
+  runs under load gave 1 tick 42 times, 2 five times, 3 once, and the build of `787b153` costs the same. The limit is 100 ms now. More than 8 of these fixtures at
+  once run out of Windows' 16384 dynamic ports (ENOBUFS).
 * Agent B, round 3: pty (TCGETS2 family, packet mode, SIGTTIN/SIGTTOU, IUTF8); unlinked files keep their inode until the last close, also across
   processes (an exclusive open of the data file tells whether somebody holds it); openat2 with all RESOLVE flags inside `Overlay::resolve_as`; inotify cost of
   20 000 writes 3.0 -> 0.2 s; errnos of `.` and `..`, and `open("file/.")` no longer succeeds. Limits: the record and data of an unlinked file whose
