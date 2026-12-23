@@ -37,7 +37,7 @@ Windows without a VM. You are in your own git worktree. The lead merges your bra
 
 **Finish**
 - Must pass: `cargo fmt --all`, `cargo clippy --workspace --all-targets -j 3 -- -D warnings`, and
-  `cargo test -p <crates you changed>` (for engine-syscalls that runs all fixtures). For fixes of races:
+  `cargo test -p <crates you changed>` (for engine-syscalls that runs only the five fixtures that do not fork; run the others with winlinux.exe). For fixes of races:
   `scripts/stress.sh 40 NAME`.
 - Commit on your branch (small commits, conventional titles), last line of the message:
   `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`

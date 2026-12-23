@@ -109,8 +109,8 @@ Baseline for progress: 10 `dpkg` calls in bash 0.67 s, 15 commands in sh 0.58 s.
 
 ## 5. Conformance runs (S6-03)
 
-**State:** LTP runs in CI; failures with their reasons: `LTP-failures.txt`. gVisor: one round (4549 of about 13 400 cases
-pass, engine of session 11); a second one is due. How to read CI results: `HANDOFF.md` §10.
+**State:** LTP and gVisor run in CI, numbers per round in `HANDOFF.md` §10. The failures of the second gVisor round were worked on in
+session 14; a third round is due. LTP: 812 tests pinned. How to read CI results: `HANDOFF.md` §10.
 
 Purpose: find wrong behaviour that images do not show. The CI already compares our fixtures with real
 Linux; the `linux-reference` artifact holds their strace logs.
@@ -210,18 +210,21 @@ a free register two instructions.
 Fix them when an image or [5] shows the need. "Note" = section of that name in the file of the area.
 
 **I/O and network** (`A-io-ipc.md`)
-- A7 socket options: most done in session 13; ignored: multicast, IP_RECVERR. Winsock gives
+- A7 socket options: done but for IP_RECVERR / MSG_ERRQUEUE (session 14). Winsock gives
   datagrams of a shared port to one socket only, and its SO_REUSEADDR allows stealing a port (orig).
-- A8 SIGIO: done (session 13), without `si_fd`. A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
+- A socket bound to a multicast group also gets unicast to its port, as Winsock cannot bind to a group. TCP_DEFER_ACCEPT does nothing.
+  A reset after which data was still unread loses that data (Windows). On `--network bridge`: no multicast, pktinfo on `lo` names eth0.
+- A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
 - A11 descriptors are lost when they arrive through plain `read()` or their sender has exited.
 - splice drops bytes when the output fails. inotify: mmap writes, fallocate and changes made
-  by Windows are silent. pidfd_getfd gives EPERM.
+  by Windows are silent. pidfd_getfd works for the own process only.
 
 **Processes, signals** (`B-process-signals.md`)
 - Robust futexes of a process killed with SIGKILL stay locked (F110).
-- /proc/PID of another process: no fd/ and maps; task/ lists only its main thread (F107).
-- B6 ITIMER_VIRTUAL/PROF count wall time; SIGEV_THREAD_ID goes to the process.
-- B12 ptrace missing (strace, gdb): the note has a staged subset.
+- /proc/PID/fd/N of another process can be read as a link, not opened (procask.rs).
+- B12 ptrace: done (D142), without: hardware breakpoints (debug registers; gdb needs `set can-use-hw-watchpoints 0`), PTRACE_O_TRACESECCOMP,
+  SYSEMU, per-thread tracers, Yama's PR_SET_PTRACER. PEEK of code shows our patched bytes; a step over `mov eax, N; syscall` is one step.
+- Credentials are per process, not per thread (setresuid as a raw call in one thread).
 - A signal for the process may run its handler on any thread; Linux prefers the main thread.
 - seccomp: filters apply to all threads, no TRACE or USER_NOTIF; Docker's default profile is not applied.
 - D2 mprotect over several mappings is not atomic.
@@ -229,14 +232,14 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 
 **Files** (`C-filesystem.md`)
 - C6 a layer's hard link to a file of a lower layer is skipped (about 80 lines, see note).
-- C8 device nodes: EPERM. C11 directory positions are per process after fork; directory fds are
+- C8 device nodes: made with CAP_MKNOD, only the usual ones (null, zero, tty ...) can be opened. C11 directory positions are per process after fork; directory fds are
   re-opened by path. `/proc/self/fd/N` of a file shares its position.
 - C13 root directory without `./` in the tar shows 1970. C15 /proc, /dev, /sys must exist in the image.
 - C16 redb hang between processes (F31), avoided by `gate.rs`: experiment "E1" of the note opens a second
   handle for the locks. Without the gate, lookups of one container would run in parallel.
 - C17 linkat with AT_EMPTY_PATH and rename of open files: not checked against Linux.
 - sync/syncfs do nothing; behaviour at power loss was never tested (needs real hardware, D64).
-- No xattr permission checks, file capabilities or setfsuid. statx btime = mtime. Bind mounts have no xattrs.
+- No file capabilities. statx btime = mtime. Bind mounts have no xattrs.
 - Bind mounts: no symlinks, FIFOs, sockets or exec bit per file.
 - `plans/` and leftovers of crashes in `tmp/` are never deleted.
 
@@ -245,7 +248,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
   end with the pty's line discipline used for the console (note 2.1.5).
 - pty: no flow control (TCOOFF), no ONOCR, BOTHER speeds read as 38400.
 - F3 capabilities are enforced for files, uid/gid changes, chroot and limits; not CAP_NET_BIND_SERVICE,
-  CAP_KILL and others (table in note 2.3.3). No ambient set.
+  CAP_KILL and others (table in note 2.3.3).
 - F5 registry: done (D130). Left: a partial blob is not kept for the next pull; push sends layers of the same registry again.
 
 **dockerd:** list in `docs/S5-docker-api.md`, "Shortcuts".

@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D142, F113.
+> `docs/HANDOFF-archive.md`. Next free numbers: D144, F115.
 
 ## 1. Goal
 
@@ -30,14 +30,14 @@ Tickets S0-01 to S5-04 are done. Status per ticket:
 |---|---|
 | Images, storage | pull (digest-checked, gzip/zstd, `docker login` credentials, retry and resume), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit/export/import/push, blob collection (`winlinux prune`) |
 | CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, shared mappings at any page (placeholders, D132), mremap, madvise, mlock, mseal, membarrier, memfd |
-| Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection, job control, sessions, /proc, rlimits, timers |
+| Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection and real-time queues, job control, sessions, /proc (also of other processes: `procask.rs`), rlimits, timers (also on CPU time), ptrace (real `strace -f` and `gdb` work, D142) |
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console, SysV shared memory (D133), semaphores and queues, POSIX message queues, Linux AIO; guest pipes are our own rings (`ring.rs`) |
 | Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
 | Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, plain `docker build` and `compose build` over BuildKit's protocol (D140), here-documents, secrets, `RUN --mount`) |
 | containerd | `containerd-shim-winlinux-v1` and snapshotter: `ctr run` works with containerd 2.0.7 and 2.4.3 on GitHub's Windows runner (`docs/S5-containerd.md`) |
 
-About 75 % of the goal (estimate: common images 90 %, exact Linux behaviour 65 %, Docker integration 85 %, security 65 %,
+About 77 % of the goal (estimate: common images 90 %, exact Linux behaviour 70 %, Docker integration 85 %, security 65 %,
 arm64 and self-modifying code 5 %; 23 of 26 tickets). What is on which branch: §11.
 
 ## 3. Environment and toolchain (not obvious)
@@ -49,7 +49,8 @@ arm64 and self-modifying code 5 %; 23 of 26 tickets). What is on which branch: �
   unknown module. `vendor/windows-link` replaces windows-link for this reason, and `schannel` is
   pinned to `=0.1.27`. Pin an older version or avoid the crate (F4).
 - Linux fixtures: `tests/fixtures/*.rs`, built with rust-lld by `scripts/build-fixtures.ps1` into
-  `target/fixtures/NAME` and `NAME_nopie`; add new ones to `run_fixtures.rs`.
+  `target/fixtures/NAME` and `NAME_nopie`; add new ones to `init.ps1` (`run_fixtures.rs`, that is `cargo test`, only runs those that
+  do not fork). A fixture also runs on real Linux in CI: assert only what Linux does.
 - Bash tool: put `MSYS_NO_PATHCONV=1` before `winlinux.exe` commands with Linux paths; host paths for
   `-v` as `D:/...`. Its safety check refuses `rm` inside `sh -c` strings: use `unlink`.
 - PowerShell 5.1 drops double quotes in arguments of native programs: write gate commands without
@@ -99,10 +100,11 @@ engine-cpu       mem (VMAs, arena), elf, cpu (enter/exit guest, VEH), rewrite, p
                  backend (CpuBackend trait)
 engine-syscalls  lib (Process, exec, run loop), sys (dispatch, most syscalls), vfs (fds, /dev),
                  procfs, cgroup, perm, seccomp, rlimit, rusage
-                 fork, proctab, pidfd, signal, sigbox (signals between processes), timer, futex,
+                 fork, proctab, procself + procask (/proc/PID, asked from its owner), pidfd, ptrace, signal,
+                 sigbox (signals and requests between processes), timer, futex,
                  futex_shared (between processes)
                  waiter (all sleeping, AFD, WaitSet), events (poll/epoll), pipe, splice, inotify, locks, fpos, shm, sysvshm, sysvipc
-                 net, bridge, ports, netlink, unix, pty, tty (console), relay (-t without console)
+                 net, tcp, udp, sockopt, bridge, ports, netlink, unix, pty, tty (console), relay (-t without console)
 cli-runner       winlinux.exe: main, supervise (process outside the sandbox), runcfg, publish (-p)
 docker-api       winlinux-dockerd.exe: http, api, exec, extra, images, build, dockerfile, netvol, dns,
                  events, state
@@ -134,7 +136,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 **Tickets**
 - S6-03 conformance runs: LTP and gVisor run in CI; numbers in §10, reasons per test in the CI results [5]
 - S6-01 self-modifying code: design only (branch `s12-rewriter`) [7]; S6-02 linux/arm64: not started [8]
-- Not started either: ptrace + kcmp + process_vm_* + pidfd_getfd, vDSO
+- Not started either: kcmp, vDSO
 
 **Security, do not run images you do not trust** (D120 to D123)
 - A container can reach the host's loopback and LAN (needs a WFP filter, administrator rights).
@@ -153,7 +155,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - D3 linear decoding can patch data inside `.text` [9]
 - MAP_GROWSDOWN does not grow; membarrier has no GLOBAL commands; no /proc/PID/pagemap
 - C16 cause of the redb hang between processes unknown, avoided by the gate [10]
-- B12 ptrace missing [10]
+
 
 **Smaller gaps** by area: [10]. dockerd (`build -o`, cache export, swarm): "Shortcuts" in
 `docs/S5-docker-api.md`.
@@ -172,15 +174,14 @@ only the section REMAINING.md names, and check the code before you believe an "o
 
 ## 9. Next steps
 
-1. `git switch main` (all work is merged there since the end of session 13), `git log --oneline -8`, `git status`. `.archify/` and `.harness/sweep/` are untracked on purpose. Read §11: which
-   branches are merged, which work was still running. Run the quick gate.
-2. Read the CI results of the newest commit of `origin/main` (§10): fixtures, LTP, containerd. Not yet confirmed on real Linux: the
-   `inotify` order (F111; the test stops at its first difference, so look for a new one). Fix what they show first, then the list
-   "Passed in gVisor round 1, not in round 2" and the start error F112 (§11).
-3. Merge what §11 lists as finished. After each merge: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 5`, then
-   ask the user to push for an LTP round (our session cannot, §10). The user had `main` updated at the end of session 13; change it again only
-   when the user says so: work on a branch from `main`.
-4. Pin tests that passed in two rounds: LTP in `tests/conformance/ltp.txt`, gVisor in `tests/conformance/gvisor.txt`.
+1. `git switch s14` (session 14; `main` is session 13), `git log --oneline -8`, `git status`. `.archify/` and `.harness/{sweep,ci-mem,ctr2}/` are
+   untracked on purpose. Read §11: which branches are merged, which work was still running. Run the quick gate.
+2. If the user has pushed `s14`: read its CI results (§10). New fixture parts never ran on real Linux: `conform` (small, signals, grants), `ptrace`,
+   `inet` (UDP), `unix`, `fsem`. A wrong assertion there is a fault of the fixture, not of the engine. If not pushed: ask for
+   `git push origin s14` (LTP, fixtures) and `git push origin s14:wip/gvisor` (gVisor, 1 to 3 hours).
+3. Merge what §11 lists as finished. After each merge: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 5`.
+   Change `main` only when the user says so.
+4. Pin tests that passed in two rounds: gVisor in `tests/conformance/gvisor.txt` (still empty). LTP is pinned up to `651f3b9`.
 5. Then the largest groups of failures (§11, "Work left by group") and §7.
 
 **Several agents at once** (worked in session 12): rules in `.harness/notes/agent-brief.md`; give each one its own area and
@@ -224,6 +225,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `787b153` (memory, containerd) | **598**, nothing lost | containerd 2.0.7 and 2.4.3 pass; fixtures pass on real Linux |
 | `8cc7387`, `96015aa` (`wip/s13-lead`) | not run (`wip/**`) | all fixtures pass on real Linux |
 | `67cd97f` (`s12`, all of session 13) | **812**, nothing lost; 575 + 23 pinned | containerd passes; gVisor **7200 pass**, 2404 fail, 145 hang, 202 crash, 2876 not run; fixtures: only `inotify` failed (F111, fixed after it) |
+| `651f3b9` (`s12`, last of session 13) | 811 | after it the 214 tests that passed in both rounds were pinned (812 in all) |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -253,31 +255,25 @@ if the annotations do not hold the reason. Never ask for a token or a password.
 
 A new push to the same branch cancels the LTP run in progress: wait for the results before you push again.
 
-## 11. State of the branches (session 13)
+## 11. State of the branches (session 14)
 
 The nine branches of session 12 are merged or dropped as below; their reports are in `docs/research/session-12-reports.md`, the merge
 notes of then at the end of the archive.
 
 | Branch | State |
 |---|---|
-| `main` | everything of sessions 12 and 13 (fast-forward of `s12`); the user pushes it |
-| `s12` | same as `main`; what is on GitHub: `git log origin/s12` (the user pushes, §10) |
-| `s13-lead` (on GitHub as `wip/s13-lead`, up to `96015aa`) | session 13: exec checks (D134), rewriter fixes (D135), mqueue + AIO, SysV shm (D133), sockets, processes, `/proc` of others, files, pipes, memfd seals, epoll, inotify, xattrs, sandbox without the logon SID (D137), docker export/import/push/diff and build syntax, faster fork (D139), agents' round 3, BuildKit protocol (D140) |
-| `worktree-agent-adf8a99298be716f7` (agent A), `worktree-agent-afbd9b397c5759ee4` (agent B) | all three rounds merged; nothing running |
+| `main`, `s12` | everything of sessions 12 and 13; the user pushes |
+| `s14` | session 14, not on GitHub yet unless `git log origin/s14` says so: `/proc`, signals, timers, credentials, sockets, ptrace |
+| `s14-ptrace`, `worktree-agent-a876b0612995f738b` (INET sockets), `worktree-agent-a052345a9af27ed16` (AF_UNIX) | merged into `s14`; nothing running |
+| `worktree-agent-a0fa992d321fa66f9` (files, inotify, xattrs, leases) | was still running when this was written: `git log s14..worktree-agent-a0fa992d321fa66f9` |
 | `s12-rewriter` | **do not merge**: a `0F 05` it does not reach stays unpatched and would enter the NT kernel |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with
 different layouts of the shared sections must not run in one container.
 
-**Passed in gVisor round 1, not in round 2** (94; compare `.harness/ltp-gvisor{,2}/results.tsv`): 51 are one start error (F112). The others:
-UDP `SO_REUSEADDR` then `SO_REUSEPORT` on one address must be EADDRINUSE; AF_UNIX `listen(0)` + nonblocking connect must be EAGAIN; negative IP_TOS and
-TCP_DEFER_ACCEPT read back as -1; TCP_WINDOW_CLAMP 1151 for 1152; exec checks of D134 too strict (ElfTest.MissingText, PIEOverflow, UnalignedOffset: ENOEXEC,
-Linux starts them); RENAME_EXCHANGE with an own ancestor must be EINVAL; getcpu IsValidCpu; mknod FifoRacesWithOpenCreate hangs; multicast (3); AlignmentHalt.
+**The list of gVisor's failures** is `.harness/ltp-gvisor2/results.tsv`, of an engine before session 14: most of its groups were worked on since, so
+wait for a new round before you use it. In it, 51 cases are one start error (F112).
 
-**Work left by group** (from the first gVisor round, less what session 13 fixed; the second is in `.harness/ltp-gvisor2`): futex PI and wake_op, `/proc/PID/fd` + maps, clocks of other processes;
-AF_INET dual-stack connect hangs (86), SO_LINGER and buffer sizes, TCP_INFO. LTP: mmap18 (MAP_GROWSDOWN), membarrier01 (GLOBAL),
-mmap12 (pagemap), msync03 (cause not looked at).
-
-**Pin after two rounds**: 214 LTP tests passed once, in `67cd97f` (`.harness/ltp-67cd97f/pass.txt` less `tests/conformance/ltp.txt`); after the next round pin
-those in both. The same for gVisor (`tests/conformance/gvisor.txt` is still empty).
+**Work left by group**: LTP mmap18 (MAP_GROWSDOWN), membarrier01 (GLOBAL), mmap12 (pagemap), clone302, clone05, ioctl_ns*, kcmp*, remap_file_pages,
+futex_cmp_requeue between processes, getrusage04; clocks of other processes; SHM/SEM_STAT_ANY; RLIMIT_CPU; Shared_Dirty in smaps. Sockets: see REMAINING [10].

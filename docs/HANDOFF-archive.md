@@ -2355,3 +2355,27 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
   the start path now names the step. Look for "winlinux:" in the next gVisor results.
 * End of session 13: `main` fast-forwarded to `s12` at the user's request (90 commits); only `s12-rewriter` (= `worktree-agent-a45671c82132dfac9`) stays out.
 * `scripts/ci-results.sh` takes the check suite: LTP and gVisor runs of one commit have jobs of the same name and overwrote each other's files.
+
+## Session 14 (2026-12-23), branch `s14`
+
+* Work from the failures of the second gVisor round and of LTP: `/proc` of a process (`procself.rs`), exec checks that were too strict, credentials
+  (`setfsuid`, securebits, ambient set), device nodes, `clock_*`, SysV limits, real-time signals that queue, handlers that start with a clean FPU,
+  timers on CPU clocks and for one thread, SIGIO with `si_fd`, FIOSETOWN, mempolicy. New fixture `conform`; one part alone with `-e ONLY=name`.
+* **D142** ptrace (`ptrace.rs`): the engine is the kernel of both sides, so Windows' debug API is not used. A traced thread puts its registers, siginfo and
+  XSAVE area into a named section and sleeps; the tracer changes them there and sets an event. Attach, interrupt and "I am traced" go through the mailboxes
+  of the processes (`sigbox.rs`). Stops: entry and end of a system call, a signal before its delivery, clone/exec/exit events, group stops, PTRACE_INTERRUPT.
+  Memory with Read/WriteProcessMemory. Single step: the trap flag; the VEH goes on by itself inside our stubs, so a step ends in guest code. A system call that
+  was interrupted shows its end with ERESTARTSYS and then its entry again, as on Linux. Checked with real programs: `strace -f`, `strace -p`,
+  gdb with breakpoints, `next`, `step`, threads, `gdb -p`.
+* **D143** (`procask.rs`) `/proc/PID/{maps,smaps,auxv,fd,fdinfo,task}` of another process: its mailbox listener is asked and answers into a section of the one who asks.
+  gdb needs `auxv` to find out where a program was loaded. Thread ids now come from one counter per container, and are never a multiple of 4, as process ids always are.
+* **F113** AF_UNIX lost data: of 16 MiB sent, 6.2 MB arrived when the writer closed early. Fixed in `4d5b236` (agent B).
+* **F114** On Windows, peeking at a UDP socket does not remove a stored ICMP error: a loop that peeks until there is data never ends. `Sock::sift` takes it out with a real read;
+  if two threads poll one socket at that moment, one datagram can be lost.
+* Agent A (INET): option limits, addresses of the wrong family, big writes, TIME_WAIT and shutdown states, TCP_INFO; UDP errors of the peer, disconnect, control messages,
+  FIONREAD, SIOCGSTAMP, multicast per interface. A socket bound to a group address is bound to all addresses on Windows: it also gets unicast to its port,
+  which is wider than on Linux. Speed unchanged within the noise (Redis SET 26.9k/s, GET 28.3k/s).
+* Agent B (AF_UNIX): truncated datagrams, SO_RCVTIMEO with MSG_WAITALL, descriptors that a plain `read()` drops are closed, a socket file has a mode and connect needs write
+  permission on it. Round trip 18.5 to 22.1 us (before 20.1 to 26.7). Left: unconnected datagram sockets are always writable; descriptors in unread datagrams are not closed;
+  a mode set with fchmod on a socket is lost in a fork child.
+* The gate step `s5-cli-volume-postgres` failed once while two agents and a build were running: its 30 s for `initdb` were not enough (127 s in all). Run the gate on a quiet machine.
