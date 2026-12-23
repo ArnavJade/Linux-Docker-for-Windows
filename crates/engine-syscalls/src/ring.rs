@@ -43,6 +43,11 @@ struct Hdr {
     gone: [AtomicU32; 2],
     /// How many reading (writing) ends a FIFO has had.
     opens: [AtomicU32; 2],
+    /// Writes so far, and reads that made room in a full pipe: the edges of EPOLLET.
+    writes: AtomicU32,
+    rooms: AtomicU32,
+    /// An EPOLLET waiter wants `ev[RD]` for a write on top of unread data too.
+    want_write: AtomicU32,
 }
 
 struct Obj {
@@ -437,6 +442,7 @@ impl Pipe {
                     drop(g);
                     let full = |len| cap - len < PIPE_BUF;
                     if full(len) && !full(len - n) {
+                        h.rooms.fetch_add(1, SeqCst);
                         set(&o.ev[WR]);
                     }
                     return Ok(n);
@@ -479,8 +485,10 @@ impl Pipe {
                         from = from.wrapping_add(k);
                     }
                     h.len.store((len + n) as u32, SeqCst);
+                    h.writes.fetch_add(1, SeqCst);
+                    let asked = h.want_write.swap(0, SeqCst) != 0;
                     drop(g);
-                    if len == 0 {
+                    if len == 0 || asked {
                         set(&o.ev[RD]);
                     }
                     done += n;
@@ -516,6 +524,27 @@ impl Pipe {
             to = to.wrapping_add(k);
         }
         Ok(Some(n))
+    }
+
+    /// [writes, reads that made room]
+    pub fn edges(&self) -> [u32; 2] {
+        let h = self.core.obj.get().and_then(|o| o.hdr().ok());
+        h.map_or([0; 2], |h| [h.writes.load(SeqCst), h.rooms.load(SeqCst)])
+    }
+
+    /// Wake up on a write after the `seen`th one, although unread data is there.
+    /// shortcut: a level-triggered waiter that is about to sleep can lose the event to
+    /// the reset; it looks again after `LOOK`.
+    pub fn arm_writes(&self, seen: u32, wait: &mut WaitSet) {
+        let h = self.core.obj().and_then(|o| Ok((o, o.hdr()?)));
+        let Ok((o, h)) = h else { return };
+        let _g = o.lock();
+        if h.writes.load(SeqCst) != seen {
+            return wait.within(Duration::ZERO);
+        }
+        h.want_write.store(1, SeqCst);
+        o.reset(RD);
+        wait.object(self.core.clone(), o.ev[RD].0);
     }
 
     /// Bytes in the pipe.

@@ -1402,6 +1402,16 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         39 => ok(p.pid),
         186 => ok(crate::current_tid()),
         40 => crate::files::sendfile(p, a),
+        48 => {
+            let f = p.fd(a[0])?;
+            let r = crate::net::call(p, nr, a)?;
+            if a[1] != 1 {
+                // SHUT_RD, SHUT_RDWR: readable (end of file) and EPOLLRDHUP from now on
+                f.rd_shut.store(true, Ordering::SeqCst);
+                f.edge(0);
+            }
+            Ok(r)
+        }
         41..=55 | 288 | 299 | 307 => crate::net::call(p, nr, a),
         275 | 276 | 326 => crate::splice::call(p, nr, a),
         278 => crate::files::vmsplice(p, a),
@@ -2476,7 +2486,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         273 => ok(0),
         213 | 291 => {
-            if nr == 291 && a[0] as u32 & !O_CLOEXEC != 0 {
+            if nr == 291 && a[0] as u32 & !O_CLOEXEC != 0 || nr == 213 && a[0] as i32 <= 0 {
                 return Err(EINVAL);
             }
             let f = OpenFile::new(FileKind::Epoll(Default::default()), O_RDWR);
@@ -2485,67 +2495,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 .unwrap()
                 .insert(f, nr == 291 && a[0] as u32 & O_CLOEXEC != 0)?)
         }
-        233 => {
-            let (ep, op, fd) = (p.fd(a[0])?, a[1], a[2] as i32);
-            let FileKind::Epoll(e) = &ep.kind else {
-                return Err(EINVAL);
-            };
-            let target = p.fd(fd as u64)?;
-            if Arc::ptr_eq(&ep, &target) {
-                return Err(EINVAL);
-            }
-            // files without a poll method (regular files, dirs, /dev/null|zero|full,
-            // stdio redirected from a disk file) cannot be watched: EPERM, which
-            // libuv & co. use to pick a fallback. (/proc files stay allowed: some,
-            // like mountinfo, are pollable.)
-            let disk_stdio = matches!(&target.kind, FileKind::Stdio(s)
-                // SAFETY: GetFileType on our own std handle.
-                if unsafe { windows_sys::Win32::Storage::FileSystem::GetFileType(crate::vfs::std_handle(*s)) }
-                    == windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK);
-            if op == 1
-                && (disk_stdio
-                    || matches!(
-                        target.kind,
-                        FileKind::Host { .. }
-                            | FileKind::Empty { .. }
-                            | FileKind::Dir { .. }
-                            | FileKind::Dev(Dev::Null | Dev::Zero | Dev::Full)
-                    ))
-            {
-                return Err(EPERM);
-            }
-            match op {
-                1 | 3 => {
-                    let ev: [u32; 3] = read_val(&p.mem, a[3])?; // struct epoll_event is packed: u32 + u64
-                    let data = ev[1] as u64 | (ev[2] as u64) << 32;
-                    let m = e.interest.lock().unwrap();
-                    if op == 1 && m.get(&fd).is_some_and(|i| i.file.strong_count() > 0) {
-                        return Err(EEXIST);
-                    }
-                    if op == 3 && !m.contains_key(&fd) {
-                        return Err(ENOENT);
-                    }
-                    drop(m);
-                    e.insert(fd, &target, ev[0], data);
-                }
-                2 => {
-                    let gone = e.interest.lock().unwrap().remove(&fd);
-                    gone.ok_or(ENOENT)?;
-                }
-                _ => return Err(EINVAL),
-            }
-            ok(0)
-        }
+        233 => crate::events::ctl(p, a),
         232 | 281 | 441 => {
             let old = if nr == 232 { None } else { swap_mask(p, a[4])? };
             let r = (|| -> R<Flow> {
-                let (ep, evs, max) = (p.fd(a[0])?, a[1], a[2] as i32);
-                let FileKind::Epoll(e) = &ep.kind else {
-                    return Err(EINVAL);
-                };
-                if max <= 0 {
-                    return Err(EINVAL);
-                }
+                let (evs, max) = (a[1], a[2] as i32);
+                // the timeout and the count are checked before the fd, as Linux
                 let timeout = if nr == 441 {
                     if a[3] == 0 {
                         None
@@ -2554,6 +2509,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     }
                 } else {
                     (a[3] as i32 >= 0).then(|| Duration::from_millis(a[3] as i32 as u64))
+                };
+                if max <= 0 || max > i32::MAX / 12 {
+                    return Err(EINVAL);
+                }
+                let ep = p.fd(a[0])?;
+                let FileKind::Epoll(e) = &ep.kind else {
+                    return Err(EINVAL);
                 };
                 let mut ready = Vec::new();
                 wait_ready(p, timeout, |set| {
@@ -2574,10 +2536,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         284 | 290 => {
             let fl = if nr == 290 { a[1] as u32 } else { 0 };
-            let e = crate::events::EventFd {
-                count: std::sync::Mutex::new(a[0] as u32 as u64),
-                semaphore: fl & 1 != 0,
-            };
+            const EFD_SEMAPHORE: u32 = 1;
+            if fl & !(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC) != 0 {
+                return Err(EINVAL);
+            }
+            let e = crate::eventfd::EventFd::new(a[0] as u32 as u64, fl & EFD_SEMAPHORE != 0)?;
             let f = OpenFile::new(FileKind::EventFd(e), O_RDWR | (fl & O_NONBLOCK));
             ok(p.fds.lock().unwrap().insert(f, fl & O_CLOEXEC != 0)?)
         }

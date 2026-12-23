@@ -107,7 +107,7 @@ fn signal(resfd: &Option<Arc<OpenFile>>) {
     if let Some(f) = resfd
         && let FileKind::EventFd(e) = &f.kind
     {
-        let _ = e.write(1);
+        let _ = e.write(1, true);
         f.edge(0);
     }
 }

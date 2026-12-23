@@ -41,6 +41,10 @@ unsafe extern "C" {
     fn signal(sig: i32, h: usize) -> usize;
     fn pthread_self() -> usize;
     fn pthread_kill(t: usize, sig: i32) -> i32;
+    fn epoll_create(size: i32) -> i32;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn _exit(code: i32) -> !;
 }
 
 const IN: u32 = 1;
@@ -316,9 +320,127 @@ fn modes() {
     assert_eq!(p[0].rev as u32, ERR);
 }
 
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// epoll_ctl: 0 or -errno.
+fn ctl(ep: i32, op: i32, fd: i32, events: u32) -> i32 {
+    let mut e = Ev { events, data: fd as u64 };
+    // SAFETY: a valid event.
+    if unsafe { epoll_ctl(ep, op, fd, &mut e) } == 0 { 0 } else { -errno() }
+}
+
+fn ready(ep: i32) -> u32 {
+    let mut e = [Ev::default(); 4];
+    // SAFETY: a valid array of 4.
+    let n = unsafe { epoll_wait(ep, e.as_mut_ptr(), 4, 0) };
+    assert!(n >= 0, "epoll_wait {}", errno());
+    e[..n as usize].iter().fold(0, |m, e| m | e.events)
+}
+
+/// The checks of epoll_ctl, edges that only new data makes, eventfd across fork and our
+/// own shutdown(SHUT_RD).
+fn checks() {
+    const EXCL: u32 = 1 << 28;
+    let (a, b, c) = (Ep::new(), Ep::new(), Ep::new());
+    let (a, b, c) = (a.0.as_raw_fd(), b.0.as_raw_fd(), c.0.as_raw_fd());
+    // SAFETY: plain calls.
+    let efd = own(unsafe { eventfd(0, 0o4000) });
+    let efd = efd.as_raw_fd();
+    assert_eq!(ctl(a, ADD, b, IN), 0);
+    assert_eq!(ctl(b, ADD, c, IN), 0);
+    assert_eq!(ctl(c, ADD, a, IN), -40, "a cycle: ELOOP");
+    assert_eq!(ctl(a, ADD, a, IN), -22);
+    assert_eq!(ctl(a, ADD, -1, IN), -9);
+    assert_eq!(ctl(efd, ADD, a, IN), -22, "not an epoll fd");
+    // SAFETY: a bad pointer on purpose.
+    assert_eq!((unsafe { epoll_ctl(a, ADD, efd, std::ptr::null_mut()) }, errno()), (-1, 14));
+    let file = std::fs::File::create("/tmp/regular").unwrap();
+    assert_eq!(ctl(a, MOD, file.as_raw_fd(), IN), -1, "EPERM for every op");
+    assert_eq!(ctl(a, MOD, efd, IN | EXCL), -22);
+    assert_eq!(ctl(a, ADD, efd, IN | RDHUP | EXCL), -22);
+    let d = Ep::new();
+    assert_eq!(ctl(a, ADD, d.0.as_raw_fd(), IN | EXCL), -22);
+    assert_eq!(ctl(a, ADD, efd, IN | EXCL), 0);
+    assert_eq!(ctl(a, MOD, efd, IN), -22);
+    assert_eq!(ctl(a, DEL, efd, 0), 0);
+    assert_eq!(ctl(a, DEL, efd, 0), -2);
+    let mut e = [Ev::default(); 1];
+    // SAFETY: the count is refused before the array is used.
+    assert_eq!((unsafe { epoll_wait(a, e.as_mut_ptr(), i32::MAX, 0) }, errno()), (-1, 22));
+    // SAFETY: a plain call.
+    assert_eq!((unsafe { epoll_create(0) }, errno()), (-1, 22));
+
+    // EPOLLET: new data is an edge, a partial read is not
+    let (r, w) = pipes();
+    let (r, w) = (r.as_raw_fd(), w.as_raw_fd());
+    let ep = Ep::new();
+    let ep = ep.0.as_raw_fd();
+    assert_eq!(ctl(ep, ADD, r, IN | ET), 0);
+    put(w, b"ab");
+    assert_eq!(ready(ep), IN);
+    assert_eq!(ready(ep), 0);
+    assert_eq!(take(r, 1), 1);
+    assert_eq!(ready(ep), 0, "what is left was reported");
+    put(w, b"c");
+    assert_eq!(ready(ep), IN);
+    assert_eq!(ctl(ep, ADD, efd, IN | ET), 0);
+    put(efd, &1u64.to_le_bytes());
+    assert_eq!(ready(ep), IN);
+    assert_eq!(ready(ep), 0);
+    // a waiting thread gets the second write on top of the unread first one
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            put(w, b"d");
+        });
+        let mut e = [Ev::default(); 4];
+        let t = Instant::now();
+        // SAFETY: a valid array of 4.
+        assert_eq!(unsafe { epoll_wait(ep, e.as_mut_ptr(), 4, 10_000) }, 1);
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    });
+
+    // the counter is one for parent and child
+    // SAFETY: plain calls.
+    let shared = own(unsafe { eventfd(0, 0) });
+    let fd = shared.as_raw_fd();
+    let ep = Ep::new();
+    assert_eq!(ctl(ep.0.as_raw_fd(), ADD, fd, IN), 0);
+    // SAFETY: the child only writes and exits.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        std::thread::sleep(Duration::from_millis(100));
+        put(fd, &7u64.to_le_bytes());
+        // SAFETY: ends the child.
+        unsafe { _exit(0) };
+    }
+    let mut e = [Ev::default(); 4];
+    // SAFETY: a valid array of 4.
+    assert_eq!(unsafe { epoll_wait(ep.0.as_raw_fd(), e.as_mut_ptr(), 4, 10_000) }, 1);
+    let mut v = [0u8; 8];
+    // SAFETY: a buffer of 8.
+    assert_eq!(unsafe { sys_read(fd, v.as_mut_ptr(), 8) }, 8);
+    assert_eq!(u64::from_le_bytes(v), 7);
+    let mut st = 0;
+    // SAFETY: plain call.
+    assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+
+    // our own shutdown(SHUT_RD) is readable and EPOLLRDHUP
+    let (s, _peer) = tcp();
+    let ep = Ep::new();
+    let ep = ep.0.as_raw_fd();
+    assert_eq!(ctl(ep, ADD, s.as_raw_fd(), IN | RDHUP), 0);
+    assert_eq!(ready(ep), 0);
+    s.shutdown(std::net::Shutdown::Read).unwrap();
+    assert_eq!(ready(ep), IN | RDHUP);
+}
+
 fn main() {
     modes();
     changes_while_waiting();
     idle_and_latency();
+    checks();
     println!("epoll OK");
 }

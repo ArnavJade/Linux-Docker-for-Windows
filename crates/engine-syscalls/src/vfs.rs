@@ -77,7 +77,7 @@ pub enum FileKind {
     /// An end of a pipe or FIFO.
     Pipe(crate::ring::Pipe),
     Epoll(crate::events::Epoll),
-    EventFd(crate::events::EventFd),
+    EventFd(crate::eventfd::EventFd),
     TimerFd(crate::timer::TimerFd),
     /// signalfd: the signal mask it reads.
     SignalFd(std::sync::atomic::AtomicU64),
@@ -118,6 +118,8 @@ pub struct OpenFile {
     edges: [AtomicU32; 2],
     /// Threads waiting for a change that only this process makes.
     pub waiters: Arc<crate::waiter::Waiters>,
+    /// Our own shutdown(SHUT_RD) of this socket.
+    pub rd_shut: std::sync::atomic::AtomicBool,
     /// Seals of a memfd (memfd.rs).
     pub seals: Option<crate::memfd::Seals>,
     /// Identity for OFD/flock locks (locks.rs).
@@ -156,6 +158,7 @@ impl OpenFile {
             pos: crate::fpos::Pos::new(0),
             edges: Default::default(),
             waiters: Default::default(),
+            rd_shut: Default::default(),
             seals: crate::memfd::Seals::of(&kind),
             kind,
             lock: Default::default(),
@@ -244,7 +247,7 @@ impl OpenFile {
                 if buf.len() < 8 {
                     return Err(EINVAL);
                 }
-                buf[..8].copy_from_slice(&e.read(self.nonblock(), &self.waiters)?.to_le_bytes());
+                buf[..8].copy_from_slice(&e.read(self.nonblock())?.to_le_bytes());
                 return Ok(8);
             }
             FileKind::TimerFd(t) => {
@@ -386,7 +389,7 @@ impl OpenFile {
             FileKind::Pty(t) => t.write(buf, self.nonblock())?,
             FileKind::EventFd(e) => {
                 let v: [u8; 8] = buf.get(..8).and_then(|b| b.try_into().ok()).ok_or(EINVAL)?;
-                e.write(u64::from_le_bytes(v))?;
+                e.write(u64::from_le_bytes(v), self.nonblock())?;
                 self.edge(0); // every write is an edge on Linux, read or not (mio's waker)
                 8
             }

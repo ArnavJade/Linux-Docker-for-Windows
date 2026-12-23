@@ -3,6 +3,7 @@
 pub mod aio;
 pub mod bridge;
 pub mod cgroup;
+mod eventfd;
 pub mod events;
 mod files;
 pub mod fork;
