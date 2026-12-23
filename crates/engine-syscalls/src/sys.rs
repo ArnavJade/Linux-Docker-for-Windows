@@ -1239,22 +1239,50 @@ pub(crate) fn clock_time(p: &Process, id: u32) -> R<std::time::Duration> {
     })
 }
 
+/// Sets one of this process's limits, for itself or for another that may.
+pub(crate) fn set_limit(
+    p: &Arc<Process>,
+    res: u64,
+    new: engine_abi::Rlimit,
+    caps: u64,
+) -> R<engine_abi::Rlimit> {
+    let was = crate::rlimit::set(res, new, caps)?;
+    crate::proctab::update(p);
+    crate::rlimit::start(p);
+    Ok(was)
+}
+
 fn prlimit(p: &Arc<Process>, pid: u32, res: u64, new: u64, old: u64) -> R<Flow> {
-    if pid != 0 && pid != p.pid && pid != crate::current_tid() {
-        // shortcut: other processes' limits live in their own address space.
-        return Err(if crate::proctab::get(pid).is_some() {
-            EPERM
-        } else {
-            ESRCH
-        });
-    }
-    let cur = crate::rlimit::get(res)?;
-    if new != 0 {
-        let caps = p.cred.lock().unwrap().caps.eff;
-        crate::rlimit::set(res, read_val(&p.mem, new)?, caps)?;
-        crate::proctab::update(p);
-        crate::rlimit::start(p);
-    }
+    let new = match new {
+        0 => None,
+        a => Some(read_val(&p.mem, a)?),
+    };
+    let mine = pid == 0 || pid == p.pid || p.gthreads.lock().unwrap().contains_key(&pid);
+    let cur = if mine {
+        let cur = crate::rlimit::get(res)?;
+        if let Some(new) = new {
+            let caps = p.cred.lock().unwrap().caps.eff;
+            set_limit(p, res, new, caps)?;
+        }
+        cur
+    } else {
+        let i = crate::proctab::get(pid).ok_or(ESRCH)?;
+        let caps = {
+            let c = p.cred.lock().unwrap();
+            let same = [i.uid, i.ruid, i.suid] == [c.uid[0]; 3] && i.gid == c.gid[0];
+            if !same && !c.cap(24) {
+                return Err(EPERM); // no CAP_SYS_RESOURCE over someone else's process
+            }
+            c.caps.eff
+        };
+        match new {
+            Some(new) => crate::procask::set_limit(&p.hostname, pid, res, new, caps)?,
+            None => {
+                let saved = crate::proctab::files(pid).ok_or(ESRCH)?.limits;
+                crate::rlimit::of(&saved, res)?
+            }
+        }
+    };
     if old != 0 {
         write_val(&p.mem, old, &cur)?;
     }
