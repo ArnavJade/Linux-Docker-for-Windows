@@ -2188,7 +2188,8 @@ The lead merged and fixed containerd, gvisor and memory; agent A mqueue, sockets
 * **F96 confirmed**: `sigaltstack01` passed in round 3 (`6f17dd9`), also on the runner with AMX (Model 207).
 * **F100** Linux runners have 5-level page tables: `1 << 47` is a valid address there. Use `1 << 60` in fixtures for "invalid".
 * **F101** iced calls `syscall` a `FlowControl::Call`; ask `is_call_near()` before `near_branch_target()`, which panics else.
-* **F102** The `unix` fixture hung once in `poll_while_receiving` on `s12` + memory, without the files branch: an old race, not theirs.
+* **F102** The `unix` fixture "hung" once in `poll_while_receiving` on `s12` + memory. Not a race: its 20 s limit for all rounds together was
+  too short on a loaded machine (64 instrumented runs, no stuck round). The watchdog now counts per round.
 * **F103** An AIO poll that had to wait reports the whole wake-up mask (POLLIN | POLLRDNORM) on Linux; one that was ready at once only
   what was asked for.
 
@@ -2273,3 +2274,39 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
 
 **Done by the lead on `s12`:** LTP split over 10 runners with a cached reference and the failure texts as annotations (36 to
 12 minutes), `scripts/ci-results.sh`, the pinned list, and F96 (signal frame).
+
+## Session 13, second part (2026-12-23): sandbox hole, Docker commands, agents' second round
+
+* **F104 (security)** Every container's token held the logon session's SID, because `\Sessions\N\BaseNamedObjects` lets only that SID
+  create objects. The same SID is in the default DACL of nearly every program the user starts (`0x121411`), which includes
+  PROCESS_TERMINATE, and the directory has an inheritable full grant for it: guest code could end the user's programs and read
+  their named sections. PROCESS_VM_READ was denied by the integrity level only. Found because `supervise::tests::confined` failed when started
+  from PowerShell (60 of 60); from Git Bash it passes, as processes there get another DACL. **Run that test from PowerShell.**
+* **D137** So the SID is gone and our named mutexes, events and sections live in a private namespace (`engine-vfs/src/named.rs`): boundary
+  "winlinux" + the user's SID, containers may only traverse it and create objects (0x6). `kernelbase` opens the session's directory
+  before it looks at any name, so its functions fail in the sandbox for every named object; `named` has stand-ins for six of them that call
+  `Nt*` directly. Names keep the prefix `Local\`, which is cut off. Jobs stay in `Local\`: only outsiders open them. Tried
+  and dropped: a subdirectory of the session's directory (same failure), S-1-5-12 RESTRICTED in place of the SID (opens the user's registry).
+  Objects made without security attributes are now private to the container; in the old directory they inherited a grant for the session.
+* **D138** (docker-api) Dockerfile syntax known from BuildKit without BuildKit: here-documents (a RUN that is only `<<EOF` runs the text as a
+  script), `ADD` of URLs with `--checksum`, `RUN --mount`: cache = a volume `buildcache-<hash of id>`, bind = a layer *below* the container's so
+  that it is not in the result, tmpfs. `[a-z]` wildcards. Also `docker export`, `import`, `push`, `diff`. Push packs every layer
+  anew (gzip), as `docker save` does, and asks the registry first; the login goes only to the registry's own host.
+* **F105** `serves_only_its_pipe_by_default` failed in the gate although it passed before: it needs `target/debug/winlinux.exe`, which
+  `cargo test` does not build, so it fails in every fresh worktree. First guess, wrong: load. It gets another existing file now.
+* **F106** (B4) Only 1 syscall site each of 504 in musl and 423 in glibc is left to the exception path, none in node and libpython:
+  longer patch windows are not worth it. Go binaries were not measured.
+* **F107** `accept` said EAGAIN right after a `connect` that had returned (AF_UNIX, 259 gVisor cases). Fixed by agent A, with credentials,
+  options and timeouts; `/proc/PID` of other processes had only six files (no exe, cwd, root, environ, limits, mounts, task).
+* **D139** (B1) fork: runs of memory from 256 KiB on no longer go through the snapshot pipe. The child gets a handle to read its parent
+  and copies them with up to 4 threads while the parent waits; zero pages are found by `memcmp`. Python's fork + exit + wait, median of
+  8, on a loaded machine: 0 MB 38 -> 28 ms, 100 MB 195 -> 50 ms, 300 MB 470 -> 124 ms. What is left in a small fork: mounting the container in the
+  child (7 to 20 ms, hidden by the spare when forks are not back to back) and about 13 ms for the snapshot itself.
+* Pipes, old against new (agent B): 1 KiB blocks 150/214/180 vs 182/196/172 MB/s, 64 KiB 2.2/2.3/2.0 vs 2.6/3.7/2.6 GB/s, round trip
+  24 to 31 vs 17 to 25 us. The exact sleep (700 us of spinning) costs 0.40 to 0.45 of a core for a loop of 1 ms sleeps: kept.
+* Agent A: PARENT_SETTID with CLONE_VM is written before the copy; `dumpable` is inherited by fork; fixtures that fork do not belong in
+  `run_fixtures.rs`; `sleeps` needs a quiet machine.
+* Agent B: memfd seals are a section that every open file of the memfd holds; eventfd counters are shared after fork; EPOLLET rearms on
+  writes, not on a partial read; `utimensat` stores atime. Known, not fixed: fchmod/fchown of an unlinked open file gives ENOENT;
+  F_SEAL_WRITE's EBUSY sees only mappings of the caller; with an inotify watch every read and write walks two paths.
+* Real Linux: all fixtures pass at `8cc7387` (the first merge of both agents).

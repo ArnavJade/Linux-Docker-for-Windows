@@ -791,6 +791,10 @@ fn write_snapshot<T: Write>(
     o.0.flush()
 }
 
+/// Runs of memory from this size on do not go through the pipe: the child reads them from
+/// us with several threads (`Pull`), while we wait.
+const DIRECT: usize = 256 << 10;
+
 fn snapshot_memory<T: Write>(
     o: &mut W<T>,
     child_h: usize,
@@ -838,6 +842,28 @@ fn snapshot_memory<T: Write>(
             o.u64(x)?;
         }
     }
+    let mut done = None;
+    // our process for reading, and what the child sets when it has read everything
+    for h in {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::*;
+        // SAFETY: handles of our own or of the child, which we hold; checked below.
+        unsafe {
+            let ev = Handle(CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()));
+            let me = GetCurrentProcess();
+            let (mut p, mut e) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let ok = DuplicateHandle(me, me, child_h as _, &mut p, PROCESS_VM_READ, 0, 0) != 0
+                && DuplicateHandle(me, ev.0, child_h as _, &mut e, 0, 0, DUPLICATE_SAME_ACCESS)
+                    != 0;
+            if ok {
+                done = Some(ev);
+            }
+            [p as u64, e as u64]
+        }
+    } {
+        o.u64(h)?;
+    }
+    let mut direct = false;
     o.u64(vmas.len() as u64)?;
     for (start, v) in vmas {
         o.u64(start)?;
@@ -861,8 +887,23 @@ fn snapshot_memory<T: Write>(
         let runs = nonzero_runs(mem);
         o.u64(runs.len() as u64)?;
         for (a, b) in runs {
-            o.u64(a as u64)?;
-            o.bytes(&mem[a..b])?;
+            let own = b - a < DIRECT || done.is_none();
+            for x in [a, b - a, own as usize] {
+                o.u64(x as u64)?;
+            }
+            if own {
+                o.0.write_all(&mem[a..b])?;
+            }
+            direct |= !own;
+        }
+    }
+    o.0.flush()?;
+    if let Some(ev) = done.filter(|_| direct) {
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+        let hs = [ev.0, child_h as _];
+        // SAFETY: two live handles.
+        if unsafe { WaitForMultipleObjects(2, hs.as_ptr(), 0, INFINITE) } != 0 {
+            return Err(std::io::Error::other("the child ended"));
         }
     }
     Ok(())
@@ -870,9 +911,10 @@ fn snapshot_memory<T: Write>(
 
 /// Page-granular [start, end) runs of pages that are not all zero.
 fn nonzero_runs(mem: &[u8]) -> Vec<(usize, usize)> {
+    const ZERO: [u8; PAGE as usize] = [0; PAGE as usize];
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (i, pg) in mem.chunks(PAGE as usize).enumerate() {
-        if pg.iter().all(|&b| b == 0) {
+        if *pg == ZERO {
             continue;
         }
         let (a, b) = (i * PAGE as usize, i * PAGE as usize + pg.len());
@@ -893,6 +935,52 @@ fn regs_to_array(r: &engine_cpu::GuestRegs) -> [u64; 20] {
 
 /// Child side: reads the snapshot from inherited pipe `handle`, mounts the rootfs via
 /// `mount(mount_args)`, rebuilds the process and runs it to completion.
+/// The parent's side of `DIRECT` runs: its process, and an event it waits for.
+struct Pull {
+    parent: Handle,
+    done: Handle,
+    runs: Vec<(u64, usize)>,
+}
+
+impl Pull {
+    /// Copies all runs to the same addresses here, then lets the parent go on.
+    fn run(self) -> Result<(), String> {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::SetEvent;
+        const PIECE: usize = 4 << 20;
+        let pieces = self.runs.iter().flat_map(|&(at, len)| {
+            let piece = move |o: usize| (at + o as u64, PIECE.min(len - o));
+            (0..len).step_by(PIECE).map(piece)
+        });
+        let pieces: Vec<_> = pieces.collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let parent = self.parent.0 as usize;
+        let work = || {
+            while let Some(&(at, len)) = pieces.get(next.fetch_add(1, Ordering::SeqCst)) {
+                let p = at as *mut std::ffi::c_void;
+                // SAFETY: the caller has just mapped the range writable, and no guest
+                // thread runs yet; the parent keeps its side as it is until `done`.
+                let ok =
+                    unsafe { ReadProcessMemory(parent as _, p, p, len, std::ptr::null_mut()) != 0 };
+                failed.fetch_or(!ok, Ordering::SeqCst);
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..pieces.len().min(4) {
+                s.spawn(work);
+            }
+            work();
+        });
+        // SAFETY: our own event handle.
+        unsafe { SetEvent(self.done.0) };
+        match failed.into_inner() {
+            true => Err("fork: cannot read the parent's memory".into()),
+            false => Ok(()),
+        }
+    }
+}
+
 pub fn child_main(
     handle: u64,
     mount: impl FnOnce(&[String]) -> Result<Overlay, String>,
@@ -1097,6 +1185,12 @@ pub fn child_main(
             .restore_view(x[0], &view)
             .map_err(|en| format!("fork: map shared view {:#x}: errno {en}", x[0]))?;
     }
+    let mut pull = Pull {
+        parent: Handle(i.u64().map_err(e)? as _),
+        done: Handle(i.u64().map_err(e)? as _),
+        runs: Vec::new(),
+    };
+    let mut finish = Vec::new();
     let n = i.u64().map_err(e)?;
     for _ in 0..n {
         let (start, end, prot) = (
@@ -1132,14 +1226,24 @@ pub fn child_main(
             .map_err(|en| format!("fork: map {start:#x}+{len:#x}: errno {en}"))?;
         let runs = i.u64().map_err(e)?;
         for _ in 0..runs {
-            let off = i.u64().map_err(e)?;
-            let data = i.bytes().map_err(e)?;
-            if off + data.len() as u64 > len {
+            let (off, n) = (i.u64().map_err(e)?, i.u64().map_err(e)?);
+            if off.checked_add(n).is_none_or(|end| end > len) {
                 return Err("fork: run outside VMA".into());
             }
+            if i.u64().map_err(e)? == 0 {
+                pull.runs.push((start + off, n as usize));
+                continue;
+            }
+            let mut data = vec![0; n as usize];
+            i.0.read_exact(&mut data).map_err(e)?;
             crate::guest::write(&p.mem, start + off, &data)
                 .map_err(|en| format!("fork: write: errno {en}"))?;
         }
+        finish.push((start, end, prot, initial, flags));
+    }
+    pull.run()?;
+    for (start, end, prot, initial, flags) in finish {
+        let len = end - start;
         if prot != initial {
             p.mem
                 .protect(start, len, prot)

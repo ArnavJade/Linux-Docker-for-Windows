@@ -9,7 +9,7 @@
 use crate::sandbox::{active, descriptor, user_sid};
 use std::io;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Memory as mem;
@@ -54,12 +54,13 @@ unsafe extern "system" {
 
 /// The directory. It lives as long as a process has it open: a container's supervisor does.
 pub fn directory() -> io::Result<HANDLE> {
-    static DIR: OnceLock<usize> = OnceLock::new();
-    if let Some(&h) = DIR.get() {
-        return Ok(h as HANDLE);
+    static DIR: Mutex<usize> = Mutex::new(0);
+    // locked while it is opened: a process can open a namespace only once
+    let mut dir = DIR.lock().unwrap();
+    if *dir == 0 {
+        *dir = open_directory()? as usize;
     }
-    let h = open_directory()? as usize;
-    Ok(*DIR.get_or_init(|| h) as HANDLE)
+    Ok(*dir as HANDLE)
 }
 
 fn open_directory() -> io::Result<HANDLE> {
@@ -262,6 +263,14 @@ pub unsafe fn OpenFileMappingW(access: u32, _inherit: i32, name: *const u16) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opened_by_many_threads() {
+        std::thread::scope(|s| {
+            let t: Vec<_> = (0..16).map(|_| s.spawn(|| directory().is_ok())).collect();
+            assert!(t.into_iter().all(|t| t.join().unwrap()));
+        });
+    }
 
     #[test]
     fn like_win32() {
