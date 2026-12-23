@@ -84,6 +84,9 @@ addresses in `bridge.rs`, and `bind(0.0.0.0)` listens on each.
 
 Read: `B-process-signals.md` "B1 / D8" (options, risks, staged design).
 
+**Session 13 (D139):** large memory is solved (300 MB: 470 -> 124 ms). A small fork + exit + wait takes 28 ms on a loaded machine: 7 to 20 ms
+mount the container in the child, 13 ms send and map the snapshot. Next: a faster mount (or a pool of spares), fewer `VirtualProtect` calls.
+
 **Measured again on 2026-12-22:** a new process reaches `main` in 4 to 15 ms (not 106), so fork + exec is
 35 ms in bash, 53 ms in Python's subprocess, 32 ms for a bare fork, 455 ms for a fork with 300 MB. 100 times
 `/bin/true` 3.6 s, 10 `dpkg` 0.6 s, `apt-get install figlet` 4.8 s. Large memory is now the slow part.
@@ -106,8 +109,8 @@ Baseline for progress: 10 `dpkg` calls in bash 0.67 s, 15 commands in sh 0.58 s.
 
 ## 5. Conformance runs (S6-03)
 
-**State:** LTP runs in CI; failures with their reasons: `LTP-failures.txt`. gVisor: workflow on branch `s12-gvisor`, no result
-read yet. How to read CI results: `HANDOFF.md` §10.
+**State:** LTP runs in CI; failures with their reasons: `LTP-failures.txt`. gVisor: one round (4549 of about 13 400 cases
+pass, engine of session 11); a second one is due. How to read CI results: `HANDOFF.md` §10.
 
 Purpose: find wrong behaviour that images do not show. The CI already compares our fixtures with real
 Linux; the `linux-reference` artifact holds their strace logs.
@@ -182,24 +185,8 @@ Exit: `winlinux run --platform linux/arm64 alpine:3.20 uname -m` prints `aarch64
 
 Read: `D-memory-cpu.md`, the part named in each line.
 
-**D1, shared mappings at 4 KiB (2.1).** Missing: `MAP_SHARED|MAP_FIXED` (now a private copy), growing a
-shared mapping with mremap (ENOMEM), shrinking a mapped file (EIO). Placeholders solve the first two:
-- `VirtualAlloc2(MEM_RESERVE|MEM_RESERVE_PLACEHOLDER)`; cut out the exact range with
-  `VirtualFree(addr, len, MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER)`; fill it with
-  `VirtualAlloc2(..., MEM_REPLACE_PLACEHOLDER)` or `MapViewOfFile3(..., MEM_REPLACE_PLACEHOLDER)`. Join
-  free ones with `MEM_COALESCE_PLACEHOLDERS`.
-- In this mode address and file offset need only 4 KiB alignment, if address and size match the placeholder
-  exactly and `MEM_ADDRESS_REQUIREMENTS` is all zero (orig). `ERROR_INVALID_PARAMETER` = they do not match.
-- Get the functions from `KernelBase.dll` with `GetProcAddress`; `Kernel32.dll` lacks `MapViewOfFile3`
-  (orig).
-- Do not convert the arena: add a second zone for shared mappings and large PROT_NONE reservations. Run
-  experiments S1 and S2 of the note first. `fork.rs` and `mem::reserve_early` must know the new zone.
-- Also there: file mappings as copy-on-write views (2.6), commit on demand (2.7), MAP_32BIT and address
-  hints (2.8).
-
-**C10, memfd seals.** Accepted, not enforced. The original proposes pagefile-backed sections for memfd;
-ours is an unlinked file in `/dev/shm`, so seals can be a flag in the shared inode state, checked in
-write, ftruncate, fallocate and mmap (`C-filesystem.md` "C10").
+**D1 shared mappings at 4 KiB, C10 memfd seals: DONE** (D132, session 13). Left of D1: file mappings are private copies, not
+copy-on-write views (2.6); commit on demand (2.7).
 
 **D3, decoding (2.2).** The rewriter decodes linearly, only over executable sections (D98), which already
 broke a library once (F67). Better: start from known function starts (`.eh_frame_hdr`, Go's `pclntab`,
@@ -207,7 +194,7 @@ symbols, relocations) and follow the code; patch only what was reached. `plan.rs
 contains the source, so old plans expire by themselves.
 
 **B4, faults on the guest stack (2.3).** Windows writes 2 to 5 KiB below RSP for every exception before we
-see it (F27). It cannot be moved: make faults rarer (larger patch windows instead of `ud2`), keep spare
+see it (F27). It cannot be moved: larger patch windows do not help (F106); keep spare
 committed space below stacks we create, take no lock in the handler. The complete fix is [7].
 
 **D6, vDSO (2.11).** An ELF image with `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
@@ -223,35 +210,32 @@ a free register two instructions.
 Fix them when an image or [5] shows the need. "Note" = section of that name in the file of the area.
 
 **I/O and network** (`A-io-ipc.md`)
-- A6 FIFO: one writer per reader open at a time; O_RDWR cannot write; FIFOs from image layers give ENXIO.
-- A7 ignored socket options: SO_REUSEADDR, SO_REUSEPORT, TCP_CORK, multicast, IP_RECVERR. Winsock gives
+- A7 socket options: most done in session 13; ignored: multicast, IP_RECVERR. Winsock gives
   datagrams of a shared port to one socket only, and its SO_REUSEADDR allows stealing a port (orig).
-- A8 SIGIO is never sent. A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
-- A10 abstract name with another type gives ECONNREFUSED instead of EPROTOTYPE; no autobind.
+- A8 SIGIO is never sent (agent A works on it, session 13). A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
 - A11 descriptors are lost when they arrive through plain `read()` or their sender has exited.
-- A14 Linux AIO and A15 POSIX queues: ENOSYS. SysV semaphores and messages: done (D131).
-- splice drops bytes when the output fails. inotify: no IN_ACCESS; mmap writes, fallocate and changes made
+- splice drops bytes when the output fails. inotify: mmap writes, fallocate and changes made
   by Windows are silent. pidfd_getfd gives EPERM.
 
 **Processes, signals** (`B-process-signals.md`)
-- B2 exited children vanish from /proc at once (no `Z`). B9 PR_SET_CHILD_SUBREAPER does nothing.
+- /proc/PID of another process: no fd/ and maps; task/ lists only its main thread (F107).
 - B6 ITIMER_VIRTUAL/PROF count wall time; SIGEV_THREAD_ID goes to the process.
 - B12 ptrace missing (strace, gdb): the note has a staged subset.
-- si_uid is 0. A signal for the process may run its handler on any thread; Linux prefers the main thread.
+- A signal for the process may run its handler on any thread; Linux prefers the main thread.
 - seccomp: filters apply to all threads, no TRACE or USER_NOTIF; Docker's default profile is not applied.
-- D7 SysV shared memory: shmat ignores the address; shm_nattch does not count fork and exit. D2 mprotect over several mappings is not atomic.
-- RLIMIT_STACK, MEMLOCK and RSS are only stored. MADV_WIPEONFORK/DONTFORK accepted, not done.
+- D2 mprotect over several mappings is not atomic.
+- RLIMIT_STACK, MEMLOCK and RSS are only stored.
 
 **Files** (`C-filesystem.md`)
 - C6 a layer's hard link to a file of a lower layer is skipped (about 80 lines, see note).
 - C8 device nodes: EPERM. C11 directory positions are per process after fork; directory fds are
-  re-opened by path. C12 fallocate punch-hole and zero-range: EOPNOTSUPP.
+  re-opened by path. fchmod/fchown of an unlinked open file: ENOENT.
 - C13 root directory without `./` in the tar shows 1970. C15 /proc, /dev, /sys must exist in the image.
 - C16 redb hang between processes (F31), avoided by `gate.rs`: experiment "E1" of the note opens a second
   handle for the locks. Without the gate, lookups of one container would run in parallel.
 - C17 linkat with AT_EMPTY_PATH and rename of open files: not checked against Linux.
 - sync/syncfs do nothing; behaviour at power loss was never tested (needs real hardware, D64).
-- No xattr permission checks, file capabilities or setfsuid. statx btime = mtime, utimensat ignores atime.
+- No xattr permission checks, file capabilities or setfsuid. statx btime = mtime. Bind mounts have no xattrs.
 - Bind mounts: no symlinks, FIFOs, sockets or exec bit per file.
 - `plans/` and leftovers of crashes in `tmp/` are never deleted.
 
@@ -262,7 +246,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
   the last master is killed.
 - F3 capabilities are enforced for files, uid/gid changes, chroot and limits; not CAP_NET_BIND_SERVICE,
   CAP_KILL and others (table in note 2.3.3). No ambient set.
-- F5 registry: done (D130). Left: a partial blob is not kept for the next pull; no push.
+- F5 registry: done (D130). Left: a partial blob is not kept for the next pull; push sends layers of the same registry again.
 
 **dockerd:** list in `docs/S5-docker-api.md`, "Shortcuts".
 

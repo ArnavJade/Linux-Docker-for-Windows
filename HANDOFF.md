@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D137, F104.
+> `docs/HANDOFF-archive.md`. Next free numbers: D140, F108.
 
 ## 1. Goal
 
@@ -28,14 +28,13 @@ Tickets S0-01 to S5-04 are done. Status per ticket:
 
 | Area | Works |
 |---|---|
-| Images, storage | pull (digest-checked, gzip/zstd, `docker login` credentials, retry and resume), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit, blob collection (`winlinux prune`) |
+| Images, storage | pull (digest-checked, gzip/zstd, `docker login` credentials, retry and resume), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit/export/import/push, blob collection (`winlinux prune`) |
 | CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, shared mappings at any page (placeholders, D132), mremap, madvise, mlock, mseal, membarrier, memfd |
 | Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection, job control, sessions, /proc, rlimits, timers |
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console, SysV shared memory (D133), semaphores and queues, POSIX message queues, Linux AIO; guest pipes are our own rings (`ring.rs`) |
 | Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
 | Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
-| Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, classic build) |
-
+| Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, build incl. here-documents, `ADD` of URLs and `RUN --mount`; not BuildKit itself) |
 | containerd | `containerd-shim-winlinux-v1` and snapshotter: `ctr run` works with containerd 2.0.7 and 2.4.3 on GitHub's Windows runner (`docs/S5-containerd.md`) |
 
 About 75 % of the goal (estimate: common images 90 %, exact Linux behaviour 65 %, Docker integration 85 %, security 65 %,
@@ -67,9 +66,10 @@ arm64 and self-modifying code 5 %; 23 of 26 tickets). What is on which branch: �
 ## 4. Rules that new code must follow
 
 - **Sandbox:** the engine runs under a restricted, low-integrity token. Whatever opens a Windows
-  object by name, a file outside the store or a system service must work there: create named objects
-  with `sandbox::shared()` (between containers, dockerd) or `sandbox::private()` (one container),
-  else add a broker request. The token cannot call `CreateProcess`, read `HKCU` or use RPC services
+  object by name, a file outside the store or a system service must work there: make and open named
+  mutexes, events and sections only with `engine_vfs::named::*` (same signatures as Win32, whose own functions fail there for
+  names, D137; a local `use windows_sys::...::*` hides them), with the attributes `sandbox::shared()` (between containers, dockerd) or
+  `sandbox::private()` (one container), else add a broker request. Run `supervise::tests::confined` from PowerShell, not Git Bash (F104). The token cannot call `CreateProcess`, read `HKCU` or use RPC services
   (F70 to F72).
 - Not AppContainer: it blocks loopback, and the bridge network is loopback (172.B.C.D is
   127.B.C.D, D102).
@@ -77,8 +77,8 @@ arm64 and self-modifying code 5 %; 23 of 26 tickets). What is on which branch: �
   transaction (D61).
 - Touch guest memory only through `guest.rs` / `cpu::copy_guest` (gives EFAULT, D60, D73).
 - `fork` starts a new process and sends it a snapshot: new state per fd or process must be added to
-  `encode`/`decode` in `fork.rs`. State shared between processes lives in named `Local\winlinux-*`
-  sections; a mutex left by a dead process is normal, carry on.
+  `encode`/`decode` in `fork.rs`. State shared between processes lives in named `winlinux-*`
+  sections (`named.rs`); a mutex left by a dead process is normal, carry on.
 - Blocking calls sleep in `waiter.rs`: register, check again, sleep; every wake-up may be spurious.
   Whatever makes a file ready must call `f.edge(side)` or `waiters.notify()`, and whatever must end a
   thread's wait sets its `ThreadSig.wake` (D124). Do not hold the `Arc<OpenFile>` of a pipe or socket
@@ -134,18 +134,19 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 **Tickets**
 - S6-03 conformance runs: LTP and gVisor run in CI; numbers in §10, reasons per test in the CI results [5]
 - S6-01 self-modifying code: design only (branch `s12-rewriter`) [7]; S6-02 linux/arm64: not started [8]
-- Not started either: ptrace + kcmp + process_vm_* + pidfd_getfd, fork speed (B1), dockerd gaps, vDSO
+- Not started either: ptrace + kcmp + process_vm_* + pidfd_getfd, BuildKit, vDSO
 
 **Security, do not run images you do not trust** (D120 to D123)
 - A container can reach the host's loopback and LAN (needs a WFP filter, administrator rights).
 - Without `--storage-opt size=` a container can fill the disk; volumes never have a limit (as Docker).
 - It can hold named mutexes that all containers share, and so block others.
+- Fixed in session 13 (F104, D137): a container could end the user's own programs through the logon SID in its token.
 - Planted links are refused (test with junctions; file symlinks need a right this machine lacks).
 - Bridge networks are kept apart by the sender's own engine: a hostile container can cross them (D127)
 
 **Speed**
 - Still looked at every 10 ms: pipes that are full, ptys, inotify, the console (D124)
-- B1 fork + exec about 35 ms in bash, 0.45 s with 300 MB of memory [4]; B14 `fs:` stubs 2.8 times slower; D6 no vDSO [9]
+- B1 fork + exec about 28 ms, 0.12 s with 300 MB of memory (D139) [4]; B14 `fs:` stubs 2.8 times slower; D6 no vDSO [9]
 
 **Correctness, larger**
 - B4 faults are dispatched on the guest stack: Go nil panics can damage a neighbour's stack [9]
@@ -154,7 +155,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - C16 cause of the redb hang between processes unknown, avoided by the gate [10]
 - B12 ptrace missing [10]
 
-**Smaller gaps** by area: [10]. dockerd (BuildKit, export/import, swarm): "Shortcuts" in
+**Smaller gaps** by area: [10]. dockerd (BuildKit, swarm): "Shortcuts" in
 `docs/S5-docker-api.md`.
 
 **Seen, not explained**
@@ -188,7 +189,9 @@ each needs a subfolder of its own. Stop processes with PowerShell `Stop-Process 
 
 ## 10. CI on GitHub: how to read results and logs
 
-There is **no GitHub login and no `gh`** on this machine. `git push` works. The repository is public: states and
+There is **no `gh`** on this machine. `git push` needs the user's saved GitHub login, which **expired on 2026-12-23**: it hangs or says
+"user interactivity has been disabled". Test with `GCM_INTERACTIVE=never GIT_TERMINAL_PROMPT=0 timeout 60 git push`; only the user can
+sign in again (one `git push` in their own terminal). The repository is public: states and
 **annotations** can be read without a login, but log files and artifacts cannot (HTTP 403). So every workflow writes
 what matters into annotations. If a new workflow or step can fail, make it do the same, else its reason is lost.
 
@@ -215,6 +218,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME   # annotations of all jobs 
 | `a162507`, `3dd11cb` | 575, 577 | |
 | `6f17dd9` | 576 | F96 fixed, also seen on AMX |
 | `787b153` (memory, containerd) | **598**, nothing lost | containerd 2.0.7 and 2.4.3 pass; fixtures pass on real Linux |
+| `8cc7387`, `96015aa` (`wip/s13-lead`) | not run (`wip/**`) | all fixtures pass on real Linux |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -251,16 +255,19 @@ notes of then at the end of the archive.
 
 | Branch | State |
 |---|---|
-| `s12` | gvisor, containerd, memory merged (`787b153`), pushed |
-| `s13-lead` (pushed as `wip/s13-lead`) | on top: exec checks (D134), rewriter fixes (D135), mqueue + AIO, SysV shm (D133), `-v` of `/etc/hosts` (F98), agent B's files + pipes. To be merged into `s12` |
-| `worktree-agent-adf8a99298be716f7` (agent A) | mqueue, sockets, procs merged there; to be merged after its report |
-| `worktree-agent-afbd9b397c5759ee4` (agent B) | files and pipes are in `s13-lead`; now on memfd seals, eventfd/epoll, inotify, openat2/xattr, pty |
+| `s12` | see `git log`; what is on GitHub: `git log origin/s12` (pushes wait for the login, §10) |
+| `s13-lead` (on GitHub as `wip/s13-lead`, up to `96015aa`) | session 13: exec checks (D134), rewriter fixes (D135), mqueue + AIO, SysV shm (D133), sockets, processes, `/proc` of others, files, pipes, memfd seals, epoll, inotify, xattrs, sandbox without the logon SID (D137), docker export/import/push/diff and build syntax, faster fork (D139) |
+| `worktree-agent-adf8a99298be716f7` (agent A) | rounds 1 and 2 merged; round 3: unix shutdown and HUP, SCM_RIGHTS leak, prefork listeners, futex/clock errnos, SIGIO, `/proc/PID/fd` + maps |
+| `worktree-agent-afbd9b397c5759ee4` (agent B) | rounds 1 and 2 merged; round 3: pty packet mode and job control, unlinked files keep their inode, openat2, inotify cost, rename errnos |
 | `s12-rewriter` | **do not merge**: a `0F 05` it does not reach stays unpatched and would enter the NT kernel |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with
 different layouts of the shared sections must not run in one container.
 
-**Work left by group** (first gVisor round, failing cases): AF_UNIX non-blocking accept right after connect gives EAGAIN (259; agent A),
-/proc (73), xattr (44), openat2 (38), inotify, pty (32 each), memfd seals (17). AF_INET: dual-stack connect hangs (86), SO_LINGER and buffer
-sizes, TCP_INFO. LTP: shm*, mmap18 (MAP_GROWSDOWN), membarrier01 (GLOBAL), mmap12 (pagemap), msync03 (cause not looked at).
+**Work left by group** (from the first gVisor round, less what session 13 fixed; a second round is needed to know): agents' round 3 above;
+AF_INET dual-stack connect hangs (86), SO_LINGER and buffer sizes, TCP_INFO. LTP: mmap18 (MAP_GROWSDOWN), membarrier01 (GLOBAL),
+mmap12 (pagemap), msync03 (cause not looked at).
+
+**Pin after two rounds** (`tests/conformance/ltp.txt`; passed once, in `787b153`): madvise02 madvise10 mincore02 mincore03 mlock05 mlock201
+mlock203 mmap03 mmap04 mmap06 mmap08 mmap09 mmap20 mprotect01 mremap01 mremap03 mremap05 mremap06 mseal01 mseal02 munlockall01 tgkill01.

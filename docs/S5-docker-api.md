@@ -101,6 +101,8 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   before, the instruction, the build args and a hash of the copied files. `builder prune` empties it.
 - save/load/commit (`pack.rs`): `docker save` layout (manifest.json + blobs), plain, gzip or zstd on load. Layers are
   packed anew, so a saved image has another id than the registry's; loading it moves the name to that id.
+- push (`images::push`, `Client::push` in `registry.rs`): every layer the registry does not have yet, then config and manifest;
+  credentials from `X-Registry-Auth`. export/diff read the container's writable layer (`pack::export_container`, `pack::changes`).
 - Images are pinned: a container refers to its image by the record `<none>@<id>`, never by a tag, because every
   fork re-opens the image and a rebuild or pull may move the tag meanwhile. An image that loses its last tag
   stays as an untagged one; `image prune` deletes those no container uses.
