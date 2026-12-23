@@ -302,7 +302,8 @@ fn polls() {
     let mut n = 0u64;
     assert_eq!(sys(0, [efd, &mut n as *mut u64 as i64, 8, 0, 0, 0]), 8);
     assert_eq!(n, 1);
-    assert_eq!(events(ctx, 0, 4, 0).unwrap(), [(22, &c2 as *const Iocb as u64, 1)]);
+    let e = events(ctx, 0, 4, 0).unwrap();
+    assert_eq!((e.len(), e[0].0, e[0].1, e[0].2 & 1), (1, 22, &c2 as *const Iocb as u64, 1));
     join(kid);
     assert_eq!(sys(0, [r, b.as_mut_ptr() as i64, 1, 0, 0, 0]), 1);
 

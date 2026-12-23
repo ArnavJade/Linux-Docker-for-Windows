@@ -1,9 +1,7 @@
 //! Syscall dispatcher (x86-64 numbers): what static/dynamic musl and glibc programs
 //! need to start, do file I/O, fork/exec/wait and use pipes. Threads (CLONE_THREAD),
 //! sockets, epoll and signal delivery are later tickets and return ENOSYS for now.
-use crate::guest::{
-    self, cstr, drain, fill, path as gpath, read_val, slice, slice_mut, write, write_val,
-};
+use crate::guest::{self, cstr, fill, path as gpath, read_val, slice, slice_mut, write, write_val};
 use crate::memory;
 use crate::perm::{MAY_EXEC, MAY_WRITE};
 use crate::vfs::{
@@ -72,7 +70,7 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
         // Writing to a broken pipe raises SIGPIPE; its default action terminates.
         // Writing to a broken pipe/socket raises SIGPIPE (not with MSG_NOSIGNAL).
         Err(EPIPE)
-            if matches!(nr, 1 | 18 | 20 | 296 | 40)
+            if matches!(nr, 1 | 18 | 20 | 296 | 328 | 40 | 275 | 276 | 278)
                 || (nr == 44 || nr == 307) && a[3] & 0x4000 == 0
                 || nr == 46 && a[2] & 0x4000 == 0 =>
         {
@@ -140,13 +138,18 @@ impl Process {
 
     fn fstat_file(&self, f: &OpenFile) -> Stat {
         match &f.kind {
-            FileKind::Host { node, .. } | FileKind::Empty { node, .. } => {
-                let mut s = self.vfs.stat_node(node);
+            FileKind::Host { node, comps, .. } => {
+                let mut s = self.live_stat(comps, node);
                 s.st_size = f.size() as i64;
                 s.st_blocks = (f.size() as i64 + 511) / 512;
                 s
             }
-            FileKind::Dir { node: Some(n), .. } => self.vfs.stat_node(n),
+            FileKind::Empty { node, comps } => self.live_stat(comps, node),
+            FileKind::Dir {
+                node: Some(n),
+                comps,
+                ..
+            } => self.live_stat(comps, n),
             FileKind::Dir { comps, .. } => virt_stat(&join(comps), &VNode::Dir(Vec::new())),
             FileKind::Mem { data, path } => {
                 let mut s = virt_stat(path, &VNode::File(Vec::new()));
@@ -178,10 +181,11 @@ impl Process {
                 m.stat(&mut s);
                 s
             }
-            FileKind::Pipe(_) => {
+            FileKind::Pipe(h) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFIFO | 0o600;
                 s.st_size = 0;
+                s.st_ino = h.id().unwrap_or(s.st_ino);
                 s
             }
             FileKind::Stdio(_) => {
@@ -213,7 +217,7 @@ impl Process {
 
     /// stat for (dirfd, path, flags) with AT_EMPTY_PATH / AT_SYMLINK_NOFOLLOW.
     fn stat_at(&self, dirfd: u64, pathp: u64, flags: u32) -> R<Stat> {
-        let path = if pathp == 0 {
+        let path = if pathp == 0 && flags & AT_EMPTY_PATH != 0 {
             Vec::new()
         } else {
             self.path_arg(pathp)?
@@ -231,38 +235,64 @@ impl Process {
         self.stat_target(self.lookup(dirfd as i32, &path, follow)?, follow)
     }
 
-    /// Overlay path (comps) for an fd, for fchmod/fchown/futimens.
-    fn fd_comps(&self, fd: u64) -> R<Vec<Vec<u8>>> {
+    /// stat of an open object: its inode as it is now, not as it was at open.
+    fn live_stat(&self, comps: &[Vec<u8>], n: &engine_vfs::Node) -> Stat {
+        match self.vfs.ov.refresh(comps, n) {
+            Some(n) => self.vfs.stat_node(&n),
+            None => {
+                let mut s = self.vfs.stat_node(n);
+                s.st_nlink = 0;
+                s
+            }
+        }
+    }
+
+    /// The overlay object of an fd (as it is now), for fchmod/fchown/futimens.
+    fn fd_node(&self, fd: u64) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
         match &self.fd(fd)?.kind {
-            FileKind::Host { comps, .. }
-            | FileKind::Empty { comps, .. }
+            FileKind::Host { comps, node, .. }
+            | FileKind::Empty { comps, node }
             | FileKind::Dir {
                 comps,
-                node: Some(_),
+                node: Some(node),
                 ..
-            } => Ok(comps.clone()),
+            } => {
+                let live = self.vfs.ov.refresh(comps, node);
+                Ok((comps.clone(), live.unwrap_or_else(|| node.clone())))
+            }
             _ => Err(EPERM),
         }
     }
 
-    /// Overlay path for (dirfd, path) for metadata updates; virtual files refuse.
-    fn ov_comps(&self, dirfd: u64, pathp: u64, follow: bool, empty_ok: bool) -> R<Vec<Vec<u8>>> {
+    /// Overlay object for (dirfd, path) for metadata updates; virtual files refuse.
+    fn ov_node(
+        &self,
+        dirfd: u64,
+        pathp: u64,
+        follow: bool,
+        empty_ok: bool,
+    ) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
         let path = if pathp == 0 {
             Vec::new()
         } else {
             self.path_arg(pathp)?
         };
         if path.is_empty() && empty_ok {
-            return self.fd_comps(dirfd);
+            if dirfd as i32 == AT_FDCWD {
+                let comps = self.cwd.lock().unwrap().clone();
+                let node = self.vfs.ov.walk(&comps)?;
+                return Ok((comps, node));
+            }
+            return self.fd_node(dirfd);
         }
         match self.lookup(dirfd as i32, &path, follow)? {
-            Target::Ov { comps, .. } => Ok(comps),
+            Target::Ov { comps, node } => Ok((comps, node)),
             Target::OvMissing { .. } => Err(ENOENT),
             // /proc/self/fd/N: glibc's fchmodat/fchownat on an O_PATH descriptor
             Target::Virt {
                 node: VNode::FdLink(fd, _),
                 ..
-            } if follow => self.fd_comps(fd as u64),
+            } if follow => self.fd_node(fd as u64),
             Target::Virt { .. } => Err(EPERM),
         }
     }
@@ -288,6 +318,11 @@ impl Process {
 
     fn openat(&self, dirfd: u64, pathp: u64, flags: u32, mode: u32) -> R<Flow> {
         let path = self.path_arg(pathp)?;
+        // O_PATH ignores every other flag but these
+        let flags = match flags & O_PATH {
+            0 => flags,
+            _ => flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC),
+        };
         if flags & O_TMPFILE == O_TMPFILE {
             return Err(EOPNOTSUPP);
         }
@@ -298,10 +333,13 @@ impl Process {
                 if excl {
                     return Err(EEXIST);
                 }
-                if node.inode.is_symlink() {
+                if node.inode.is_symlink() && flags & O_PATH == 0 {
                     return Err(ELOOP);
                 }
                 self.may(&node.inode, crate::perm::open_mask(flags))?;
+                if flags & O_NOATIME != 0 {
+                    self.may_own(&node.inode)?;
+                }
                 memory::open_node(self, comps, node, flags)?
             }
             Target::OvMissing { parent, name } => {
@@ -325,7 +363,20 @@ impl Process {
             Target::Virt {
                 node: VNode::FdLink(fd, _),
                 ..
-            } => self.fd(fd as u64)?,
+            } => {
+                let f = self.fd(fd as u64)?;
+                // /proc/self/fd/N of an O_PATH descriptor is opened anew, with these flags
+                if f.is_path() && flags & O_PATH == 0 {
+                    let (comps, node) = self.fd_node(fd as u64)?;
+                    if node.inode.is_symlink() {
+                        return Err(ELOOP);
+                    }
+                    self.may(&node.inode, crate::perm::open_mask(flags))?;
+                    self.vfs.open_node(comps, node, flags)?
+                } else {
+                    f
+                }
+            }
             Target::Virt { path, node } => {
                 if excl {
                     return Err(EEXIST);
@@ -345,6 +396,9 @@ impl Process {
 
     fn getdents64(&self, fd: u64, buf: u64, count: u64) -> R<Flow> {
         let f = self.fd(fd)?;
+        if f.is_path() {
+            return Err(EBADF);
+        }
         let ents = self.vfs.dir_entries(&f)?;
         slice_mut(&self.mem, buf, count as usize)?; // EFAULT probe
         let mut out = vec![0u8; (count as usize).min(1 << 20)];
@@ -409,78 +463,6 @@ impl Process {
         ok(new)
     }
 
-    pub(crate) fn rw_vec(
-        &self,
-        fd: u64,
-        iov: u64,
-        cnt: u64,
-        off: Option<u64>,
-        is_write: bool,
-    ) -> R<Flow> {
-        let f = self.fd(fd)?;
-        if cnt > 1024 {
-            return Err(EINVAL);
-        }
-        let vs: Vec<Iovec> = (0..cnt)
-            .map(|i| read_val::<Iovec>(&self.mem, iov + i * 16))
-            .collect::<R<_>>()?;
-        let sum: u64 = vs.iter().map(|v| v.iov_len).sum();
-        // One operation for the whole vector, as on Linux: a datagram writev is
-        // one datagram, a readv returns once some data arrived (not after the
-        // first iovec blocks again). shortcut: above 4 MiB it goes iovec by iovec.
-        if vs.len() > 1 && sum <= 4 << 20 {
-            let mut buf = vec![0u8; sum as usize];
-            if is_write {
-                let mut at = 0;
-                for v in &vs {
-                    let l = v.iov_len as usize;
-                    buf[at..at + l].copy_from_slice(slice(&self.mem, v.iov_base, l)?);
-                    at += l;
-                }
-                return ok(f.write(&buf, off)?);
-            }
-            let n = f.read(&mut buf, off)?;
-            let mut at = 0;
-            for v in &vs {
-                if at >= n {
-                    break;
-                }
-                let l = (v.iov_len as usize).min(n - at);
-                write(&self.mem, v.iov_base, &buf[at..at + l])?;
-                at += l;
-            }
-            return ok(n);
-        }
-        let mut total = 0u64;
-        for v in vs {
-            if v.iov_len == 0 {
-                continue;
-            }
-            let at = off.map(|o| o + total);
-            let n = if is_write {
-                let d = f.direct_io(true);
-                drain(&self.mem, v.iov_base, v.iov_len as usize, d, |b| {
-                    f.write(b, at)
-                })
-            } else {
-                let d = f.direct_io(false);
-                fill(&self.mem, v.iov_base, v.iov_len as usize, d, |b| {
-                    f.read(b, at)
-                })
-            };
-            let n = match n {
-                Ok(n) => n as u64,
-                Err(e) if total == 0 => return Err(e),
-                Err(_) => break,
-            };
-            total += n;
-            if n < v.iov_len {
-                break;
-            }
-        }
-        ok(total)
-    }
-
     /// Opens a virtual node; ptys and /dev/tty depend on the container and session.
     fn open_virt(&self, path: Vec<u8>, node: VNode, flags: u32) -> R<Arc<OpenFile>> {
         use crate::pty::{Pty, ctty_of, open_slave};
@@ -505,6 +487,9 @@ impl Process {
 
     fn ioctl(&self, fd: u64, req: u32, arg: u64) -> R<Flow> {
         let f = self.fd(fd)?;
+        if f.is_path() {
+            return Err(EBADF);
+        }
         if let FileKind::Pty(t) = &f.kind
             && let Some(r) = crate::pty::ioctl(self, t, req, arg)
         {
@@ -612,7 +597,7 @@ impl Process {
         let (lo, hi) = match len {
             0 => (s, None),
             l if l > 0 => (s, Some(s.checked_add(l).ok_or(EOVERFLOW)?)),
-            l => (s + l, Some(s)),
+            l => (s.checked_add(l).ok_or(EOVERFLOW)?, Some(s)),
         };
         if lo < 0 {
             return Err(EINVAL);
@@ -655,6 +640,10 @@ impl Process {
 
     fn fcntl(&self, fd: u64, cmd: u32, arg: u64) -> R<Flow> {
         let f = self.fd(fd)?;
+        // an O_PATH descriptor has flags of its own, nothing else
+        if f.is_path() && !matches!(cmd, F_DUPFD | F_DUPFD_CLOEXEC | F_GETFD | F_SETFD | F_GETFL) {
+            return Err(EBADF);
+        }
         if matches!(cmd, F_GETLK | F_SETLK | F_SETLKW | 36..=38) {
             return self.record_lock(&f, cmd, arg); // never under the fd table lock: may block
         }
@@ -667,9 +656,11 @@ impl Process {
                     cloexec: cmd == F_DUPFD_CLOEXEC,
                 },
             )?),
-            F_GETFD => ok(t.fds[fd as usize].as_ref().is_some_and(|e| e.cloexec) as u64),
+            F_GETFD => ok(t.fds[fd as i32 as usize]
+                .as_ref()
+                .is_some_and(|e| e.cloexec) as u64),
             F_SETFD => {
-                if let Some(e) = t.fds[fd as usize].as_mut() {
+                if let Some(e) = t.fds[fd as i32 as usize].as_mut() {
                     e.cloexec = arg & FD_CLOEXEC as u64 != 0;
                 }
                 ok(0)
@@ -683,16 +674,16 @@ impl Process {
                 );
                 ok(0)
             }
-            // F_SETPIPE_SZ / F_GETPIPE_SZ: our pipes have a 64 KiB buffer (Linux's
-            // default). shortcut: a larger request is reported as granted (rounded
-            // to a power-of-two page count, as Linux) but the host buffer stays 64 KiB, which only costs speed.
-            1031 => match f.kind {
-                FileKind::Pipe(_) if arg <= 1 << 20 => ok(arg.max(4096).next_power_of_two()),
-                FileKind::Pipe(_) => Err(EPERM),
+            // F_SETPIPE_SZ / F_GETPIPE_SZ
+            1031 => match &f.kind {
+                FileKind::Pipe(h) => {
+                    const CAP_SYS_RESOURCE: u32 = 24;
+                    ok(h.resize(arg as u32, self.cred.lock().unwrap().cap(CAP_SYS_RESOURCE))?)
+                }
                 _ => Err(EBADF),
             },
-            1032 => match f.kind {
-                FileKind::Pipe(_) => ok(1 << 16),
+            1032 => match &f.kind {
+                FileKind::Pipe(h) => ok(h.capacity()),
                 _ => Err(EBADF),
             },
             1033 | 1034 => ok(0), // F_ADD_SEALS / F_GET_SEALS: shortcut: seals are not enforced
@@ -713,7 +704,14 @@ impl Process {
         if size == 0 || size > i32::MAX as u64 {
             return Err(EINVAL);
         }
-        let t = match self.lookup(dirfd as i32, &path, false)? {
+        let found = match path.is_empty() && dirfd as i32 != AT_FDCWD {
+            true => {
+                let (comps, node) = self.fd_node(dirfd)?;
+                Target::Ov { comps, node }
+            }
+            false => self.lookup(dirfd as i32, &path, false)?,
+        };
+        let t = match found {
             Target::Ov { node, .. } => self.vfs.ov.read_link(&node)?,
             Target::OvMissing { .. } => return Err(ENOENT),
             Target::Virt {
@@ -727,18 +725,18 @@ impl Process {
         ok(n)
     }
 
-    fn set_times(&self, comps: &[Vec<u8>], times: u64) -> R<Flow> {
+    fn set_times(&self, (comps, node): (Vec<Vec<u8>>, engine_vfs::Node), times: u64) -> R<Flow> {
         let n = now();
         let mtime = if times == 0 {
-            self.may_touch(comps)?;
+            self.may_touch(&node.inode)?;
             Some((n.as_secs() as i64, n.subsec_nanos()))
         } else {
             let t: [Timespec; 2] = read_val(&self.mem, times)?;
             // explicit times: owner/CAP_FOWNER; only NOW/OMIT: write access suffices
             match (t[0].tv_nsec, t[1].tv_nsec) {
                 (UTIME_OMIT, UTIME_OMIT) => {}
-                (UTIME_NOW | UTIME_OMIT, UTIME_NOW | UTIME_OMIT) => self.may_touch(comps)?,
-                _ => drop(self.may_own(comps)?),
+                (UTIME_NOW | UTIME_OMIT, UTIME_NOW | UTIME_OMIT) => self.may_touch(&node.inode)?,
+                _ => self.may_own(&node.inode)?,
             }
             match t[1].tv_nsec {
                 UTIME_OMIT => None,
@@ -750,8 +748,8 @@ impl Process {
         if let Some((s, ns)) = mtime {
             self.vfs
                 .ov
-                .set_meta(comps, |i| (i.mtime, i.mtime_nsec) = (s, ns))?;
-            crate::inotify::attrib(comps);
+                .set_meta_node(&comps, &node, |i| (i.mtime, i.mtime_nsec) = (s, ns))?;
+            crate::inotify::attrib(&comps);
         }
         ok(0)
     }
@@ -773,11 +771,12 @@ fn edges(p: &Process, nr: u64, a: &[u64; 6], r: &R<Flow>) {
     };
     let short = |all: R<usize>| all.is_ok_and(|all| n.is_none_or(|n| n < all as u64));
     match nr {
-        // read readv accept accept4 recvfrom recvmsg recvmmsg
-        0 | 19 | 43 | 45 | 47 | 288 | 299 => edge(a[0], 0),
+        // read readv preadv2 accept accept4 recvfrom recvmsg recvmmsg
+        0 | 19 | 327 | 43 | 45 | 47 | 288 | 299 => edge(a[0], 0),
         // write sendto
         1 | 44 if short(Ok(a[2] as usize)) => edge(a[0], 1),
-        20 if short(crate::net::iov_total(p, a[1], a[2])) => edge(a[0], 1), // writev
+        // writev pwritev2
+        20 | 328 if short(crate::net::iov_total(p, a[1], a[2])) => edge(a[0], 1),
         46 => {
             let iov = read_val::<[u64; 4]>(&p.mem, a[1]); // msghdr: iov, iovlen at 16, 24
             if short(iov.and_then(|h| crate::net::iov_total(p, h[2], h[3]))) {
@@ -936,16 +935,7 @@ fn prlimit(p: &Arc<Process>, pid: u32, res: u64, new: u64, old: u64) -> R<Flow> 
 fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
     let m = &p.mem;
     match nr {
-        0 => {
-            let f = p.fd(a[0])?;
-            let n = a[2].min(0x7fff_f000) as usize;
-            ok(fill(m, a[1], n, f.direct_io(false), |b| f.read(b, None))?)
-        }
-        1 => {
-            let f = p.fd(a[0])?;
-            let n = a[2].min(0x7fff_f000) as usize;
-            ok(drain(m, a[1], n, f.direct_io(true), |b| f.write(b, None))?)
-        }
+        0 | 1 | 17 | 18 => crate::files::rw(p, nr, a),
         2 => p.openat(AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32),
         // creat(path, mode) = open(path, O_CREAT | O_WRONLY | O_TRUNC, mode)
         85 => p.openat(
@@ -1133,24 +1123,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             Err(EINTR)
         }
         16 => p.ioctl(a[0], a[1] as u32, a[2]),
-        17 => {
-            let f = p.fd(a[0])?;
-            let n = a[2].min(0x7fff_f000) as usize;
-            ok(fill(m, a[1], n, f.direct_io(false), |b| {
-                f.read(b, Some(a[3]))
-            })?)
-        }
-        18 => {
-            let f = p.fd(a[0])?;
-            let n = a[2].min(0x7fff_f000) as usize;
-            ok(drain(m, a[1], n, f.direct_io(true), |b| {
-                f.write(b, Some(a[3]))
-            })?)
-        }
-        19 => p.rw_vec(a[0], a[1], a[2], None, false),
-        20 => p.rw_vec(a[0], a[1], a[2], None, true),
-        295 => p.rw_vec(a[0], a[1], a[2], Some(a[3]), false),
-        296 => p.rw_vec(a[0], a[1], a[2], Some(a[3]), true),
+        19 | 20 | 295 | 296 | 327 | 328 => crate::files::vectored(p, nr, a),
         21 | 269 | 439 => {
             let (dirfd, pathp, mode, flags) = if nr == 21 {
                 (AT_FDCWD as u64, a[0], a[1], 0)
@@ -1290,27 +1263,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         28 => memory::madvise(p, a[0], a[1], a[2] as i32),
         324 => memory::membarrier(a[0], a[1]),
         462 => memory::mseal(p, a[0], a[1], a[2]),
-        32 => {
-            let f = p.fd(a[0])?;
-            ok(p.fds.lock().unwrap().insert(f, false)?)
-        }
-        33 | 292 => {
-            let f = p.fd(a[0])?;
-            if a[0] == a[1] {
-                return if nr == 292 { Err(EINVAL) } else { ok(a[1]) };
-            }
-            if a[1] as i32 as usize >= crate::rlimit::nofile() || (a[1] as i32) < 0 {
-                return Err(EBADF);
-            }
-            p.fds.lock().unwrap().set(
-                a[1] as i32,
-                FdEntry {
-                    file: f,
-                    cloexec: nr == 292 && a[2] as u32 & O_CLOEXEC != 0,
-                },
-            );
-            ok(a[1])
-        }
+        32 | 33 | 292 => crate::files::dup(p, nr, a),
         34 => {
             while !p.signal_pending() {
                 crate::waiter::sleep(&[], None);
@@ -1445,40 +1398,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         39 => ok(p.pid),
         186 => ok(crate::current_tid()),
-        40 => {
-            // sendfile(out, in, *off, count)
-            let (out, inp) = (p.fd(a[0])?, p.fd(a[1])?);
-            let mut buf = vec![0u8; a[3].min(1 << 20) as usize];
-            let off = if a[2] != 0 {
-                Some(read_val::<u64>(m, a[2])?)
-            } else {
-                None
-            };
-            // The input advances only by what was sent: a short write or EAGAIN on
-            // a nonblocking socket must not lose the unsent bytes.
-            let file_in = matches!(
-                inp.kind,
-                FileKind::Host { .. } | FileKind::Empty { .. } | FileKind::Mem { .. }
-            );
-            if !file_in {
-                return Err(EINVAL); // Linux: in_fd must be a file (not a pipe/socket)
-            }
-            let start = off.unwrap_or_else(|| *inp.pos.lock().unwrap());
-            let n = inp.read(&mut buf, Some(start))?;
-            if n == 0 {
-                return ok(0);
-            }
-            let w = out.write(&buf[..n], None)?;
-            match off {
-                Some(o) => write_val(m, a[2], &(o + w as u64))?,
-                None => *inp.pos.lock().unwrap() = start + w as u64,
-            }
-            ok(w)
-        }
+        40 => crate::files::sendfile(p, a),
         41..=55 | 288 | 299 | 307 => crate::net::call(p, nr, a),
         275 | 276 | 326 => crate::splice::call(p, nr, a),
-        // vmsplice: user pages into (or out of) a pipe = writev (readv on a read end)
-        278 => p.rw_vec(a[0], a[1], a[2], None, p.fd(a[0])?.writable()),
+        278 => crate::files::vmsplice(p, a),
         56 => {
             use crate::fork::CLONE_PIDFD;
             if a[0] & crate::fork::CLONE_THREAD != 0 {
@@ -1539,18 +1462,16 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT) != 0 {
                 return Err(EINVAL);
             }
-            let (r, w) = crate::pipe::pipe()?;
+            slice_mut(m, a[0], 8)?; // EFAULT before there are fds
+            let [r, w] = crate::ring::pipe();
             let fl = flags & O_NONBLOCK;
+            let cloexec = flags & O_CLOEXEC != 0;
             let (fr, fw) = {
                 let mut t = p.fds.lock().unwrap();
-                let fr = t.insert(
-                    OpenFile::new(FileKind::Pipe(r), O_RDONLY | fl),
-                    flags & O_CLOEXEC != 0,
-                )?;
-                let fw = t.insert(
-                    OpenFile::new(FileKind::Pipe(w), O_WRONLY | fl),
-                    flags & O_CLOEXEC != 0,
-                )?;
+                let fr = t.insert(OpenFile::new(FileKind::Pipe(r), O_RDONLY | fl), cloexec)?;
+                let fw = t
+                    .insert(OpenFile::new(FileKind::Pipe(w), O_WRONLY | fl), cloexec)
+                    .inspect_err(|_| _ = t.close(fr))?;
                 (fr, fw)
             };
             write_val(m, a[0], &[fr, fw])?;
@@ -1760,16 +1681,14 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             crate::locks::set(&f, true, false, wr, 0, crate::locks::EOF, a[1] & 4 == 0)?;
             ok(0)
         }
-        74 | 75 => {
-            fsync(&*p.fd(a[0])?, nr == 75)?;
-            ok(0)
-        }
-        // shortcut: sync/syncfs/sync_file_range don't flush (would need every open
-        // upper file); fadvise/readahead are hints
-        162 | 306 | 277 | 221 | 187 => ok(0),
+        74 | 75 | 306 => crate::files::sync(p, nr, a),
+        277 | 221 | 187 => crate::files::advise(p, nr, a),
+        162 => ok(0), // shortcut: sync flushes nothing (would need every open upper file)
         76 => {
-            let comps = p.ov_comps(AT_FDCWD as u64, a[0], true, false)?;
-            let node = p.vfs.ov.walk(&comps)?;
+            if (a[1] as i64) < 0 {
+                return Err(EINVAL);
+            }
+            let (comps, node) = p.ov_node(AT_FDCWD as u64, a[0], true, false)?;
             p.may(&node.inode, MAY_WRITE)?;
             let f = p.vfs.open_node(comps, node, O_WRONLY)?;
             truncate(p, &f, a[1])
@@ -1802,8 +1721,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         81 => {
             let comps = match &p.fd(a[0])?.kind {
                 FileKind::Dir { comps, node, .. } => {
-                    if let Some(n) = node {
-                        p.may(&n.inode, MAY_EXEC)?;
+                    if node.is_some() {
+                        p.may(&p.fd_node(a[0])?.1.inode, MAY_EXEC)?;
                     }
                     comps.clone()
                 }
@@ -1860,7 +1779,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         133 | 259 => {
-            // mknod / mknodat: FIFOs (named pipe, pipe::open_fifo), regular files, sockets.
+            // mknod / mknodat: FIFOs (ring.rs), regular files, sockets.
             let (d, pp, mode) = if nr == 133 {
                 (AT_FDCWD as u64, a[0], a[1] as u32)
             } else {
@@ -1877,11 +1796,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 S_IFCHR | S_IFBLK => return Err(EPERM), // shortcut: no device nodes
                 _ => return Err(EINVAL),
             };
-            let data = if kind == S_IFIFO {
-                engine_vfs::inode::Data::Inline(crate::pipe::fifo_name().into_bytes())
-            } else {
-                Default::default()
-            };
             p.create(
                 &parent,
                 &name,
@@ -1889,7 +1803,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     mode: kind | (mode & 0o7777 & !p.umask.load(Ordering::Relaxed)),
                     nlink: 1,
                     mtime: crate::vfs::now_secs(),
-                    data,
                     ..Default::default()
                 },
             )?;
@@ -1918,6 +1831,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 87 => (AT_FDCWD as u64, a[0], false),
                 _ => (a[0], a[1], a[2] as u32 & AT_REMOVEDIR != 0),
             };
+            if nr == 263 && a[2] as u32 & !AT_REMOVEDIR != 0 {
+                return Err(EINVAL);
+            }
             let (parent, name, exists) = p.parent_of(d, pp)?;
             if !exists {
                 return Err(ENOENT);
@@ -1934,7 +1850,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             } else {
                 (a[0], a[1], a[2], a[3], a[4] as u32)
             };
-            let src = p.ov_comps(od, op, fl & AT_SYMLINK_FOLLOW != 0, fl & AT_EMPTY_PATH != 0)?;
+            if fl & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+                return Err(EINVAL);
+            }
+            // a source in /proc or /dev is on another filesystem
+            let (src, _) = p
+                .ov_node(od, op, fl & AT_SYMLINK_FOLLOW != 0, fl & AT_EMPTY_PATH != 0)
+                .map_err(|e| if e == EPERM { EXDEV } else { e })?;
             let (dp, dn, exists) = p.new_parent_of(nd, np)?;
             if exists {
                 return Err(EEXIST);
@@ -1976,37 +1898,39 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if fl & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
                 return Err(EINVAL);
             }
-            let (comps, mode) = match nr {
-                90 => (p.ov_comps(AT_FDCWD as u64, a[0], true, false)?, a[1]),
-                91 => (p.fd_comps(a[0])?, a[1]),
+            let ((comps, node), mode) = match nr {
+                90 => (p.ov_node(AT_FDCWD as u64, a[0], true, false)?, a[1]),
+                91 if p.fd(a[0])?.is_path() => return Err(EBADF),
+                91 => (p.fd_node(a[0])?, a[1]),
                 _ => {
                     let follow = fl & AT_SYMLINK_NOFOLLOW == 0;
                     let empty = fl & AT_EMPTY_PATH != 0;
                     if !follow && p.stat_at(a[0], a[1], fl)?.st_mode & S_IFMT == S_IFLNK {
                         return Err(EOPNOTSUPP); // symlinks have no mode of their own
                     }
-                    (p.ov_comps(a[0], a[1], follow, empty)?, a[2])
+                    (p.ov_node(a[0], a[1], follow, empty)?, a[2])
                 }
             };
-            let bits = p.chmod_bits(&comps, mode as u32)?;
+            let bits = p.chmod_bits(&node.inode, mode as u32)?;
             p.vfs
                 .ov
-                .set_meta(&comps, |i| i.mode = (i.mode & S_IFMT) | bits)?;
+                .set_meta_node(&comps, &node, |i| i.mode = (i.mode & S_IFMT) | bits)?;
             crate::inotify::attrib(&comps);
             ok(0)
         }
         92 | 93 | 94 | 260 => {
-            let (comps, uid, gid) = match nr {
+            let ((comps, node), uid, gid) = match nr {
                 92 | 94 => (
-                    p.ov_comps(AT_FDCWD as u64, a[0], nr == 92, false)?,
+                    p.ov_node(AT_FDCWD as u64, a[0], nr == 92, false)?,
                     a[1] as u32,
                     a[2] as u32,
                 ),
-                93 => (p.fd_comps(a[0])?, a[1] as u32, a[2] as u32),
+                93 if p.fd(a[0])?.is_path() => return Err(EBADF),
+                93 => (p.fd_node(a[0])?, a[1] as u32, a[2] as u32),
                 _ => {
                     let fl = a[4] as u32;
                     (
-                        p.ov_comps(
+                        p.ov_node(
                             a[0],
                             a[1],
                             fl & AT_SYMLINK_NOFOLLOW == 0,
@@ -2017,8 +1941,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     )
                 }
             };
-            let kill = p.chown_check(&comps, uid, gid)?;
-            p.vfs.ov.set_meta(&comps, |i| {
+            let kill = p.chown_check(&node.inode, uid, gid)?;
+            p.vfs.ov.set_meta_node(&comps, &node, |i| {
                 if let Some(m) = kill {
                     i.mode = m;
                 }
@@ -2511,33 +2435,45 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         257 => p.openat(a[0], a[1], a[2] as u32, a[3] as u32),
         262 => {
+            // NOFOLLOW, NO_AUTOMOUNT, EMPTY_PATH, the statx sync types
+            if a[3] as u32 & !(AT_SYMLINK_NOFOLLOW | 0x800 | AT_EMPTY_PATH | 0x6000) != 0 {
+                return Err(EINVAL);
+            }
             let s = p.stat_at(a[0], a[1], a[3] as u32)?;
             write_val(m, a[2], &s)?;
             ok(0)
         }
         332 => {
-            let s = p.stat_at(a[0], a[1], a[2] as u32)?;
+            // also the two sync types (not both); mask bit 31 is reserved
+            let fl = a[2] as u32;
+            if fl & !(AT_SYMLINK_NOFOLLOW | 0x800 | AT_EMPTY_PATH | 0x6000) != 0
+                || fl & 0x6000 == 0x6000
+                || a[3] as u32 & 0x8000_0000 != 0
+            {
+                return Err(EINVAL);
+            }
+            let s = p.stat_at(a[0], a[1], fl)?;
             write_val(m, a[4], &stat_to_statx(&s))?;
             ok(0)
         }
         235 | 261 | 280 => {
             // utimes / futimesat (timeval) or utimensat (timespec)
             if nr == 280 {
-                let comps = p.ov_comps(a[0], a[1], a[3] as u32 & AT_SYMLINK_NOFOLLOW == 0, true)?;
-                p.set_times(&comps, a[2])
+                let t = p.ov_node(a[0], a[1], a[3] as u32 & AT_SYMLINK_NOFOLLOW == 0, true)?;
+                p.set_times(t, a[2])
             } else {
                 let (d, pp, tv) = if nr == 235 {
                     (AT_FDCWD as u64, a[0], a[1])
                 } else {
                     (a[0], a[1], a[2])
                 };
-                let comps = p.ov_comps(d, pp, true, false)?;
+                let (comps, node) = p.ov_node(d, pp, true, false)?;
                 if tv == 0 {
-                    return p.set_times(&comps, 0);
+                    return p.set_times((comps, node), 0);
                 }
                 let t: [Timeval; 2] = read_val(m, tv)?;
-                p.may_own(&comps)?;
-                p.vfs.ov.set_meta(&comps, |i| {
+                p.may_own(&node.inode)?;
+                p.vfs.ov.set_meta_node(&comps, &node, |i| {
                     (i.mtime, i.mtime_nsec) = (t[1].tv_sec, t[1].tv_usec as u32 * 1000)
                 })?;
                 crate::inotify::attrib(&comps);
@@ -2748,29 +2684,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             (k.eff, k.perm, k.inh) = (eff, perm, inh);
             ok(0)
         }
-        285 => {
-            // fallocate: mode 0 extends (sparse), KEEP_SIZE is a no-op; holes/zero-range unsupported.
-            let f = p.fd(a[0])?;
-            match a[1] {
-                0 => match &f.kind {
-                    FileKind::Host { file, .. } if f.writable() => {
-                        let end = a[2].checked_add(a[3]).ok_or(EFBIG)?;
-                        let cur = file
-                            .metadata()
-                            .map_err(|e| engine_vfs::overlay::io_errno(&e))?
-                            .len();
-                        if end > cur {
-                            return truncate(p, &f, end);
-                        }
-                        ok(0)
-                    }
-                    FileKind::Host { .. } => Err(EBADF),
-                    _ => Err(ENODEV),
-                },
-                1 => ok(0),
-                _ => Err(EOPNOTSUPP),
-            }
-        }
+        285 => crate::files::fallocate(p, a),
+        451 => crate::files::cachestat(p, a),
+        139 => crate::files::sysfs(p, a),
+        136 => crate::files::ustat(p, a),
+        153 => Err(EPERM), // vhangup: Docker grants no CAP_SYS_TTY_CONFIG
         302 => prlimit(p, a[0] as u32, a[1], a[2], a[3]),
         309 => {
             for at in [a[0], a[1]] {
@@ -2801,22 +2719,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 Ok(b.len())
             })?)
         }
-        436 => {
-            let mut t = p.fds.lock().unwrap();
-            let hi = (a[1] as usize).min(t.fds.len().saturating_sub(1));
-            for fd in a[0] as usize..=hi {
-                if let Some(slot) = t.fds.get_mut(fd) {
-                    if a[2] & 4 != 0 {
-                        if let Some(e) = slot.as_mut() {
-                            e.cloexec = true;
-                        }
-                    } else if let Some(e) = slot.take() {
-                        crate::locks::fd_closed(&e.file);
-                    }
-                }
-            }
-            ok(0)
-        }
+        436 => crate::files::close_range(p, a),
         _ => {
             if p.strace || std::env::var_os("WINLINUX_WARN").is_some() {
                 eprintln!(
@@ -3063,7 +2966,13 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
     }
 }
 
-fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
+pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
+    if (len as i64) < 0 {
+        return Err(EINVAL);
+    }
+    if f.is_path() {
+        return Err(EBADF);
+    }
     match &f.kind {
         FileKind::Host {
             file,
@@ -3087,14 +2996,13 @@ fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
 /// Node for the xattr calls: variant 0 = path (follow), 1 = lpath, 2 = fd.
 fn xattr_node(p: &Process, variant: u64, arg: u64) -> R<engine_vfs::Node> {
     if variant == 2 {
-        return match &p.fd(arg)?.kind {
-            FileKind::Host { node, .. }
-            | FileKind::Empty { node, .. }
-            | FileKind::Dir {
-                node: Some(node), ..
-            } => Ok(node.clone()),
-            _ => Err(ENODATA),
-        };
+        if p.fd(arg)?.is_path() {
+            return Err(EBADF);
+        }
+        return p.fd_node(arg).map(|t| t.1).map_err(|e| match e {
+            EPERM => ENODATA,
+            e => e,
+        });
     }
     let path = p.path_arg(arg)?;
     match p.lookup(AT_FDCWD, &path, variant == 0)? {
@@ -3159,21 +3067,6 @@ pub(crate) fn restore_mask(old: Option<u64>, r: &R<Flow>) {
             crate::signal::set_mask(old);
         }
     }
-}
-
-/// fsync/fdatasync: FlushFileBuffers on the host file (durability for databases).
-pub(crate) fn fsync(f: &OpenFile, data_only: bool) -> R<()> {
-    if let FileKind::Host { file, .. } = &f.kind
-        && f.writable()
-    {
-        let r = if data_only {
-            file.sync_data()
-        } else {
-            file.sync_all()
-        };
-        r.map_err(|e| engine_vfs::overlay::io_errno(&e))?;
-    }
-    Ok(())
 }
 
 /// SECCOMP_SET_MODE_FILTER (seccomp(2) and PR_SET_SECCOMP): needs no_new_privs or

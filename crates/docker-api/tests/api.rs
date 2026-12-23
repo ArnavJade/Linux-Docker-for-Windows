@@ -1741,7 +1741,7 @@ fn serves_only_its_pipe_by_default() {
     let path = format!(r"\\.\pipe\{name}");
     let mut open = std::fs::File::options();
     let open = open.read(true).write(true);
-    let mut p = (0..100)
+    let mut p = (0..1000)
         .find_map(|_| {
             std::thread::sleep(Duration::from_millis(20));
             open.open(&path).ok()

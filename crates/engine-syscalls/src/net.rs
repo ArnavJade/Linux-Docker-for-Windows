@@ -816,7 +816,8 @@ fn scatter(p: &Process, iov: u64, cnt: u64, mut data: &[u8]) -> R<()> {
 pub(crate) fn iov_total(p: &Process, iov: u64, cnt: u64) -> R<usize> {
     let mut t = 0u64;
     for i in 0..cnt.min(1024) {
-        t += read_val::<u64>(&p.mem, iov + i * 16 + 8)?;
+        let len: u64 = read_val(&p.mem, iov.wrapping_add(i * 16 + 8))?;
+        t = t.saturating_add(len);
     }
     Ok(t.min(1 << 26) as usize)
 }

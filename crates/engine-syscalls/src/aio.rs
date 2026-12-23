@@ -4,8 +4,9 @@
 //! shortcuts: a read from an empty pipe or socket blocks io_submit; aio-max-nr is counted
 //! per process.
 use crate::events::{EPOLLERR, EPOLLHUP, readiness};
-use crate::guest::{drain, fill, read_val, slice, write_val};
-use crate::sys::{fsync, restore_mask, swap_mask};
+use crate::files::{fsync, iovecs, transfer};
+use crate::guest::{drain, fill, read_val, write_val};
+use crate::sys::{restore_mask, swap_mask};
 use crate::vfs::{FileKind, OpenFile};
 use crate::waiter::{Waiters, Wake};
 use crate::{Flow, Process, R};
@@ -250,15 +251,9 @@ fn rw(p: &Process, f: &OpenFile, cb: &Iocb) -> R<i64> {
     }
     let off = Some(cb.offset as u64);
     let r = if cb.opcode >= 7 {
-        if cb.nbytes > 1024 {
-            return Err(EINVAL);
-        }
-        slice(&p.mem, cb.buf, cb.nbytes as usize * 16)?; // a bad iovec array fails the submit
-        p.rw_vec(cb.fd as u64, cb.buf, cb.nbytes, off, write)
-            .map(|f| match f {
-                Flow::Ret(n) => n as usize,
-                _ => 0,
-            })
+        // a bad iovec array fails the submit
+        let vs = iovecs(&p.mem, cb.buf, cb.nbytes)?;
+        transfer(p, f, &vs, off, write).map(|n| n as usize)
     } else if write {
         let n = cb.nbytes.min(0x7fff_f000) as usize;
         drain(&p.mem, cb.buf, n, f.direct_io(true), |b| f.write(b, off))
