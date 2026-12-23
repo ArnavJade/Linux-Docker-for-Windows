@@ -661,7 +661,7 @@ CMD ["sh", "-c", "id -u; cat /copied/L /bin/tool.sh; stat -c '%u:%g %N' /copied/
         ("FROM alpine:3.20\nRUN --security=insecure ls", "BuildKit"),
         (
             "FROM alpine:3.20\nRUN --mount=type=secret,id=s,required ls",
-            "BuildKit",
+            "the client has no secret",
         ),
         ("RUN x", "no build stage"),
     ] {
@@ -931,6 +931,9 @@ fn registry() -> u16 {
                 "HTTP/1.1 {st}\r\nContent-Length: {n}\r\nConnection: close\r\n{more}\r\n"
             );
             let _ = (&s).write_all(if method == "HEAD" { b"" } else { &out });
+            // closing with bytes unread would reset the connection under the client's hands
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
         }
     });
     port

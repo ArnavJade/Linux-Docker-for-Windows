@@ -16,6 +16,7 @@ use engine_cpu::ThreadCtx;
 use engine_vfs::inode::{Data, Inode};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const UTIME_NOW: i64 = 0x3fff_ffff;
@@ -2640,9 +2641,24 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let t = p.ov_node(d, pp, fl & AT_SYMLINK_NOFOLLOW == 0, true)?;
             p.set_times(t, times)
         }
-        // shortcut: robust lists are not walked when their thread ends
         273 if a[1] != 24 => Err(EINVAL),
-        273 => ok(0),
+        273 => {
+            crate::signal::thread_sig().robust.store(a[0], SeqCst);
+            ok(0)
+        }
+        // get_robust_list
+        274 => {
+            let sig = match a[0] as u32 {
+                0 => crate::signal::thread_sig(),
+                t => {
+                    let all = p.gthreads.lock().unwrap();
+                    all.get(&t).ok_or(ESRCH)?.sig.clone()
+                }
+            };
+            write_val(m, a[2], &24u64)?;
+            write_val(m, a[1], &sig.robust.load(SeqCst))?;
+            ok(0)
+        }
         213 | 291 => {
             if nr == 291 && a[0] as u32 & !O_CLOEXEC != 0 || nr == 213 && a[0] as i32 <= 0 {
                 return Err(EINVAL);
@@ -2940,6 +2956,57 @@ fn clone3(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<Flow> {
 thread_local! {
     /// prctl(PR_SET_NAME) of a non-main thread, tagged with the exec epoch.
     static THREAD_COMM: std::cell::Cell<Option<(u32, Vec<u8>)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The thread `tid` ends: marks the futexes of its robust list `head` that it still holds
+/// with FUTEX_OWNER_DIED and wakes a waiter of each (Linux: exit_robust_list).
+/// shortcut: not after SIGKILL from outside (TerminateProcess) and not on exec.
+pub fn robust_exit(p: &Process, tid: u32, head: u64) {
+    use crate::futex::{FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS};
+    let Ok([first, offset, pending]) = read_val::<[u64; 3]>(&p.mem, head) else {
+        return;
+    };
+    // bit 0 of an entry: a PI futex
+    let died = |entry: u64, pending: bool| -> R<()> {
+        let addr = (entry & !1).wrapping_add(offset);
+        if addr & 3 != 0 {
+            return Err(EINVAL);
+        }
+        slice_mut(&p.mem, addr, 4)?;
+        // SAFETY: aligned and mapped writable (checked above), accessed atomically.
+        let word = unsafe { std::sync::atomic::AtomicU32::from_ptr(addr as *mut u32) };
+        let mut v = word.load(SeqCst);
+        while v & FUTEX_TID_MASK == tid {
+            let new = v & FUTEX_WAITERS | FUTEX_OWNER_DIED;
+            match word.compare_exchange(v, new, SeqCst, SeqCst) {
+                Ok(_) if v & FUTEX_WAITERS != 0 => {
+                    return futex(p, [addr, 1, 1, 0, 0, 0]).map(|_| ());
+                }
+                Ok(_) => return Ok(()),
+                Err(now) => v = now,
+            }
+        }
+        // it had released the lock but not woken anybody yet
+        if pending && entry & 1 == 0 && v == 0 {
+            futex(p, [addr, 1, 1, 0, 0, 0])?;
+        }
+        Ok(())
+    };
+    let mut e = first;
+    for _ in 0..2048 {
+        if e & !1 == head {
+            break;
+        }
+        let next = read_val::<u64>(&p.mem, e & !1);
+        if e & !1 != pending & !1 && died(e, false).is_err() {
+            return;
+        }
+        let Ok(n) = next else { return };
+        e = n;
+    }
+    if pending != 0 {
+        let _ = died(pending, true);
+    }
 }
 
 fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {

@@ -56,6 +56,8 @@ pub struct ThreadSig {
     pub wake: Arc<crate::waiter::Wake>,
     /// Payload of pending thread signals that have one (rt_tgsigqueueinfo, timers).
     pub queued: std::sync::Mutex<std::collections::BTreeMap<u32, SigInfo>>,
+    /// `set_robust_list`: address of the list head.
+    pub robust: AtomicU64,
 }
 
 impl Default for ThreadSig {
@@ -65,6 +67,7 @@ impl Default for ThreadSig {
             mask: 0.into(),
             wake: crate::waiter::Wake::thread(),
             queued: Default::default(),
+            robust: 0.into(),
         }
     }
 }

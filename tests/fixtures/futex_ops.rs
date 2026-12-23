@@ -2,7 +2,7 @@
 // waits and wakes between processes (their latency and the counts they return),
 // PI ops with Linux TID-word semantics (FUTEX_WAITERS, OWNER_DIED, EDEADLK, ESRCH,
 // EPERM, ETIMEDOUT, handover) and a contended musl PTHREAD_PRIO_INHERIT mutex.
-// Prints "futex_ops OK".
+// robust mutexes whose owner died (EOWNERDEAD). Prints "futex_ops OK".
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::time::Duration;
 
@@ -18,6 +18,9 @@ unsafe extern "C" {
     fn pthread_mutex_init(m: *mut [u64; 5], a: *const [u32; 2]) -> i32;
     fn pthread_mutex_lock(m: *mut [u64; 5]) -> i32;
     fn pthread_mutex_unlock(m: *mut [u64; 5]) -> i32;
+    fn pthread_mutexattr_setrobust(a: *mut [u32; 2], r: i32) -> i32;
+    fn pthread_mutexattr_setpshared(a: *mut [u32; 2], s: i32) -> i32;
+    fn pthread_mutex_consistent(m: *mut [u64; 5]) -> i32;
 }
 
 const SYS_FUTEX: i64 = 202;
@@ -245,11 +248,89 @@ fn between_processes() {
     assert_eq!(shared(&m[3], WAKE, 1, NT), 0);
 }
 
+/// Robust mutexes: the next one to lock learns that the owner died (EOWNERDEAD).
+fn robust() {
+    const EOWNERDEAD: i32 = 130;
+    let new = |m: *mut [u64; 5], pi: i32| unsafe {
+        let mut a = [0u32; 2];
+        assert_eq!(pthread_mutexattr_init(&mut a), 0);
+        assert_eq!(pthread_mutexattr_setrobust(&mut a, 1), 0);
+        assert_eq!(pthread_mutexattr_setpshared(&mut a, 1), 0);
+        assert_eq!(pthread_mutexattr_setprotocol(&mut a, pi), 0);
+        assert_eq!(pthread_mutex_init(m, &a), 0);
+    };
+    // locks as the one after a dead owner, and repairs
+    let take = |m: *mut [u64; 5]| unsafe {
+        assert_eq!(pthread_mutex_lock(m), EOWNERDEAD);
+        assert_eq!(pthread_mutex_consistent(m), 0);
+        assert_eq!(pthread_mutex_unlock(m), 0);
+        assert_eq!(pthread_mutex_lock(m), 0);
+        assert_eq!(pthread_mutex_unlock(m), 0);
+    };
+    // SAFETY: a new shared anonymous mapping of one page, used only here.
+    let page = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 0x21, -1, 0) };
+    let held = page.wrapping_add(2048) as *mut AtomicU32;
+    // SAFETY: zeroed, aligned, lives until the process ends.
+    let held = unsafe { &*held };
+    for pi in [0, 1] {
+        // another process ends with two locks, while we wait
+        // (killed with SIGKILL is not tested: winlinux does not handle that)
+        let m = page as *mut [u64; 5];
+        let m2 = m.wrapping_add(1);
+        new(m, pi);
+        new(m2, pi);
+        held.store(0, SeqCst);
+        // SAFETY: the child uses only async-signal-safe calls and the mutexes.
+        let c = unsafe { fork() };
+        if c == 0 {
+            unsafe {
+                pthread_mutex_lock(m);
+                pthread_mutex_lock(m2);
+                held.store(1, SeqCst);
+                std::thread::sleep(Duration::from_millis(200));
+                _exit(0)
+            }
+        }
+        until(|| held.load(SeqCst) == 1);
+        take(m);
+        take(m2);
+        let mut st = 0;
+        // SAFETY: waits for our own child.
+        assert_eq!(unsafe { waitpid(c, &mut st, 0) }, c);
+        // a thread ends without pthread_exit, which would do it itself
+        let m = page.wrapping_add(1024) as *mut [u64; 5];
+        new(m, pi);
+        held.store(0, SeqCst);
+        let at = m as usize;
+        std::thread::spawn(move || unsafe {
+            pthread_mutex_lock(at as *mut [u64; 5]);
+            (*((at & !4095) as *const AtomicU32).add(512)).store(1, SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            syscall(60, 0); // exit
+        });
+        until(|| held.load(SeqCst) == 1);
+        take(m);
+    }
+    let (mut head, mut len) = (0u64, 0u64);
+    // SAFETY: valid pointers.
+    unsafe {
+        assert_eq!(syscall(274, 0, &mut head, &mut len), 0);
+        assert_eq!(len, 24);
+        let mine = syscall(SYS_GETTID);
+        let mut again = 0u64;
+        assert_eq!(syscall(274, mine, &mut again, &mut len), 0);
+        assert_eq!(again, head);
+        assert_eq!(syscall(274, 999_999_999, &mut head, &mut len), -1);
+        assert_eq!(*__errno_location(), 3); // ESRCH
+    }
+}
+
 fn main() {
     requeue_timeout();
     between_processes();
     wake_op();
     pi_ops();
     pi_mutex();
+    robust();
     println!("futex_ops OK");
 }
