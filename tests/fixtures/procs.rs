@@ -362,6 +362,86 @@ fn pid_field(path: &str) -> i32 {
     s.split(' ').next().unwrap().parse().unwrap()
 }
 
+/// Errors and read-back of the id, scheduling, priority and prctl calls, and vfork.
+fn ids_and_scheduling() {
+    let mut buf = [0u64; 32];
+    let b = buf.as_mut_ptr() as i64;
+    let chk = |name: &str, r: i64, want: i64| {
+        let got = if r == -1 { -(errno() as i64) } else { r };
+        assert_eq!(got, want, "{name}");
+    };
+    let child = spawn(|| {
+        // SAFETY: waits to be killed.
+        unsafe { pause() };
+        0
+    });
+    let c = child as i64;
+    // SAFETY: raw calls with valid buffers; the vfork child only sleeps and exits.
+    unsafe {
+        chk("getgroups(-1)", syscall(115, -1i64, 0i64), -22);
+        chk("setuid(-1)", syscall(105, -1i64), -22);
+        chk("setgid(-1)", syscall(106, -1i64), -22);
+        chk("setresuid(-1,-1,-1)", syscall(117, -1i64, -1i64, -1i64), 0);
+        chk("setreuid(-1,-1)", syscall(113, -1i64, -1i64), 0);
+        chk("setfsuid(-1) returns current", syscall(122, -1i64), 0);
+        chk("sched_getscheduler(99999)", syscall(145, 99999i64), -3);
+        chk("sched_getscheduler(-1)", syscall(145, -1i64), -22);
+        chk("sched_getparam(0,NULL)", syscall(143, 0i64, 0i64), -22);
+        chk("sched_getparam(-1)", syscall(143, -1i64, b), -22);
+        chk("sched_getparam(99999)", syscall(143, 99999i64, b), -3);
+        chk("sched_get_priority_max(1)", syscall(146, 1i64), 99);
+        chk("sched_get_priority_min(0)", syscall(147, 0i64), 0);
+        chk("sched_get_priority_max(99)", syscall(146, 99i64), -22);
+        chk("sched_getattr(child)", syscall(315, c, b, 56i64, 0i64), 0);
+        buf = [0; 32];
+        buf[0] = 56;
+        let b = buf.as_mut_ptr() as i64;
+        chk("sched_setattr(-1)", syscall(314, -1i64, b, 0i64), -22);
+        chk("sched_setattr(99999)", syscall(314, 99999i64, b, 0i64), -3);
+        chk("sched_setattr(child)", syscall(314, c, b, 0i64), 0);
+        chk("ioprio_get(process,0)", syscall(252, 1i64, 0i64).min(0), 0);
+        chk("ioprio_set(child)", syscall(251, 1i64, c, 2i64 << 13 | 4), 0);
+        chk("ioprio_set bad class", syscall(251, 1i64, 0i64, 7i64 << 13), -22);
+        chk("getpriority(3,0)", syscall(140, 3i64, 0i64), -22);
+        chk("getpriority(0,99999)", syscall(140, 0i64, 99999i64), -3);
+        chk("setpriority(child,5)", syscall(141, 0i64, c, 5i64), 0);
+        chk("getpriority(child)=20-5", syscall(140, 0i64, c), 15);
+        chk("prctl(GET_CHILD_SUBREAPER)", syscall(157, 37i64, b), 0);
+        chk("prctl(GET_DUMPABLE)", syscall(157, 3i64), 1);
+        chk("prctl(SET_DUMPABLE,2)", syscall(157, 4i64, 2i64), -22);
+        chk("prctl(GET_NO_NEW_PRIVS)", syscall(157, 39i64, 0i64, 0i64, 0i64, 0i64), 0);
+        chk("prctl(SET_PDEATHSIG,99)", syscall(157, 1i64, 99i64), -22);
+        chk("prctl(bad)", syscall(157, 9999i64), -22);
+        chk("prctl(CAPBSET_READ,99)", syscall(157, 23i64, 99i64), -22);
+        chk("prctl(SET_KEEPCAPS,2)", syscall(157, 8i64, 2i64), -22);
+        chk("sched_setaffinity(99999)", syscall(203, 99999i64, 8i64, b), -3);
+        chk("sched_rr_get_interval(-1)", syscall(148, -1i64, b), -22);
+        let mut hdr = [0x1111_1111u32, 0];
+        chk("capget bad version", syscall(125, hdr.as_mut_ptr(), 0i64), 0);
+        hdr = [0x1111_1111, 0];
+        chk("capget bad version+data", syscall(125, hdr.as_mut_ptr(), b), -22);
+        chk("capget wrote version", hdr[0] as i64, 0x2008_0522);
+        hdr = [0x2008_0522, u32::MAX];
+        chk("capget pid -1", syscall(125, hdr.as_mut_ptr(), b), -22);
+        hdr = [0x2008_0522, 99999];
+        chk("capget pid 99999", syscall(125, hdr.as_mut_ptr(), b), -3);
+        hdr = [0x2008_0522, child as u32];
+        chk("capget child", syscall(125, hdr.as_mut_ptr(), b), 0);
+        kill(child, 9);
+        let mut st = 0;
+        waitpid(child, &mut st, 0);
+        // vfork: the parent waits for the child to exit
+        let t = std::time::Instant::now();
+        let v = syscall(56, 0x4011i64, 0i64, 0i64, 0i64, 0i64);
+        if v == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            syscall(60, 0i64);
+        }
+        chk("vfork waited ms>=100", (t.elapsed().as_millis() >= 100) as i64, 1);
+        assert_eq!(wait(v as i32).0, v as i32);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "sleep") {
@@ -403,6 +483,7 @@ fn main() {
     who_may_signal();
     id_checks();
     other_processes();
+    ids_and_scheduling();
     setpgid_after_exec();
     println!("procs OK");
 }

@@ -1562,7 +1562,17 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 p, ctx, a[0], a[1], ptid, a[3], a[4], pidfd,
             )?)
         }
-        57 | 58 => ok(crate::fork::fork(p, ctx, 0, 0, 0, 0, 0, 0)?),
+        57 => ok(crate::fork::fork(p, ctx, 0, 0, 0, 0, 0, 0)?),
+        58 => ok(crate::fork::fork(
+            p,
+            ctx,
+            crate::fork::CLONE_VFORK,
+            0,
+            0,
+            0,
+            0,
+            0,
+        )?),
         435 => clone3(p, ctx, a),
         434 => {
             // pidfd_open(pid, flags): PIDFD_NONBLOCK == O_NONBLOCK
@@ -2096,6 +2106,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             // setuid/setgid: privileged sets all three, otherwise only the effective id
             let mut c = p.cred.lock().unwrap();
             let v = a[0] as u32;
+            if v == u32::MAX {
+                return Err(EINVAL);
+            }
             let new = if c.may_set(nr == 106) {
                 [v; 3]
             } else {
@@ -2140,6 +2153,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         115 => {
+            if (a[0] as i32) < 0 {
+                return Err(EINVAL);
+            }
             let c = p.cred.lock().unwrap();
             let n = c.groups.len() as u64;
             if a[0] != 0 {
@@ -2154,7 +2170,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         122 => ok(p.cred.lock().unwrap().uid[1]), // setfsuid: returns old fsuid (= euid)
         123 => ok(p.cred.lock().unwrap().gid[1]),
-        141 | 203 => ok(0), // setpriority sched_setaffinity
         109 => {
             // setpgid(pid, pgid): self or a child, not a session leader.
             let pid = if a[0] == 0 { p.pid } else { a[0] as u32 };
@@ -2265,25 +2280,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             write_val(m, a[1], &s)?;
             ok(0)
         }
-        140 => ok(20),
-        143 | 145 => ok(0), // sched_getparam (priority 0) / sched_getscheduler (SCHED_OTHER)
-        // sched_get_priority_max/min: SCHED_FIFO (1) / SCHED_RR (2) span 1..=99
-        146 => ok(if matches!(a[0], 1 | 2) { 99 } else { 0 }),
-        147 => ok(if matches!(a[0], 1 | 2) { 1 } else { 0 }),
-        142 | 144 => {
-            // sched_setparam(pid, param) / sched_setscheduler(pid, policy, param):
-            // normal policies with priority 0 are allowed; real-time needs
-            // CAP_SYS_NICE, which Docker does not grant.
-            let (policy, param) = if nr == 144 { (a[1], a[2]) } else { (0, a[1]) };
-            let prio: i32 = read_val(m, param)?;
-            match policy & !0x4000_0000 {
-                // SCHED_RESET_ON_FORK masked
-                0 | 3 | 5 if prio == 0 => ok(0),
-                0 | 3 | 5 => Err(EINVAL),
-                1 | 2 => Err(EPERM),
-                _ => Err(EINVAL),
-            }
-        }
+        140..=148 | 203 | 204 | 251 | 252 | 314 | 315 => ok(crate::sched::call(p, nr, a)?),
         // mount/umount2/pivot_root/unshare/setns need CAP_SYS_ADMIN: Docker's
         // default profile answers EPERM (callers such as unshare(1) expect that).
         155 | 165 | 166 | 272 | 308 => Err(EPERM),
@@ -2450,22 +2447,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(t)
         }
         202 => futex(p, a),
-        204 => {
-            let n = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(1024);
-            let size = n.div_ceil(64) * 8;
-            if (a[1] as usize) < size {
-                return Err(EINVAL);
-            }
-            let mut mask = vec![0u8; size];
-            for i in 0..n {
-                mask[i / 8] |= 1 << (i % 8);
-            }
-            write(m, a[2], &mask)?;
-            ok(size)
-        }
         78 | 217 => p.getdents(a[0], a[1], a[2], nr == 78),
         218 => {
             crate::set_clear_tid(a[0]);

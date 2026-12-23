@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 const MAGIC: &[u8; 8] = b"WLFORK02";
+/// clone flag: the parent waits for the exec or the exit.
+pub const CLONE_VFORK: u64 = 0x4000;
 pub const CLONE_PIDFD: u64 = 0x1000;
 pub const CLONE_VM: u64 = 0x100;
 pub const CLONE_THREAD: u64 = 0x10000;
@@ -552,6 +554,14 @@ pub fn fork(
     match sibling {
         None => watch_child(p, ch),
         Some(pp) => crate::sigbox::notify_adopt(p, pp),
+    }
+    // CLONE_VFORK: the parent goes on once the child has exec'd or ended.
+    // shortcut: the memory is a copy all the same, and this looks every millisecond.
+    if flags & CLONE_VFORK != 0 {
+        use crate::proctab::{EXECED, EXITED, get};
+        while get(pid).is_some_and(|i| i.state & (EXITED | EXECED) == 0) && !p.zapped() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     Ok(pid)
 }
