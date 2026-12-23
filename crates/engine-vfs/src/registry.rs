@@ -559,6 +559,20 @@ pub fn decompress(f: File) -> io::Result<Box<dyn Read>> {
     })
 }
 
+/// The name under which the image for `platform` is stored.
+pub fn on_platform(image: &str, platform: Option<&str>) -> Result<String, String> {
+    match platform {
+        None | Some("" | "linux/amd64" | "linux/amd64/v1" | "linux/x86_64") => {
+            Ok(image.to_string())
+        }
+        Some("linux/arm64" | "linux/arm64/v8") => {
+            let name = ImageRef::parse(image).name();
+            Ok(format!("{name}#arm64"))
+        }
+        Some(p) => Err(format!("unsupported platform {p}")),
+    }
+}
+
 /// Pulls `image` into the store and writes its record; returns the record. `auth` gets the
 /// registry's host. A `#arm64` behind the name takes that platform, and the record keeps the
 /// suffix, apart from the amd64 image.

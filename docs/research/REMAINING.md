@@ -161,7 +161,7 @@ the `mov eax` before it. Programs that compare their own code with their file se
 ## 8. linux/arm64 images (S6-02): DONE as an interpreter (D146)
 
 Left, by use: speed (180 million instructions/s, 5 to 10 times slower than x86-64 here; blocks average 4.3 instructions, so linking blocks and fusing compare and
-branch come first, a JIT to x86-64 behind the same decoder second); `--platform` in dockerd, `docker build` and the containerd shim; AES, SHA and
+branch come first, a JIT to x86-64 behind the same decoder second); `--platform` in `docker build` and the containerd shim; AES, SHA and
 PMULL (OpenSSL is slow without them); ptrace; FP16 and dot product; about 20 fixtures with x86 numbers. Read the first run of
 `arm64-reference.yml` before you change semantics.
 

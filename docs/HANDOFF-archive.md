@@ -2399,7 +2399,7 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
 * **D146** linux/arm64 (S6-02, `engine-cpu/src/a64/`, `engine-syscalls/src/arm64.rs`, `signal/a64.rs`): our own interpreter for A64 with decoded blocks, about 180 million instructions/s at best.
   Not a separate crate, because `ThreadCtx`, `CpuBackend` and the VEH are in engine-cpu. Loads and stores are single asm instructions with a marker behind them; the VEH turns a fault there into a
   guest SIGSEGV. System call numbers are translated by name. Images are stored as `name:tag#arm64`. Runs: alpine (apk add), python:3.12-alpine (same output as x86 for a mixed workload), debian bookworm
-  (bash, perl, apt), a static Go program. Missing: ptrace, AES/SHA/PMULL 64 (not announced), FP16, dot product, `--platform` in dockerd and the shim, exec of the other architecture (ENOEXEC).
+  (bash, perl, apt), a static Go program. Missing: ptrace, AES/SHA/PMULL 64 (not announced), FP16, dot product, `--platform` in builds and the containerd shim (docker run and pull have it), exec of the other architecture (ENOEXEC).
   Never compared with a real arm64 kernel: `.github/workflows/arm64-reference.yml` does that after a push. One `inet` run left an empty log once, 30 reruns passed.
 * **D147** File metadata (`gate.rs`, `layer.rs`): each layer has a cache of inodes and names, valid while a counter that all processes of the container share has not moved. A writer makes it odd before the commit
   and even after it; an odd count under the lock means a killed writer. The database of a container without `--keep` is no longer written through to the disk (a volume's is). A new file is opened once: `create_to_open`
