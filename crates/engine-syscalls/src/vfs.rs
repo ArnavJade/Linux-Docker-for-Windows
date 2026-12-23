@@ -77,7 +77,7 @@ pub enum FileKind {
     /// An end of a pipe or FIFO.
     Pipe(crate::ring::Pipe),
     Epoll(crate::events::Epoll),
-    EventFd(crate::events::EventFd),
+    EventFd(crate::eventfd::EventFd),
     TimerFd(crate::timer::TimerFd),
     /// signalfd: the signal mask it reads.
     SignalFd(std::sync::atomic::AtomicU64),
@@ -118,6 +118,10 @@ pub struct OpenFile {
     edges: [AtomicU32; 2],
     /// Threads waiting for a change that only this process makes.
     pub waiters: Arc<crate::waiter::Waiters>,
+    /// Our own shutdown(SHUT_RD) of this socket.
+    pub rd_shut: std::sync::atomic::AtomicBool,
+    /// Seals of a memfd (memfd.rs).
+    pub seals: Option<crate::memfd::Seals>,
     /// Identity for OFD/flock locks (locks.rs).
     pub lock: crate::locks::Desc,
 }
@@ -150,11 +154,13 @@ impl Drop for OpenFile {
 impl OpenFile {
     pub fn new(kind: FileKind, flags: u32) -> Arc<OpenFile> {
         Arc::new(OpenFile {
-            kind,
             flags: AtomicU32::new(flags),
             pos: crate::fpos::Pos::new(0),
             edges: Default::default(),
             waiters: Default::default(),
+            rd_shut: Default::default(),
+            seals: crate::memfd::Seals::of(&kind),
+            kind,
             lock: Default::default(),
         })
     }
@@ -196,9 +202,22 @@ impl OpenFile {
         let mut pos = self.seekable().then(|| self.pos.lock().unwrap());
         let at = off.unwrap_or(pos.as_deref().copied().unwrap_or(0));
         let n = match &self.kind {
-            FileKind::Host { file, .. } => file
-                .seek_read(buf, at)
-                .map_err(|e| engine_vfs::overlay::io_errno(&e))?,
+            FileKind::Host {
+                file, node, comps, ..
+            } => {
+                let n = file
+                    .seek_read(buf, at)
+                    .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+                if n > 0 {
+                    crate::inotify::event_at(
+                        crate::inotify::IN_ACCESS,
+                        comps,
+                        node.st_ino(),
+                        false,
+                    );
+                }
+                n
+            }
             FileKind::Empty { .. } => 0,
             FileKind::Mem { data, .. } => {
                 let s = (at as usize).min(data.len());
@@ -241,7 +260,7 @@ impl OpenFile {
                 if buf.len() < 8 {
                     return Err(EINVAL);
                 }
-                buf[..8].copy_from_slice(&e.read(self.nonblock(), &self.waiters)?.to_le_bytes());
+                buf[..8].copy_from_slice(&e.read(self.nonblock())?.to_le_bytes());
                 return Ok(8);
             }
             FileKind::TimerFd(t) => {
@@ -327,6 +346,11 @@ impl OpenFile {
                     off.unwrap_or(*pos)
                 };
                 let mut buf = buf;
+                if let Some(s) = &self.seals {
+                    let size = file.metadata().map_or(0, |m| m.len());
+                    let from = if append { size } else { at };
+                    buf = &buf[..s.clip(from, buf.len(), size)?];
+                }
                 if crate::rlimit::fsize() != u64::MAX {
                     // regular files only: write what fits, EFBIG + SIGXFSZ when nothing does
                     let end = if at == u64::MAX {
@@ -378,7 +402,7 @@ impl OpenFile {
             FileKind::Pty(t) => t.write(buf, self.nonblock())?,
             FileKind::EventFd(e) => {
                 let v: [u8; 8] = buf.get(..8).and_then(|b| b.try_into().ok()).ok_or(EINVAL)?;
-                e.write(u64::from_le_bytes(v))?;
+                e.write(u64::from_le_bytes(v), self.nonblock())?;
                 self.edge(0); // every write is an edge on Linux, read or not (mio's waker)
                 8
             }
@@ -715,7 +739,7 @@ impl Vfs {
         Ok(f)
     }
 
-    fn open_node_raw(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
+    pub(crate) fn open_node_raw(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
         let acc = flags & O_ACCMODE;
         if node.inode.is_dir() {
             if acc != O_RDONLY {

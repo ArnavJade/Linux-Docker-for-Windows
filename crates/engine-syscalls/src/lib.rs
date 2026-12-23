@@ -3,6 +3,7 @@
 pub mod aio;
 pub mod bridge;
 pub mod cgroup;
+mod eventfd;
 pub mod events;
 mod files;
 pub mod fork;
@@ -12,6 +13,7 @@ pub mod futex_shared;
 pub mod guest;
 pub mod inotify;
 pub mod locks;
+mod memfd;
 pub mod memory;
 pub mod mqueue;
 pub mod net;
@@ -43,6 +45,7 @@ pub mod tty;
 pub mod unix;
 pub mod vfs;
 pub mod waiter;
+mod xattr;
 
 use engine_abi::KSigaction;
 use engine_abi::errno::*;
@@ -447,7 +450,10 @@ impl Process {
     pub fn file_path(&self, f: &OpenFile) -> Vec<u8> {
         match &f.kind {
             FileKind::Host { comps, node, .. } | FileKind::Empty { comps, node } => {
-                let mut p = join(comps);
+                let mut p = match memfd::name_of(comps) {
+                    Some(n) => [b"/memfd:", n].concat(),
+                    None => join(comps),
+                };
                 // the path no longer names this inode (unlinked, or replaced): as Linux
                 if !matches!(self.vfs.ov.walk(comps), Ok(n) if (n.layer, n.ino) == (node.layer, node.ino))
                 {
@@ -517,6 +523,10 @@ impl Process {
                 }
                 self.may(&node.inode, crate::perm::MAY_EXEC)?;
                 let data = self.vfs.ov.read_data(&node)?;
+                use crate::inotify::*;
+                for mask in [IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE] {
+                    event_at(mask, &comps, node.st_ino(), false);
+                }
                 Ok((data, join(&comps), node.inode.clone()))
             }
             Target::OvMissing { .. } => Err(ENOENT),

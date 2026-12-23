@@ -301,6 +301,73 @@ fn paths() {
     assert_eq!(sys!(136, 0x7fff_ffffi64, st.as_mut_ptr()), EINVAL); // ustat
 }
 
+/// setxattr/removexattr, old getdents, lseek and utimes errnos, RENAME_EXCHANGE.
+fn xattrs_and_errnos() {
+    std::fs::write("x", "one").unwrap();
+    std::fs::create_dir("dd").unwrap();
+    std::fs::write("dd/inner", "").unwrap();
+    let (x, n, mut got) = (c("x"), c("user.a"), [0u8; 8]);
+    let set = |v: &[u8], flags: i64| sys!(188, x.as_ptr(), n.as_ptr(), v.as_ptr(), v.len(), flags);
+    let get = |got: &mut [u8; 8]| sys!(191, x.as_ptr(), n.as_ptr(), got.as_mut_ptr(), 8usize);
+    assert_eq!(set(b"1", 2), -61); // XATTR_REPLACE of nothing: ENODATA
+    assert_eq!(set(b"hello", 0), 0);
+    assert_eq!(set(b"1", 1), -17); // XATTR_CREATE: EEXIST
+    assert_eq!(set(b"1", 4), EINVAL);
+    assert_eq!(set(b"hey", 2), 0);
+    assert_eq!((get(&mut got), &got[..3]), (3, &b"hey"[..]));
+    assert_eq!(sys!(197, x.as_ptr(), n.as_ptr()), 0);
+    assert_eq!(sys!(197, x.as_ptr(), n.as_ptr()), -61);
+    assert_eq!(get(&mut got), -61);
+    let bad = c("nope.a");
+    assert_eq!(sys!(188, x.as_ptr(), bad.as_ptr(), got.as_ptr(), 1usize, 0), EOPNOTSUPP);
+    let fd = open("x", O_RDONLY);
+    assert_eq!(sys!(190, fd, n.as_ptr(), got.as_ptr(), 1usize, 0), 0);
+    assert_eq!(sys!(199, fd, n.as_ptr()), 0);
+
+    // lseek
+    assert_eq!(sys!(8, fd, 0i64, 9i64), EINVAL);
+    let (r, _w) = pipe();
+    assert_eq!(sys!(8, r, 0i64, 9i64), EINVAL);
+    assert_eq!(sys!(8, r, 0i64, 0i64), ESPIPE);
+    assert_eq!(sys!(8, open("x", O_PATH), 0i64, 0i64), EBADF);
+    let dir = open("dd", O_RDONLY);
+    assert_eq!(sys!(8, dir, 0i64, 1i64), 0);
+
+    // getdents (78): d_type in the last byte of each record
+    let mut buf = [0u8; 512];
+    let len = sys!(78, dir, buf.as_mut_ptr(), buf.len());
+    assert!(len > 0, "{len}");
+    let (mut at, mut found) = (0usize, false);
+    while at < len as usize {
+        let rec = u16::from_le_bytes(buf[at + 16..at + 18].try_into().unwrap()) as usize;
+        if buf[at + 18..].starts_with(b"inner\0") {
+            assert_eq!(buf[at + rec - 1], 8); // DT_REG
+            found = true;
+        }
+        at += rec;
+    }
+    assert!(found);
+
+    // utimes: microseconds out of range, a null path
+    let times = [[1i64, 1_000_000], [1, 0]];
+    assert_eq!(sys!(261, -100i64, x.as_ptr(), times.as_ptr()), EINVAL);
+    let times = [[5i64, 0], [6, 0]];
+    assert_eq!(sys!(261, -100i64, 0usize, times.as_ptr()), EFAULT);
+    assert_eq!(sys!(261, fd, 0usize, times.as_ptr()), 0);
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata("x").unwrap();
+    assert_eq!((m.atime(), m.mtime()), (5, 6));
+
+    // renameat2(RENAME_EXCHANGE): a file and a directory swap names
+    let (d, none) = (c("dd"), c("none"));
+    let swap = |a: &CString, b: &CString| sys!(316, -100i64, a.as_ptr(), -100i64, b.as_ptr(), 2i64);
+    assert_eq!(swap(&x, &none), ENOENT);
+    assert_eq!(swap(&x, &d), 0);
+    assert_eq!(std::fs::read("dd").unwrap(), b"one");
+    assert!(std::fs::metadata("x/inner").is_ok());
+    assert_eq!(swap(&x, &d), 0);
+}
+
 fn main() {
     let d = "/tmp/fileops";
     let _ = std::fs::remove_dir_all(d);
@@ -314,6 +381,7 @@ fn main() {
     locks();
     sync_alloc();
     paths();
+    xattrs_and_errnos();
     std::env::set_current_dir("/").unwrap();
     std::fs::remove_dir_all(d).unwrap();
     println!("fileops OK");

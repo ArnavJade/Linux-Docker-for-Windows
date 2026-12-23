@@ -477,6 +477,13 @@ pub fn fallocate(p: &Process, a: [u64; 6]) -> R<Flow> {
         .filter(|&e| e <= 1 << 44)
         .ok_or(EFBIG)? as u64;
     let size = f.size();
+    if let Some(s) = &f.seals {
+        use crate::memfd::*;
+        let s = s.get();
+        if punch && s & (SEAL_WRITE | SEAL_FUTURE_WRITE) != 0 || end > size && s & SEAL_GROW != 0 {
+            return Err(EPERM);
+        }
+    }
     if punch || zero {
         let zeros = [0u8; 1 << 16];
         let mut at = off as u64;

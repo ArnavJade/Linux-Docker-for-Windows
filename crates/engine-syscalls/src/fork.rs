@@ -117,6 +117,7 @@ fn encode_file<T: Write>(
             o.u64(mtx)?;
             // OFD/flock locks belong to the description, which the receiver shares
             o.u64(f.lock.share(child))?;
+            o.u64(f.seals.as_ref().map_or(0, |s| put_h(s.handle())))?;
         }
         FileKind::Dir { comps, .. } => {
             o.u64(1)?;
@@ -184,8 +185,10 @@ fn encode_file<T: Write>(
         }
         FileKind::EventFd(e) => {
             o.u64(10)?;
-            o.u64(*e.count.lock().unwrap())?;
             o.u64(e.semaphore as u64)?;
+            for h in e.handles() {
+                o.u64(put_h(h))?;
+            }
         }
         FileKind::SignalFd(m) => {
             o.u64(11)?;
@@ -289,8 +292,15 @@ fn decode_file<T: Read>(
             };
             // shortcut: a handle that could not be duplicated (SCM_RIGHTS sender already
             // gone) falls back to re-opening by path; an unlinked file is then lost.
-            let f = f.or_else(|| reopen(&path));
+            let mut f = f.or_else(|| reopen(&path));
             let desc = i.u64().map_err(e)?;
+            // the sender's section: its file may be closed by now
+            let seals = crate::memfd::Seals::from_handle(get_h(i.u64().map_err(e)?));
+            if let Some(f) = f.as_mut().and_then(Arc::get_mut)
+                && seals.is_some()
+            {
+                f.seals = seals;
+            }
             if let Some(f) = &f {
                 f.lock.adopt(desc);
             }
@@ -357,13 +367,15 @@ fn decode_file<T: Read>(
             Some(f)
         }
         10 => {
-            let count = i.u64().map_err(e)?;
             let semaphore = i.u64().map_err(e)? != 0;
-            let ev = crate::events::EventFd {
-                count: std::sync::Mutex::new(count),
-                semaphore,
-            };
-            Some(OpenFile::new(FileKind::EventFd(ev), flags))
+            let mut hs = [0; 4];
+            for h in &mut hs {
+                *h = get_h(i.u64().map_err(e)?);
+            }
+            let hs = hs.map(|h| crate::pipe::Handle(h as _));
+            crate::eventfd::EventFd::from_handles(hs, semaphore)
+                .ok()
+                .map(|ev| OpenFile::new(FileKind::EventFd(ev), flags))
         }
         11 => Some(OpenFile::new(
             FileKind::SignalFd(i.u64().map_err(e)?.into()),

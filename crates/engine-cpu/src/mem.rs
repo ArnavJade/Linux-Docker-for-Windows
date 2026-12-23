@@ -912,6 +912,12 @@ impl GuestMemory {
             .collect()
     }
 
+    /// Is file `ino` mapped shared through a descriptor that may write (F_SEAL_WRITE)?
+    pub fn writable_view_of(&self, ino: u64) -> bool {
+        let m = self.inner.lock().unwrap();
+        m.views.values().any(|v| v.obj.ino == ino && v.obj.write)
+    }
+
     /// (brk base, current break) for fork snapshots.
     pub fn brk_state(&self) -> (u64, u64) {
         let m = self.inner.lock().unwrap();

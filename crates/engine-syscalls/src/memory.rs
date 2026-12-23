@@ -148,7 +148,14 @@ fn map_file(
         }
         FileKind::Host { file, .. } if shared && !copy => {
             let exec = prot & PROT_EXEC != 0;
-            let obj = Object::file(file, f.writable(), exec).ok_or(EACCES)?;
+            // a sealed memfd gives no new writable mapping, also not later through mprotect
+            let sealed = f.seals.as_ref().is_some_and(|s| {
+                s.get() & (crate::memfd::SEAL_WRITE | crate::memfd::SEAL_FUTURE_WRITE) != 0
+            });
+            if sealed && prot & PROT_WRITE != 0 {
+                return Err(EPERM);
+            }
+            let obj = Object::file(file, f.writable() && !sealed, exec).ok_or(EACCES)?;
             return p.mem.map_shared(at, len, prot, &obj, off, &name);
         }
         _ => {} // shortcut: shared mappings of virtual files are private copies
