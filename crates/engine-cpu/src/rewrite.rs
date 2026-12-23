@@ -80,6 +80,9 @@ pub fn plan_window(
         if n.flow_control() != FlowControl::Next && size < 5 {
             return None; // never extend past a ret/jmp/call into the next function
         }
+        if n.flow_control() == FlowControl::IndirectCall {
+            return None; // `build_stub` can only move direct calls
+        }
     }
     Some((lo, hi))
 }
@@ -106,6 +109,8 @@ fn jmp_abs(out: &mut Vec<u8>, target: u64) {
 pub fn is_fs_site(i: &Instruction) -> bool {
     let reg_ok = |r: Register| r == Register::None || r.is_gpr64();
     i.memory_segment() == Register::FS
+        // the scratch register is restored behind the instruction: no call or jmp fs:[..]
+        && i.flow_control() == FlowControl::Next
         && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory)
         && !i.is_ip_rel_memory_operand()
         && !i.is_vsib()
@@ -220,9 +225,19 @@ pub fn build_stub(
             out.extend(expand_fs(&ins[k])?);
         }
     }
-    if !ends_in_syscall {
+    let ret = ins[hi].next_ip();
+    if ins[hi].is_call_near() {
+        // Unwinders look up the return address, so it must not be one in the stub:
+        // push imm32 (the low half, sign-extended); mov dword [rsp+4], imm32; jmp callee
+        out.extend(encode(&ins[run..hi], ip + out.len() as u64)?);
+        out.push(0x68);
+        out.extend_from_slice(&(ret as u32).to_le_bytes());
+        out.extend_from_slice(&[0xC7, 0x44, 0x24, 4]);
+        out.extend_from_slice(&((ret >> 32) as u32).to_le_bytes());
+        jmp_abs(&mut out, ins[hi].near_branch_target());
+    } else if !ends_in_syscall {
         out.extend(encode(&ins[run..=hi], ip + out.len() as u64)?);
-        jmp_abs(&mut out, ins[hi].next_ip());
+        jmp_abs(&mut out, ret);
     }
     (out.len() <= STUB_MAX).then_some(out)
 }

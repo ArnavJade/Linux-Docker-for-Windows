@@ -422,3 +422,34 @@ fn fs_operand_forms_rewritten() {
     }
     assert_eq!(unsafe { *((tls + 0x100) as *const u64) }, 0x1234);
 }
+
+/// A call that is moved into a stub together with the instruction before it still pushes
+/// its own return address: unwinders (C++ exceptions, Go) look it up.
+#[test]
+fn moved_call_pushes_the_real_return_address() {
+    let (entry, st) = code(|a| {
+        let (mut site, mut callee) = (a.create_label(), a.create_label());
+        a.xor(eax, eax)?;
+        a.jmp(site)?;
+        a.set_label(&mut site)?; // so the window grows forward
+        a.mov(rax, qword_ptr(rax).fs())?;
+        a.call(callee)?;
+        a.mov(edi, 7)?;
+        a.mov(eax, 60)?;
+        a.syscall()?;
+        a.set_label(&mut callee)?;
+        a.mov(rsi, qword_ptr(rsp))?;
+        a.ret()?;
+        Ok(())
+    });
+    assert_eq!((st.fs_sites, st.fs_patched), (1, 1), "{st:?}");
+    let mut t = thread(entry);
+    t.regs.fs_base = t.regs.rsp & !0xfff;
+    match run(&mut t) {
+        CpuStopReason::Syscall { nr: 60, args } => {
+            // xor (2), jmp short (2), mov (4), call (5)
+            assert_eq!((args[0], args[1]), (7, entry + 13));
+        }
+        r => panic!("{r:?}"),
+    }
+}
