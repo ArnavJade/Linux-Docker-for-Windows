@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D140, F108.
+> `docs/HANDOFF-archive.md`. Next free numbers: D142, F111.
 
 ## 1. Goal
 
@@ -34,7 +34,7 @@ Tickets S0-01 to S5-04 are done. Status per ticket:
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console, SysV shared memory (D133), semaphores and queues, POSIX message queues, Linux AIO; guest pipes are our own rings (`ring.rs`) |
 | Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
 | Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
-| Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, build incl. here-documents, `ADD` of URLs and `RUN --mount`; not BuildKit itself) |
+| Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, plain `docker build` and `compose build` over BuildKit's protocol (D140), here-documents, secrets, `RUN --mount`) |
 | containerd | `containerd-shim-winlinux-v1` and snapshotter: `ctr run` works with containerd 2.0.7 and 2.4.3 on GitHub's Windows runner (`docs/S5-containerd.md`) |
 
 About 75 % of the goal (estimate: common images 90 %, exact Linux behaviour 65 %, Docker integration 85 %, security 65 %,
@@ -134,7 +134,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 **Tickets**
 - S6-03 conformance runs: LTP and gVisor run in CI; numbers in §10, reasons per test in the CI results [5]
 - S6-01 self-modifying code: design only (branch `s12-rewriter`) [7]; S6-02 linux/arm64: not started [8]
-- Not started either: ptrace + kcmp + process_vm_* + pidfd_getfd, BuildKit, vDSO
+- Not started either: ptrace + kcmp + process_vm_* + pidfd_getfd, vDSO
 
 **Security, do not run images you do not trust** (D120 to D123)
 - A container can reach the host's loopback and LAN (needs a WFP filter, administrator rights).
@@ -155,7 +155,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - C16 cause of the redb hang between processes unknown, avoided by the gate [10]
 - B12 ptrace missing [10]
 
-**Smaller gaps** by area: [10]. dockerd (BuildKit, swarm): "Shortcuts" in
+**Smaller gaps** by area: [10]. dockerd (`build -o`, cache export, swarm): "Shortcuts" in
 `docs/S5-docker-api.md`.
 
 **Seen, not explained**
@@ -256,16 +256,15 @@ notes of then at the end of the archive.
 | Branch | State |
 |---|---|
 | `s12` | see `git log`; what is on GitHub: `git log origin/s12` (pushes wait for the login, §10) |
-| `s13-lead` (on GitHub as `wip/s13-lead`, up to `96015aa`) | session 13: exec checks (D134), rewriter fixes (D135), mqueue + AIO, SysV shm (D133), sockets, processes, `/proc` of others, files, pipes, memfd seals, epoll, inotify, xattrs, sandbox without the logon SID (D137), docker export/import/push/diff and build syntax, faster fork (D139) |
-| `worktree-agent-adf8a99298be716f7` (agent A) | rounds 1 and 2 merged; round 3: unix shutdown and HUP, SCM_RIGHTS leak, prefork listeners, futex/clock errnos, SIGIO, `/proc/PID/fd` + maps |
-| `worktree-agent-afbd9b397c5759ee4` (agent B) | rounds 1 and 2 merged; round 3: pty packet mode and job control, unlinked files keep their inode, openat2, inotify cost, rename errnos |
+| `s13-lead` (on GitHub as `wip/s13-lead`, up to `96015aa`) | session 13: exec checks (D134), rewriter fixes (D135), mqueue + AIO, SysV shm (D133), sockets, processes, `/proc` of others, files, pipes, memfd seals, epoll, inotify, xattrs, sandbox without the logon SID (D137), docker export/import/push/diff and build syntax, faster fork (D139), agents' round 3, BuildKit protocol (D140) |
+| `worktree-agent-adf8a99298be716f7` (agent A), `worktree-agent-afbd9b397c5759ee4` (agent B) | all three rounds merged; nothing running |
 | `s12-rewriter` | **do not merge**: a `0F 05` it does not reach stays unpatched and would enter the NT kernel |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with
 different layouts of the shared sections must not run in one container.
 
-**Work left by group** (from the first gVisor round, less what session 13 fixed; a second round is needed to know): agents' round 3 above;
+**Work left by group** (from the first gVisor round, less what session 13 fixed; a second round is needed to know): futex PI and wake_op, `/proc/PID/fd` + maps, clocks of other processes;
 AF_INET dual-stack connect hangs (86), SO_LINGER and buffer sizes, TCP_INFO. LTP: mmap18 (MAP_GROWSDOWN), membarrier01 (GLOBAL),
 mmap12 (pagemap), msync03 (cause not looked at).
 

@@ -2310,3 +2310,37 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
   writes, not on a partial read; `utimensat` stores atime. Known, not fixed: fchmod/fchown of an unlinked open file gives ENOENT;
   F_SEAL_WRITE's EBUSY sees only mappings of the caller; with an inotify watch every read and write walks two paths.
 * Real Linux: all fixtures pass at `8cc7387` (the first merge of both agents).
+
+## Session 13, third part (2026-12-23)
+
+* **D140** (docker-api, `buildkit.rs`) Plain `docker build`, `docker compose build` and buildx with the docker driver work without
+  `DOCKER_BUILDKIT=0`. Not BuildKit: its gRPC services around our own builder. `POST /session` (upgrade to h2c): we are the gRPC client and
+  fetch files (`FileSync/DiffCopy`, fsutil packets), stdin contexts (`Upload/Pull`), secrets and passwords from the docker CLI.
+  `POST /grpc`: we are the server; buildx calls `Control/Solve` (waits), `Control/Status` (stream) and, beside them, `LLBBridge/Ping`, `Solve`,
+  `Return` with the build id in the metadata. `Build` connects them; whoever comes first waits up to 10 s for the other.
+  buildx first makes an *internal* build without any `Solve` only to read our capabilities: an empty result is not an error.
+  The message layouts were read from the descriptors inside the `docker-buildx` binary of the image `docker:cli` (0.39.1).
+  The builder's progress is typed now (`build::Say`), `build::make(Job)` is the one entry for both protocols.
+* **D141** (`layer.rs`) Files up to 1 MiB of a layer or build context are hashed while the tar is read and written by 6 threads; `extract_tar` returns the
+  first error of a writer. Loading a context of 5000 small files + 50 MB: 11.7 -> 5.7 s (what is left is the client in its container reading its
+  files). First guess was wrong: asking for files ahead of time alone changed nothing, the time was in creating files. Pulls use the same code (not measured).
+* **F108** `CreatePrivateNamespaceW`/`OpenPrivateNamespaceW` works once per process: two threads that open it at the same moment make the second
+  fail with ERROR_DUP_NAME. Seen as random unit test failures (`an_address_has_one_owner`, `slots_wake_and_are_reused`). `named::directory()` now holds a
+  lock while it opens (`c7300f4`).
+* **F109** The `sleeps` fixture failed twice (`late: poll`, `late: epoll_wait`) while the machine was at 100 % CPU, and passed 16 of 16
+  times afterwards. Time-measuring fixtures need a machine without other builds.
+* Agent B, round 3: pty (TCGETS2 family, packet mode, SIGTTIN/SIGTTOU, IUTF8); unlinked files keep their inode until the last close, also across
+  processes (an exclusive open of the data file tells whether somebody holds it); openat2 with all RESOLVE flags inside `Overlay::resolve_as`; inotify cost of
+  20 000 writes 3.0 -> 0.2 s; errnos of `.` and `..`, and `open("file/.")` no longer succeeds. Limits: the record and data of an unlinked file whose
+  holder was killed, or that is only mmapped, stay until the container is removed; openat2 treats every `/proc` and `/dev` link as magic;
+  BOTHER speeds read as 38400; no TCOOFF, ONOCR. Open: `/proc/self/fd/N` of an ordinary file shares the position (Linux opens it anew); a forked child's
+  exit sends IN_CLOSE_* for inherited descriptors.
+* Agent A, round 3: unix shutdown, RDHUP/HUP, ECONNRESET; descriptors in unread SCM_RIGHTS messages are closed with the receiver; one accept queue per
+  listening name (prefork servers); clock errnos, SIGIO; `sched_*`, priority, ioprio; `vfork` waits for the child. Open: `/proc/PID/fd` and `maps` of others; shared datagram
+  servers after fork; `shutdown` of a shared listener acts only in the calling process; own `SHUT_RD` can miss a `recv` just starting, a blocked send
+  is not woken by the peer's `SHUT_RD`; TIOCOUTQ; SIGIO without `si_fd`; sched values are per process; clocks of other processes EINVAL.
+* **F110** musl refuses robust mutexes (`pthread_mutexattr_setrobust` gives ENOSYS) when `get_robust_list` is missing: they never worked on Alpine. Now
+  `sys::robust_exit` walks a thread's list when it ends (Linux: exit_robust_list), for all threads when the process ends. Not after SIGKILL: that is
+  TerminateProcess, nothing runs in the victim any more; its robust locks still hang the waiters. A process with one thread ends through
+  `Process::ending`, not `exit_now`: cleanup for every exit belongs into `ending`.
+* None of round 3 has run on real Linux, LTP or gVisor yet: `git push` needs the user's login (HANDOFF §10).
