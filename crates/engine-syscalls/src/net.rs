@@ -400,6 +400,7 @@ impl Sock {
         timeout_ms: u64,
         mut op: impl FnMut() -> Result<T, i32>,
     ) -> R<T> {
+        let nonblock = nonblock || timeout_ms == crate::sockopt::NOWAIT;
         let limit = (timeout_ms != 0).then(|| Duration::from_millis(timeout_ms));
         let deadline = crate::signal::deadline(limit);
         let mut pace = crate::waiter::Pace::default();

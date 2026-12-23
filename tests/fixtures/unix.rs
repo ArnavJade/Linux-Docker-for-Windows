@@ -44,6 +44,7 @@ unsafe extern "C" {
     fn getsockopt_(fd: i32, l: i32, o: i32, v: *mut u8, len: *mut u32) -> i32;
 }
 
+const EDOM: i32 = 33;
 const EPERM: i32 = 1;
 const EAGAIN: i32 = 11;
 const EINVAL: i32 = 22;
@@ -537,6 +538,40 @@ fn unreceived_fds() {
     unsafe { (close(a), close(p[0])) };
 }
 
+/// A negative tv_sec means "do not block", {0,0} "wait for ever", a bad tv_usec is EDOM.
+fn timeouts() {
+    let tv = |sec: i64, usec: i64| [sec.to_le_bytes(), usec.to_le_bytes()].concat();
+    let [a, b] = pair(1);
+    let [d, e] = pair(2);
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    for fd in [a, d, udp.as_raw_fd()] {
+        for name in [20, 21] {
+            for usec in [-1, 2_000_000] {
+                let v = tv(0, usec);
+                // SAFETY: valid buffer of that length.
+                let r = unsafe { setsockopt(fd, 1, name, v.as_ptr(), 16) };
+                assert_eq!((r, errno()), (-1, EDOM), "tv_usec {usec}");
+            }
+            set(fd, name, &tv(-1, 0));
+            assert_eq!(opt(fd, 1, name).unwrap(), tv(0, 0), "read back of a negative timeout");
+        }
+        let mut buf = [0u8; 4];
+        // SAFETY: valid buffer.
+        let n = unsafe { recv(fd, buf.as_mut_ptr().cast(), 4, 0) };
+        assert_eq!((n, errno()), (-1, EAGAIN), "recv does not block");
+        // SAFETY: valid buffer.
+        let n = unsafe { read(fd, buf.as_mut_ptr().cast(), 4) };
+        assert_eq!((n, errno()), (-1, EAGAIN), "read does not block");
+    }
+    // a send that has no room does not wait either
+    let data = vec![0u8; 1 << 16];
+    // SAFETY: valid buffer.
+    while unsafe { send(a, data.as_ptr().cast(), data.len(), 0) } > 0 {}
+    assert_eq!(errno(), EAGAIN, "send does not block");
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b), close(d), close(e)) };
+}
+
 /// A server that listens and leaves accepting to the workers it forks (nginx, postgres).
 fn prefork() {
     use std::io::{Read, Write};
@@ -583,6 +618,7 @@ fn prefork() {
 }
 
 fn main() {
+    timeouts();
     prefork();
     unreceived_fds();
     partial_write();

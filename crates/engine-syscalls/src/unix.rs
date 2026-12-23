@@ -17,6 +17,7 @@
 // HANDLEs are opaque kernel values typed as pointers; they are never dereferenced.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 use crate::pipe::{self, Handle};
+use crate::sockopt::NOWAIT;
 use crate::vfs::{FileKind, OpenFile, Target};
 use crate::waiter::{WaitSet, Waiters};
 use crate::{Process, R};
@@ -349,7 +350,7 @@ pub struct Unix {
     /// Serializes readers and holds a partly read (stream) or peeked message.
     rx: Mutex<Rx>,
     passcred: AtomicBool,
-    /// SO_RCVTIMEO and SO_SNDTIMEO in microseconds; 0 = none.
+    /// SO_RCVTIMEO and SO_SNDTIMEO in microseconds; 0 = none, or `sockopt::NOWAIT`.
     timeo: [AtomicU64; 2],
     /// Credentials of the owning process, for sends that come without a Process (write()).
     me: Mutex<Cred>,
@@ -1000,6 +1001,7 @@ impl Unix {
     }
 
     pub fn connect(&self, p: &Process, addr: &[u8], nonblock: bool) -> R<()> {
+        let nonblock = nonblock || self.nowait(1);
         let name = resolve(p, addr, self.ty)?;
         if self.st.lock().unwrap().conn.is_some() && self.ty != DGRAM {
             return Err(EISCONN);
@@ -1021,6 +1023,7 @@ impl Unix {
     }
 
     pub fn accept(&self, p: &Process, nonblock: bool) -> R<Unix> {
+        let nonblock = nonblock || self.nowait(0);
         let pump = self.pump().ok_or(EINVAL)?;
         let shut = || self.st.lock().unwrap().shut & SHUT_RD != 0;
         if shut() {
@@ -1099,7 +1102,14 @@ impl Unix {
     /// When a blocking receive (0) or send (1) gives up.
     fn deadline(&self, which: usize) -> Option<Instant> {
         let us = self.timeo[which].load(Ordering::Relaxed);
-        (us != 0).then(|| Instant::now() + Duration::from_micros(us))
+        Instant::now()
+            .checked_add(Duration::from_micros(us))
+            .filter(|_| us != 0 && !self.nowait(which))
+    }
+
+    /// A negative SO_RCVTIMEO (0) / SO_SNDTIMEO (1): as if O_NONBLOCK.
+    fn nowait(&self, which: usize) -> bool {
+        self.timeo[which].load(Ordering::Relaxed) == NOWAIT
     }
 
     /// One whole frame to `h`; SO_SNDTIMEO bounds the wait for room.
@@ -1144,6 +1154,7 @@ impl Unix {
         to: Option<&[u8]>,
         nonblock: bool,
     ) -> R<usize> {
+        let nonblock = nonblock || self.nowait(1);
         let me = match p {
             Some(p) => {
                 let c = cred_of(p);
@@ -1302,7 +1313,7 @@ impl Unix {
 
     /// recv: fills `buf`; returns (bytes, full message length, fds, sender addr, cred).
     pub fn recv(&self, p: Option<&Process>, buf: &mut [u8], flags: u32, nonblock: bool) -> R<Recv> {
-        let nonblock = nonblock || flags & MSG_DONTWAIT != 0;
+        let nonblock = nonblock || flags & MSG_DONTWAIT != 0 || self.nowait(0);
         let mut rx = self.rx.lock().unwrap();
         let mut out = Recv::default();
         let waitall = flags & MSG_WAITALL != 0 && !nonblock;
@@ -1584,6 +1595,7 @@ impl Unix {
             18 | 19 => Ok(self.option(opt, 1i32.to_le_bytes().to_vec())), // SO_*LOWAT
             20 | 21 => {
                 let us = self.timeo[opt as usize - 20].load(Ordering::Relaxed);
+                let us = if us == NOWAIT { 0 } else { us };
                 Ok([us / 1_000_000, us % 1_000_000]
                     .iter()
                     .flat_map(|v| v.to_le_bytes())
@@ -1670,10 +1682,7 @@ impl Unix {
                 .to_vec(),
             ),
             20 | 21 => {
-                let t: &[u8; 16] = val.get(..16).ok_or(EINVAL)?.try_into().unwrap();
-                let sec = i64::from_le_bytes(t[..8].try_into().unwrap()).max(0) as u64;
-                let usec = i64::from_le_bytes(t[8..].try_into().unwrap()).max(0) as u64;
-                let us = sec.saturating_mul(1_000_000).saturating_add(usec);
+                let us = crate::sockopt::timeout(val)?;
                 self.timeo[opt as usize - 20].store(us, Ordering::Relaxed);
                 Ok(())
             }
