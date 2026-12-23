@@ -513,6 +513,24 @@ impl Process {
         if f.is_path() {
             return Err(EBADF);
         }
+        // struct termios2 is struct termios (36 bytes) and then the two line speeds
+        // (TCGETS2, which glibc 2.42's tcgetattr uses; TCSETS2, TCSETSW2, TCSETSF2)
+        if req == 0x802c_542a {
+            let r = self.ioctl(fd, TCGETS, arg)?;
+            let cflag: u32 = read_val(&self.mem, arg + 8)?;
+            let out = crate::tty::baud(cflag);
+            let inp = crate::tty::baud(cflag >> 16);
+            write_val(
+                &self.mem,
+                arg + 36,
+                &[if inp != 0 { inp } else { out }, out],
+            )?;
+            return Ok(r);
+        }
+        if (0x402c_542b..=0x402c_542d).contains(&req) {
+            read_val::<[u32; 2]>(&self.mem, arg + 36)?;
+            return self.ioctl(fd, TCSETS + (req - 0x402c_542b), arg);
+        }
         if let FileKind::Pty(t) = &f.kind
             && let Some(r) = crate::pty::ioctl(self, t, req, arg)
         {
