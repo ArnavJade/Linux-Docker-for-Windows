@@ -817,6 +817,10 @@ fn write_snapshot<T: Write>(
             }
         }
         o.u64(crate::signal::mask())?;
+        // a vfork child only execs: no debugger for each of those
+        let watch = flags & CLONE_VFORK == 0
+            && (s.actions.iter().enumerate()).any(|(sig, a)| crate::signal::wants_watch(sig, a));
+        o.u64(watch as u64)?;
         // with CLONE_VM (and not vfork) the child would share the alternate stack
         let (sp, size, fl) = match flags & (CLONE_VM | CLONE_VFORK) {
             CLONE_VM => crate::signal::NO_ALTSTACK,
@@ -1309,6 +1313,9 @@ pub fn child_main(
             };
         }
         crate::signal::init_thread(i.u64().map_err(e)?);
+        if i.u64().map_err(e)? != 0 {
+            crate::watch_faults();
+        }
         let [sp, size, fl] = [i.u64(), i.u64(), i.u64()];
         let alt = (sp.map_err(e)?, size.map_err(e)?, fl.map_err(e)? as i32);
         crate::signal::ALTSTACK.set(alt);
@@ -1494,6 +1501,9 @@ pub fn child_main(
         }
         if flags != 0 {
             p.mem.restore_flags(start, end, flags);
+        }
+        if flags & mem::GROWSDOWN != 0 {
+            crate::watch_faults();
         }
         if prot & PROT_EXEC != 0 {
             // SAFETY: flushing our own freshly written code range.

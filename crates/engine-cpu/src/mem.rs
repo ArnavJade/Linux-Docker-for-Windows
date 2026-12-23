@@ -52,6 +52,10 @@ pub const WIPEONFORK: u32 = 4;
 pub const DONTFORK: u32 = 8;
 /// MADV_GUARD_INSTALL: not accessible, whatever `prot` says.
 pub const GUARD: u32 = 16;
+/// MAP_GROWSDOWN
+pub const GROWSDOWN: u32 = 32;
+/// Linux's stack_guard_gap, kept free below a mapping that grows down.
+const GUARD_GAP: u64 = 256 * PAGE;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Vma {
@@ -308,7 +312,12 @@ impl Inner {
             if top >= v.end && top - v.end >= len {
                 return Some(top - len);
             }
-            top = top.min(s);
+            let gap = if v.flags & GROWSDOWN != 0 {
+                GUARD_GAP
+            } else {
+                0
+            };
+            top = top.min(s.saturating_sub(gap));
         }
         (top - self.arena.0 >= len).then(|| top - len)
     }
@@ -770,6 +779,50 @@ impl GuestMemory {
             },
         );
         Ok(start)
+    }
+
+    /// The mapping at `start` was made with MAP_GROWSDOWN.
+    pub fn grows_down(&self, start: u64) {
+        if let Some(v) = self.inner.lock().unwrap().vmas.get_mut(&start) {
+            v.flags |= GROWSDOWN;
+        }
+    }
+
+    /// A fault at `addr` below a MAP_GROWSDOWN mapping: it grows down to there, unless an
+    /// accessible mapping is closer than `GUARD_GAP` or it would pass `limit` (RLIMIT_STACK).
+    /// shortcut: only guest instructions grow it; a system call buffer there is EFAULT.
+    pub fn grow_down(&self, addr: u64, limit: u64) -> bool {
+        let page = page_down(addr);
+        let mut m = self.inner.lock().unwrap();
+        if page == 0 || m.overlaps(page, page + PAGE) {
+            return false;
+        }
+        let Some((&start, v)) = m.vmas.range(addr..).next() else {
+            return false;
+        };
+        let v = v.clone();
+        if v.flags & GROWSDOWN == 0 || v.prot == PROT_NONE {
+            return false;
+        }
+        // a mapping that grew in steps may be several VMAs after mprotect
+        let mut end = v.end;
+        while let Some(u) = m.vmas.get(&end).filter(|u| u.flags & GROWSDOWN != 0) {
+            end = u.end;
+        }
+        let near = m.vmas.range(..page).next_back().is_some_and(|(_, p)| {
+            p.flags & GROWSDOWN == 0 && p.page_prot() != PROT_NONE && page < p.end + GUARD_GAP
+        });
+        if near
+            || end - page > limit
+            || m.over_limit(start - page, v.prot & PROT_WRITE != 0)
+            || m.ensure_reserved(page, start).is_err()
+            || m.commit(page, start, v.prot).is_err()
+        {
+            return false;
+        }
+        let up = m.vmas.remove(&start).unwrap();
+        m.insert(page, up);
+        true
     }
 
     /// Finds a free arena range of `len` bytes (bottom-up from `from`), without mapping it.

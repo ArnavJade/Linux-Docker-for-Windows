@@ -4,7 +4,8 @@
 // cross-process kill(): handler with si_pid, default-fatal while blocked in read,
 // ESRCH for an unknown pid; async injection: tgkill to a thread spinning in pure
 // compute runs the handler on that thread, and a process-directed signal blocked by
-// main reaches a spinning thread; epoll EPOLLET edges on a pipe (Go's netpoller).
+// main reaches a spinning thread; epoll EPOLLET edges on a pipe (Go's netpoller); the CPU
+// timers of more busy threads than there are processors (Go's profiler).
 // Prints "timers OK" and exits 0.
 // The u8 pointer types are ABI-identical to the c_void ones libc declares.
 #![allow(suspicious_runtime_symbol_definitions)]
@@ -228,7 +229,52 @@ fn clocks_and_sigio() {
     }
 }
 
+static PROF: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn on_prof(_: i32) {
+    PROF.fetch_add(1, SeqCst);
+}
+
+/// Two busy threads a processor, each with a timer of 10 ms of its own CPU time: a signal
+/// for most of those (Linux: for all).
+fn thread_cpu_timers() {
+    handle(27, on_prof as extern "C" fn(i32) as usize, 0);
+    let threads = 2 * std::thread::available_parallelism().unwrap().get();
+    let used = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                // SAFETY: plain calls with live structures.
+                unsafe {
+                    let tid = syscall(186) as u64; // SIGEV_THREAD_ID keeps it behind notify
+                    let mut ev = SigEvent { value: 0, signo: 27, notify: 4, pad: [0; 6] };
+                    ev.pad[0] = tid;
+                    let mut id = 0;
+                    assert_eq!(timer_create(3, &mut ev, &mut id), 0);
+                    let ten = Ts { s: 0, ns: 10_000_000 };
+                    assert_eq!(timer_settime(id, 0, &[ten, ten], std::ptr::null_mut()), 0);
+                    let end = ms(mono()) + 1500;
+                    // pure computation: in a system call the signal is taken at its end
+                    while ms(mono()) < end {
+                        for i in 0..1_000_000u64 {
+                            std::hint::black_box(i);
+                        }
+                    }
+                    let mut t = Ts::default();
+                    assert_eq!(clock_gettime(3, &mut t), 0);
+                    used.fetch_add(ms(t) as u64, SeqCst);
+                    assert_eq!(timer_delete(id), 0);
+                }
+            });
+        }
+    });
+    let (signals, periods) = (PROF.load(SeqCst), used.load(SeqCst) / 10);
+    assert!(2 * signals > periods, "{signals} signals for {periods} periods");
+    handle(27, 0, 0);
+}
+
 fn main() {
+    thread_cpu_timers();
     clocks_and_sigio();
     // SAFETY: plain libc calls on valid local buffers throughout.
     unsafe {

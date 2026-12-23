@@ -903,6 +903,8 @@ impl Process {
                 crate::locks::set_lease(self, &f, arg, open).and(ok(0))
             }
             1025 => ok([2, 0, 1][f.lease.load(Ordering::SeqCst) as usize]),
+            // F_NOTIFY
+            1026 => crate::inotify::dnotify(self, &f, fd as i32, arg as u32).and(ok(0)),
             F_DUPFD | F_DUPFD_CLOEXEC => ok(t.insert_from(
                 arg as usize,
                 FdEntry {
@@ -1446,6 +1448,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if a[2] != 0 {
                 write_val(m, a[2], &old)?;
             }
+            if new.is_some_and(|n| crate::signal::wants_watch(sig, &n)) {
+                crate::watch_faults();
+            }
             ok(0)
         }
         // rt_sigprocmask / rt_sigsuspend with a sigset of another size
@@ -1667,6 +1672,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         28 => memory::madvise(p, a[0], a[1], a[2] as i32),
+        // kcmp, as under Docker's default seccomp profile
+        // shortcut: also with --cap-add SYS_PTRACE, which would allow it there
+        312 => Err(EPERM),
         324 => memory::membarrier(a[0], a[1]),
         462 => memory::mseal(p, a[0], a[1], a[2]),
         32 | 33 | 292 => crate::files::dup(p, nr, a),
@@ -3543,9 +3551,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
                 return Err(EINVAL);
             }
             let n = (p.futex).requeue(queue(addr), cmp, val, queue(a[4]), n2)?;
-            // waiters in other processes are woken instead of moved
-            let all = val.saturating_add(n2);
-            ok(Cross::wake_more(shared(addr), n, all))
+            ok(Cross::requeue_more(shared(addr), shared(a[4]), n, val, n2))
         }
         5 => {
             let n2 = a[3] as u32;

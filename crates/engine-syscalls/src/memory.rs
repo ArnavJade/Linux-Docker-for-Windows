@@ -12,7 +12,10 @@ use engine_vfs::overlay::Comps;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use windows_sys::Win32::System::Threading::FlushProcessWriteBuffers;
+use windows_sys::Win32::System::Threading::{
+    FlushProcessWriteBuffers, GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask,
+    SetThreadAffinityMask,
+};
 
 const MAP_SHARED_VALIDATE: u32 = 3;
 const MAP_32BIT: u32 = 0x40;
@@ -109,6 +112,10 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
     };
     if flags & MAP_FIXED != 0 {
         crate::sysvshm::sync(p); // it may have been put over a segment
+    }
+    if flags & MAP_GROWSDOWN != 0 && anon && !shared {
+        p.mem.grows_down(start);
+        crate::watch_faults(); // the fault that makes it grow may be on this very stack
     }
     if let Some(max) = limit
         && let Err(e) = p.mem.lock(start, start + page_up(len), max, false)
@@ -508,14 +515,45 @@ pub fn mseal(p: &Process, addr: u64, len: u64, flags: u64) -> R<Flow> {
 /// This process may use MEMBARRIER_CMD_PRIVATE_EXPEDITED.
 pub static BARRIER: AtomicBool = AtomicBool::new(false);
 
+/// A barrier on the processors of other processes too: we run on each one once, and what
+/// was running there was switched out for it.
+/// shortcut: only the processors of our own affinity; more than 64 are not reached.
+fn global_barrier() {
+    // SAFETY: plain calls on our own process and thread, with locals to fill.
+    unsafe {
+        let (mut ours, mut system) = (0, 0);
+        GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut system);
+        let mut before = 0;
+        for cpu in (0..usize::BITS).filter(|c| ours >> c & 1 != 0) {
+            let old = SetThreadAffinityMask(GetCurrentThread(), 1 << cpu);
+            if before == 0 {
+                before = old;
+            }
+        }
+        if before != 0 {
+            SetThreadAffinityMask(GetCurrentThread(), before);
+        }
+        FlushProcessWriteBuffers();
+    }
+}
+
 /// membarrier(cmd, flags): Windows has the one for the threads of a process.
 /// musl calls it without asking first, so it must work or fail.
 pub fn membarrier(cmd: u64, flags: u64) -> R<Flow> {
+    const GLOBAL: u64 = 1;
+    const GLOBAL_EXPEDITED: u64 = 2;
+    const REGISTER_GLOBAL_EXPEDITED: u64 = 4;
     const PRIVATE: u64 = 8;
     const REGISTER_PRIVATE: u64 = 16;
     match cmd as u32 as u64 {
         _ if flags as u32 != 0 => return Err(EINVAL),
-        0 => return Ok(Flow::Ret(PRIVATE | REGISTER_PRIVATE)),
+        0 => {
+            let global = GLOBAL | GLOBAL_EXPEDITED | REGISTER_GLOBAL_EXPEDITED;
+            return Ok(Flow::Ret(global | PRIVATE | REGISTER_PRIVATE));
+        }
+        GLOBAL | GLOBAL_EXPEDITED => global_barrier(),
+        // every process is reached, registered or not
+        REGISTER_GLOBAL_EXPEDITED => {}
         REGISTER_PRIVATE => BARRIER.store(true, SeqCst),
         PRIVATE if !BARRIER.load(SeqCst) => return Err(EPERM),
         // SAFETY: no arguments; makes all processors that run our threads do a barrier.

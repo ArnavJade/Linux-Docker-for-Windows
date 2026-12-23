@@ -185,6 +185,40 @@ impl Table {
         n
     }
 
+    /// FUTEX_[CMP_]REQUEUE for the waiters of other processes: wakes up to `n` of `from`
+    /// and moves up to `n2` more to `to`, where they sleep on; how many of both. Ours, which
+    /// the caller has woken or moved by address, are only woken, as by `wake`.
+    pub fn requeue(&self, from: u64, n: u32, to: u64, n2: u32) -> u32 {
+        std::sync::atomic::fence(SeqCst);
+        let used = (self.sh.used.load(SeqCst) as usize).min(SLOTS);
+        let (mut woke, mut moved, me) = (0, 0, std::process::id());
+        for i in 0..used {
+            let s = &self.sh.slots[i];
+            if s.key.load(SeqCst) != from + 4 {
+                continue;
+            }
+            let ours = s.pid.load(SeqCst) == me;
+            let wake = ours || woke < n;
+            if !wake && moved >= n2 {
+                continue;
+            }
+            let new = if wake { WOKEN } else { to + 4 };
+            if s.key
+                .compare_exchange(from + 4, new, SeqCst, SeqCst)
+                .is_ok()
+            {
+                if wake {
+                    woke += !ours as u32;
+                    // SAFETY: event handle kept open by the table.
+                    unsafe { SetEvent(self.event(i)) };
+                } else {
+                    moved += 1;
+                }
+            }
+        }
+        woke + moved
+    }
+
     /// How many wait for `offset`.
     pub fn count(&self, offset: u64) -> u64 {
         let used = (self.sh.used.load(SeqCst) as usize).min(SLOTS);

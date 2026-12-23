@@ -1,7 +1,8 @@
-//! Faults of programs with small stacks (Go). Windows writes the record of an exception, 2 to
-//! 5 KiB, below the stack pointer of the thread that faulted: with Go into the stack of
-//! another goroutine (B4). Only a debugger hears of the exception before that. So the
-//! supervisor is the debugger of such a process, and all it does with a fault of guest code
+//! Faults on small or used-up stacks. Windows writes the record of an exception, 2 to 5 KiB,
+//! below the stack pointer of the thread that faulted: with Go into the stack of another
+//! goroutine (B4), and after a stack overflow nowhere, which ends the process before its
+//! handler. Only a debugger hears of the exception before that. So the supervisor is the
+//! debugger of a process with a SIGSEGV or SIGBUS handler on another stack, and all it does with a fault of guest code
 //! is to move the thread to `Entry::code` on its own Windows stack, with the record beside
 //! its context; the rest happens there (engine-cpu, `winlinux_debug_entry`).
 //!
@@ -173,6 +174,11 @@ fn events(p: &Owned, d: &Owned, e: &Entry) {
 /// A fault of guest code in thread `tid`: lets it go on in `e.code`. None: not one of guest
 /// code, it goes its usual way.
 fn redirect(p: &Owned, tid: usize, r: &EXCEPTION_RECORD, e: &Entry) -> Option<()> {
+    // ptrace's single step: the in-process handler keeps the trap flag, which a moved thread loses
+    // shortcut: its record is written on the guest stack, matters for a debugger on Go programs
+    if r.ExceptionCode == STATUS_SINGLE_STEP {
+        return None;
+    }
     let read = |at: u64| {
         let mut v = 0u64;
         // SAFETY: the system checks the source; the destination is a local.
@@ -206,7 +212,7 @@ fn redirect(p: &Owned, tid: usize, r: &EXCEPTION_RECORD, e: &Entry) -> Option<()
         VirtualQueryEx(p.0, f.context.Rip as _, &mut mbi, size_of_val(&mbi));
         if mbi.Type == MEM_IMAGE {
             // moved there since the fault, to take a signal: it will come back to it
-            let moved = f.context.Rip == e.moved && r.ExceptionCode != STATUS_SINGLE_STEP;
+            let moved = f.context.Rip == e.moved;
             return moved.then_some(());
         }
         // the thread is still behind the int3; a handler gets the int3's address, as Windows

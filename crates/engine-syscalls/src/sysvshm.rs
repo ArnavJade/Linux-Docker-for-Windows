@@ -314,8 +314,8 @@ pub fn shmctl(p: &Process, id: i32, cmd: u64, buf: u64) -> R<u64> {
         return Ok(g.t.segs.iter().rposition(|s| s.p.id != 0).unwrap_or(0) as u64);
     }
     let i = match cmd {
-        13 | 15 => Some(id as usize)
-            .filter(|&i| i < SEGS && g.t.segs[i].p.id != 0)
+        13 | 15 => Some(id as usize % SEGS)
+            .filter(|&i| id >= 0 && g.t.segs[i].p.id != 0)
             .ok_or(EINVAL)?,
         _ => g.seg(id)?,
     };

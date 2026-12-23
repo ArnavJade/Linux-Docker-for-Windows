@@ -360,7 +360,9 @@ fn sealed() {
 
 fn barrier() {
     let call = |cmd, flags| sys(324, [cmd, flags, 0, 0, 0, 0]);
-    assert_eq!(call(0, 0) & 24, 24);
+    assert_eq!(call(0, 0) & 31, 31);
+    // GLOBAL, REGISTER_GLOBAL_EXPEDITED, GLOBAL_EXPEDITED
+    assert_eq!((call(1, 0), call(4, 0), call(2, 0)), (0, 0, 0));
     assert_eq!((call(0, 1), call(1 << 20, 0)), (-EINVAL, -EINVAL));
     assert_eq!((call(8, 0), call(16, 0), call(8, 0)), (-EPERM, 0, 0));
 }

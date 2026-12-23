@@ -16,6 +16,8 @@
 //! readers poll (2 ms) instead of waiting on an event; fork copies the watches and
 //! starts the child's queue empty.
 use crate::Process;
+use crate::signal::SigInfo;
+use crate::vfs::{FileKind, OpenFile};
 use engine_abi::errno::*;
 use engine_vfs::named::CreateFileMappingW;
 use std::collections::{BTreeMap, VecDeque};
@@ -385,6 +387,105 @@ pub fn renamed(
     emit_self(IN_MOVE_SELF, s.0);
     if let Some(v) = dst {
         gone(&v);
+    }
+}
+
+// ---- dnotify: fcntl(F_NOTIFY) on a directory, told by a signal ----
+
+const DN_MULTISHOT: u32 = 0x8000_0000;
+
+struct Dnotify {
+    file: Weak<OpenFile>,
+    fd: i32,
+    dn: u32,
+    /// Has one watch, on the directory.
+    watch: Inotify,
+}
+
+static DNOTIFY: Mutex<Vec<Dnotify>> = Mutex::new(Vec::new());
+
+/// Sets what `f` (descriptor `fd`) is told of; no events: nothing any more.
+/// shortcut: a thread looks every 10 ms, and a forked child is not told.
+pub fn dnotify(p: &Process, f: &Arc<OpenFile>, fd: i32, dn: u32) -> Result<(), i32> {
+    let key = match &f.kind {
+        FileKind::Dir { node, .. } => node.as_ref().map(|n| n.st_ino()),
+        _ => return Err(ENOTDIR),
+    };
+    // (DN_* bit, the inotify events it stands for)
+    let mask = [
+        (1, IN_ACCESS),
+        (2, IN_MODIFY),
+        (4, IN_CREATE | IN_MOVED_TO),
+        (8, IN_DELETE | IN_MOVED_FROM),
+        (0x10, IN_MOVED_FROM | IN_MOVED_TO),
+        (0x20, IN_ATTRIB),
+    ]
+    .iter()
+    .filter(|(bit, _)| dn & bit != 0)
+    .fold(0, |m, (_, events)| m | events);
+    let mut all = DNOTIFY.lock().unwrap();
+    all.retain(|d| !std::ptr::eq(d.file.as_ptr(), Arc::as_ptr(f)));
+    // shortcut: a directory of /proc or /sys is accepted and says nothing
+    let (false, Some(key)) = (mask == 0, key) else {
+        return Ok(());
+    };
+    let watch = Inotify::new();
+    watch.add(key, mask)?;
+    if f.sigio.id.load(SeqCst) == 0 {
+        f.sigio.own(p, 1, p.pid)?;
+    }
+    if all.is_empty() {
+        std::thread::spawn(tell_dnotify);
+    }
+    all.push(Dnotify {
+        file: Arc::downgrade(f),
+        fd,
+        dn,
+        watch,
+    });
+    Ok(())
+}
+
+/// Sends the signals, as long as anything is watched.
+fn tell_dnotify() {
+    loop {
+        std::thread::sleep(Duration::from_millis(10));
+        let mut told = Vec::new();
+        let mut all = DNOTIFY.lock().unwrap();
+        all.retain(|d| {
+            let Some(f) = d.file.upgrade() else {
+                return false;
+            };
+            let mut s = d.watch.0.lock().unwrap();
+            s.pump();
+            let happened = s.q.drain(..).any(|e| e.mask != IN_IGNORED);
+            if happened {
+                told.push((f, d.fd));
+            }
+            !happened || d.dn & DN_MULTISHOT != 0
+        });
+        let done = all.is_empty();
+        drop(all);
+        if let Some(p) = process() {
+            for (f, fd) in told {
+                let info = match f.sigio.sig.load(SeqCst) {
+                    0 => SigInfo {
+                        code: crate::timer::SI_KERNEL,
+                        ..SigInfo::user(29, 0)
+                    },
+                    // POLL_MSG; si_band = POLLIN | POLLRDNORM lies where si_pid does
+                    sig => SigInfo {
+                        code: 3,
+                        status: fd,
+                        ..SigInfo::user(sig, 0x41)
+                    },
+                };
+                crate::sigsend::tell_owner(&p, &f, info);
+            }
+        }
+        if done {
+            return;
+        }
     }
 }
 

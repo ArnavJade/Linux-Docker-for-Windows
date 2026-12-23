@@ -863,6 +863,15 @@ impl Process {
     }
 }
 
+/// A handler on another stack for SIGSEGV or SIGBUS expects to run when the stack is used
+/// up, and Go expects it on stacks of a few KiB: `watch_faults`.
+pub fn wants_watch(sig: usize, a: &KSigaction) -> bool {
+    matches!(sig, 7 | 11)
+        && a.handler > 1
+        && a.flags & SA_ONSTACK != 0
+        && !engine_cpu::a64::active()
+}
+
 /// sigaltstack(ss, old_ss).
 pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
     let (sp, size, flags) = ALTSTACK.get();

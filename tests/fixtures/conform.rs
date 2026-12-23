@@ -523,6 +523,9 @@ fn procfs() {
 
 /// One look each at calls whose checks or answers were wrong once.
 fn small() {
+    // kcmp of one file with itself: 0, or EPERM under Docker's default profile
+    let me = std::process::id() as usize;
+    assert!(matches!(sc(312, &[me, me, 0, 1, 1]), Ok(0) | Err(EPERM)));
     let bad = usize::MAX;
     let mut b = [0u64; 32];
     let at = b.as_mut_ptr() as usize;

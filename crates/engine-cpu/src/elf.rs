@@ -40,20 +40,6 @@ pub fn is_arm64(data: &[u8]) -> bool {
     data.get(18..20) == Some(&header::EM_AARCH64.to_le_bytes())
 }
 
-/// Was it linked by Go's linker? It leaves a note of its own (the build id).
-pub fn is_go(data: &[u8]) -> bool {
-    Elf::parse(data).is_ok_and(|e| {
-        let notes = e.program_headers.iter().filter(|p| p.p_type == ph::PT_NOTE);
-        notes.into_iter().any(|p| {
-            let at = p.p_offset as usize;
-            let n = at
-                .checked_add(p.p_filesz as usize)
-                .and_then(|e| data.get(at..e));
-            n.is_some_and(|n| n.windows(8).any(|w| w == b"\x04\0\0\0Go\0\0"))
-        })
-    })
-}
-
 /// The PT_LOAD segments by address; EINVAL for one that would lead out of its own memory or
 /// the address space.
 fn segments<'a>(elf: &'a Elf) -> Result<Vec<&'a goblin::elf::ProgramHeader>, i32> {

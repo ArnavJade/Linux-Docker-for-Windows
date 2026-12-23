@@ -120,7 +120,7 @@ pub fn watch_async(p: &Arc<Process>, f: &Arc<OpenFile>, fd: u32) {
                 return None::<()>;
             }
             let ready = crate::events::readiness(&f, 1) != 0;
-            let (id, sig) = (f.sigio.id.load(SeqCst), f.sigio.sig.load(SeqCst));
+            let sig = f.sigio.sig.load(SeqCst);
             let info = match sig {
                 0 => SigInfo {
                     code: crate::timer::SI_KERNEL,
@@ -133,14 +133,8 @@ pub fn watch_async(p: &Arc<Process>, f: &Arc<OpenFile>, fd: u32) {
                     ..SigInfo::user(sig, 0x41)
                 },
             };
-            if ready && !was && id != 0 {
-                let _ = match f.sigio.kind.load(SeqCst) {
-                    0 => to_thread(&p, None, id as i32, info, true),
-                    1 => to_process(&p, id, info),
-                    _ => (crate::proctab::list().iter())
-                        .filter(|i| i.pgid == id)
-                        .try_for_each(|i| to_process(&p, i.pid, info)),
-                };
+            if ready && !was {
+                tell_owner(&p, &f, info);
             }
             was = ready;
             let next = Instant::now() + Duration::from_millis(100);
@@ -151,6 +145,20 @@ pub fn watch_async(p: &Arc<Process>, f: &Arc<OpenFile>, fd: u32) {
             }
         }
     });
+}
+
+/// `info` to whoever owns `f` (F_SETOWN), if anybody does.
+pub(crate) fn tell_owner(p: &Process, f: &OpenFile, info: SigInfo) {
+    let id = f.sigio.id.load(SeqCst);
+    if id != 0 {
+        let _ = match f.sigio.kind.load(SeqCst) {
+            0 => to_thread(p, None, id as i32, info, true),
+            1 => to_process(p, id, info),
+            _ => (crate::proctab::list().iter())
+                .filter(|i| i.pgid == id)
+                .try_for_each(|i| to_process(p, i.pid, info)),
+        };
+    }
 }
 
 pub fn kill(p: &Process, pid: i32, sig: u64) -> R<u64> {
