@@ -1,0 +1,447 @@
+//! One table per instruction group: an instruction word (from the assembler), the inputs
+//! and what the Arm ARM says comes out.
+use super::decode::decode;
+use super::{Regs, exec};
+
+fn step(r: &mut Regs, word: u32) {
+    let i = decode(word);
+    if let Err(f) = exec::exec(r, &i, 0x1000) {
+        panic!("{word:#010x}: fault {:#x} at {:#x}", f.code, f.addr);
+    }
+}
+
+const ANY: u32 = 16;
+
+#[test]
+#[rustfmt::skip]
+fn integer() {
+    const MAX: u64 = u64::MAX;
+    const TOP: u64 = 1 << 63;
+    const X0: u64 = 0x1111_2222_3333_4444;
+    // (word, x1, x2, x3 (also sp), nzcv before, x0 after, nzcv after)
+    let t: &[(u32, u64, u64, u64, u32, u64, u32)] = &[
+        (0xab020020, MAX, 1, 0, 0, 0, 6),                   // adds
+        (0xab020020, TOP - 1, 1, 0, 0, TOP, 9),
+        (0x2b020020, 0xffff_ffff, 1, 0, 0, 0, 6),           // adds w
+        (0x2b020020, 0x8000_0000, 0x8000_0000, 0, 0, 0, 7),
+        (0xeb020020, 5, 5, 0, 0, 0, 6),                     // subs
+        (0xeb020020, 0, 1, 0, 0, MAX, 8),
+        (0x9a020020, 1, 2, 0, 2, 4, ANY),                   // adc
+        (0xfa020020, 5, 3, 0, 0, 1, 2),                     // sbcs
+        (0x910043e0, 0, 0, 0x1000, 0, 0x1010, ANY),         // add x0, sp, #16
+        (0x8b228820, 100, 0xff, 0, 0, 96, ANY),             // add, sxtb #2
+        (0xcb820c20, 0, -16i64 as u64, 0, 0, 2, ANY),       // sub, asr #3
+        (0x92089c20, 0x1234567890abcdef, 0, 0, 0, 0x120056009000cd00, ANY), // and imm
+        (0x32010420, 0xffff_ffff_0000_0010, 0, 0, 0, 0x8000_0011, ANY),     // orr w imm
+        (0xcae22020, 0, 0xff, 0, 0, 0x00ff_ffff_ffff_ffff, ANY),            // eon, ror #8
+        (0x8a221020, 0xff, 3, 0, 0, 0xcf, ANY),             // bic, lsl #4
+        (0xd2a24680, 0, 0, 0, 0, 0x1234_0000, ANY),         // movz
+        (0x12800000, 0, 0, 0, 0, 0xffff_ffff, ANY),         // movn w
+        (0xf2d7dde0, 0, 0, 0, 0, 0x1111_beef_3333_4444, ANY), // movk
+        (0xd3485c20, 0x12345678, 0, 0, 0, 0x3456, ANY),     // ubfx
+        (0x93483c20, 0x8000, 0, 0, 0, -128i64 as u64, ANY), // sbfx
+        (0xb37c1c20, 0xab, 0, 0, 0, 0x1111_2222_3333_4ab4, ANY), // bfi
+        (0x531c6c20, 0xf000_0001, 0, 0, 0, 0x10, ANY),      // lsl w
+        (0x937cfc20, TOP, 0, 0, 0, -8i64 as u64, ANY),      // asr #60
+        (0x93c22020, 0x11, 0xaabbccdd_eeff0011, 0, 0, 0x11aabbcc_ddeeff00, ANY), // extr
+        (0x9ac22020, 1, 65, 0, 0, 2, ANY),                  // lslv
+        (0x1ac22c20, 1, 1, 0, 0, 0x8000_0000, ANY),         // rorv w
+        (0x9ac20820, 7, 0, 0, 0, 0, ANY),                   // udiv by zero
+        (0x9ac20820, 100, 7, 0, 0, 14, ANY),
+        (0x9ac20c20, -7i64 as u64, 2, 0, 0, -3i64 as u64, ANY), // sdiv
+        (0x9ac20c20, TOP, MAX, 0, 0, TOP, ANY),
+        (0x1ac20c20, 0x8000_0000, 0xffff_ffff, 0, 0, 0x8000_0000, ANY),
+        (0x9b020c20, 3, 4, 5, 0, 17, ANY),                  // madd
+        (0x1b028c20, 3, 4, 5, 0, 0xffff_fff9, ANY),         // msub w
+        (0x9b220c20, 0xffff_fffe, 3, 10, 0, 4, ANY),        // smaddl
+        (0x9ba27c20, 0xffff_ffff, 2, 0, 0, 0x1_ffff_fffe, ANY), // umull
+        (0x9b427c20, MAX, 2, 0, 0, MAX, ANY),               // smulh
+        (0x9bc27c20, MAX, 2, 0, 0, 1, ANY),                 // umulh
+        (0x5ac00020, 1, 0, 0, 0, 0x8000_0000, ANY),         // rbit w
+        (0xdac00c20, 0x0102030405060708, 0, 0, 0, 0x0807060504030201, ANY), // rev
+        (0xdac00420, 0x0102030405060708, 0, 0, 0, 0x0201040306050807, ANY), // rev16
+        (0xdac00820, 0x0102030405060708, 0, 0, 0, 0x0403020108070605, ANY), // rev32
+        (0xdac01020, 1, 0, 0, 0, 63, ANY),                  // clz
+        (0xdac01020, 0, 0, 0, 0, 64, ANY),
+        (0x5ac01420, 0xffff_0000, 0, 0, 0, 15, ANY),        // cls w
+        // CRC-32 and CRC-32C without the inversions of the usual checksum
+        (0x1ac24020, 0xffff_ffff, 0x61, 0, 0, 0x1748_41bc, ANY), // crc32b "a"
+        (0x9ac24c20, 0xffff_ffff, 0x3837363534333231, 0, 0, 0x651f_2550, ANY), // crc32x
+        (0x1ac25820, 0xffff_ffff, 0x34333231, 0, 0, 0x09c5_0b11, ANY), // crc32cw "1234"
+        (0x9a820020, 1, 2, 0, 4, 1, ANY),                   // csel eq
+        (0x9a820020, 1, 2, 0, 0, 2, ANY),
+        (0x9a821420, 1, 2, 0, 4, 3, ANY),                   // csinc ne
+        (0xda82b020, 1, 2, 0, 8, 1, ANY),                   // csinv lt
+        (0xda82b020, 1, 2, 0, 0, !2, ANY),
+        (0xda82a420, 1, 2, 0, 8, -2i64 as u64, ANY),        // csneg ge
+        (0xfa420024, 5, 3, 0, 0, X0, 4),                    // ccmp, condition false
+        (0xfa420024, 5, 3, 0, 4, X0, 2),                    // ccmp, true
+        (0x3a431822, 0xffff_fffd, 0, 0, 0, X0, 6),          // ccmn w
+        (0x3a431822, 0, 0, 0, 4, X0, 2),
+    ];
+    for &(word, x1, x2, x3, nzcv, x0, after) in t {
+        let mut r = Regs::default();
+        r.x[..4].copy_from_slice(&[X0, x1, x2, x3]);
+        r.set_sp(x3);
+        r.nzcv = nzcv;
+        step(&mut r, word);
+        assert_eq!(r.x[0], x0, "{word:#010x} x1={x1:#x} x2={x2:#x}");
+        if after != ANY {
+            assert_eq!(r.nzcv, after, "{word:#010x} x1={x1:#x} flags");
+        }
+    }
+}
+
+#[test]
+fn load_store() {
+    let mut mem = [0u64; 8];
+    let base = mem.as_mut_ptr() as u64 + 16;
+    let fill = |mem: &mut [u64; 8]| {
+        *mem = [
+            1,
+            2,
+            0x8877_6655_4433_2211,
+            0x1122_3344_8000_0000,
+            5,
+            6,
+            7,
+            8,
+        ]
+    };
+    let mut go = |word: u32, x2: u64| {
+        fill(&mut mem);
+        let mut r = Regs::default();
+        r.x[1] = base;
+        r.x[2] = x2;
+        step(&mut r, word);
+        (r.x[0], r.x[1].wrapping_sub(base) as i64, r.x[2], mem)
+    };
+    let q = 0x8877_6655_4433_2211u64;
+    assert_eq!(go(0xf9400020, 0).0, q); // ldr x
+    assert_eq!(go(0xb9400420, 0).0, 0x8877_6655); // ldr w, #4
+    assert_eq!(go(0x39800420, 0).0, 0x22); // ldrsb
+    assert_eq!(go(0x79c00420, 0).0, 0x4433); // ldrsh w
+    assert_eq!(go(0xb8804420, 0).1, 4); // ldrsw, post-index
+    assert_eq!(go(0xf8408c20, 0).0, 0x1122_3344_8000_0000); // ldr, pre-index
+    assert_eq!(go(0xf862d820, 1).0, 0x1122_3344_8000_0000); // ldr [x1, w2, sxtw #3]
+    assert_eq!(go(0xf85f8020, 0).0, 2); // ldur, #-8
+    assert_eq!(go(0xb9000420, 0).3[2], 0x0000_0000_4433_2211); // str w, #4
+    let (_, wb, _, m) = go(0x38001420, 0); // strb, post-index
+    assert_eq!((wb, m[2]), (1, q & !0xff));
+    let r = go(0xa9400820, 0); // ldp
+    assert_eq!((r.0, r.2), (q, 0x1122_3344_8000_0000));
+    let r = go(0x69400820, 0); // ldpsw
+    assert_eq!((r.0, r.2), (0x4433_2211, 0xffff_ffff_8877_6655));
+    let (_, wb, _, m) = go(0x29bf0820, 9); // stp w0, w2, pre-index
+    assert_eq!((wb, m[1]), (-8, 9 << 32));
+    // LSE: the old value comes back, the new one is in memory
+    let r = go(0xf8220020, 1); // ldadd x2, x0
+    assert_eq!((r.0, r.3[2]), (q, q + 1));
+    let r = go(0x38221020, 0x01); // ldclrb
+    assert_eq!((r.0, r.3[2]), (0x11, q & !0xff | 0x10));
+    let r = go(0xb8e23020, 0x44); // ldsetal w
+    assert_eq!((r.0, r.3[2]), (0x4433_2211, q | 0x44));
+    let r = go(0x78225020, 0x8000); // ldsminh: signed
+    assert_eq!((r.0, r.3[2] as u16), (0x2211, 0x8000));
+    let r = go(0xf8226020, 1); // ldumax: unsigned
+    assert_eq!((r.0, r.3[2]), (q, q));
+    let r = go(0xf8228020, 7); // swp
+    assert_eq!((r.0, r.3[2]), (q, 7));
+}
+
+#[test]
+fn exclusive_and_cas() {
+    #[repr(align(16))]
+    struct M([u64; 2]);
+    let mut mem = M([10, 20]);
+    let p = mem.0.as_mut_ptr();
+    let mut r = Regs::default();
+    r.x[1] = p as u64;
+    // SAFETY (all reads and writes below): p points at the two words.
+    let read = || unsafe { p.cast::<[u64; 2]>().read_volatile() };
+    r.x[2] = 11;
+    step(&mut r, 0xc8037c22); // stxr without ldxr fails
+    assert_eq!((r.x[3], read()), (1, [10, 20]));
+    step(&mut r, 0xc85f7c20); // ldxr
+    step(&mut r, 0xc8037c22);
+    assert_eq!((r.x[0], r.x[3], read()), (10, 0, [11, 20]));
+    step(&mut r, 0xc85f7c20);
+    unsafe { p.write_volatile(99) }; // another thread
+    step(&mut r, 0xc8037c22);
+    assert_eq!((r.x[3], read()), (1, [99, 20]));
+    step(&mut r, 0xc87f8820); // ldaxp x0, x2
+    assert_eq!((r.x[0], r.x[2]), (99, 20));
+    (r.x[4], r.x[5]) = (1, 2);
+    step(&mut r, 0xc8239424); // stlxp
+    assert_eq!((r.x[3], read()), (0, [1, 2]));
+    (r.x[2], r.x[3]) = (5, 6);
+    step(&mut r, 0xc8a27c23); // cas x2, x3: not equal, x2 gets the old value
+    assert_eq!((r.x[2], read()), (1, [1, 2]));
+    step(&mut r, 0xc8a27c23); // equal now
+    assert_eq!(read(), [6, 2]);
+    (r.x[2], r.x[3], r.x[4], r.x[5]) = (6, 2, 7, 8);
+    step(&mut r, 0x48227c24); // casp
+    assert_eq!(read(), [7, 8]);
+}
+
+#[test]
+#[rustfmt::skip]
+fn floating_point() {
+    let d = f64::to_bits;
+    let s = |v: f32| v.to_bits() as u64;
+    let nan = 0x7ff8_0000_0000_0000u64;
+    // (word, d1, d2, d3, d0 after)
+    let t: &[(u32, u64, u64, u64, u64)] = &[
+        (0x1e622820, d(1.5), d(2.25), 0, d(3.75)),                  // fadd
+        (0x1e223820, s(1.0), s(0.5), 0, s(0.5)),                    // fsub s zeroes above
+        (0x1e620820, d(f64::INFINITY), 0, 0, nan),                  // inf * 0: default NaN
+        (0x1e621820, d(1.0), 0, 0, d(f64::INFINITY)),               // fdiv
+        (0x1e61c020, d(-1.0), 0, 0, nan),                           // fsqrt
+        // (1+2^-30)(1-2^-30)-1 is -2^-60 only if not rounded in between
+        (0x1f420c20, 0x3ff0_0000_0040_0000, 0x3fef_ffff_ff80_0000, d(-1.0), 0xbc30_0000_0000_0000),
+        (0x1f228c20, s(2.0), s(3.0), s(1.0), s(5.0)),               // fnmsub: n*m - a
+        (0x1e625820, d(0.0), d(-0.0), 0, d(-0.0)),                  // fmin of zeroes
+        (0x1e625820, nan, d(1.0), 0, nan),
+        (0x1e627820, nan, d(1.0), 0, d(1.0)),                       // fminnm
+        (0x1e224820, s(-0.0), s(0.0), 0, s(0.0)),                   // fmax
+        (0x1e625820, 0x7ff0_0000_0000_0001, d(1.0), 0, 0x7ff8_0000_0000_0001), // quieted
+        (0x1e614020, d(1.0), 0, 0, d(-1.0)),                        // fneg
+        (0x1e20c020, s(-2.0), 0, 0, s(2.0)),                        // fabs
+        (0x1e624020, d(0.1), 0, 0, s(0.1)),                         // fcvt s, d
+        (0x1e22c020, s(1.5), 0, 0, d(1.5)),                         // fcvt d, s
+        (0x1e23c020, s(1.0), 0, 0, 0x3c00),                         // fcvt h, s
+        (0x1e23c020, s(65536.0), 0, 0, 0x7c00),
+        (0x1ee24020, 0xc000, 0, 0, s(-2.0)),                        // fcvt s, h
+        (0x1e644020, d(2.5), 0, 0, d(2.0)),                         // frintn
+        (0x1e264020, s(2.5), 0, 0, s(3.0)),                         // frinta
+        (0x1e654020, d(-0.5), 0, 0, d(-1.0)),                       // frintm
+        (0x1e709000, 0, 0, 0, d(-2.5)),                             // fmov imm
+    ];
+    for &(word, a, b, c, out) in t {
+        let mut r = Regs::default();
+        (r.v[0], r.v[1], r.v[2], r.v[3]) = (u128::MAX, a as u128, b as u128, c as u128);
+        step(&mut r, word);
+        assert_eq!(r.v[0], out as u128, "{word:#010x} {a:#x} {b:#x}");
+    }
+    // to and from general registers, with saturation
+    let to_int = |word: u32, v: u64| {
+        let mut r = Regs::default();
+        r.v[1] = v as u128 | (77u128 << 64);
+        step(&mut r, word);
+        r.x[0]
+    };
+    assert_eq!(to_int(0x1e780020, d(-1.9)), 0xffff_ffff); // fcvtzs w
+    assert_eq!(to_int(0x1e780020, d(1e30)), 0x7fff_ffff);
+    assert_eq!(to_int(0x1e780020, nan), 0);
+    assert_eq!(to_int(0x9e790020, d(-5.0)), 0); // fcvtzu
+    assert_eq!(to_int(0x9e640020, d(2.5)), 3); // fcvtas
+    assert_eq!(to_int(0x9e640020, d(-2.5)), -3i64 as u64);
+    assert_eq!(to_int(0x1e300020, s(-1.5)), 0xffff_fffe); // fcvtms
+    assert_eq!(to_int(0x9e58e020, d(1.5)), 384); // fcvtzs #8
+    assert_eq!(to_int(0x9e660020, 42), 42); // fmov x0, d1
+    assert_eq!(to_int(0x9eae0020, 0), 77); // fmov x0, v1.d[1]
+    let from_int = |word: u32, v: u64| {
+        let mut r = Regs::default();
+        r.x[1] = v;
+        step(&mut r, word);
+        r.v[0]
+    };
+    assert_eq!(from_int(0x9e620020, -3i64 as u64), d(-3.0) as u128); // scvtf
+    assert_eq!(from_int(0x1e230020, 0xffff_ffff), 0x4f80_0000); // ucvtf s, w
+    assert_eq!(from_int(0x1e42f020, 24), d(1.5) as u128); // scvtf #4
+    assert_eq!(from_int(0x9e670020, 42), 42); // fmov d0, x1
+    let flags = |word: u32, a: u64, b: u64, before: u32| {
+        let mut r = Regs::default();
+        (r.v[1], r.v[2], r.nzcv) = (a as u128, b as u128, before);
+        step(&mut r, word);
+        r.nzcv
+    };
+    assert_eq!(flags(0x1e622020, d(1.0), d(2.0), 0), 8); // fcmp
+    assert_eq!(flags(0x1e622020, d(2.0), d(2.0), 0), 6);
+    assert_eq!(flags(0x1e622020, d(3.0), d(2.0), 0), 2);
+    assert_eq!(flags(0x1e622020, nan, d(2.0), 0), 3);
+    assert_eq!(flags(0x1e202038, s(-1.0), 0, 0), 8); // fcmpe #0.0
+    assert_eq!(flags(0x1e620428, d(1.0), d(1.0), 0), 8); // fccmp, condition false
+    let mut r = Regs::default();
+    (r.v[1], r.v[2]) = (1, 2);
+    step(&mut r, 0x1e62cc20); // fcsel gt, flags clear
+    assert_eq!(r.v[0], 1);
+}
+
+fn b16(b: [u8; 16]) -> u128 {
+    u128::from_le_bytes(b)
+}
+fn h8(v: [u16; 8]) -> u128 {
+    v.iter().rev().fold(0, |a, &x| a << 16 | x as u128)
+}
+fn s4(v: [u32; 4]) -> u128 {
+    v.iter().rev().fold(0, |a, &x| a << 32 | x as u128)
+}
+fn d2(v: [u64; 2]) -> u128 {
+    v[0] as u128 | (v[1] as u128) << 64
+}
+fn f4(v: [f32; 4]) -> u128 {
+    s4(v.map(f32::to_bits))
+}
+fn fd(v: [f64; 2]) -> u128 {
+    d2(v.map(f64::to_bits))
+}
+const fn iota(from: u8) -> [u8; 16] {
+    let mut b = [0; 16];
+    let mut i = 0;
+    while i < 16 {
+        b[i] = from + i as u8;
+        i += 1;
+    }
+    b
+}
+
+#[test]
+#[rustfmt::skip]
+fn simd() {
+    let a = b16(iota(0));
+    let b = b16(iota(16));
+    let ff = b16([0xff; 16]);
+    let n = |v: i32| v as u32;
+    // (word, v0 before, v1, v2, v0 after)
+    let t: &[(u32, u128, u128, u128, u128)] = &[
+        (0x4e228420, 0, a, a, b16(iota(0).map(|x| 2 * x))),                 // add 16b
+        (0x6ea28420, 0, 0, s4([1; 4]), ff),                                 // sub 4s
+        (0x4e629c20, 0, h8([300; 8]), h8([300; 8]), h8([24464; 8])),        // mul 8h
+        (0x4ea29420, s4([1; 4]), s4([2; 4]), s4([3; 4]), s4([7; 4])),       // mla 4s
+        (0x0e220c20, ff, b16([0x7f; 16]), b16([1; 16]), d2([0x7f7f7f7f7f7f7f7f, 0])), // sqadd 8b
+        (0x2e222c20, ff, b16([1; 16]), b16([2; 16]), 0),                    // uqsub
+        (0x6e228c20, 0, a, a, ff),                                          // cmeq
+        (0x6ea23420, 0, s4([1, 5, n(-1), 0]), s4([2, 4, 1, 0]), s4([0, !0, !0, 0])), // cmhi
+        (0x6e226420, 0, a, b, b),                                           // umax
+        (0x0e626c20, 0, h8([0xffff; 8]), h8([1; 8]), d2([!0, 0])),          // smin 4h
+        (0x4e22bc20, 0, a, b, b16([1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61])), // addp
+        (0x6ea2a420, 0, s4([1, 9, 3, 4]), s4([8, 2, 6, 7]), s4([9, 4, 8, 7])), // umaxp
+        (0x4ea24420, 0, s4([n(-8), 8, 1, 1]), s4([n(-1), n(-1), 4, 32]), s4([n(-4), 4, 16, 0])), // sshl
+        (0x6ee24420, 0, d2([1, 256]), d2([4, -4i64 as u64]), d2([16, 16])), // ushl
+        (0x4e221c20, 0, ff, a, a),                                          // and
+        (0x6e221c20, 0, a, a, 0),                                           // eor
+        (0x6e621c20, 0x0f, a | 0x5a, 0xa5, 0xaa),                           // bsl
+        (0x2ea21c20, 0xf0, 0x0f, 0x0f, 0xff),                               // bit
+        (0x2e220020, 0, ff, ff, h8([0x1fe; 8])),                            // uaddl
+        (0x4e623020, 0, s4([10; 4]), h8([0, 0, 0, 0, 1, 0xffff, 2, 3]), s4([9, 11, 8, 7])), // ssubw2
+        (0x2ea28020, d2([1, 1]), s4([3, 4, 9, 9]), s4([5, 6, 9, 9]), d2([16, 25])), // umlal
+        (0x0e22e020, 0, 3, 3, 5),                                           // pmull 8b
+        (0x0e224020, ff, h8([0x1200; 8]), h8([0x0134; 8]), d2([0x1313131313131313, 0])), // addhn
+        (0x4e200820, 0, a, 0, b16([7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8])), // rev64
+        (0x4e205820, 0, ff, 0, b16([8; 16])),                               // cnt
+        (0x4ea0b820, 0, s4([n(-5), 5, n(i32::MIN), 0]), 0, s4([5, 5, n(i32::MIN), 0])), // abs
+        (0x6ee0b820, 0, d2([1, 0]), 0, d2([!0, 0])),                        // neg
+        (0x4e209820, 0, a, 0, 0xff),                                        // cmeq #0
+        (0x0e212820, ff, h8([0x1234; 8]), 0, d2([0x3434343434343434, 0])),  // xtn
+        (0x2e212820, ff, h8([0xffff, 300, 7, 0, 0, 0, 0, 0]), 0, 0x07ff00), // sqxtun
+        (0x2e213820, 0, 0x0201, 0, h8([0x100, 0x200, 0, 0, 0, 0, 0, 0])),   // shll
+        (0x6e202820, 0, a, 0, h8([1, 5, 9, 13, 17, 21, 25, 29])),           // uaddlp
+        (0x4e303820, ff, ff, 0, 0xfff0),                                    // saddlv
+        (0x4eb1b820, ff, s4([1, 2, 3, 4]), 0, 10),                          // addv
+        (0x6e30a820, ff, a, 0, 15),                                         // umaxv
+        (0x5ef1b820, ff, d2([1, 2]), 0, 3),                                 // addp d
+        (0x0e0c0420, ff, s4([1, 2, 3, 4]), 0, d2([0x0000_0002_0000_0002, 0])), // dup 2s
+        (0x6e1f0420, 0, 0xab, 0, 0xab << 120),                              // ins b[15], b[0]
+        (0x4e023820, 0, a, b, b16([0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23])), // zip1
+        (0x4e827820, 0, s4([0, 1, 2, 3]), s4([4, 5, 6, 7]), s4([2, 6, 3, 7])), // zip2
+        (0x4e421820, 0, h8([0, 1, 2, 3, 4, 5, 6, 7]), h8([8, 9, 10, 11, 12, 13, 14, 15]), h8([0, 2, 4, 6, 8, 10, 12, 14])), // uzp1
+        (0x4e025820, 0, a, b, b16([1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31])), // uzp2
+        (0x4e822820, 0, s4([0, 1, 2, 3]), s4([4, 5, 6, 7]), s4([0, 4, 2, 6])), // trn1
+        (0x0e026820, ff, a, b, d2([0x17_07_15_05_13_03_11_01, 0])),         // trn2 8b
+        (0x6e022820, 0, a, b, b16(iota(5))),                                // ext #5
+        (0x4e020020, ff, b, b16([15, 0, 1, 16, 255, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]), b16([31, 16, 17, 0, 0, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18])), // tbl
+        (0x4e021020, b16([9; 16]), b, b16([0, 200, 0, 200, 0, 200, 0, 200, 0, 200, 0, 200, 0, 200, 0, 200]), b16([16, 9, 16, 9, 16, 9, 16, 9, 16, 9, 16, 9, 16, 9, 16, 9])), // tbx
+        (0x4f02e740, 0, 0, 0, b16([0x5a; 16])),                             // movi 16b
+        (0x6f05e4a0, 0, 0, 0, d2([0xff00ff0000ff00ff; 2])),                 // movi 2d
+        (0x6f002420, 0, 0, 0, s4([!0x100; 4])),                             // mvni
+        (0x4f047400, s4([1; 4]), 0, 0, s4([0x8000_0001; 4])),               // orr imm
+        (0x4f03f600, 0, 0, 0, f4([1.0; 4])),                                // fmov imm
+        (0x4f235420, 0, s4([1, 2, 3, 0x2000_0001]), 0, s4([8, 16, 24, 8])), // shl
+        (0x4f110420, 0, h8([0x8000, 0x7fff, 0, 0, 0, 0, 0, 0]), 0, h8([0xffff, 0, 0, 0, 0, 0, 0, 0])), // sshr
+        (0x6f400420, ff, ff, 0, 0),                                         // ushr #64
+        (0x6f3c1420, s4([1; 4]), s4([32; 4]), 0, s4([3; 4])),               // usra
+        (0x0f0f2420, ff, b16([0xfd; 16]), 0, d2([0xffff_ffff_ffff_ffff, 0])), // srshr: -3 -> -1
+        (0x6f485420, d2([0xabcd; 2]), d2([1, 2]), 0, d2([0x1cd, 0x2cd])),   // sli
+        (0x6f0c4420, b16([0xab; 16]), b16([0xcd; 16]), 0, b16([0xac; 16])), // sri
+        (0x0f0c8420, ff, h8([0x1234; 8]), 0, d2([0x2323232323232323, 0])),  // shrn
+        (0x4f088c20, 7, h8([0x1280; 8]), 0, d2([7, 0x1313131313131313])),   // rshrn2
+        (0x2f0e8420, 0, h8([0xfff0, 0x4000, 40, 0, 0, 0, 0, 0]), 0, 0x0a_ff_00), // sqshrun
+        (0x0f08a420, 0, 0x80, 0, 0xff80),                                   // sshll
+        (0x6f21a420, 0, s4([0, 0, 5, 0x8000_0000]), 0, d2([10, 0x1_0000_0000])), // ushll2
+        (0x2f0b7420, 0, 0x0140, 0, 0x08ff),                                 // uqshl
+        (0x4e22d420, 0, f4([1.0, 2.0, 3.0, 4.0]), f4([0.5; 4]), f4([1.5, 2.5, 3.5, 4.5])), // fadd
+        (0x4e62cc20, fd([1.0, 2.0]), fd([3.0, 4.0]), fd([5.0, 6.0]), fd([16.0, 26.0])), // fmla
+        (0x6ea2e420, 0, f4([1.0, 0.0, f32::NAN, 2.0]), f4([0.0; 4]), s4([!0, 0, 0, !0])), // fcmgt
+        (0x6e22d420, 0, f4([1.0, 2.0, 3.0, 4.0]), f4([5.0, 6.0, 7.0, 8.0]), f4([3.0, 7.0, 11.0, 15.0])), // faddp
+        (0x6e30c820, ff, f4([1.0, f32::NAN, 9.0, 2.0]), 0, 9.0f32.to_bits() as u128), // fmaxnmv
+        (0x4ea1b820, 0, f4([-1.5, 1e20, f32::NAN, 2.9]), 0, s4([n(-1), 0x7fff_ffff, 0, 2])), // fcvtzs
+        (0x4e61d820, 0, d2([-2i64 as u64, 3]), 0, fd([-2.0, 3.0])),         // scvtf
+        (0x0e617820, 0, f4([1.5, -2.0, 0.0, 0.0]), 0, fd([1.5, -2.0])),     // fcvtl
+        (0x0e616820, ff, fd([1.5, -2.0]), 0, f4([1.5, -2.0, 0.0, 0.0])),    // fcvtn
+        (0x4f829820, 0, f4([1.0, 2.0, 3.0, 4.0]), f4([0.0, 0.0, 10.0, 0.0]), f4([10.0, 20.0, 30.0, 40.0])), // fmul elem
+        (0x6fa20020, s4([1; 4]), s4([2; 4]), s4([0, 5, 0, 0]), s4([11; 4])), // mla elem
+        (0x0f72a820, 0, h8([0xffff, 2, 3, 4, 0, 0, 0, 0]), h8([0, 0, 0, 0, 0, 0, 0, 10]), s4([n(-10), 20, 30, 40])), // smull elem
+    ];
+    for &(word, before, x, y, out) in t {
+        let mut r = Regs::default();
+        (r.v[0], r.v[1], r.v[2], r.v[3]) = (before, x, y, y);
+        step(&mut r, word);
+        assert_eq!(r.v[0], out, "{word:#010x} v1={x:#x} v2={y:#x}: {:#x}", r.v[0]);
+    }
+    // two table registers, and lanes to and from general registers
+    let mut r = Regs::default();
+    (r.v[1], r.v[2], r.v[3]) = (a, b, b16([0, 16, 31, 32, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+    step(&mut r, 0x0e032020);
+    assert_eq!(r.v[0], d2([u64::from_le_bytes([0, 16, 31, 0, 1, 1, 1, 1]), 0]));
+    r.x[1] = 0x1_0000_0041;
+    step(&mut r, 0x4e010c20); // dup v0.16b, w1
+    assert_eq!(r.v[0], b16([0x41; 16]));
+    step(&mut r, 0x4e0e1c20); // ins v0.h[3], w1
+    assert_eq!((r.v[0] >> 48) as u16, 0x41);
+    r.v[1] = h8([0, 0x8000, 0x0580, 0, 0, 0, 0, 0]);
+    step(&mut r, 0x0e0b3c20); // umov w0, v1.b[5]
+    assert_eq!(r.x[0], 0x05);
+    step(&mut r, 0x4e062c20); // smov x0, v1.h[1]
+    assert_eq!(r.x[0], 0xffff_ffff_ffff_8000);
+}
+
+#[test]
+fn simd_load_store() {
+    let mut mem: [u8; 64] = std::array::from_fn(|i| i as u8);
+    let base = mem.as_mut_ptr() as u64;
+    let go = |word: u32, v: [u128; 4]| {
+        let mut r = Regs::default();
+        r.x[1] = base;
+        r.v[..4].copy_from_slice(&v);
+        step(&mut r, word);
+        ([r.v[0], r.v[1], r.v[2], r.v[3]], r.x[1] - base)
+    };
+    let a = b16(iota(0));
+    assert_eq!(go(0x4c407020, [0; 4]).0[0], a); // ld1 16b
+    let v = go(0x0c408020, [u128::MAX; 4]).0; // ld2 8b
+    assert_eq!(v[0], d2([0x0e0c_0a08_0604_0200, 0]));
+    assert_eq!(v[1], d2([0x0f0d_0b09_0705_0301, 0]));
+    let (v, wb) = go(0x0cdf0420, [0; 4]); // ld4 4h, post-index
+    assert_eq!(
+        (v[0] as u64, v[3] as u64, wb),
+        (0x1918_1110_0908_0100, 0x1f1e_1716_0f0e_0706, 32)
+    );
+    assert_eq!(go(0x4d40c820, [0; 4]).0[0], s4([0x0302_0100; 4])); // ld1r
+    assert_eq!(go(0x4d408020, [0; 4]).0[0], 0x0302_0100 << 64); // ld1 {v0.s}[2]
+    assert_eq!(go(0x3dc00020, [0; 4]).0[0], a); // ldr q
+    assert_eq!(go(0xad400420, [0; 4]).0[1], b16(iota(16))); // ldp q
+    assert_eq!(go(0x4d9f4820, [0x1234 << 80, 0, 0, 0]).1, 2); // st1 {v0.h}[5], post-index
+    assert_eq!(mem[..2], [0x34, 0x12]);
+    let mut r = Regs::default();
+    r.x[1] = base;
+    (r.v[0], r.v[1], r.v[2]) = (s4([1, 2, 3, 4]), s4([5, 6, 7, 8]), s4([9, 10, 11, 12]));
+    step(&mut r, 0x4c004820); // st3 4s
+    let w: Vec<u32> = mem[..24]
+        .chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(w, [1, 5, 9, 2, 6, 10]);
+    step(&mut r, 0xfd000420); // str d0, [x1, #8]
+    assert_eq!(mem[8..16], [1, 0, 0, 0, 2, 0, 0, 0]);
+}

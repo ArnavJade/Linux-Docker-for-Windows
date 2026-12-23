@@ -1,6 +1,7 @@
 //! Linux syscall personality on top of engine-cpu (execution) and engine-vfs (rootfs).
 //! One `Process` = one container init process (fork/threads arrive in S3).
 pub mod aio;
+pub mod arm64;
 pub mod bridge;
 pub mod cgroup;
 mod dest;
@@ -60,6 +61,7 @@ use engine_abi::flags::{
     AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID, PROT_EXEC, PROT_READ, PROT_WRITE,
 };
 pub use engine_cpu::ThreadCtx;
+use engine_cpu::a64::{self, Arm64Backend};
 use engine_cpu::elf::{self, brk_base_after, build_stack, load_elf};
 use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend};
 use engine_vfs::Overlay;
@@ -393,6 +395,15 @@ impl Process {
             aio: Default::default(),
             attrs: Default::default(),
         })
+    }
+
+    /// What runs this process's threads.
+    pub fn cpu(&self) -> &dyn CpuBackend {
+        if a64::active() {
+            &Arm64Backend
+        } else {
+            &*self.cpu
+        }
     }
 
     /// mkdir -p in the overlay (bypassing virtual mounts), for container setup.
@@ -777,10 +788,18 @@ impl Process {
         if !data.starts_with(b"\x7fELF") {
             return Err(ENOEXEC);
         }
+        // The first program says what this process is; later ones must be the same.
+        let arm = elf::is_arm64(&data);
         let interp_data = match elf::check(&data)? {
+            _ if arm != a64::active() && !self.exe.lock().unwrap().is_empty() => {
+                return Err(ENOEXEC);
+            }
             Some(ip) => {
                 let d = self.read_whole(AT_FDCWD, &ip, 0)?.0;
                 elf::check(&d).map_err(|_| ELIBBAD)?;
+                if elf::is_arm64(&d) != arm {
+                    return Err(ELIBBAD);
+                }
                 Some(d)
             }
             None => None,
@@ -790,15 +809,18 @@ impl Process {
         self.zap_other_threads();
         *self.loan.lock().unwrap() = None; // the parent goes on
         for (s, v) in self.mem.vmas() {
-            self.cpu.on_code_invalidate(s, v.end - s);
+            self.cpu().on_code_invalidate(s, v.end - s);
         }
         self.mem.clear();
+        if arm {
+            a64::activate();
+        }
         sysvshm::sync(self);
         timing("exec: files read");
-        let main = load_elf(&self.mem, &*self.cpu, &data, true)?;
+        let main = load_elf(&self.mem, self.cpu(), &data, true)?;
         timing("exec: main ELF loaded + rewritten");
         let interp = match &interp_data {
-            Some(d) => Some(load_elf(&self.mem, &*self.cpu, d, false)?),
+            Some(d) => Some(load_elf(&self.mem, self.cpu(), d, false)?),
             None => None,
         };
         self.mem.set_brk_base(brk_base_after(&self.mem, main.hi));
@@ -806,6 +828,7 @@ impl Process {
         // next. Without the sandbox there is nobody to ask.
         static WATCHED: AtomicBool = AtomicBool::new(false);
         if engine_vfs::sandbox::active()
+            && !arm
             && elf::is_go(&data)
             && !WATCHED.swap(true, Ordering::SeqCst)
         {
@@ -903,6 +926,10 @@ impl Process {
         let mut ctx = ThreadCtx::new();
         ctx.regs.rsp = rsp;
         ctx.regs.rip = interp.as_ref().unwrap_or(&main).entry;
+        if arm {
+            let vdso = signal::a64::trampoline(self)?;
+            ctx.a64 = Some(a64::State::new(a64::Regs::at(ctx.regs.rip, rsp, vdso)));
+        }
         Ok(ctx)
     }
 
@@ -1147,17 +1174,19 @@ impl Process {
                 return ThreadEnd::Zapped(0);
             }
             self.trace_step(ctx);
-            match self.cpu.run_thread(ctx) {
+            match self.cpu().run_thread(ctx) {
                 CpuStopReason::Syscall { mut nr, mut args } => {
                     halt();
                     if ptrace::any() {
                         (nr, args) = self.trace_entry(ctx, nr);
                     }
-                    match seccomp::check(nr, ctx.regs.rip, &args) {
+                    let arm = ctx.a64.is_some();
+                    // the x86-64 number of the same call
+                    let x86 = |nr| if arm { arm64::x86_nr(nr) } else { nr };
+                    match seccomp::check(arm, nr, x86(nr), ctx.regs.rip, &args) {
                         seccomp::Verdict::Allow => {}
                         seccomp::Verdict::Errno(e) => {
-                            ctx.regs.rax = (-(e as i64)) as u64;
-                            ctx.regs.r11 = ctx.regs.rflags;
+                            ctx.set_ret((-(e as i64)) as u64);
                             continue;
                         }
                         seccomp::Verdict::Trap(data) => {
@@ -1187,6 +1216,7 @@ impl Process {
                     let flow = loop {
                         let done = match nr as i64 {
                             ptrace::NO_CALL => Flow::Ret(ctx.regs.rax),
+                            _ if arm => arm64::dispatch(self, ctx, nr, args),
                             _ => sys::dispatch(self, ctx, nr, args),
                         };
                         match done {
@@ -1196,10 +1226,9 @@ impl Process {
                             }
                             Flow::Ret(v) if v == (-(engine_abi::errno::EINTR as i64)) as u64 => {
                                 if !self.stopped_for() {
-                                    ctx.regs.rax = v;
-                                    ctx.regs.r11 = ctx.regs.rflags;
+                                    ctx.set_ret(v);
                                     let sp = ctx.regs.rsp;
-                                    signal::set_restart(nr, &args);
+                                    signal::set_restart(x86(nr), &args);
                                     self.trace_restart(ctx, nr);
                                     let d = self.deliver_pending(ctx);
                                     signal::set_restart(u64::MAX, &args); // clear
@@ -1221,8 +1250,7 @@ impl Process {
                     };
                     match flow {
                         Flow::Ret(v) => {
-                            ctx.regs.rax = v;
-                            ctx.regs.r11 = ctx.regs.rflags;
+                            ctx.set_ret(v);
                             self.trace_done(ctx, nr);
                             if let Some(sig) = self.deliver_pending(ctx) {
                                 return ThreadEnd::Group(Exit::Signal(sig as i32));
@@ -1304,6 +1332,7 @@ impl Process {
                             let v = u32::from_le_bytes([x[0], x[1], x[2], x[3]]);
                             (signal::fpe_code(v & !(v >> 7)), addr)
                         }
+                        0x8000_0003 if ctx.a64.is_some() => (1, addr), // TRAP_BRKPT
                         _ => (si_code, addr),
                     };
                     let info = signal::SigInfo {

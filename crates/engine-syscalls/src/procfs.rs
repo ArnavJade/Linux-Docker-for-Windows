@@ -757,6 +757,20 @@ fn topology(n: usize) -> (usize, Vec<usize>, u32) {
 
 /// /proc/cpuinfo from CPUID; AVX/AVX-512 flags only when the OS enabled their state.
 pub fn cpuinfo() -> Vec<u8> {
+    if engine_cpu::a64::active() {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        return (0..n)
+            .map(|k| {
+                format!(
+                    "processor\t: {k}\nBogoMIPS\t: 2000.00\n\
+                     Features\t: fp asimd crc32 atomics cpuid\nCPU implementer\t: 0x41\n\
+                     CPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd03\n\
+                     CPU revision\t: 4\n\n"
+                )
+            })
+            .collect::<String>()
+            .into_bytes();
+    }
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     let l0 = __cpuid(0);
     let vendor: Vec<u8> = [l0.ebx, l0.edx, l0.ecx]

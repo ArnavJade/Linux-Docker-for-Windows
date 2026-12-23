@@ -1,5 +1,6 @@
 //! Native x86-64 Linux guest execution on Windows: guest memory, ELF loading,
 //! syscall rewriting, SysV<->Win64 trampolines and the VEH (design doc §2).
+pub mod a64;
 pub mod backend;
 pub mod cpu;
 pub mod elf;

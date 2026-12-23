@@ -216,7 +216,7 @@ impl Process {
     }
 
     /// stat for (dirfd, path, flags) with AT_EMPTY_PATH / AT_SYMLINK_NOFOLLOW.
-    fn stat_at(&self, dirfd: u64, pathp: u64, flags: u32) -> R<Stat> {
+    pub(crate) fn stat_at(&self, dirfd: u64, pathp: u64, flags: u32) -> R<Stat> {
         let path = if pathp == 0 && flags & AT_EMPTY_PATH != 0 {
             Vec::new()
         } else {
@@ -2032,7 +2032,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 (&mut u.nodename, &node[..node.len().min(64)]),
                 (&mut u.release, b"6.6.0-winlinux"),
                 (&mut u.version, b"#1 SMP PREEMPT_DYNAMIC winlinux"),
-                (&mut u.machine, b"x86_64"),
+                (&mut u.machine, crate::arm64::machine()),
                 (&mut u.domainname, b"(none)"),
             ] {
                 dst[..src.len()].copy_from_slice(src);
@@ -3066,7 +3066,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 } else {
                     (a[3] as i32 >= 0).then(|| Duration::from_millis(a[3] as i32 as u64))
                 };
-                if max <= 0 || max > i32::MAX / 12 {
+                if max <= 0 || max > i32::MAX / crate::events::event_size() as i32 {
                     return Err(EINVAL);
                 }
                 let ep = p.fd(a[0])?;
@@ -3082,8 +3082,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     e.wake.set(); // the other threads that wait in it look for themselves
                 }
                 for (i, (ev, data)) in ready.iter().enumerate() {
-                    let rec = [*ev, *data as u32, (*data >> 32) as u32];
-                    write_val(m, evs + i as u64 * 12, &rec)?;
+                    let (lo, hi) = (*data as u32, (*data >> 32) as u32);
+                    let at = evs + i as u64 * crate::events::event_size();
+                    if engine_cpu::a64::active() {
+                        write_val(m, at, &[*ev, 0, lo, hi])?;
+                    } else {
+                        write_val(m, at, &[*ev, lo, hi])?;
+                    }
                 }
                 ok(ready.len())
             })();
@@ -3268,6 +3273,10 @@ fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
         c.regs.fs_base = tls;
     }
     c.xsave.copy_from_slice(&ctx.xsave);
+    c.a64 = ctx.a64.as_ref().map(|a| {
+        let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
+        engine_cpu::a64::State::new(a.regs.for_child(newsp, tls))
+    });
     if flags & CLONE_PARENT_SETTID != 0 {
         write_val(&p.mem, ptid, &tid)?;
     }

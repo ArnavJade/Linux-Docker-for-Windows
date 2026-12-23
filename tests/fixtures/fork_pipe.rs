@@ -126,7 +126,11 @@ fn broken_programs() {
     let r = run(&with(0x20, &(1u64 << 40).to_le_bytes()));
     assert!(matches!(r, Err(ENOEXEC | 5)), "{r:?}");
     // the interpreter: missing, and of another machine (ELIBBAD)
-    let name = b"/lib/ld-musl-x86_64.so.1\0";
+    let name: &[u8] = if cfg!(target_arch = "aarch64") {
+        b"/lib/ld-musl-aarch64.so.1\0"
+    } else {
+        b"/lib/ld-musl-x86_64.so.1\0"
+    };
     let at = good.windows(name.len()).position(|w| w == name).unwrap();
     let other = with(at, b"/tmp/ld\0");
     let _ = std::fs::remove_file("/tmp/ld");

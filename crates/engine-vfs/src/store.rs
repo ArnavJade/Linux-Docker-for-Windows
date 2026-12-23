@@ -81,7 +81,8 @@ impl Store {
         let safe: String = name
             .chars()
             .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                // '#' marks the platform: `alpine:3.20#arm64`
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '#') {
                     c
                 } else {
                     '_'
