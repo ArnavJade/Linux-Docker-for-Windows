@@ -3,6 +3,7 @@
 pub mod bridge;
 pub mod cgroup;
 pub mod events;
+mod files;
 pub mod fork;
 pub mod fpos;
 pub mod futex;
@@ -587,9 +588,9 @@ impl Process {
         let rsp = build_stack(&self.mem, &argv, &envp, &path, &main, interp.as_ref())?;
         {
             let mut t = self.fds.lock().unwrap();
-            for e in t.fds.iter_mut() {
-                if e.as_ref().is_some_and(|e| e.cloexec)
-                    && let Some(e) = e.take()
+            for i in 0..t.fds.len() {
+                if t.fds[i].as_ref().is_some_and(|e| e.cloexec)
+                    && let Some(e) = t.take(i)
                 {
                     crate::locks::fd_closed(&e.file);
                 }
