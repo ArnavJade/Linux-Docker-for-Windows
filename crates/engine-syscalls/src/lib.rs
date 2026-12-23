@@ -299,6 +299,8 @@ pub struct Process {
     pub hard_exit: fn(Exit) -> !,
     /// Process-directed pending signals (bit sig-1) and their siginfo.
     pub sig_pending: std::sync::atomic::AtomicU64,
+    /// Those of them that the main thread takes (`reserve_for_leader`).
+    sig_reserved: std::sync::atomic::AtomicU64,
     pub sig_info: Mutex<signal::Queue>,
     pub timers: timer::Timers,
     /// Live guest threads by tid (signal targeting, async injection).
@@ -397,6 +399,7 @@ impl Process {
 
             hard_exit: exit_docker,
             sig_pending: Default::default(),
+            sig_reserved: Default::default(),
             sig_info: Default::default(),
             timers: Default::default(),
             gthreads: Default::default(),

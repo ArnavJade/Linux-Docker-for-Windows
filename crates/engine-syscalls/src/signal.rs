@@ -382,7 +382,10 @@ impl Process {
             return false;
         }
         let again = match tid {
-            None => enqueue(&self.sig_info, &self.sig_pending, info),
+            None => {
+                self.reserve_for_leader(sig);
+                enqueue(&self.sig_info, &self.sig_pending, info)
+            }
             Some(t) => match self.gthreads.lock().unwrap().get(&t) {
                 Some(g) => enqueue(&g.sig.queued, &g.sig.pending, info),
                 None => return false,
@@ -454,7 +457,7 @@ impl Process {
     /// with its default action, takes them, stops the process, and returns true once
     /// continued so the caller redoes the call (Linux restarts it: no handler ran).
     pub fn stopped_for(&self) -> bool {
-        let pend = (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask();
+        let pend = (self.sig_pending.load(Ordering::SeqCst) & !self.reserved() | tp()) & !mask();
         if pend == 0 || pend & !STOP_SET != 0 || crate::ptrace::mine().is_some() {
             return false;
         }
@@ -581,8 +584,9 @@ impl Process {
     pub fn kick(&self, sig: u32, tid: Option<u32>) {
         use engine_cpu::cpu::{Kick, interrupt};
         let me = crate::current_tid();
-        // First those that sleep in a syscall, blocked signals too: sigwait and signalfd.
-        if tid.is_none() && self.offer_main(sig) {
+        // The main thread alone, if the signal is its to take; else everybody, those that
+        // block it too (sigwait and signalfd sleep on it).
+        if tid.is_none() && self.offer_leader(sig) {
             return;
         }
         for (t, e) in self.gthreads.lock().unwrap().iter() {
@@ -626,23 +630,65 @@ impl Process {
         }
     }
 
-    /// A process signal goes to the main thread if that one waits and does not block
-    /// it (Linux): wake it alone and give it a moment. True if the signal was taken.
-    fn offer_main(&self, sig: u32) -> bool {
-        if crate::current_tid() == self.pid || !crate::proctab::sleeps(self.pid) {
+    /// A process signal goes to the main thread if that does not block it (Linux:
+    /// complete_signal). Until it has had its chance the other threads leave it alone.
+    fn reserve_for_leader(&self, sig: u32) {
+        let g = self.gthreads.lock().unwrap();
+        let wants = |m: &GThread| m.sig.mask.load(Ordering::SeqCst) & bit(sig) == 0;
+        if g.len() > 1 && g.get(&self.pid).is_some_and(wants) {
+            self.sig_reserved.fetch_or(bit(sig), Ordering::SeqCst);
+        }
+    }
+
+    /// The process signals that are the main thread's to take, not the caller's.
+    fn reserved(&self) -> u64 {
+        if crate::current_tid() == self.pid {
+            0
+        } else {
+            self.sig_reserved.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Wakes the main thread alone for a signal reserved for it and gives it some time,
+    /// after which anybody may have it (it may sit where nothing wakes it). False if the
+    /// others have to be told.
+    fn offer_leader(&self, sig: u32) -> bool {
+        use engine_cpu::cpu::{Kick, interrupt};
+        if self.sig_reserved.load(Ordering::SeqCst) & bit(sig) == 0 {
             return false;
         }
-        match self.gthreads.lock().unwrap().get(&self.pid) {
-            Some(m) if m.sig.mask.load(Ordering::SeqCst) & bit(sig) == 0 => m.sig.wake.set(),
-            _ => return false,
+        if crate::current_tid() == self.pid {
+            return true; // it takes it on the way out of this system call
         }
-        for _ in 0..5 {
+        let mut armed = false;
+        for _ in 0..20 {
+            match self.gthreads.lock().unwrap().get(&self.pid) {
+                Some(m) if m.sig.mask.load(Ordering::SeqCst) & bit(sig) == 0 => {
+                    m.sig.wake.set();
+                    // SAFETY: entries are removed (under this lock) before their thread
+                    // exits or frees its ctx, so handle and ctx are live.
+                    armed = armed
+                        || unsafe { interrupt(m.handle as _, m.ctx as *mut ThreadCtx) }
+                            == Kick::Armed;
+                }
+                _ => break,
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
             if self.sig_pending.load(Ordering::SeqCst) & bit(sig) == 0 {
                 return true;
             }
         }
+        self.sig_reserved.fetch_and(!bit(sig), Ordering::SeqCst);
         false
+    }
+
+    /// `dequeue` of a process signal.
+    fn take_process(&self, sig: u32) -> Option<Option<SigInfo>> {
+        let taken = dequeue(&self.sig_info, &self.sig_pending, sig);
+        if taken.is_some() {
+            self.sig_reserved.fetch_and(!bit(sig), Ordering::SeqCst);
+        }
+        taken
     }
 
     /// Takes thread signal `sig`: what was queued, else a tkill.
@@ -662,12 +708,12 @@ impl Process {
             return Some(self.take_thread(tp.trailing_zeros() + 1));
         }
         loop {
-            let pp = self.sig_pending.load(Ordering::SeqCst) & set;
+            let pp = self.sig_pending.load(Ordering::SeqCst) & set & !self.reserved();
             if pp == 0 {
                 return None;
             }
             let sig = pp.trailing_zeros() + 1;
-            if let Some(i) = dequeue(&self.sig_info, &self.sig_pending, sig) {
+            if let Some(i) = self.take_process(sig) {
                 return Some(i.unwrap_or(SigInfo::user(sig, 0)));
             }
         }
@@ -679,7 +725,7 @@ impl Process {
 
     /// A deliverable (unblocked) signal is pending for the calling thread.
     pub fn signal_pending(&self) -> bool {
-        (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask() != 0
+        (self.sig_pending.load(Ordering::SeqCst) & !self.reserved() | tp()) & !mask() != 0
             || self.zapped()
             || crate::ptrace::trap_pending()
     }
@@ -691,12 +737,12 @@ impl Process {
         self.trace_point(ctx);
         loop {
             let tp = tp() & !mask();
-            let pp = self.sig_pending.load(Ordering::SeqCst) & !mask();
+            let pp = self.sig_pending.load(Ordering::SeqCst) & !mask() & !self.reserved();
             let info = if tp != 0 {
                 self.take_thread(tp.trailing_zeros() + 1)
             } else if pp != 0 {
                 let sig = pp.trailing_zeros() + 1;
-                match dequeue(&self.sig_info, &self.sig_pending, sig) {
+                match self.take_process(sig) {
                     None => continue, // another thread took it
                     Some(i) => i.unwrap_or(SigInfo::user(sig, 0)),
                 }

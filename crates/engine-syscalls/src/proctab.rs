@@ -415,11 +415,6 @@ pub fn sleeping(on: bool) {
     }
 }
 
-/// The main thread of `pid` sleeps in a blocking call.
-pub fn sleeps(pid: u32) -> bool {
-    slot(pid).is_some_and(|s| s.state.load(SeqCst) & SLEEPING != 0)
-}
-
 /// The scheduling words of `pid` (0 = this process), read and written by any
 /// process of the container: (sched, affinity, ioprio).
 pub fn sched(pid: u32) -> Option<(&'static AtomicU32, &'static AtomicU64, &'static AtomicU32)> {

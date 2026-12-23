@@ -25,6 +25,9 @@ unsafe extern "C" {
     fn fork() -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn usleep(us: u32) -> i32;
+    fn gettid() -> i32;
+    fn getpid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn _exit(c: i32) -> !;
     fn write(fd: i32, b: *const u8, n: usize) -> isize;
     fn execv(path: *const u8, argv: *const *const u8) -> i32;
@@ -65,6 +68,69 @@ fn handle(sig: i32, f: extern "C" fn(i32), flags: i32) {
 
 const BEFORE_EXEC: usize = 8123;
 
+static WHO: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_who(_: i32) {
+    // SAFETY: gettid.
+    WHO.store(unsafe { gettid() }, SeqCst);
+}
+
+/// A signal for the process goes to the main thread while that does not block it.
+fn main_thread_first() {
+    // SAFETY: valid signal numbers and a handler that only stores.
+    unsafe {
+        handle(10, on_who, 0);
+        let me = getpid();
+        let send = move || assert_eq!(kill(me, 10), 0);
+        static STOP: AtomicI32 = AtomicI32::new(0);
+        let idle: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    while STOP.load(SeqCst) == 0 {
+                        usleep(1000);
+                    }
+                })
+            })
+            .collect();
+        for i in 0..60 {
+            WHO.store(0, SeqCst);
+            // by a thread while we sleep, by a thread while we run, by ourselves
+            let t = (i % 3 < 2).then(|| {
+                std::thread::spawn(move || {
+                    usleep(2000);
+                    send();
+                })
+            });
+            if t.is_none() {
+                send();
+            }
+            while WHO.load(SeqCst) == 0 {
+                if i % 3 == 0 {
+                    usleep(20_000);
+                }
+                std::hint::spin_loop();
+            }
+            assert_eq!(WHO.load(SeqCst), me, "round {i}");
+            if let Some(t) = t {
+                t.join().unwrap();
+            }
+        }
+        // blocked here: one of the others takes it
+        let mut set = [0u64; 16];
+        set[0] = 1 << (10 - 1);
+        WHO.store(0, SeqCst);
+        sigprocmask(0, &set, std::ptr::null_mut());
+        send();
+        while WHO.load(SeqCst) == 0 {
+            usleep(1000);
+        }
+        assert_ne!(WHO.load(SeqCst), me);
+        sigprocmask(1, &set, std::ptr::null_mut());
+        STOP.store(1, SeqCst);
+        idle.into_iter().for_each(|t| t.join().unwrap());
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("after-exec") {
         let mut old = StackT { sp: std::ptr::null_mut(), flags: 0, size: 0 };
@@ -96,6 +162,9 @@ fn main() {
         assert_eq!(HITS.load(SeqCst), 1, "blocked");
         sigprocmask(1, &set, std::ptr::null_mut()); // SIG_UNBLOCK
         assert_eq!((HITS.load(SeqCst), LAST.load(SeqCst)), (2, 12), "delivered on unblock");
+
+        main_thread_first();
+        handle(10, on_usr, 0);
 
         // SIGCHLD when a forked child exits
         handle(17, on_chld, 0x1000_0000); // SA_RESTART
