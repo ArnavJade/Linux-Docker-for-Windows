@@ -857,9 +857,33 @@ impl Overlay {
                 Ok(Vol::tag(k, v.ov.copy_up(rest)?))
             };
         }
+        let lower = self.walk(comps)?;
         let n = self.copy_up_meta(comps)?;
         if !n.inode.is_reg() || Self::is_upper(&n) {
             return Ok(n);
+        }
+        let quota = self.layers[0].quota.as_ref();
+        if n.inode.size <= crate::body::MAX as u64 && !quota.is_some_and(|q| q.limited()) {
+            // the image's layer may have the bytes in its database, ours knows the blob only
+            let same = lower.layer != 0 && lower.inode.data == n.inode.data;
+            let body = same.then(|| self.open_body(&lower, false)).transpose()?;
+            let bytes = match body.flatten().map(|b| b.small(<[u8]>::to_vec)) {
+                Some(Ok(Some(b))) => b,
+                _ => self.read_data(&n)?,
+            };
+            let r = self.layers[0].write(|w| {
+                let Some(mut i) = w.inode(n.ino)? else {
+                    return fail(ENOENT); // unlinked meanwhile
+                };
+                if matches!(i.data, Data::Blob(_) | Data::None) {
+                    i.size = bytes.len() as u64;
+                    i.data = Data::Inline(bytes);
+                    w.put_inode(n.ino, &i)?;
+                }
+                Ok(i)
+            });
+            let inode = r.map_err(ioe)?;
+            return Ok(Node { inode, ..n });
         }
         let dst = self.upper_file(n.ino);
         let tmp = dst.with_extension(format!(
@@ -868,7 +892,6 @@ impl Overlay {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let src = self.data_path(&n);
-        let quota = self.layers[0].quota.as_ref();
         let len = src.as_ref().and_then(|s| std::fs::metadata(s).ok());
         let len = len.map_or(0, |m| m.len());
         if let Some(q) = quota {

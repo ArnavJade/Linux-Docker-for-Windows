@@ -277,7 +277,7 @@ fn copy_up_create_unlink_rename() {
     // copy-up preserves bytes, then upper writes don't touch the blob
     let n = o.copy_up(&comps("etc/motd")).unwrap();
     assert_eq!(n.layer, 0);
-    std::fs::write(o.data_path(&n).unwrap(), b"upper").unwrap();
+    std::fs::write(o.spill(&n).unwrap(), b"upper").unwrap();
     assert_eq!(read(&o, "/etc/motd"), b"upper");
     // create, then unlink an upper-only file: no whiteout left behind
     o.create(
@@ -454,7 +454,7 @@ fn race_copy_up_no_lost_writes() {
                 let n = o.copy_up(&comps("var/log")).unwrap();
                 let mut f = std::fs::OpenOptions::new()
                     .append(true)
-                    .open(o.data_path(&n).unwrap())
+                    .open(o.spill(&n).unwrap())
                     .unwrap();
                 // one write each: `writeln!` makes three, and other lines get in between
                 f.write_all(format!("line{t}\n").as_bytes()).unwrap();
@@ -581,8 +581,8 @@ fn metacopy_and_rename_hardlink_noop() {
     );
     assert_eq!(read(&o, "/moved"), b"payload");
     let n = o.copy_up(&comps("moved")).unwrap();
-    assert_ne!(o.data_path(&n).unwrap(), blob);
-    std::fs::write(o.data_path(&n).unwrap(), b"changed").unwrap();
+    assert_ne!(o.spill(&n).unwrap(), blob);
+    std::fs::write(o.spill(&n).unwrap(), b"changed").unwrap();
     assert_eq!(read(&o, "/moved"), b"changed");
     assert_eq!(std::fs::read(&blob).unwrap(), b"payload", "blob untouched");
     assert_eq!(found(&o, "/moved").unwrap().inode.mode & 0o777, 0o600);
@@ -824,7 +824,7 @@ fn volumes_are_linux_filesystems() {
         (b"image".into(), b"mine".into())
     );
     let n = o.copy_up(&comps("data/sub/f")).unwrap();
-    std::fs::write(o.data_path(&n).unwrap(), b"new").unwrap();
+    std::fs::write(o.spill(&n).unwrap(), b"new").unwrap();
     // what bind mounts cannot do: case, chown, symlinks, names Windows forbids
     for f in [&b"File"[..], b"file", b"a:b"] {
         o.create(&data, f, reg()).unwrap();
@@ -1119,6 +1119,13 @@ fn small_file_moves_to_disk() {
     std::fs::remove_file(o.data_path(&i).unwrap()).unwrap();
     let i = o.open_body(&i, false).unwrap().unwrap();
     assert_eq!(bytes(&i).unwrap(), b"blob");
+    // and a copy of them that is written to stays in the database, without the blob
+    let up = o.copy_up(&comps("d/image")).unwrap();
+    assert_eq!((up.layer, o.data_path(&up)), (0, None));
+    let w = o.open_body(&up, true).unwrap().unwrap();
+    assert_eq!(w.write_at(b"!", u64::MAX), Ok(1));
+    assert_eq!(bytes(&w).unwrap(), b"blob!");
+    assert_eq!(bytes(&i).unwrap(), b"blob", "opened before the copy");
 }
 
 /// C6: a layer's hard link to a file of a layer under it names that file.
