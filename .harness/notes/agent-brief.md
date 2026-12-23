@@ -1,10 +1,10 @@
-# Common rules for worker agents (session 12)
+# Common rules for worker agents (session 14)
 
 You are one of several agents working at the same time on winlinux: unmodified Linux x86-64 containers on
 Windows without a VM. You are in your own git worktree. The lead merges your branch.
 
 **Start**
-1. `git merge --ff-only s12` (if that fails: `git reset --hard s12`; your worktree is new and holds nothing).
+1. `git merge --ff-only s14` (if that fails: `git reset --hard s14`; your worktree is new and holds nothing).
 2. Read `HANDOFF.md` §3 to §6 (environment, rules, map, debugging). Read the section of
    `docs/research/REMAINING.md` and of the notes that your task names. Check the code before you believe a note.
 3. Build in your worktree: `cargo build --release -p cli-runner`. Your exe is `target/release/winlinux.exe` in the
