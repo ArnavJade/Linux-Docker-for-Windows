@@ -24,6 +24,7 @@ unsafe extern "C" {
     fn getsockopt(fd: i32, l: i32, n: i32, v: *mut u8, len: *mut u32) -> i32;
     fn send(fd: i32, b: *const u8, n: usize, fl: i32) -> isize;
     fn recv(fd: i32, b: *mut u8, n: usize, fl: i32) -> isize;
+    fn sendto(fd: i32, b: *const u8, n: usize, fl: i32, a: *const u8, l: u32) -> isize;
     fn shutdown(fd: i32, how: i32) -> i32;
     fn close(fd: i32) -> i32;
     fn poll(p: *mut PollFd, n: u64, ms: i32) -> i32;
@@ -453,6 +454,156 @@ fn left_names() {
     assert_eq!(d.connect(p), -99); // EADDRNOTAVAIL
 }
 
+/// Options: checks, limits, what reads back.
+fn options() {
+    // (level, name, set, result of that, reads back)
+    let same = |fd: &Fd, list: &[(i32, i32, i32, i32, i32)]| {
+        for &(level, name, v, res, back) in list {
+            let got = (fd.set(level, name, v), fd.get(level, name));
+            assert_eq!(got, (res, back), "option {level}/{name} = {v}");
+        }
+    };
+    let s = Fd::new(STREAM);
+    same(
+        &s,
+        &[
+            (6, 8, -5, 0, -1), // TCP_LINGER2
+            (6, 8, 0, 0, 60),
+            (6, 8, 90, 0, 90),
+            (6, 8, 500, 0, 120),
+            (6, 18, 1000, 0, 1000), // TCP_USER_TIMEOUT
+            (6, 18, -1, -EINVAL, 1000),
+            (6, 9, -1, 0, 0), // TCP_DEFER_ACCEPT, in steps of the SYN's timer
+            (6, 9, 3, 0, 3),
+            (6, 9, 4, 0, 7),
+            (6, 7, 0, -EINVAL, 6), // TCP_SYNCNT
+            (6, 7, 128, -EINVAL, 6),
+            (6, 7, 127, 0, 127),
+            (6, 10, 1, 0, 1152), // TCP_WINDOW_CLAMP
+            (6, 10, 5000, 0, 5000),
+            (6, 10, 0, 0, 0),
+            (0, 10, 99, -EINVAL, 1), // IP_MTU_DISCOVER
+            (0, 10, 2, 0, 2),
+            (0, 1, -1, 0, 0xfc), // IP_TOS, without the ECN bits
+            (0, 1, 256, 0, 0),
+        ],
+    );
+    assert_eq!((s.set(6, 2, 10), s.set(6, 2, 75000)), (-EINVAL, -EINVAL)); // TCP_MAXSEG
+    assert_eq!(s.set(1, 27, 0), -2); // SO_DETACH_FILTER: there is none
+    let name = |n: &[u8]| r(unsafe { setsockopt(s.0, 6, 13, n.as_ptr(), n.len() as u32) });
+    assert_eq!((name(b"nosuchcc"), name(b"cubic"), name(b"reno")), (-2, 0, 0));
+    assert_eq!(s.set(0, 35, 0x0101_01e0), -71); // no groups for TCP: EPROTO
+
+    let u = Fd::new(DGRAM);
+    same(&u, &[(0, 1, -1, 0, 0xff), (0, 1, 0x1c0, 0, 0xc0)]);
+    // a single byte, and none
+    let v = 0x20i32.to_le_bytes();
+    ok(unsafe { setsockopt(u.0, 0, 1, v.as_ptr(), 1) });
+    let (mut b, mut l) = ([0xffu8; 4], 2u32);
+    ok(unsafe { getsockopt(u.0, 0, 1, b.as_mut_ptr(), &mut l) });
+    assert_eq!((b, l), ([0x20, 0xff, 0xff, 0xff], 1));
+    ok(unsafe { setsockopt(u.0, 0, 1, v.as_ptr(), 0) });
+    assert_eq!(u.get(0, 1), 0);
+
+    let six = Fd(ok(unsafe { socket(10, DGRAM, 0) }));
+    same(
+        &six,
+        &[
+            (41, 16, 9, 0, 9), // IPV6_UNICAST_HOPS
+            (41, 16, 256, -EINVAL, 9),
+            (41, 16, -2, -EINVAL, 9),
+            (41, 16, -1, 0, 64),
+            (41, 67, 0xc0, 0, 0xc0), // IPV6_TCLASS
+            (41, 67, 256, -EINVAL, 0xc0),
+            (41, 67, -1, 0, 0),
+        ],
+    );
+
+    // TCP_MAXSEG counts when the connection is made
+    let (l, p) = listener(5);
+    let c = Fd::new(STREAM);
+    ok(c.set(6, 2, 1024));
+    assert_eq!(c.get(6, 2), 1024);
+    ok(c.connect(p));
+    let _a = l.accept().unwrap();
+    let info = c.info();
+    let mss = u32::from_le_bytes(info[16..20].try_into().unwrap());
+    assert!((537..=1024).contains(&mss), "mss {mss}");
+    ok(c.set(6, 2, 2048));
+    assert_eq!(c.get(6, 2) as u32, mss);
+
+    let (c, a) = pair();
+    assert_eq!(c.set(6, 10, 0), -EINVAL);
+    // MSG_TRUNC throws away what is read
+    ok(c.send(10));
+    assert_eq!(a.poll(IN, 2000), IN);
+    let mut b = [0u8; 8];
+    let take = |b: *mut u8, n, fl| r(unsafe { recv(a.0, b, n, fl) } as i64);
+    assert_eq!((take(b.as_mut_ptr(), 8, 0x22), b), (8, [0; 8]));
+    assert_eq!((take(b.as_mut_ptr(), 4, 0x20), b), (4, [0; 8]));
+    assert_eq!(take(std::ptr::null_mut(), 4, 0x20), 4);
+    assert_eq!((take(b.as_mut_ptr(), 8, 0), b), (2, *b"xx\0\0\0\0\0\0"));
+    // no more than the send buffer at once, unless the call may block
+    let room = c.get(1, 7) as usize;
+    let big = vec![1u8; 3 * room];
+    let n = r(unsafe { send(c.0, big.as_ptr(), big.len(), DONTWAIT) } as i64);
+    assert!(n > 0 && (n as usize) < big.len(), "sent {n} of {}", big.len());
+}
+
+/// Addresses that do not fit the socket. IPv6 may be off: then only what needs no address.
+fn families() {
+    let four = |port: u16| sa(port).to_vec();
+    let six = |last: &[u8], port: u16| {
+        let mut a = vec![0u8; 28];
+        a[0] = 10;
+        a[2..4].copy_from_slice(&port.to_be_bytes());
+        a[24 - last.len()..24].copy_from_slice(last);
+        a
+    };
+    let mapped = |port| six(&[0xff, 0xff, 127, 0, 0, 1], port);
+    let conn = |s: &Fd, a: &[u8]| r(unsafe { connect(s.0, a.as_ptr(), a.len() as u32) });
+    let bind = |s: &Fd, a: &[u8]| r(unsafe { bind(s.0, a.as_ptr(), a.len() as u32) });
+    let to = |s: &Fd, a: &[u8]| {
+        r(unsafe { sendto(s.0, b"hi".as_ptr(), 2, 0, a.as_ptr(), a.len() as u32) } as i64)
+    };
+    let new = |ty| Fd(ok(unsafe { socket(10, ty, 0) }));
+    const NOFAMILY: i32 = -97;
+    const UNREACH: i32 = -101;
+    for ty in [STREAM, DGRAM] {
+        let s = Fd::new(ty);
+        assert_eq!(conn(&s, &six(&[1], 9)), NOFAMILY);
+        assert_eq!((bind(&s, &six(&[1], 0)), bind(&s, &four(0)[..8])), (NOFAMILY, -EINVAL));
+        assert_eq!(bind(&new(ty), &four(0)), -EINVAL);
+        let only = new(ty);
+        ok(only.set(41, 26, 1)); // IPV6_V6ONLY
+        assert_eq!(conn(&only, &mapped(9)), UNREACH);
+    }
+    for (family, proto) in [(2, 1), (17, 0x300)] {
+        let raw = r(unsafe { socket(family, 3, proto) });
+        assert!(raw >= 0 || raw == -1, "raw socket: {raw}"); // EPERM
+    }
+    let any = Fd::new(DGRAM);
+    ok(bind(&any, &[0; 16])); // AF_UNSPEC for 0.0.0.0
+    assert_ne!(any.port(), 0);
+    let u = Fd::new(DGRAM);
+    ok(u.bind(0));
+    let s = new(DGRAM);
+    assert_eq!(to(&s, &four(u.port())), 2);
+    assert_eq!((u.recv(0), to(&s, &four(0))), (2, -EINVAL));
+    ok(conn(&s, &four(u.port())));
+    let (mut a, mut l) = ([0u8; 28], 28u32);
+    ok(unsafe { getpeername(s.0, a.as_mut_ptr(), &mut l) });
+    assert_eq!((a.to_vec(), l), (mapped(u.port()), 28));
+    // a socket bound in one half does not reach the other
+    let b = new(DGRAM);
+    ok(bind(&b, &mapped(0)));
+    assert_eq!((conn(&b, &six(&[1], 9)), to(&b, &six(&[1], 9))), (NOFAMILY, NOFAMILY));
+    let b = new(DGRAM);
+    if bind(&b, &six(&[1], 0)) == 0 {
+        assert_eq!((conn(&b, &mapped(9)), to(&b, &mapped(9))), (UNREACH, UNREACH));
+    }
+}
+
 fn datagrams() {
     let (u, v) = (Fd::new(DGRAM), Fd::new(DGRAM));
     ok(u.bind(0));
@@ -490,6 +641,8 @@ fn main() {
     half_closed();
     resets();
     left_names();
+    options();
+    families();
     datagrams();
     println!("inet OK");
 }

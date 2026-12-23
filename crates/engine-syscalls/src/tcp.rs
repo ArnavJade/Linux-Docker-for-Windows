@@ -282,7 +282,7 @@ impl Sock {
     }
 
     /// struct tcp_info of Winsock; None if there is no connection.
-    fn info(&self) -> Option<ws::TCP_INFO_v0> {
+    pub(crate) fn info(&self) -> Option<ws::TCP_INFO_v0> {
         let (v, mut n) = (0u32, 0u32);
         let mut i = ws::TCP_INFO_v0::default();
         // SAFETY: valid socket; the input is the version, the output the struct of version 0.
