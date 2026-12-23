@@ -914,7 +914,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             return unix_call(p, nr, a, &f, u);
         }
         if let FileKind::Netlink(n) = &f.kind {
-            return netlink_call(p, nr, a, n);
+            return netlink_call(p, nr, a, &f, n);
         }
     }
     match nr {
@@ -1163,8 +1163,20 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
 }
 
 /// Socket calls on an AF_NETLINK socket (netlink.rs).
-fn netlink_call(p: &Process, nr: u64, a: [u64; 6], n: &crate::netlink::Netlink) -> R<Flow> {
+fn netlink_call(
+    p: &Process,
+    nr: u64,
+    a: [u64; 6],
+    f: &OpenFile,
+    n: &crate::netlink::Netlink,
+) -> R<Flow> {
     let m = &p.mem;
+    // recvfrom and recvmsg wait for a datagram unless told not to
+    const MSG_DONTWAIT: u64 = 0x40;
+    let flags = if nr == 45 { a[3] } else { a[2] };
+    if matches!(nr, 45 | 47) && flags & MSG_DONTWAIT == 0 && !f.nonblock() {
+        n.wait(&f.waiters)?;
+    }
     let kernel = crate::netlink::Netlink::sockaddr(0);
     match nr {
         44 => ok(n.send(&copy(m, a[1], (a[2] as usize).min(1 << 20))?)?), // sendto (to the kernel)

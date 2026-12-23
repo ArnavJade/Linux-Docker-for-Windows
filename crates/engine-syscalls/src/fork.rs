@@ -217,6 +217,10 @@ fn encode_file<T: Write>(
             o.u64(t.ctty as u64)?;
         }
         FileKind::Netlink(_) => o.u64(99)?,
+        FileKind::Mq(m) => {
+            o.u64(16)?;
+            o.u64(put_h(m.handle()))?;
+        }
     }
     Ok(())
 }
@@ -396,6 +400,10 @@ fn decode_file<T: Read>(
                     t.ctty = ctty;
                     OpenFile::new(FileKind::Pty(t), flags)
                 })
+        }
+        16 => {
+            let h = get_h(i.u64().map_err(e)?);
+            crate::mqueue::Mq::attach(p, h).map(|m| OpenFile::new(FileKind::Mq(m), flags))
         }
         99 => None,
         _ => return Err("bad file kind in snapshot".into()),

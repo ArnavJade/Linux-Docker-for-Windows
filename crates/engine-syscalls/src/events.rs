@@ -238,6 +238,7 @@ pub fn readiness_all<'a>(
                         set.on(&f.waiters);
                         u.watch(set);
                     }
+                    FileKind::Mq(m) => m.watch(f, set),
                     _ => {}
                 }
             }
@@ -275,6 +276,7 @@ pub fn arm(f: &Arc<OpenFile>, want: u32, set: &mut WaitSet) {
         | FileKind::EventFd(_)
         | FileKind::Netlink(_)
         | FileKind::Epoll(_)
+        | FileKind::Mq(_)
         | FileKind::SignalFd(_) => {} // signals wake every thread they may concern
         _ => set.within(LOOK),
     }
@@ -312,6 +314,7 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
             (if n.readable() { events & EPOLLIN } else { 0 }) | (events & EPOLLOUT)
         }
         FileKind::Socket(s) => s.poll_now(events),
+        FileKind::Mq(m) => m.poll(events),
         FileKind::Pty(t) => t.poll(events),
         FileKind::Stdio(Stdio::In) if !f.is_tty() => pipe_in(std_handle(Stdio::In)),
         FileKind::EventFd(e) => {

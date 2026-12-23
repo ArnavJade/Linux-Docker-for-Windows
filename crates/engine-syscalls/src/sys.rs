@@ -173,6 +173,11 @@ impl Process {
                 s.st_mode = 0o600;
                 s
             }
+            FileKind::Mq(m) => {
+                let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
+                m.stat(&mut s);
+                s
+            }
             FileKind::Pipe(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFIFO | 0o600;
@@ -404,7 +409,14 @@ impl Process {
         ok(new)
     }
 
-    fn rw_vec(&self, fd: u64, iov: u64, cnt: u64, off: Option<u64>, is_write: bool) -> R<Flow> {
+    pub(crate) fn rw_vec(
+        &self,
+        fd: u64,
+        iov: u64,
+        cnt: u64,
+        off: Option<u64>,
+        is_write: bool,
+    ) -> R<Flow> {
         let f = self.fd(fd)?;
         if cnt > 1024 {
             return Err(EINVAL);
@@ -1034,6 +1046,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         )?),
         71 => ok(crate::sysvipc::msgctl(p, a[0] as i32, a[1], a[2])?),
         11 => memory::munmap(p, a[0], a[1]),
+        206..=210 | 333 => crate::aio::call(p, nr, a),
+        240..=245 => ok(crate::mqueue::call(p, nr, a)?),
         12 => ok(p.mem.brk(a[0])),
         13 => {
             let sig = a[0] as usize;
@@ -1094,12 +1108,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             loop {
                 if let Some(si) = p.take_pending(set) {
                     if a[1] != 0 {
-                        let mut b = [0u8; 128];
-                        b[0..4].copy_from_slice(&si.signo.to_le_bytes());
-                        b[8..12].copy_from_slice(&si.code.to_le_bytes());
-                        b[16..20].copy_from_slice(&si.pid.to_le_bytes());
-                        b[24..28].copy_from_slice(&si.status.to_le_bytes());
-                        write(m, a[1], &b)?;
+                        write(m, a[1], &si.bytes())?;
                     }
                     return ok(si.signo as u64);
                 }
@@ -1752,18 +1761,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         74 | 75 => {
-            // fsync/fdatasync: FlushFileBuffers on the host file (durability for databases)
-            let f = p.fd(a[0])?;
-            if let FileKind::Host { file, .. } = &f.kind
-                && f.writable()
-            {
-                let r = if nr == 74 {
-                    file.sync_all()
-                } else {
-                    file.sync_data()
-                };
-                r.map_err(|e| engine_vfs::overlay::io_errno(&e))?;
-            }
+            fsync(&*p.fd(a[0])?, nr == 75)?;
             ok(0)
         }
         // shortcut: sync/syncfs/sync_file_range don't flush (would need every open
@@ -3141,7 +3139,7 @@ fn watch_parent_death(p: &Arc<Process>) {
 
 /// ppoll/pselect6/epoll_pwait: installs the caller's temporary signal mask
 /// (`ptr` = guest sigset, 0 = none) for the duration of the wait.
-fn swap_mask(p: &Process, ptr: u64) -> R<Option<u64>> {
+pub(crate) fn swap_mask(p: &Process, ptr: u64) -> R<Option<u64>> {
     if ptr == 0 {
         return Ok(None);
     }
@@ -3153,7 +3151,7 @@ fn swap_mask(p: &Process, ptr: u64) -> R<Option<u64>> {
 
 /// Undoes `swap_mask`. On EINTR the temporary mask stays in force until the
 /// handler runs, whose frame then restores the old one (like rt_sigsuspend).
-fn restore_mask(old: Option<u64>, r: &R<Flow>) {
+pub(crate) fn restore_mask(old: Option<u64>, r: &R<Flow>) {
     if let Some(old) = old {
         if matches!(r, Err(e) if *e == EINTR) {
             crate::signal::set_suspend_restore(Some(old));
@@ -3161,6 +3159,21 @@ fn restore_mask(old: Option<u64>, r: &R<Flow>) {
             crate::signal::set_mask(old);
         }
     }
+}
+
+/// fsync/fdatasync: FlushFileBuffers on the host file (durability for databases).
+pub(crate) fn fsync(f: &OpenFile, data_only: bool) -> R<()> {
+    if let FileKind::Host { file, .. } = &f.kind
+        && f.writable()
+    {
+        let r = if data_only {
+            file.sync_data()
+        } else {
+            file.sync_all()
+        };
+        r.map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+    }
+    Ok(())
 }
 
 /// SECCOMP_SET_MODE_FILTER (seccomp(2) and PR_SET_SECCOMP): needs no_new_privs or

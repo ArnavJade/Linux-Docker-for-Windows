@@ -1,5 +1,6 @@
 //! Linux syscall personality on top of engine-cpu (execution) and engine-vfs (rootfs).
 //! One `Process` = one container init process (fork/threads arrive in S3).
+pub mod aio;
 pub mod bridge;
 pub mod cgroup;
 pub mod events;
@@ -11,6 +12,7 @@ pub mod guest;
 pub mod inotify;
 pub mod locks;
 pub mod memory;
+pub mod mqueue;
 pub mod net;
 pub mod netlink;
 pub mod perm;
@@ -198,6 +200,8 @@ pub struct Process {
     pub epoch: AtomicU32,
     /// Job control (SIGSTOP/SIGCONT).
     pub stop: signal::Stop,
+    /// Linux AIO contexts; not inherited by fork.
+    pub aio: aio::Contexts,
 }
 
 /// How the guest process ended.
@@ -288,6 +292,7 @@ impl Process {
             gthreads: Default::default(),
             epoch: AtomicU32::new(0),
             stop: Default::default(),
+            aio: Default::default(),
         })
     }
 
@@ -446,6 +451,7 @@ impl Process {
             FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
             FileKind::PidFd(_) => b"anon_inode:[pidfd]".to_vec(),
             FileKind::Inotify(_) => b"anon_inode:inotify".to_vec(),
+            FileKind::Mq(m) => m.path(),
             FileKind::Pty(t) if t.master => b"/dev/ptmx".to_vec(),
             FileKind::Pty(t) if t.ctty => b"/dev/tty".to_vec(),
             FileKind::Pty(t) => format!("/dev/pts/{}", t.n).into_bytes(),
@@ -603,6 +609,7 @@ impl Process {
             c.exec();
         }
         self.timers.clear_posix();
+        self.aio.clear();
         *self.exe.lock().unwrap() = canon;
         *self.cmdline.lock().unwrap() = argv
             .iter()
