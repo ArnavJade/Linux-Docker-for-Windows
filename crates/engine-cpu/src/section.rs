@@ -166,50 +166,40 @@ impl View {
             }
             s as usize
         };
-        // A file that is shorter than its mapping (LMDB, bolt map far beyond the end, then
-        // grow it): Windows maps it as an extendable view, for sections open for writing.
+        // A file may be shorter than its mapping (LMDB, bolt map far beyond the end, then grow
+        // it): `fault_in` maps the view again when that happened. Not an extendable view
+        // (MEM_RESERVE): Windows lets a program read and write behind the end of a small file there.
         let valid = (bytes + 0xfff) & !0xfff;
-        let grows = o.ino != 0 && o.write && valid < self.size;
         // SAFETY: [base, base + size) is a placeholder of ours, and the section is open; a
         // view replaces the placeholder exactly, or fails and leaves it.
         let ok = unsafe {
-            if grows {
-                let (mut at, mut off) = (base as usize, self.offset as i64);
-                let mut size = self.size as usize;
-                let kind = MEM_REPLACE_PLACEHOLDER | MEM_RESERVE;
-                let none = std::ptr::null();
-                NtMapViewOfSectionEx(
-                    section, ME, &mut at, &mut off, &mut size, kind, prot, none, 0,
-                ) >= 0
-            } else {
-                (valid == self.size || split(base, base + valid))
-                    && !MapViewOfFile3(
-                        section as _,
-                        ME,
-                        base as _,
-                        self.offset,
-                        // exact bytes: a view may not exceed a section that ends mid-page
-                        bytes as usize,
-                        MEM_REPLACE_PLACEHOLDER,
-                        prot,
-                        std::ptr::null_mut(),
-                        0,
-                    )
-                    .Value
-                    .is_null()
-            }
+            (valid == self.size || split(base, base + valid))
+                && !MapViewOfFile3(
+                    section as _,
+                    ME,
+                    base as _,
+                    self.offset,
+                    // exact bytes: a view may not exceed a section that ends mid-page
+                    bytes as usize,
+                    MEM_REPLACE_PLACEHOLDER,
+                    prot,
+                    std::ptr::null_mut(),
+                    0,
+                )
+                .Value
+                .is_null()
         };
         if o.ino != 0 {
             // SAFETY: the section made above; the view keeps it alive.
             unsafe { CloseHandle(section as _) };
         }
         if !ok {
-            if !grows && valid != self.size {
+            if valid != self.size {
                 join(base, base + self.size);
             }
             return Err(ENOMEM);
         }
-        self.mapped = if grows { self.size } else { valid };
+        self.mapped = valid;
         Ok(())
     }
 
@@ -286,19 +276,4 @@ pub(crate) fn join(lo: u64, hi: u64) -> bool {
             MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS,
         ) != 0
     }
-}
-
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtMapViewOfSectionEx(
-        section: usize,
-        process: HANDLE,
-        base: *mut usize,
-        offset: *mut i64,
-        size: *mut usize,
-        kind: u32,
-        protect: u32,
-        parameters: *const u8,
-        count: u32,
-    ) -> i32;
 }
