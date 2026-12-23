@@ -165,6 +165,7 @@ fn encode_file<T: Write>(
         FileKind::Pipe(h) => {
             o.u64(5)?;
             o.bytes(&h.encode(put_h))?;
+            o.bytes(&f.fifo.get().map_or(Vec::new(), |(c, _)| join(c)))?;
         }
         FileKind::Unix(u) => {
             o.u64(6)?;
@@ -353,8 +354,20 @@ fn decode_file<T: Read>(
             let s = [Stdio::In, Stdio::Out, Stdio::Err][i.u64().map_err(e)? as usize % 3];
             Some(OpenFile::new(FileKind::Stdio(s), flags))
         }
-        5 => crate::ring::Pipe::decode(&i.bytes().map_err(e)?, get_h)
-            .map(|p| OpenFile::new(FileKind::Pipe(p), flags)),
+        5 => {
+            let pipe = crate::ring::Pipe::decode(&i.bytes().map_err(e)?, get_h);
+            let name = i.bytes().map_err(e)?;
+            pipe.map(|pipe| {
+                let f = OpenFile::new(FileKind::Pipe(pipe), flags);
+                if !name.is_empty()
+                    && let Ok(Target::Ov { comps, node }) =
+                        p.vfs.resolve(&[], &name, true, &|| p.proc_info())
+                {
+                    let _ = f.fifo.set((comps, node));
+                }
+                f
+            })
+        }
         6 => crate::unix::Unix::from_bytes(&i.bytes().map_err(e)?, p, get_h)
             .map(|u| OpenFile::new(FileKind::Unix(u), flags)),
         7 => {

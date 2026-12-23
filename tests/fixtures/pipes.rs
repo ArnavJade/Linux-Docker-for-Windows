@@ -299,6 +299,20 @@ fn fifo_open() {
     let mut b = [0u8; 100];
     assert_eq!(opens(&p, WRONLY | NONBLOCK), -ENXIO);
     let r = opens(&p, RDONLY | NONBLOCK);
+    // the descriptor is the file: same inode and mode, also in a child, and fchmod works
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino(), m.mode());
+    let named = id(std::fs::metadata(&p).unwrap());
+    let fd_path = format!("/proc/self/fd/{r}");
+    assert_eq!(id(std::fs::metadata(&fd_path).unwrap()), named);
+    assert_eq!(std::fs::read_link(&fd_path).unwrap().to_str(), Some(&p[..]));
+    assert_eq!(join(child(|| assert_eq!(id(std::fs::metadata(&fd_path).unwrap()), named))), 0);
+    // SAFETY: the descriptor stays open and is not closed by the File.
+    let f = std::mem::ManuallyDrop::new(unsafe {
+        <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(r)
+    });
+    f.set_permissions(std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::metadata(&p).unwrap().mode() & 0o777, 0o600);
     // no writer yet: end of file, but not hung up
     assert_eq!((get(r, &mut b), polls(r, IN, 0)), (0, 0));
     let w = opens(&p, WRONLY | NONBLOCK);

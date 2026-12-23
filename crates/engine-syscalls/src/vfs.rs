@@ -126,6 +126,8 @@ pub struct OpenFile {
     pub sigio: crate::sigsend::Sigio,
     /// Seals of a memfd (memfd.rs).
     pub seals: Option<crate::memfd::Seals>,
+    /// The name a FIFO was opened by: fstat and fchmod act on that inode.
+    pub fifo: std::sync::OnceLock<(Vec<Vec<u8>>, engine_vfs::Node)>,
     /// Identity for OFD/flock locks (locks.rs).
     pub lock: crate::locks::Desc,
     /// F_SETLEASE: 0 none, 1 read, 2 write.
@@ -179,6 +181,7 @@ impl OpenFile {
             parent_key: Default::default(),
             rd_shut: Default::default(),
             sigio: Default::default(),
+            fifo: Default::default(),
             seals: crate::memfd::Seals::of(&kind),
             kind,
             lock: Default::default(),
@@ -905,7 +908,9 @@ impl Vfs {
                     let side = [acc != O_WRONLY, acc != O_RDONLY];
                     let nb = flags & O_NONBLOCK != 0;
                     let h = crate::ring::open(crate::inotify::host(), vol, ino, side, nb)?;
-                    Ok(OpenFile::new(FileKind::Pipe(h), flags))
+                    let f = OpenFile::new(FileKind::Pipe(h), flags);
+                    let _ = f.fifo.set((comps, node));
+                    Ok(f)
                 }
                 _ => Err(ENXIO),
             };

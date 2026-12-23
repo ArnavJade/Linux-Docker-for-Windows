@@ -182,6 +182,9 @@ impl Process {
                 s
             }
             FileKind::Pipe(h) => {
+                if let Some((comps, n)) = f.fifo.get() {
+                    return self.live_stat(comps, n);
+                }
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFIFO | 0o600;
                 s.st_size = 0;
@@ -255,7 +258,12 @@ impl Process {
 
     /// The overlay object of an fd (as it is now), for fchmod/fchown/futimens.
     pub(crate) fn fd_node(&self, fd: u64) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
-        match &self.fd(fd)?.kind {
+        let f = self.fd(fd)?;
+        if let Some((comps, node)) = f.fifo.get() {
+            let live = self.vfs.ov.refresh(comps, node);
+            return Ok((comps.clone(), live.unwrap_or_else(|| node.clone())));
+        }
+        match &f.kind {
             FileKind::Host { comps, node, .. }
             | FileKind::Empty { comps, node }
             | FileKind::Dir {
