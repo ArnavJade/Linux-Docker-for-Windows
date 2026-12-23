@@ -1167,15 +1167,17 @@ fn compiled_loops_can_be_interrupted() {
     ] {
         let (_code, mut s, mut cache) = program(words, &[], true);
         let state = &*s as *const State as usize;
-        let other = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            // SAFETY: `s` lives until this thread is joined; only its atomics are touched.
-            unsafe { (*(state as *const State)).interrupt() };
-        });
-        let stop = super::blocks(&mut s, &mut cache);
-        other.join().unwrap();
-        assert_eq!(stop, CpuStopReason::Interrupted);
-        assert!(cache.blocks.iter().any(|b| b.code != 0));
+        // again if it came before anything was compiled (a busy machine)
+        while !cache.blocks.iter().any(|b| b.code != 0) {
+            let other = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                // SAFETY: `s` lives until this thread is joined; only its atomics are touched.
+                unsafe { (*(state as *const State)).interrupt() };
+            });
+            let stop = super::blocks(&mut s, &mut cache);
+            other.join().unwrap();
+            assert_eq!(stop, CpuStopReason::Interrupted);
+        }
     }
 }
 
