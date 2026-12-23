@@ -522,7 +522,22 @@ fn partial_write() {
     unsafe { close(a) };
 }
 
+/// Descriptors that are passed to a socket that closes without receiving them go away.
+fn unreceived_fds() {
+    let [a, b] = pair(1);
+    let mut p = [0i32; 2];
+    // SAFETY: valid out array.
+    assert_eq!(unsafe { pipe(p.as_mut_ptr()) }, 0);
+    send_fd(a, b"f", p[1]);
+    // SAFETY: our fds.
+    unsafe { (close(p[1]), close(b)) };
+    assert_eq!(revents(p[0], IN, 5000), HUP, "the passed write end is closed");
+    // SAFETY: our fds.
+    unsafe { (close(a), close(p[0])) };
+}
+
 fn main() {
+    unreceived_fds();
     partial_write();
     datagram_at_once();
     shutdowns();

@@ -216,6 +216,22 @@ impl Drop for Unix {
                 l.end(false).fetch_and(!UNREAD, Ordering::SeqCst);
             }
         }
+        // What was passed to us and not received is closed with the last descriptor.
+        // shortcut: not for datagrams a bound socket queued or unaccepted connections.
+        if let Some(h) = &st.conn
+            && Arc::strong_count(h) == 1
+            && last_handle(h.0)
+        {
+            if let Some(m) = &rx.raw {
+                close_fds(m);
+            }
+            while pipe::available(h.0).is_some_and(|n| n > 0) {
+                let Ok(Some(m)) = read_msg(h.0, true) else {
+                    break;
+                };
+                close_fds(&m);
+            }
+        }
     }
 }
 
@@ -1633,15 +1649,73 @@ pub struct Recv {
 /// SCM_RIGHTS send side: duplicates each handle into ourselves (the receiver
 /// takes it with DUPLICATE_CLOSE_SOURCE).
 pub fn give_fds(files: &[Arc<OpenFile>]) -> Vec<u8> {
-    crate::fork::files_to_bytes(files, &|h| {
+    // the duplicates by value ahead of the files: whoever drops them unread closes them
+    let dups = std::cell::RefCell::new(Vec::new());
+    let blob = crate::fork::files_to_bytes(files, &|h| {
         let mut out: HANDLE = std::ptr::null_mut();
         // SAFETY: duplicating one of our own handles within our process.
         unsafe {
             let me = GetCurrentProcess();
             DuplicateHandle(me, h as HANDLE, me, &mut out, 0, 0, DUPLICATE_SAME_ACCESS);
         }
+        dups.borrow_mut().push(out as u64);
         out as u64
-    })
+    });
+    let dups = dups.into_inner();
+    let mut all = (dups.len() as u32).to_le_bytes().to_vec();
+    all.extend(dups.iter().flat_map(|h| h.to_le_bytes()));
+    all.extend(blob);
+    all
+}
+
+/// The duplicates of a `give_fds` blob, and the files after them.
+fn split_fds(blob: &[u8]) -> Option<(&[u8], &[u8])> {
+    let n = u32_at(blob.get(..4)?, 0) as usize;
+    blob.get(4..)?.split_at_checked(n.checked_mul(8)?)
+}
+
+/// Closes the files of a message that nobody will receive, in the sender (`win_pid`).
+fn close_fds(msg: &[u8]) {
+    if msg.len() < HDR || u32_at(msg, 0) != KIND_DATA {
+        return;
+    }
+    let (flen, dlen) = (u32_at(msg, 20) as usize, u32_at(msg, 24) as usize);
+    let Some((dups, _)) = msg.get(HDR + flen..HDR + flen + dlen).and_then(split_fds) else {
+        return;
+    };
+    // SAFETY: plain process open; closed by `Handle`.
+    let src = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, u32_at(msg, 4)) };
+    if src.is_null() {
+        return;
+    }
+    let src = Handle(src);
+    for h in dups.as_chunks::<8>().0 {
+        // SAFETY: closes the duplicate that the sender made for this message.
+        unsafe {
+            DuplicateHandle(
+                src.0,
+                u64::from_le_bytes(*h) as HANDLE,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                0,
+                DUPLICATE_CLOSE_SOURCE,
+            )
+        };
+    }
+}
+
+/// No other handle, in any process, refers to the pipe end.
+fn last_handle(h: HANDLE) -> bool {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryObject(h: HANDLE, class: u32, info: *mut u32, len: u32, got: *mut u32) -> i32;
+    }
+    // PUBLIC_OBJECT_BASIC_INFORMATION: attributes, access, handle count, ...
+    let mut info = [0u32; 14];
+    // SAFETY: the buffer has the size of that structure.
+    let st = unsafe { NtQueryObject(h, 0, info.as_mut_ptr(), 56, std::ptr::null_mut()) };
+    st >= 0 && info[2] == 1
 }
 
 /// SCM_RIGHTS receive side: pulls the handles out of the sender (Windows pid `win_pid`).
@@ -1649,6 +1723,9 @@ fn take_fds(p: &Process, win_pid: u32, blob: &[u8]) -> Vec<Arc<OpenFile>> {
     // SAFETY: plain process open; the handle is closed below.
     let src = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, win_pid) };
     let _src = (!src.is_null()).then(|| Handle(src));
+    let Some((_, blob)) = split_fds(blob) else {
+        return Vec::new();
+    };
     let files = crate::fork::files_from_bytes(blob, p, &|v| {
         if src.is_null() {
             return 0; // shortcut: the sender exited before we received; its fds are lost
