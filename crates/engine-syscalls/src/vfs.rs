@@ -831,7 +831,7 @@ impl Vfs {
         owner: (u32, u32),
     ) -> R<Node> {
         let now = now_secs();
-        let n = self.ov.create(
+        let n = self.ov.create_to_open(
             parent,
             name,
             Inode {
@@ -1460,6 +1460,8 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     ("dev", 8),
                     ("route", 8),
                     ("if_inet6", 8),
+                    ("igmp", 8),
+                    ("igmp6", 8),
                     ("tcp", 8),
                     ("tcp6", 8),
                     ("udp", 8),
@@ -1469,6 +1471,8 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"net", b"dev"] => VNode::File(crate::netlink::proc_net_dev()),
                 [b"self", b"net", b"route"] => VNode::File(crate::netlink::proc_net_route()),
                 [b"self", b"net", b"if_inet6"] => VNode::File(crate::netlink::proc_net_if_inet6()),
+                [b"self", b"net", b"igmp"] => VNode::File(crate::netlink::proc_net_igmp()),
+                [b"self", b"net", b"igmp6"] => VNode::File(crate::netlink::proc_net_igmp6()),
                 [b"self", b"net", t] => VNode::File(crate::procfs::net(t).ok_or(ENOENT)?),
                 [b"self", tail @ ..] => {
                     crate::procself::node(tail, &pi.me, &pi.hostname).ok_or(ENOENT)?

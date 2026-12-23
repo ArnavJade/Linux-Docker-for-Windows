@@ -357,6 +357,9 @@ fn xattrs_and_errnos() {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata("x").unwrap();
     assert_eq!((m.atime(), m.mtime()), (5, 6));
+    assert_eq!(sys!(132, x.as_ptr(), [7i64, 8].as_ptr()), 0); // utime
+    let m = std::fs::metadata("x").unwrap();
+    assert_eq!((m.atime(), m.mtime()), (7, 8));
 
     // renameat2(RENAME_EXCHANGE): a file and a directory swap names
     let (d, none) = (c("dd"), c("none"));

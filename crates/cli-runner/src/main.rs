@@ -23,8 +23,13 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)] // parsed once at startup
 enum Cmd {
-    /// Pull an image (linux/amd64) from a registry
-    Pull { image: String },
+    /// Pull an image from a registry
+    Pull {
+        /// linux/amd64 (default) or linux/arm64
+        #[arg(long)]
+        platform: Option<String>,
+        image: String,
+    },
     /// List pulled images
     Images,
     /// Delete the files of removed images and containers from the store
@@ -37,6 +42,9 @@ enum Cmd {
     },
     /// Run a command in a new container from IMAGE (like `docker run --rm`)
     Run {
+        /// linux/amd64 (default) or linux/arm64
+        #[arg(long)]
+        platform: Option<String>,
         /// Trace syscalls to stderr
         #[arg(long)]
         strace: bool,
@@ -840,7 +848,8 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     }
     match cli.cmd {
-        Cmd::Pull { image } => {
+        Cmd::Pull { platform, image } => {
+            let image = engine_vfs::registry::on_platform(&image, platform.as_deref())?;
             let rec = engine_vfs::registry::pull(
                 &store,
                 &image,
@@ -902,6 +911,7 @@ fn run(cli: Cli) -> Result<(), String> {
             std::process::exit(exit.win_code() as i32);
         }
         Cmd::Run {
+            platform,
             strace,
             host_elf,
             env,
@@ -926,7 +936,10 @@ fn run(cli: Cli) -> Result<(), String> {
             cid,
             image,
         } => {
-            let (image, cmd) = (&image[0], image[1..].to_vec());
+            let (image, cmd) = (
+                &engine_vfs::registry::on_platform(&image[0], platform.as_deref())?,
+                image[1..].to_vec(),
+            );
             if memory.is_some_and(|m| m < 6 << 20) {
                 return Err("minimum memory limit allowed is 6MB".into());
             }

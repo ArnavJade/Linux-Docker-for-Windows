@@ -2379,3 +2379,43 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
   permission on it. Round trip 18.5 to 22.1 us (before 20.1 to 26.7). Left: unconnected datagram sockets are always writable; descriptors in unread datagrams are not closed;
   a mode set with fchmod on a socket is lost in a fork child.
 * The gate step `s5-cli-volume-postgres` failed once while two agents and a build were running: its 30 s for `initdb` were not enough (127 s in all). Run the gate on a quiet machine.
+
+## Session 14, second part (2026-12-23), branch `s14-ptrace`, merged into `s14`
+
+* **D144** B4 solved for Go (`engine-vfs/src/faults.rs`, `cpu.rs` `winlinux_debug_entry`). Windows writes 2 to 5 KiB below RSP for each exception, on goroutine stacks into
+  the neighbour's. So the supervisor becomes the debugger of a process that runs a Go program (`elf::is_go`, the note of its linker): it gets the fault before anything is
+  written, puts record and context into the `ThreadCtx` and sets the thread to our entry on the host stack. Only Go programs: the debugger costs one round trip per fault.
+  It stays after exec (gosu -> java), so that path serves every kind of program. The guest is entered through a fixed TLS slot (`RESUME_SLOT`); nothing is written to its stack.
+  2000 recovered nil panics: 0 bad in 60 runs.
+* **F115** Never resume with `NtContinue` and a context without CONTEXT_FLOATING_POINT: the kernel then loads xmm0 to xmm5 from an old trap frame. The first version of D144 did; Go
+  tests passed, but Cassandra's JVM (started by gosu) crashed in 8 of 13 starts. How it was found, because the first five guesses were wrong (upper YMM halves, red zone, page switching
+  races): the wrong bytes in the crash reports were registers, two of them pointers 15 bytes apart = the slice our own handler gives to the decoder; then a check in the
+  engine that compared the registers at the fault with those saved showed `ContextFlags` 0x100003. `gostack` now checks xmm0 to xmm7; before it looked at xmm7 only.
+* **D145** Self-modifying and JIT code without a translator (`engine-cpu/src/mem/jit.rs`, S6-01). A private page that is writable and executable for the guest is one of the two on the
+  host: a write makes it RW, running it makes it RX after a search for `syscall`. A site becomes `ud2` (VEH) and gets its bytes back before the next write. Only sites are
+  changed that can be reached from RIP within the page, or directly behind `mov eax, imm32` below 512: a linear search changed HotSpot's relocation tables. Pages that
+  only become executable (mprotect) are searched when they hold `0F 05`. After 512 switches a page stays both (shortcut in the code). Java, Node and .NET start as fast as before; PCRE2-JIT costs 14 us more
+  for each compiled pattern. A translator would only be needed for code that builds a `syscall` in a page that changes all the time.
+* **D146** linux/arm64 (S6-02, `engine-cpu/src/a64/`, `engine-syscalls/src/arm64.rs`, `signal/a64.rs`): our own interpreter for A64 with decoded blocks, about 180 million instructions/s at best.
+  Not a separate crate, because `ThreadCtx`, `CpuBackend` and the VEH are in engine-cpu. Loads and stores are single asm instructions with a marker behind them; the VEH turns a fault there into a
+  guest SIGSEGV. System call numbers are translated by name. Images are stored as `name:tag#arm64`. Runs: alpine (apk add), python:3.12-alpine (same output as x86 for a mixed workload), debian bookworm
+  (bash, perl, apt), a static Go program. Missing: ptrace, AES/SHA/PMULL 64 (not announced), FP16, dot product, `--platform` in builds and the containerd shim (docker run and pull have it), exec of the other architecture (ENOEXEC).
+  Never compared with a real arm64 kernel: `.github/workflows/arm64-reference.yml` does that after a push. One `inet` run left an empty log once, 30 reruns passed.
+* **D147** File metadata (`gate.rs`, `layer.rs`): each layer has a cache of inodes and names, valid while a counter that all processes of the container share has not moved. A writer makes it odd before the commit
+  and even after it; an odd count under the lock means a killed writer. The database of a container without `--keep` is no longer written through to the disk (a volume's is). A new file is opened once: `create_to_open`
+  keeps the handle for `open_data`; a handle kept after a plain `create` made unlink take the file for one in use. stat 0.14-0.25 ms -> 4-9 us; `cp -r` of 1261 files 8.9 -> 4.4 s, `tar x` 11.5 -> 5.1 s,
+  walk of /usr 569 -> 50 ms. What is left is NTFS and the virus scanner: about 1.5 ms per file that is created or opened.
+* **D148** vfork without a copy of the stack (`Loan`): what the child writes to the parent's stack goes back; atimes are kept in memory and stored at exit; `/proc/PID/pagemap`.
+* Plans of programs with 256 to 512 MB of code are cached (ClickHouse: exec 4.9 -> 1.7 s). Stubs of a program that execs itself found no room, because `map_near` kept away from the heap of the program before.
+* ClickHouse compares the hash of its code in memory with the file and accepts a debugger as the reason for a difference: PTRACE_TRACEME of a process with several threads is EPERM. Programs that check their own code without
+  such a way out cannot work here (they see our patches).
+* `utime` was missing. EPERM, not ENOSYS, for the calls Docker's seccomp profile blocks (as real Docker). A netlink request with bytes behind it is accepted (iproute2 6).
+* Agent C (files): O_TMPFILE, partial transfers at bad buffers, relatime, set-id and capability clearing on write, splice/tee without loss, F_SETLEASE (never broken; sees only the opens of its own process), order of rename's errnos,
+  hard links to files of lower layers (images loaded before must be loaded again), inotify fdinfo and overflow. Left: statx btime = mtime, st_blocks ignores holes, xattr errno in /dev, IN_EXCL_UNLINK, readv stops at 16 MiB, F_SETOWN of a
+  process that does not exist gives 0. Expects LTP fcntl23-27, 32, inotify05, 12, open14, openat03 to pass and fcntl33 to fail.
+* Network agent, from the tests of Go's `net`: connect() whose peer has accepted and closed is a success; a lost EPOLLOUT on unix stream sockets (hung any edge-triggered writer); splice from a socket takes only what was written; prlimit64 of other
+  processes; MSG_CMSG_CLOEXEC in msg_flags; /proc/net/igmp, igmp6. Go's net/netip, net/rpc, net/smtp, net/textproto, internal/poll and syscall pass completely. `net`: left are three tests that need NET_ADMIN, TestLookupCNAME (DNS answer differs),
+  and TestTCPSpuriousConnSetupCompletion, which passes alone in 171 s (probably Windows' 16384 dynamic ports in TIME_WAIT, not proven). On the bridge network: no IPv6, and the `inet` fixture fails in `left_names` (old).
+  A non-blocking connect to a unix listener under load once gave EAGAIN (`open_server` waits 20 ms for a free pipe instance).
+* Images new in `scripts/sweep.sh`: consul, etcd, mosquitto, gitea, ghost, kafka, cassandra, clickhouse, valkey, nginx, jenkins, dart, varnish, meilisearch, qdrant, loki, fluent-bit, telegraf, s6 nginx, drupal, nextcloud, neo4j, cockroach, n8n, numpy. All pass
+  but nextcloud, whose start copies 30 000 files (317 s; the machine was busy). MinIO cannot be pulled any more without a login.

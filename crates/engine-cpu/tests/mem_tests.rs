@@ -303,20 +303,20 @@ fn file_views_follow_the_file() {
     fill_pages(a, 3);
     assert_eq!((page(r), page(r + P)), (2, 3));
     assert_eq!(
-        m.fault_in(a + 4 * P, PROT_READ),
+        m.fault_in(a + 4 * P, PROT_READ, 0),
         Some(false),
         "past the end"
     );
     assert!(f.set_len(P).is_err());
     m.without_views(obj.ino, || f.set_len(P)).unwrap();
     assert_eq!(page(a), 1);
-    assert_eq!(m.fault_in(a + P, PROT_READ), Some(false));
+    assert_eq!(m.fault_in(a + P, PROT_READ, 0), Some(false));
     f.set_len(6 * P).unwrap();
     for at in [a + 5 * P, r + 4 * P] {
-        assert_eq!(m.fault_in(at, PROT_READ), Some(true));
+        assert_eq!(m.fault_in(at, PROT_READ, 0), Some(true));
         assert_eq!(page(at), 0);
     }
-    assert_eq!(m.fault_in(a, PROT_EXEC), None);
+    assert_eq!(m.fault_in(a, PROT_EXEC, 0), None);
     m.unmap(a, 8 * P).unwrap();
     m.unmap(r, 8 * P).unwrap();
     f.set_len(0).unwrap();

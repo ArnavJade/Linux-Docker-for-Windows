@@ -43,6 +43,9 @@ pub struct ThreadCtx {
     pub xsave: [u8; XSAVE_SIZE],
     /// From the supervisor (engine-vfs, faults.rs): the record and context of a fault.
     fault: Fault,
+    /// Of an arm64 thread: it is interpreted, and only `regs.rsp` and `regs.rip` of the
+    /// above mirror it.
+    pub a64: Option<Box<crate::a64::State>>,
 }
 
 #[repr(C, align(16))]
@@ -72,6 +75,17 @@ impl ThreadCtx {
         // Legacy region: FCW (x87 control) = 0x37F at 0, MXCSR = 0x1F80 at 24.
         self.xsave[0..2].copy_from_slice(&0x37Fu16.to_le_bytes());
         self.xsave[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+    }
+
+    /// What the system call returns.
+    pub fn set_ret(&mut self, v: u64) {
+        match &mut self.a64 {
+            Some(a) => a.regs.x[0] = v,
+            None => {
+                self.regs.rax = v;
+                self.regs.r11 = self.regs.rflags; // as `syscall` leaves it
+            }
+        }
     }
 
     /// The next `run` ends after one instruction (a system call counts as one).
@@ -108,6 +122,8 @@ global_asm!(
     "stmxcsr [rsp+160]", "fnstcw [rsp+164]",
     "mov [rcx + {host_rsp}], rsp",
     "mov r11, rcx",
+    ".globl winlinux_resume",
+    "winlinux_resume:", // r11 = ctx, rsp = its host_rsp
     "mov qword ptr [r11 + {in_guest}], 1",
     "mov eax, -1", "mov edx, -1",
     "xrstor64 [r11 + {xsave}]",
@@ -207,7 +223,8 @@ global_asm!(
 
     // Where the supervisor puts a thread whose guest code faulted (engine-vfs, faults.rs):
     // rcx = ctx, rsp = its host_rsp, `fault` filled, vector registers as the guest left them.
-    // Asks the VEH as Windows would, then goes on as it says.
+    // Asks the VEH as Windows would, then goes on as it says. Not with NtContinue: without
+    // floating point state in the context it loads xmm0 to xmm5 with what is on the kernel stack.
     ".globl winlinux_debug_entry",
     "winlinux_debug_entry:",
     "mov rbx, rcx",
@@ -216,16 +233,13 @@ global_asm!(
     "ldmxcsr [rsp+160]", "fnclex", "fldcw [rsp+164]",
     "sub rsp, 32",
     "call {told}",
-    "mov eax, -1", "mov edx, -1",
-    "xrstor64 [rbx + {xsave}]",
-    "lea rcx, [rbx + {fault_ctx}]",
-    "xor edx, edx",
-    "call {go_on}",
-    "ud2",
+    "add rsp, 32",
+    "mov r11, rbx",
+    "test al, al",
+    "jnz winlinux_resume",
+    "jmp winlinux_exit_to_host",
     told = sym debugged,
     resume = const 0x1480 + RESUME_SLOT * 8,
-    go_on = sym NtContinue,
-    fault_ctx = const offset_of!(ThreadCtx, fault) + offset_of!(Fault, context),
     host_rsp = const offset_of!(ThreadCtx, host_rsp),
     in_guest = const offset_of!(ThreadCtx, in_guest),
     stop = const offset_of!(ThreadCtx, stop),
@@ -238,6 +252,7 @@ global_asm!(
     r13 = const r!(r13), r14 = const r!(r14), r15 = const r!(r15),
 );
 
+#[allow(improper_ctypes)] // the asm knows ThreadCtx by offsets
 unsafe extern "win64" {
     fn winlinux_enter_guest(ctx: *mut ThreadCtx);
     fn winlinux_syscall_entry();
@@ -249,13 +264,9 @@ unsafe extern "win64" {
     fn winlinux_debug_entry();
 }
 
-#[link(name = "ntdll")]
-unsafe extern "system" {
-    fn NtContinue(c: *const CONTEXT, alert: u8) -> i32;
-}
-
-/// See `winlinux_debug_entry`: lets the VEH change the context.
-unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) {
+/// See `winlinux_debug_entry`: does the thread go on where the VEH says (with `ctx.regs`)? Or
+/// is it a stop for the host?
+unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) -> bool {
     // SAFETY: the running thread's context; the supervisor has filled `fault`.
     let handled = unsafe {
         let f = &raw mut (*ctx).fault;
@@ -269,6 +280,13 @@ unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) {
         eprintln!("winlinux: a fault that nobody handles");
         std::process::abort();
     }
+    // SAFETY: as above.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.fault.context.Rip == winlinux_fault_entry as *const () as u64 {
+        return false;
+    }
+    ctx.regs.load(&ctx.fault.context);
+    true
 }
 
 /// What the supervisor needs to know of us: engine-vfs, faults.rs `Entry`.
@@ -459,6 +477,17 @@ pub fn register_ud2_site(rip: u64) {
     g().ud2_sites.write().unwrap().insert(rip);
 }
 
+/// Forgets the ud2 sites that start in [lo, hi) and returns them.
+pub fn take_ud2_sites(lo: u64, hi: u64) -> Vec<u64> {
+    let here = |a: &u64| (lo..hi).contains(a);
+    let sites = &g().ud2_sites;
+    let found: Vec<u64> = sites.read().unwrap().iter().copied().filter(here).collect();
+    if !found.is_empty() {
+        sites.write().unwrap().retain(|a| !here(a));
+    }
+    found
+}
+
 /// Name of the VMAs holding rewriter stubs (see `mem.rs`, which registers them here).
 pub const STUB_VMA: &str = "[syscall stubs]";
 
@@ -619,6 +648,11 @@ pub enum Kick {
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
+/// Installs the exception handler (guest code of an arm64 thread needs nothing else).
+pub fn install_handler() {
+    let _ = g();
+}
+
 /// Async signal injection: stops `thread` (whose guest context is `ctx`) before its
 /// next guest instruction, making `run` return STOP_ASYNC. The thread is redirected
 /// (SetThreadContext) to `winlinux_async_entry` rather than trapped, because a
@@ -631,6 +665,10 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
     use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
     if ctx.is_null() {
         return Kick::InHost;
+    }
+    // SAFETY: per the contract; only atomics of it are touched.
+    if let Some(a) = unsafe { (*ctx).a64.as_deref() } {
+        return a.interrupt();
     }
     // SAFETY: per the contract; the thread is suspended between Suspend and Resume,
     // and GetThreadContext waits until the suspension has taken effect. While a
@@ -670,6 +708,17 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
 /// Debug aid (`WINLINUX_VEH_TRACE=1`): print every exception the VEH sees.
 static VEH_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+impl GuestRegs {
+    fn load(&mut self, c: &CONTEXT) {
+        let r = self;
+        (r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp) =
+            (c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp);
+        (r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15) =
+            (c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15);
+        (r.rip, r.rflags) = (c.Rip, c.EFlags as u64);
+    }
+}
+
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     const CONTINUE_EXECUTION: i32 = -1;
     const CONTINUE_SEARCH: i32 = 0;
@@ -691,6 +740,10 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         && c0.Rip == winlinux_copy_insn as *const () as u64
     {
         c0.Rip = winlinux_copy_fixup as *const () as u64;
+        return CONTINUE_EXECUTION;
+    }
+    // 0a. A load or store of the arm64 interpreter faulted: it gets the address.
+    if crate::a64::active() && crate::a64::fixup(rec0, c0) {
         return CONTINUE_EXECUTION;
     }
     // SAFETY: TlsGetValue on our own slot; null for non-guest threads.
@@ -752,14 +805,9 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
     }
     // 4. Genuine guest fault: capture state and leave guest execution.
-    let r = &mut ctx.regs;
-    (r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp) =
-        (c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp);
-    (r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15) =
-        (c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15);
-    (r.rip, r.rflags) = (c.Rip, c.EFlags as u64);
+    ctx.regs.load(c);
     if code == EXCEPTION_BREAKPOINT {
-        r.rip += 1; // Linux says where to go on, Windows where the int3 is
+        ctx.regs.rip += 1; // Linux says where to go on, Windows where the int3 is
     }
     ctx.stop = STOP_FAULT;
     ctx.fault_code = code as u32 as u64;

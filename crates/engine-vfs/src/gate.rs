@@ -8,13 +8,18 @@
 //! LockFileEx on a handle shared by threads deadlocks (the waiter holds the file
 //! object, so the holder's unlock queues behind it), and the mutex is recursive
 //! for its owner thread and is handed over as "abandoned" if a holder dies.
-use crate::named::CreateMutexW;
+use crate::named::{CreateFileMappingW, CreateMutexW};
 use std::io;
 use std::path::Path;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use std::sync::atomic::AtomicU64;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::{INFINITE, ReleaseMutex, WaitForSingleObject};
 
-pub(crate) struct Gate(HANDLE);
+/// The mutex, and the count of commits (`Layer::read`), which all processes share.
+pub(crate) struct Gate(HANDLE, HANDLE, &'static AtomicU64);
 
 // SAFETY: a mutex handle is a kernel object reference usable from any thread.
 unsafe impl Send for Gate {}
@@ -30,16 +35,28 @@ impl Gate {
         let h = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
         });
-        let name: Vec<u16> = format!(r"Local\winlinux-db-{h:016x}")
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        // SAFETY: name is NUL-terminated; not initially owned.
-        let m = unsafe { CreateMutexW(crate::sandbox::shared(), 0, name.as_ptr()) };
-        if m.is_null() {
-            return Err(io::Error::last_os_error());
+        let name = |what: &str| crate::sandbox::wide(format!(r"Local\winlinux-{what}-{h:016x}"));
+        // SAFETY: names are NUL-terminated; not initially owned; results checked. The view is
+        // page-aligned, zeros at first, and mapped until `drop`.
+        unsafe {
+            let sa = crate::sandbox::shared();
+            let m = CreateMutexW(sa, 0, name("db").as_ptr());
+            let none = INVALID_HANDLE_VALUE;
+            let s = CreateFileMappingW(none, sa, PAGE_READWRITE, 0, 8, name("dbn").as_ptr());
+            let v = MapViewOfFile(s, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 8).Value;
+            if m.is_null() || v.is_null() {
+                let e = io::Error::last_os_error();
+                CloseHandle(m);
+                CloseHandle(s);
+                return Err(e);
+            }
+            Ok(Gate(m, s, &*v.cast()))
         }
-        Ok(Gate(m))
+    }
+
+    /// The number of commits so far; odd while one is on its way.
+    pub(crate) fn commits(&self) -> &AtomicU64 {
+        self.2
     }
 
     pub(crate) fn enter(&self) -> io::Result<GateGuard<'_>> {
@@ -54,8 +71,13 @@ impl Gate {
 
 impl Drop for Gate {
     fn drop(&mut self) {
-        // SAFETY: we own the handle.
-        unsafe { CloseHandle(self.0) };
+        let at = std::ptr::from_ref(self.2).cast_mut().cast();
+        // SAFETY: we own the handles and the view, and nobody borrows it any more.
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: at });
+            CloseHandle(self.1);
+            CloseHandle(self.0);
+        }
     }
 }
 

@@ -219,7 +219,7 @@ impl Process {
     }
 
     /// stat for (dirfd, path, flags) with AT_EMPTY_PATH / AT_SYMLINK_NOFOLLOW.
-    fn stat_at(&self, dirfd: u64, pathp: u64, flags: u32) -> R<Stat> {
+    pub(crate) fn stat_at(&self, dirfd: u64, pathp: u64, flags: u32) -> R<Stat> {
         let path = if pathp == 0 && flags & AT_EMPTY_PATH != 0 {
             Vec::new()
         } else {
@@ -1247,22 +1247,50 @@ pub(crate) fn clock_time(p: &Process, id: u32) -> R<std::time::Duration> {
     })
 }
 
+/// Sets one of this process's limits, for itself or for another that may.
+pub(crate) fn set_limit(
+    p: &Arc<Process>,
+    res: u64,
+    new: engine_abi::Rlimit,
+    caps: u64,
+) -> R<engine_abi::Rlimit> {
+    let was = crate::rlimit::set(res, new, caps)?;
+    crate::proctab::update(p);
+    crate::rlimit::start(p);
+    Ok(was)
+}
+
 fn prlimit(p: &Arc<Process>, pid: u32, res: u64, new: u64, old: u64) -> R<Flow> {
-    if pid != 0 && pid != p.pid && pid != crate::current_tid() {
-        // shortcut: other processes' limits live in their own address space.
-        return Err(if crate::proctab::get(pid).is_some() {
-            EPERM
-        } else {
-            ESRCH
-        });
-    }
-    let cur = crate::rlimit::get(res)?;
-    if new != 0 {
-        let caps = p.cred.lock().unwrap().caps.eff;
-        crate::rlimit::set(res, read_val(&p.mem, new)?, caps)?;
-        crate::proctab::update(p);
-        crate::rlimit::start(p);
-    }
+    let new = match new {
+        0 => None,
+        a => Some(read_val(&p.mem, a)?),
+    };
+    let mine = pid == 0 || pid == p.pid || p.gthreads.lock().unwrap().contains_key(&pid);
+    let cur = if mine {
+        let cur = crate::rlimit::get(res)?;
+        if let Some(new) = new {
+            let caps = p.cred.lock().unwrap().caps.eff;
+            set_limit(p, res, new, caps)?;
+        }
+        cur
+    } else {
+        let i = crate::proctab::get(pid).ok_or(ESRCH)?;
+        let caps = {
+            let c = p.cred.lock().unwrap();
+            let same = [i.uid, i.ruid, i.suid] == [c.uid[0]; 3] && i.gid == c.gid[0];
+            if !same && !c.cap(24) {
+                return Err(EPERM); // no CAP_SYS_RESOURCE over someone else's process
+            }
+            c.caps.eff
+        };
+        match new {
+            Some(new) => crate::procask::set_limit(&p.hostname, pid, res, new, caps)?,
+            None => {
+                let saved = crate::proctab::files(pid).ok_or(ESRCH)?.limits;
+                crate::rlimit::of(&saved, res)?
+            }
+        }
+    };
     if old != 0 {
         write_val(&p.mem, old, &cur)?;
     }
@@ -2012,7 +2040,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 (&mut u.nodename, &node[..node.len().min(64)]),
                 (&mut u.release, b"6.6.0-winlinux"),
                 (&mut u.version, b"#1 SMP PREEMPT_DYNAMIC winlinux"),
-                (&mut u.machine, b"x86_64"),
+                (&mut u.machine, crate::arm64::machine()),
                 (&mut u.domainname, b"(none)"),
             ] {
                 dst[..src.len()].copy_from_slice(src);
@@ -2979,16 +3007,20 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             write_val(m, a[4], &stat_to_statx(&s))?;
             ok(0)
         }
-        235 | 261 | 280 => {
-            // utimes / futimesat (timeval) or utimensat (timespec)
+        132 | 235 | 261 | 280 => {
+            // utime (seconds), utimes / futimesat (timeval) or utimensat (timespec)
             let (d, pp, tv, fl) = match nr {
-                235 => (AT_FDCWD as u64, a[0], a[1], 0),
+                132 | 235 => (AT_FDCWD as u64, a[0], a[1], 0),
                 261 => (a[0], a[1], a[2], 0),
                 _ => (a[0], a[1], a[2], a[3] as u32),
             };
             let times: Option<[Timespec; 2]> = match tv {
                 0 => None,
                 _ if nr == 280 => Some(read_val(m, tv)?),
+                _ if nr == 132 => Some(read_val::<[i64; 2]>(m, tv)?.map(|s| Timespec {
+                    tv_sec: s,
+                    tv_nsec: 0,
+                })),
                 _ => {
                     let t: [Timeval; 2] = read_val(m, tv)?;
                     if t.iter().any(|t| !(0..1_000_000).contains(&t.tv_usec)) {
@@ -3059,7 +3091,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 } else {
                     (a[3] as i32 >= 0).then(|| Duration::from_millis(a[3] as i32 as u64))
                 };
-                if max <= 0 || max > i32::MAX / 12 {
+                if max <= 0 || max > i32::MAX / crate::events::event_size() as i32 {
                     return Err(EINVAL);
                 }
                 let ep = p.fd(a[0])?;
@@ -3075,8 +3107,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     e.wake.set(); // the other threads that wait in it look for themselves
                 }
                 for (i, (ev, data)) in ready.iter().enumerate() {
-                    let rec = [*ev, *data as u32, (*data >> 32) as u32];
-                    write_val(m, evs + i as u64 * 12, &rec)?;
+                    let (lo, hi) = (*data as u32, (*data >> 32) as u32);
+                    let at = evs + i as u64 * crate::events::event_size();
+                    if engine_cpu::a64::active() {
+                        write_val(m, at, &[*ev, 0, lo, hi])?;
+                    } else {
+                        write_val(m, at, &[*ev, lo, hi])?;
+                    }
                 }
                 ok(ready.len())
             })();
@@ -3230,6 +3267,28 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             })?)
         }
         436 => crate::files::close_range(p, a),
+        // What Docker's seccomp profile keeps from a container without capabilities: syslog,
+        // acct, swapon/off, reboot, set{host,domain}name, iopl, ioperm, modules, quotactl,
+        // clock_settime, keys, kexec, perf, fanotify, bpf, userfaultfd, io_uring, mounts
+        103
+        | 163
+        | 167..=173
+        | 175
+        | 176
+        | 179
+        | 227
+        | 246
+        | 248..=250
+        | 298
+        | 300
+        | 301
+        | 313
+        | 320
+        | 321
+        | 323
+        | 425..=433
+        | 442
+        | 443 => Err(EPERM),
         _ => {
             if p.strace || std::env::var_os("WINLINUX_WARN").is_some() {
                 eprintln!(
@@ -3261,6 +3320,10 @@ fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
         c.regs.fs_base = tls;
     }
     c.xsave.copy_from_slice(&ctx.xsave);
+    c.a64 = ctx.a64.as_ref().map(|a| {
+        let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
+        engine_cpu::a64::State::new(a.regs.for_child(newsp, tls))
+    });
     if flags & CLONE_PARENT_SETTID != 0 {
         write_val(&p.mem, ptid, &tid)?;
     }

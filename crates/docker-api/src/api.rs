@@ -4,6 +4,7 @@ use crate::images::{self, find_image, has_label};
 use crate::state::*;
 use crate::{build, buildkit, events, exec, extra, netvol};
 use engine_vfs::creds::Auth;
+use engine_vfs::registry::on_platform;
 use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::sync::Arc;
@@ -276,6 +277,10 @@ fn images_create(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
         t if t.starts_with("sha256:") => format!("{from}@{t}"),
         t => format!("{from}:{t}"),
     };
+    let image = match on_platform(&image, req.query.get("platform").map(|s| s.as_str())) {
+        Ok(i) => i,
+        Err(e) => return err(400, e),
+    };
     stream_head(conn.as_mut(), 200, "application/json")?;
     let mut line = |v: Value| writeln!(conn, "{v}");
     line(
@@ -334,6 +339,10 @@ fn create(d: &Arc<Daemon>, req: &Req) -> io::Result<Resp> {
             format!("Invalid container name ({n}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"),
         );
     }
+    let image = match on_platform(&image, req.query.get("platform").map(|s| s.as_str())) {
+        Ok(i) => i,
+        Err(e) => return err(400, e),
+    };
     let Some(rec) = find_image(d, &image) else {
         return err(404, format!("No such image: {image}"));
     };

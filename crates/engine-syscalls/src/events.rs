@@ -212,15 +212,23 @@ fn nests(from: &OpenFile, to: &OpenFile, left: u32) -> bool {
 }
 
 /// epoll_ctl(epfd, op, fd, event). The order of the checks is Linux's.
+/// sizeof(struct epoll_event) of this process.
+pub fn event_size() -> u64 {
+    if engine_cpu::a64::active() { 16 } else { 12 }
+}
+
 pub fn ctl(p: &Process, a: [u64; 6]) -> R<Flow> {
     const ADD: u64 = 1;
     const DEL: u64 = 2;
     const MOD: u64 = 3;
     const WAKEUP: u32 = 1 << 29;
     let (op, fd) = (a[1], a[2] as i32);
-    // struct epoll_event is packed: u32 + u64
+    // struct epoll_event is packed (u32 + u64) on x86-64 only
     let ev: [u32; 3] = if op == DEL {
         [0; 3]
+    } else if engine_cpu::a64::active() {
+        let [events, _, lo, hi]: [u32; 4] = read_val(&p.mem, a[3])?;
+        [events, lo, hi]
     } else {
         read_val(&p.mem, a[3])?
     };

@@ -3,6 +3,8 @@
 //! blocking waits (poll family, epoll, futex, nanosleep, pause, pipe reads) notice
 //! pending signals and return EINTR, which SA_RESTART handlers turn into a restart
 //! at rt_sigreturn (`set_restart`). Ignored signals are discarded when generated.
+pub mod a64;
+
 use crate::guest::{read_val, write, write_val};
 use crate::{Process, R};
 use engine_abi::KSigaction;
@@ -733,7 +735,7 @@ impl Process {
             0 => return Delivery::Fatal(sig),
             _ => {}
         }
-        if act.flags & SA_RESTORER == 0 {
+        if act.flags & SA_RESTORER == 0 && ctx.a64.is_none() {
             return Delivery::Fatal(sig); // no way back from the handler
         }
         match self.build_frame(ctx, &act, info) {
@@ -752,6 +754,9 @@ impl Process {
     }
 
     fn build_frame(&self, ctx: &mut ThreadCtx, act: &KSigaction, info: SigInfo) -> R<()> {
+        if ctx.a64.is_some() {
+            return a64::build_frame(self, ctx, act, info);
+        }
         let m = &self.mem;
         let r = &ctx.regs;
         let (ass, asz, aflags) = ALTSTACK.get();

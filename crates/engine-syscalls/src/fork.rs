@@ -861,6 +861,13 @@ fn write_snapshot<T: Write>(
         o.u64(v)?;
     }
     o.0.write_all(&ctx.xsave)?;
+    o.u64(ctx.a64.is_some() as u64)?;
+    if let Some(a) = &ctx.a64 {
+        let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
+        for v in a.regs.for_child(newsp, tls).save() {
+            o.u64(v)?;
+        }
+    }
     o.u64(if flags & CLONE_CHILD_SETTID != 0 {
         ctid
     } else {
@@ -1347,6 +1354,15 @@ pub fn child_main(
     let mut xs = vec![0u8; XSAVE_SIZE];
     i.0.read_exact(&mut xs).map_err(e)?;
     ctx.xsave.copy_from_slice(&xs);
+    if i.u64().map_err(e)? != 0 {
+        let mut s = [0; engine_cpu::a64::SAVED];
+        for v in s.iter_mut() {
+            *v = i.u64().map_err(e)?;
+        }
+        engine_cpu::a64::activate();
+        let regs = engine_cpu::a64::Regs::restore(&s);
+        ctx.a64 = Some(engine_cpu::a64::State::new(regs));
+    }
     let ctid = i.u64().map_err(e)?;
     // memory
     let (sp, loan) = (i.u64().map_err(e)?, i.u64().map_err(e)?);

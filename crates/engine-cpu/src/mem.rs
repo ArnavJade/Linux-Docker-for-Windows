@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use windows_sys::Win32::System::Memory::*;
 
 mod advise;
+mod jit;
 mod remap;
 
 pub const PAGE: u64 = 0x1000;
@@ -160,6 +161,8 @@ struct Inner {
     cuts: BTreeSet<u64>,
     /// mlockall(MCL_FUTURE)
     lock_new: bool,
+    /// Pages of code that the program writes itself: how often they changed (`jit.rs`).
+    flips: BTreeMap<u64, u16>,
 }
 
 pub struct GuestMemory {
@@ -310,10 +313,15 @@ impl Inner {
         (top - self.arena.0 >= len).then(|| top - len)
     }
 
+    /// Pages for writing and running are not executable until they run (`jit.rs`).
     fn commit(&self, lo: u64, hi: u64, prot: u32) -> Result<(), i32> {
+        let host = match win_prot(prot) {
+            PAGE_EXECUTE_READWRITE => PAGE_READWRITE,
+            p => p,
+        };
         self.chunks(lo, hi, |a, b| {
             // SAFETY: [a,b) lies inside one of our reservations.
-            let p = unsafe { VirtualAlloc(a as _, (b - a) as usize, MEM_COMMIT, win_prot(prot)) };
+            let p = unsafe { VirtualAlloc(a as _, (b - a) as usize, MEM_COMMIT, host) };
             if p.is_null() { Err(ENOMEM) } else { Ok(()) }
         })
     }
@@ -331,6 +339,15 @@ impl Inner {
             return Ok(());
         }
         self.carve(lo, hi);
+        crate::cpu::take_ud2_sites(lo, hi);
+        for page in self
+            .flips
+            .range(lo..hi)
+            .map(|(&p, _)| p)
+            .collect::<Vec<_>>()
+        {
+            self.flips.remove(&page);
+        }
         self.split_view(lo);
         self.split_view(hi);
         let views: Vec<u64> = self.views.range(lo..hi).map(|(&b, _)| b).collect();
@@ -570,6 +587,7 @@ impl GuestMemory {
                 views: BTreeMap::new(),
                 cuts: BTreeSet::new(),
                 lock_new: false,
+                flips: BTreeMap::new(),
             }),
         })
     }
@@ -627,12 +645,15 @@ impl GuestMemory {
     /// A fault at `addr` (`need`: PROT_* bits, one of which allows the access) in a shared
     /// mapping: Some(true) = the page is usable now (its file has grown, or its view was
     /// away for a moment), Some(false) = past the end of the file (SIGBUS), None for any
-    /// other fault.
+    /// other fault. Also in private code that the instruction at `rip` runs or changes.
     /// shortcut: only guest instructions get here; a syscall buffer in such a page is
     /// EFAULT until the guest has touched it.
-    pub fn fault_in(&self, addr: u64, need: u32) -> Option<bool> {
+    pub fn fault_in(&self, addr: u64, need: u32, rip: u64) -> Option<bool> {
         let mut m = self.inner.lock().unwrap();
         let (_, v) = m.vmas.range(..=addr).next_back()?;
+        if !v.shared {
+            return m.turn(addr, need, rip).then_some(true);
+        }
         let prot = v.page_prot();
         if addr >= v.end || !v.shared || prot & need == 0 {
             return None;
@@ -806,6 +827,7 @@ impl GuestMemory {
     pub fn clear(&self) {
         let mut m = self.inner.lock().unwrap();
         m.lock_new = false;
+        (m.brk_base, m.brk_cur) = (0, 0); // `map_near` keeps away from the heap
         let _ = m.unmap(0, 1 << 47);
     }
 
@@ -834,7 +856,14 @@ impl GuestMemory {
             } else if prot == PROT_NONE {
                 m.noaccess(cur, end)?;
             } else {
+                let own = v.name.is_empty() && v.prot & PROT_READ != 0;
+                if own && prot & PROT_WRITE != 0 {
+                    Inner::unpatch(cur, end);
+                }
                 m.commit(cur, end, prot)?;
+                if own && prot & (PROT_EXEC | PROT_WRITE) == PROT_EXEC {
+                    m.arm(cur, end);
+                }
             }
             m.vmas.get_mut(&cur).unwrap().prot = prot;
             if prot & PROT_EXEC != 0 && v.name == crate::cpu::STUB_VMA {
@@ -878,7 +907,7 @@ impl GuestMemory {
         if len == 0 {
             return true;
         }
-        let m = self.inner.lock().unwrap();
+        let mut m = self.inner.lock().unwrap();
         let mut cur = addr;
         while cur < hi {
             match m.vmas.range(..=cur).next_back() {
@@ -887,7 +916,11 @@ impl GuestMemory {
                         && v.page_prot() & prot == prot
                         && v.page_prot() != PROT_NONE =>
                 {
-                    cur = v.end
+                    let end = v.end;
+                    if prot & PROT_WRITE != 0 && v.prot & PROT_EXEC != 0 && !v.shared {
+                        m.writable(cur, end.min(hi));
+                    }
+                    cur = end;
                 }
                 _ => return false,
             }

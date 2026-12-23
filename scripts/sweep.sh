@@ -51,6 +51,31 @@ tomcat|120|Apache Tomcat|tomcat:10||@8080 /
 couchdb|120|Welcome|couchdb:3|-e COUCHDB_USER=admin -e COUCHDB_PASSWORD=b|@5984 /
 julia|120|^jl-3$|julia:1||julia -e 'println("jl-",1+2)'
 elastic|200|cluster_name|elasticsearch:8.15.0|-e discovery.type=single-node -e xpack.security.enabled=false -e ES_JAVA_OPTS=-Xmx512m|@9200 /
+consul|60|127.0.0.1:8300|hashicorp/consul||@8500 /v1/status/leader agent -dev -client 0.0.0.0
+etcd|60|"health": *"true"|quay.io/coreos/etcd:v3.5.17||@2379 /health /usr/local/bin/etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://127.0.0.1:2379
+mosquitto|40|^mq-ok$|eclipse-mosquitto:2||mosquitto -d -p 1883; sleep 1; (mosquitto_sub -t a -C 1 & sleep 1; mosquitto_pub -t a -m mq-ok; wait)
+gitea|90|<title>|gitea/gitea:1||@3000 /
+ghost|150|<title>|ghost:5-alpine|-e NODE_ENV=development -e url=http://localhost:2368|@2368 /
+kafka|150|^kafka-ok$|apache/kafka:3.9.0||(/etc/kafka/docker/run >/tmp/k.log 2>&1 &); cd /opt/kafka/bin; for i in $(seq 60); do grep -q 'Kafka Server started' /tmp/k.log && break; sleep 1; done; echo kafka-ok | ./kafka-console-producer.sh --bootstrap-server localhost:9092 --topic t; ./kafka-console-consumer.sh --bootstrap-server localhost:9092 --topic t --from-beginning --max-messages 1; tail -3 /tmp/k.log
+cassandra|300|^ *42$|cassandra:5|-e MAX_HEAP_SIZE=512M -e HEAP_NEWSIZE=100M|(docker-entrypoint.sh cassandra -f >/tmp/c.log 2>&1 &); for i in $(seq 200); do grep -q 'Starting listening for CQL' /tmp/c.log && break; sleep 1; done; sleep 2; cqlsh -e "create keyspace k with replication={'class':'SimpleStrategy','replication_factor':1}; create table k.t(a int primary key); insert into k.t(a) values(42); select a from k.t"; tail -3 /tmp/c.log
+clickhouse|150|^42$|clickhouse/clickhouse-server:24.8-alpine||(/entrypoint.sh >/tmp/c.log 2>&1 &); for i in $(seq 60); do clickhouse-client -q 'select 1' >/dev/null 2>&1 && break; sleep 1; done; clickhouse-client -q 'create table t(a Int32) engine=MergeTree order by a; insert into t select number from numbers(100000); select max(a)-99957 from t'; tail -3 /tmp/c.log
+valkey|40|^PONG$|valkey/valkey:8-alpine||(valkey-server >/tmp/l 2>&1 &); sleep 2; valkey-cli ping
+nginx|40|Welcome to nginx|nginx:latest||@80 /
+jenkins|240|Unlock Jenkins|jenkins/jenkins:lts-jdk21|-e JAVA_OPTS=-Xmx512m|@8080 /login
+dart|120|^dart-3$|dart:stable||cd /tmp && echo 'void main(){print("dart-${1+2}");}' >a.dart && dart compile exe a.dart -o a >/dev/null && ./a
+varnish|60|Varnish is running|varnish:7-alpine||@80 /
+meili|60|"status":"available"|getmeili/meilisearch:v1.12||@7700 /health
+qdrant|60|qdrant - vector|qdrant/qdrant:v1.12.4||@6333 /
+loki|90|^ready|grafana/loki:3.3.2||@3100 /ready
+fluentbit|40|"message"=>"dummy"|fluent/fluent-bit:3.2-debug||timeout 5 /fluent-bit/bin/fluent-bit -i dummy -o stdout -f 1
+telegraf|60|^> mem,|telegraf:1.33-alpine||telegraf --test --input-filter mem:cpu --config /etc/telegraf/telegraf.conf
+s6nginx|120|Welcome to our server|linuxserver/nginx||@80 /
+drupal|90|Drupal|drupal:11-apache||@80 /core/install.php
+nextcloud|240|<title>|nextcloud:30-apache||@80 /
+neo4j|150|neo4j_version|neo4j:5|-e NEO4J_AUTH=none -e NEO4J_server_memory_heap_max__size=512m|@7474 /
+cockroach|120|^ *42$|cockroachdb/cockroach:v24.3.1||cd /cockroach; (./cockroach start-single-node --insecure --store=/tmp/c >/tmp/l 2>&1 &); for i in $(seq 60); do ./cockroach sql --insecure -e 'select 1' >/dev/null 2>&1 && break; sleep 1; done; ./cockroach sql --insecure -e 'select 6*7'; tail -3 /tmp/l
+n8n|200|<title>n8n|n8nio/n8n||@5678 /
+numpy|250|^np-ok$|python:3.12-slim||pip install -q --no-cache-dir numpy pandas scipy && python -c 'import numpy as n,pandas as p,scipy.linalg as l;a=n.random.rand(400,400);u,s,v=l.svd(a);assert n.allclose(u*s@v,a);print(p.DataFrame(a).describe().shape);print("np-ok")'
 wordpress|90|<title>WordPress|wordpress:php8.3-apache||@80 /wp-admin/setup-config.php
 T
 }

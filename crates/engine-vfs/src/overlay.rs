@@ -151,6 +151,9 @@ pub struct Overlay {
     /// Upper objects read since `save_atimes`: a commit for each would double the time of
     /// the first read of a new file. shortcut: other processes see them once we end.
     atimes: Mutex<HashMap<u64, (i64, u32)>>,
+    /// The upper file made last, by inode: its creator opens it next, and a virus scanner
+    /// looks at each file that is opened (1 ms).
+    fresh: Mutex<Option<(u64, std::fs::File)>>,
 }
 
 pub const MAX_SYMLINK_HOPS: u32 = 40;
@@ -166,6 +169,7 @@ impl Overlay {
             mounts: Vec::new(),
             vols: Vec::new(),
             atimes: Default::default(),
+            fresh: Default::default(),
         }
     }
 
@@ -665,6 +669,13 @@ impl Overlay {
 
     /// Opens a regular file's bytes (None = empty file).
     pub fn open_data(&self, n: &Node, write: bool) -> Res<Option<std::fs::File>> {
+        if let Some((_, v)) = self.vol_node(n) {
+            return v.ov.open_data(&untag(n), write);
+        }
+        let fresh = |f: &mut (u64, _)| n.layer == 0 && f.0 == n.ino;
+        if let Some((_, f)) = self.fresh.lock().unwrap().take_if(fresh) {
+            return Ok(Some(f));
+        }
         let p = self.data_path(n);
         p.map(|p| {
             if n.layer == HOST {
@@ -944,12 +955,21 @@ impl Overlay {
     /// Creates a new object `name` in directory `parent`. Regular files get an empty upper
     /// data file. The existence check and the insert are one transaction, so exactly one
     /// of racing O_EXCL / mkdir callers wins.
-    pub fn create(&self, parent: &[Vec<u8>], name: &[u8], mut inode: Inode) -> Res<Node> {
+    pub fn create(&self, parent: &[Vec<u8>], name: &[u8], inode: Inode) -> Res<Node> {
+        let n = self.create_to_open(parent, name, inode)?;
+        for ov in self.vols.iter().map(|v| &v.ov).chain([self]) {
+            *ov.fresh.lock().unwrap() = None; // or an unlink would take it for a file in use
+        }
+        Ok(n)
+    }
+
+    /// `create` for a caller that calls `open_data` next.
+    pub fn create_to_open(&self, parent: &[Vec<u8>], name: &[u8], mut inode: Inode) -> Res<Node> {
         if let Some((p, _)) = self.host_target(parent, name)? {
             return hostfs::create(&p, &inode);
         }
         if let Some((k, v, rest)) = self.vol_target(parent, name)? {
-            return Ok(Vol::tag(k, v.ov.create(rest, name, inode)?));
+            return Ok(Vol::tag(k, v.ov.create_to_open(rest, name, inode)?));
         }
         let t = now();
         (inode.mtime, inode.mtime_nsec) = t;
@@ -1005,12 +1025,15 @@ impl Overlay {
     /// An empty data file. The new record takes its times from it: NTFS stamps later
     /// writes with a coarse clock, which may be behind `now()`.
     fn new_data_file(&self, ino: u64, i: &mut Inode) -> io::Result<()> {
-        let f = std::fs::File::create(self.upper_file(ino))?;
+        let mut o = std::fs::File::options();
+        let o = o.read(true).write(true).create(true).truncate(true);
+        let f = o.open(self.upper_file(ino))?;
         let t = unix_time(f.metadata()?.modified()?);
         (i.mtime, i.mtime_nsec) = t;
         (i.atime, i.atime_nsec) = t;
         (i.ctime, i.ctime_nsec) = t;
         i.data = Data::Upper;
+        *self.fresh.lock().unwrap() = Some((ino, f));
         Ok(())
     }
 

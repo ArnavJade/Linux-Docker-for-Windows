@@ -132,6 +132,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --host-elf target/fixtures/procs alpine:3.20 }
     # faults and signals on small stacks (Go) write nothing below the stack pointer
     Invoke-Expect 's3-gostack-fixture' '^gostack OK$' { & $wl run --host-elf target/fixtures/gostack alpine:3.20 }
+    # raw syscall instructions in code that the program writes itself (mem/jit.rs)
+    Invoke-Expect 's3-jit-fixture' '^jit OK$' { & $wl run --host-elf target/fixtures/jit alpine:3.20 }
     # core-dump bit, SIGSEGV for an unwritable frame, queued signals and argument checks
     Invoke-Expect 's3-sigerrs-fixture' '^sigerrs OK$' { & $wl run --host-elf target/fixtures/sigerrs alpine:3.20 }
     # job control: SIGSTOP/SIGCONT, wait4 WUNTRACED/WCONTINUED, SIGTERM held while stopped
@@ -441,5 +443,11 @@ volumes: {data: {}}
       Invoke-Expect 's5-cli-compose-exec-down' '^compose-exec$' { Dc exec web echo compose-exec; Dc down -v }
     } finally { Stop-Process -Id $dp.Id -Force -ErrorAction SilentlyContinue }
   }
+}
+# linux/arm64: the interpreter (engine-cpu/src/a64)
+if ($Stage -ge 6) {
+  Invoke-Step 'pull-alpine-arm64' { & $wl pull --platform linux/arm64 alpine:3.20 }
+  Invoke-Expect 's6-arm64-uname' '^aarch64$' { & $wl run --platform linux/arm64 alpine:3.20 uname -m }
+  Invoke-Expect 's6-arm64-fork-pipe' '^9$' { & $wl run --platform linux/arm64 alpine:3.20 sh -c 'for i in $(seq 9); do (echo $i | sort) & done | wc -l' }
 }
 Write-Host $(if ($Shard) { "shard $Shard ok" } else { 'ALL GREEN' })
