@@ -645,8 +645,7 @@ impl Overlay {
 
     /// Size and [atime, mtime, ctime] for stat. Upper data files take size and mtime
     /// from the host file (NTFS updates them on every write, from any process); ctime
-    /// is the later of that and the record's; atime never precedes mtime (noatime-like:
-    /// only utimensat stores an atime).
+    /// is the later of that and the record's; reads store no atime.
     pub fn size_times(&self, n: &Node) -> (u64, [(i64, u32); 3]) {
         if n.layer == HOST {
             return hostfs::size_times(n);
@@ -664,7 +663,13 @@ impl Overlay {
                 c = c.max(m);
             }
         }
-        (size, [(i.atime, i.atime_nsec).max(m), m, c])
+        // written since the record was saved (NTFS keeps 100 ns): atime follows, else it
+        // is what utimensat stored, older than mtime or not
+        let mut a = (i.atime, i.atime_nsec);
+        if (m.0, m.1 / 100) != (i.mtime, i.mtime_nsec / 100) {
+            a = a.max(m);
+        }
+        (size, [a, m, c])
     }
 
     /// Ensures the object at `comps` lives in the upper layer with its own data file

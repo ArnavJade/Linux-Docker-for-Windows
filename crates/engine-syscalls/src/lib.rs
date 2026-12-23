@@ -511,6 +511,10 @@ impl Process {
                 }
                 self.may(&node.inode, crate::perm::MAY_EXEC)?;
                 let data = self.vfs.ov.read_data(&node)?;
+                use crate::inotify::*;
+                for mask in [IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE] {
+                    event_at(mask, &comps, node.st_ino(), false);
+                }
                 Ok((data, join(&comps), node.inode.clone()))
             }
             Target::OvMissing { .. } => Err(ENOENT),

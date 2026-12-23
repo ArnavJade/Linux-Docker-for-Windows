@@ -402,6 +402,14 @@ impl Process {
             return Err(EBADF);
         }
         let ents = self.vfs.dir_entries(&f)?;
+        if let FileKind::Dir {
+            comps,
+            node: Some(n),
+            ..
+        } = &f.kind
+        {
+            crate::inotify::event_at(crate::inotify::IN_ACCESS, comps, n.st_ino(), true);
+        }
         slice_mut(&self.mem, buf, count as usize)?; // EFAULT probe
         let mut out = vec![0u8; (count as usize).min(1 << 20)];
         let mut pos = f.pos.lock().unwrap();
@@ -730,9 +738,10 @@ impl Process {
 
     fn set_times(&self, (comps, node): (Vec<Vec<u8>>, engine_vfs::Node), times: u64) -> R<Flow> {
         let n = now();
-        let mtime = if times == 0 {
+        let now = Some((n.as_secs() as i64, n.subsec_nanos()));
+        let [atime, mtime] = if times == 0 {
             self.may_touch(&node.inode)?;
-            Some((n.as_secs() as i64, n.subsec_nanos()))
+            [now, now]
         } else {
             let t: [Timespec; 2] = read_val(&self.mem, times)?;
             // explicit times: owner/CAP_FOWNER; only NOW/OMIT: write access suffices
@@ -741,18 +750,29 @@ impl Process {
                 (UTIME_NOW | UTIME_OMIT, UTIME_NOW | UTIME_OMIT) => self.may_touch(&node.inode)?,
                 _ => self.may_own(&node.inode)?,
             }
-            match t[1].tv_nsec {
-                UTIME_OMIT => None,
-                UTIME_NOW => Some((n.as_secs() as i64, n.subsec_nanos())),
-                ns if (0..1_000_000_000).contains(&ns) => Some((t[1].tv_sec, ns as u32)),
-                _ => return Err(EINVAL),
-            }
+            let stamp = |t: &Timespec| match t.tv_nsec {
+                UTIME_OMIT => Ok(None),
+                UTIME_NOW => Ok(now),
+                ns if (0..1_000_000_000).contains(&ns) => Ok(Some((t.tv_sec, ns as u32))),
+                _ => Err(EINVAL),
+            };
+            [stamp(&t[0])?, stamp(&t[1])?]
         };
-        if let Some((s, ns)) = mtime {
-            self.vfs
-                .ov
-                .set_meta_node(&comps, &node, |i| (i.mtime, i.mtime_nsec) = (s, ns))?;
-            crate::inotify::attrib(&comps);
+        if atime.is_some() || mtime.is_some() {
+            self.vfs.ov.set_meta_node(&comps, &node, |i| {
+                if let Some((s, ns)) = atime {
+                    (i.atime, i.atime_nsec) = (s, ns);
+                }
+                if let Some((s, ns)) = mtime {
+                    (i.mtime, i.mtime_nsec) = (s, ns);
+                }
+            })?;
+            use crate::inotify::*;
+            match (atime, mtime) {
+                (Some(_), Some(_)) => attrib(&comps),
+                (Some(_), None) => changed(IN_ACCESS, &comps),
+                _ => changed(IN_MODIFY, &comps),
+            }
         }
         ok(0)
     }
@@ -1703,8 +1723,14 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             let (comps, node) = p.ov_node(AT_FDCWD as u64, a[0], true, false)?;
             p.may(&node.inode, MAY_WRITE)?;
-            let f = p.vfs.open_node(comps, node, O_WRONLY)?;
-            truncate(p, &f, a[1])
+            if !node.inode.is_reg() && !node.inode.is_dir() {
+                return Err(EINVAL);
+            }
+            // not an open: inotify hears of the change alone, not of an open and a close
+            let f = p.vfs.open_node_raw(comps, node, O_WRONLY)?;
+            let r = truncate(p, &f, a[1]);
+            f.flags.fetch_or(O_PATH, Ordering::SeqCst);
+            r
         }
         77 => truncate(p, &*p.fd(a[0])?, a[1]),
         79 => {
@@ -1861,8 +1887,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             p.may_dir(&dp)?;
             p.may_link(&src)?;
             p.vfs.ov.link(&src, &dp, &dn)?;
+            // Linux: the link count of the file, then the new name
+            crate::inotify::changed_self(crate::inotify::IN_ATTRIB, &src);
             crate::inotify::created(&dp, &dn, false);
-            crate::inotify::attrib(&src);
             ok(0)
         }
         88 | 266 => {
@@ -2561,7 +2588,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             let mask = a[2] as u32;
             let path = p.path_arg(a[1])?;
-            if mask & 0xfff == 0 {
+            if mask & 0xfff == 0 || mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0 {
                 return Err(EINVAL);
             }
             let key = match p.lookup(AT_FDCWD, &path, mask & IN_DONT_FOLLOW == 0)? {
@@ -2569,6 +2596,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     if mask & IN_ONLYDIR != 0 && !node.inode.is_dir() {
                         return Err(ENOTDIR);
                     }
+                    p.may(&node.inode, crate::perm::MAY_READ)?;
                     node.st_ino()
                 }
                 Target::OvMissing { .. } => return Err(ENOENT),

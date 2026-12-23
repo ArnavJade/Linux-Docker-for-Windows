@@ -202,9 +202,22 @@ impl OpenFile {
         let mut pos = self.seekable().then(|| self.pos.lock().unwrap());
         let at = off.unwrap_or(pos.as_deref().copied().unwrap_or(0));
         let n = match &self.kind {
-            FileKind::Host { file, .. } => file
-                .seek_read(buf, at)
-                .map_err(|e| engine_vfs::overlay::io_errno(&e))?,
+            FileKind::Host {
+                file, node, comps, ..
+            } => {
+                let n = file
+                    .seek_read(buf, at)
+                    .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+                if n > 0 {
+                    crate::inotify::event_at(
+                        crate::inotify::IN_ACCESS,
+                        comps,
+                        node.st_ino(),
+                        false,
+                    );
+                }
+                n
+            }
             FileKind::Empty { .. } => 0,
             FileKind::Mem { data, .. } => {
                 let s = (at as usize).min(data.len());
@@ -725,7 +738,7 @@ impl Vfs {
         Ok(f)
     }
 
-    fn open_node_raw(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
+    pub(crate) fn open_node_raw(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
         let acc = flags & O_ACCMODE;
         if node.inode.is_dir() {
             if acc != O_RDONLY {
