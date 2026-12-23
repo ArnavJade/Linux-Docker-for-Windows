@@ -34,6 +34,7 @@ unsafe extern "C" {
     fn write(fd: i32, b: *const c_void, n: usize) -> isize;
     fn poll(fds: *mut [i32; 2], n: u64, timeout: i32) -> i32;
     fn getpid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn shutdown(fd: i32, how: i32) -> i32;
     fn socket(d: i32, t: i32, p: i32) -> i32;
     fn connect(fd: i32, a: *const u8, len: u32) -> i32;
@@ -536,7 +537,53 @@ fn unreceived_fds() {
     unsafe { (close(a), close(p[0])) };
 }
 
+/// A server that listens and leaves accepting to the workers it forks (nginx, postgres).
+fn prefork() {
+    use std::io::{Read, Write};
+    let l = UnixListener::bind("/tmp/prefork.sock").unwrap();
+    let ask = |i: i32| {
+        let c = UnixStream::connect("/tmp/prefork.sock").unwrap();
+        c.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        (i, c)
+    };
+    let answered = |(i, mut c): (i32, UnixStream)| {
+        let mut b = [0u8; 1];
+        c.read_exact(&mut b).unwrap_or_else(|e| panic!("client {i} got no worker: {e}"));
+    };
+    // these wait in the queue before there is any worker
+    let early: Vec<_> = (0..5).map(ask).collect();
+    let workers: Vec<i32> = (0..3)
+        .map(|w| {
+            // SAFETY: the child serves until it is killed.
+            let pid = unsafe { fork() };
+            assert!(pid >= 0, "fork");
+            if pid == 0 {
+                l.set_nonblocking(w == 0).unwrap(); // shared with the others: all poll first
+                loop {
+                    assert!(revents(l.as_raw_fd(), IN, -1) & IN != 0);
+                    if let Ok((mut c, _)) = l.accept() {
+                        let _ = c.write_all(b"k");
+                    }
+                }
+            }
+            pid
+        })
+        .collect();
+    early.into_iter().for_each(answered);
+    (5..60).map(ask).for_each(answered);
+    for w in workers {
+        // SAFETY: our child.
+        unsafe {
+            assert_eq!(kill(w, 9), 0);
+            let mut st = 0;
+            assert_eq!(waitpid(w, &mut st, 0), w);
+        }
+    }
+    std::fs::remove_file("/tmp/prefork.sock").unwrap();
+}
+
 fn main() {
+    prefork();
     unreceived_fds();
     partial_write();
     datagram_at_once();

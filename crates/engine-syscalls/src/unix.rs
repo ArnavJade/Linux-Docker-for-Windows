@@ -7,9 +7,10 @@
 //! Names: bind(path) creates an S_IFSOCK inode whose inline data is the pipe name;
 //! abstract names (`\0name`) hash to a pipe name scoped by the container hostname.
 //! A listening (or bound datagram) socket serves its name with a per-process
-//! `Pump` thread that queues accepted connections / received datagrams. A process
-//! that inherits such a socket starts its own pump only once it accepts, receives
-//! or polls, so idle children do not steal connections.
+//! `Pump` thread that queues accepted connections / received datagrams. Connections go
+//! to one `Queue` per name, so whichever process accepts gets them; a datagram stays in
+//! the process that received it (shortcut: a prefork datagram server). A process that
+//! inherits such a socket starts its own pump once it accepts, receives or polls.
 //!
 //! SCM_RIGHTS: the sender duplicates each handle into itself and sends its value;
 //! the receiver pulls it with DUPLICATE_CLOSE_SOURCE (see `fork::files_to_bytes`).
@@ -22,7 +23,7 @@ use crate::{Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_vfs::inode::{Data, Inode};
-use engine_vfs::named::CreateFileMappingW;
+use engine_vfs::named::{CreateEventW as NamedEvent, CreateFileMappingW, CreateMutexW};
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -152,6 +153,163 @@ impl Drop for Link {
     }
 }
 
+const QUEUE: usize = 256;
+
+/// The connections a listening name has waiting, for every process that serves it (a
+/// prefork server's parent must not keep what a worker is to accept): their pipe handles,
+/// each in the process whose pump connected it.
+struct Queue {
+    _map: Handle,
+    lock: Handle,
+    /// Manual reset: set while the queue has entries.
+    ev: Handle,
+    at: *const Ring,
+}
+
+struct Ring {
+    pumps: AtomicU32,
+    head: AtomicU32,
+    len: AtomicU32,
+    /// Windows pid << 32 | handle there.
+    at: [AtomicU64; QUEUE],
+}
+
+// SAFETY: the view lives as long as the Queue and holds only atomics.
+unsafe impl Send for Queue {}
+// SAFETY: as above.
+unsafe impl Sync for Queue {}
+
+impl Queue {
+    fn open(pipe_name: &str) -> Option<Queue> {
+        let base = format!(r"Local\winlinux-uq-{}", pipe_name.replace('\\', "."));
+        let [m, l, e] = ["m", "l", "e"].map(|k| wide(&format!("{base}-{k}")));
+        let sa = engine_vfs::sandbox::shared();
+        let size = size_of::<Ring>();
+        // SAFETY: names are NUL-terminated; the section is mapped until `drop`.
+        unsafe {
+            let map = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                sa,
+                PAGE_READWRITE,
+                0,
+                size as u32,
+                m.as_ptr(),
+            );
+            let lock = CreateMutexW(sa, 0, l.as_ptr());
+            let ev = NamedEvent(sa, 1, 0, e.as_ptr());
+            if map.is_null() || lock.is_null() || ev.is_null() {
+                return None;
+            }
+            let (_map, lock, ev) = (Handle(map), Handle(lock), Handle(ev));
+            let v = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, size);
+            (!v.Value.is_null()).then(|| Queue {
+                _map,
+                lock,
+                ev,
+                at: v.Value.cast(),
+            })
+        }
+    }
+
+    fn ring(&self) -> &Ring {
+        // SAFETY: mapped, see `open`.
+        unsafe { &*self.at }
+    }
+
+    fn len(&self) -> usize {
+        self.ring().len.load(Ordering::SeqCst) as usize
+    }
+
+    fn locked<T>(&self, f: impl FnOnce(&Ring) -> T) -> T {
+        // SAFETY: our mutex; an abandoned one (its holder died) is taken as well.
+        unsafe { WaitForSingleObject(self.lock.0, INFINITE) };
+        let r = f(self.ring());
+        // SAFETY: we own it now.
+        unsafe { ReleaseMutex(self.lock.0) };
+        r
+    }
+
+    /// Hands a connected instance to whoever accepts; dropped (closed) if there is no room.
+    fn push(&self, h: Handle) {
+        self.locked(|r| {
+            let (head, len) = (r.head.load(Ordering::SeqCst), self.len());
+            if len < QUEUE {
+                // SAFETY: trivially safe.
+                let me = unsafe { GetCurrentProcessId() } as u64;
+                let v = me << 32 | h.raw() & 0xffff_ffff;
+                r.at[(head as usize + len) % QUEUE].store(v, Ordering::SeqCst);
+                r.len.store(len as u32 + 1, Ordering::SeqCst);
+                std::mem::forget(h);
+                // SAFETY: our event.
+                unsafe { SetEvent(self.ev.0) };
+            }
+        })
+    }
+
+    /// The oldest connection, brought over from the process that holds it.
+    fn pop(&self) -> Option<Handle> {
+        self.locked(|r| {
+            let mut got = None;
+            while got.is_none() && self.len() > 0 {
+                let head = r.head.load(Ordering::SeqCst) as usize;
+                let v = r.at[head % QUEUE].load(Ordering::SeqCst);
+                r.head.store(((head + 1) % QUEUE) as u32, Ordering::SeqCst);
+                r.len.fetch_sub(1, Ordering::SeqCst);
+                let (pid, h) = ((v >> 32) as u32, (v & 0xffff_ffff) as usize as HANDLE);
+                // SAFETY: the entry names a handle that its process gave up to the queue;
+                // if the process is gone, opening or duplicating fails.
+                unsafe {
+                    if pid == GetCurrentProcessId() {
+                        got = Some(Handle(h));
+                        continue;
+                    }
+                    let src = OpenProcess(PROCESS_DUP_HANDLE, 0, pid);
+                    if src.is_null() {
+                        continue;
+                    }
+                    let src = Handle(src);
+                    let mut out: HANDLE = std::ptr::null_mut();
+                    let me = GetCurrentProcess();
+                    let how = DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE;
+                    if DuplicateHandle(src.0, h, me, &mut out, 0, 0, how) != 0 {
+                        got = Some(Handle(out));
+                    }
+                }
+            }
+            if self.len() == 0 {
+                // SAFETY: our event.
+                unsafe { ResetEvent(self.ev.0) };
+            }
+            got
+        })
+    }
+
+    /// A pump serves the name (+1) or has ended (-1); the last one closes what waits.
+    fn serve(&self, delta: i32) {
+        let left = self.locked(|r| {
+            r.pumps
+                .fetch_add(delta as u32, Ordering::SeqCst)
+                .wrapping_add(delta as u32)
+        });
+        if left == 0 {
+            while self.pop().is_some() {}
+        }
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // SAFETY: the view that `open` mapped.
+        unsafe {
+            UnmapViewOfFile(
+                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.at.cast_mut().cast(),
+                },
+            )
+        };
+    }
+}
+
 #[derive(Default)]
 struct St {
     /// sun_path bytes (no trailing NUL; abstract names start with 0); empty = unbound.
@@ -242,7 +400,10 @@ enum Item {
 
 /// Serves a pipe name: queues connections (stream/seqpacket) or datagrams.
 struct Pump {
+    /// Datagrams; connections go to `conns`.
     q: Mutex<VecDeque<Item>>,
+    /// None for datagram sockets (and if the objects cannot be made: then `q` is used).
+    conns: Option<Queue>,
     /// Wakes the pump's own thread (room in the backlog, stop).
     cv: Condvar,
     /// Guest threads waiting for an item.
@@ -361,12 +522,16 @@ impl Pump {
         let waiting = first.as_ref().map_or(0, Handle::raw);
         let pump = Arc::new(Pump {
             q: Mutex::new(VecDeque::new()),
+            conns: (!dgram).then(|| Queue::open(&name)).flatten(),
             cv: Condvar::new(),
             w: Default::default(),
             stop: AtomicBool::new(false),
             waiting: waiting.into(),
             clients: Default::default(),
         });
+        if let Some(c) = &pump.conns {
+            c.serve(1);
+        }
         let pm = pump.clone();
         std::thread::spawn(move || {
             let mut next = first;
@@ -374,7 +539,7 @@ impl Pump {
                 if !dgram && next.is_none() {
                     // Like a listen backlog: Linux holds `backlog` + 1 unaccepted connections.
                     let q = pm.q.lock().unwrap();
-                    if q.len() > backlog {
+                    if pm.queued(&q) > backlog {
                         drop(pm.cv.wait_timeout(q, Duration::from_millis(200)).unwrap());
                         continue;
                     }
@@ -402,9 +567,12 @@ impl Pump {
                     std::thread::spawn(move || pr.receive(h));
                 } else {
                     let mut q = pm.q.lock().unwrap();
-                    q.push_back(Item::Conn(h));
+                    match &pm.conns {
+                        Some(c) => c.push(h),
+                        None => q.push_back(Item::Conn(h)),
+                    }
                     // the next instance right away: a client must not find them all taken
-                    if q.len() <= backlog {
+                    if pm.queued(&q) <= backlog {
                         next = instance(&name, false).ok();
                     }
                     pm.waiting
@@ -412,6 +580,9 @@ impl Pump {
                     drop(q);
                     pm.w.notify();
                 }
+            }
+            if let Some(c) = &pm.conns {
+                c.serve(-1);
             }
         });
         pump
@@ -450,10 +621,14 @@ impl Pump {
         self.clients.lock().unwrap().retain(|&c| c != h.raw());
     }
 
+    fn queued(&self, q: &VecDeque<Item>) -> usize {
+        q.len() + self.conns.as_ref().map_or(0, Queue::len)
+    }
+
     /// A connect() or sendto() has returned, but its connection or datagram is not queued yet.
     fn on_the_way(&self, q: &VecDeque<Item>) -> bool {
         let there = |h: u64| h != 0 && pipe::available(h as HANDLE).is_some_and(|n| n > 0);
-        q.is_empty()
+        self.queued(q) == 0
             && (there(self.waiting.load(Ordering::SeqCst))
                 || self.clients.lock().unwrap().iter().any(|&c| there(c)))
     }
@@ -461,7 +636,7 @@ impl Pump {
     /// Something to accept or receive.
     fn ready(&self) -> bool {
         let q = self.q.lock().unwrap();
-        !q.is_empty() || self.on_the_way(&q)
+        self.queued(&q) > 0 || self.on_the_way(&q)
     }
 
     /// Pops the next item, waiting unless `nonblock` (until `by` at most); EINTR when
@@ -471,7 +646,8 @@ impl Pump {
         loop {
             {
                 let mut q = self.q.lock().unwrap();
-                if let Some(it) = q.pop_front() {
+                let conn = || self.conns.as_ref().and_then(Queue::pop).map(Item::Conn);
+                if let Some(it) = q.pop_front().or_else(conn) {
                     self.cv.notify_all();
                     return Ok(it);
                 }
@@ -485,7 +661,12 @@ impl Pump {
             if by.is_some_and(|t| Instant::now() >= t) {
                 return Err(EAGAIN);
             }
-            crate::waiter::sleep(&[], by);
+            // another process's pump may be the one that queues
+            let ev: &[HANDLE] = match &self.conns {
+                Some(c) => &[c.ev.0],
+                None => &[],
+            };
+            crate::waiter::sleep(ev, by);
         }
     }
 }
@@ -1280,6 +1461,9 @@ impl Unix {
     pub fn watch(&self, set: &mut WaitSet) {
         if let Some(pump) = self.pump() {
             set.on(&pump.w);
+            if let Some(ev) = pump.conns.as_ref().map(|c| c.ev.0) {
+                set.object(pump, ev);
+            }
         }
     }
 
