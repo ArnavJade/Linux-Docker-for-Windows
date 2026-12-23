@@ -9,3 +9,4 @@ HANDOFF.md
 CLAUDE.md
 Native Linux Containers on Windows.md
 /.harness/tmp/
+/.harness/ltp*/

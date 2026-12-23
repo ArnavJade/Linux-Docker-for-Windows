@@ -103,7 +103,7 @@ jobs:
             [ $i -lt 27 ] || break
             say $(echo notice warning error | cut -d' ' -f$((i / 9 + 1))) "why ${{ matrix.shard }}-$(basename $f)" < $f; i=$((i + 1))
           done
-          tr '\n' ' ' < out/pass.txt | say notice "pass ${{ matrix.shard }}"
+          tr '\n' ' ' < out/pass.txt | say notice "pass ${{ matrix.shard }} on $PROCESSOR_IDENTIFIER"
           # expected ones of this shard that did not pass
           bad=$(comm -12 <(tr -d '\r' < tests/conformance/ltp.txt | sort) <(awk '$2 != "PASS" { print $1 }' out/results.txt | tr -d '\r' | sort))
           [ -z "$bad" ] || { echo "$bad" | tr '\n' ' ' | say error "these used to pass"; exit 1; }

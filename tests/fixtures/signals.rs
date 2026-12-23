@@ -41,6 +41,10 @@ extern "C" fn on_usr(sig: i32) {
 extern "C" fn on_chld(_: i32) {
     CHLD.fetch_add(1, SeqCst);
 }
+extern "C" fn on_alt(_: i32) {
+    let x = 0u8;
+    SP.store(&x as *const u8 as u64, SeqCst);
+}
 extern "C" fn on_segv(_: i32) {
     let x = 0u8;
     SP.store(&x as *const u8 as u64, SeqCst);
@@ -93,6 +97,17 @@ fn main() {
         assert_eq!(CHLD.load(SeqCst), 1, "SIGCHLD delivered");
         let mut st = -1;
         assert_eq!(waitpid(pid, &mut st, 0), pid);
+
+        // the frame fits on a usual alternate stack of 8 KiB, whatever the CPU has to save
+        let area = vec![0x5au8; 24 * 1024].leak();
+        let low = area.as_ptr() as usize + 8192;
+        let ss = StackT { sp: low as *mut u8, flags: 0, size: 8192 };
+        assert_eq!(sigaltstack(&ss, std::ptr::null_mut()), 0);
+        handle(10, on_alt, 0x0800_0000); // SA_ONSTACK
+        assert_eq!(raise(10), 0);
+        let at = SP.load(SeqCst) as usize;
+        assert!(at > low && at < low + 8192, "handler at {at:#x}, stack at {low:#x}");
+        assert!(area[..8192].iter().all(|b| *b == 0x5a), "written below the alternate stack");
 
         // SIGSEGV handler on an alternate stack
         let stack = vec![0u8; 64 * 1024].leak();

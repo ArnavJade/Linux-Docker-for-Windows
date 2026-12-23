@@ -463,6 +463,21 @@ pub fn xsave_size() -> usize {
     std::arch::x86_64::__cpuid_count(0xD, 0).ebx as usize
 }
 
+/// Bytes of XSAVE state in a signal frame: without AMX (components 17 and 18), as on Linux
+/// for a program that did not ask for it. Its 8 KiB would not fit on a usual alternate stack.
+pub fn frame_xsave_size() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let known = std::arch::x86_64::__cpuid_count(0xD, 0).eax;
+        (2..17)
+            .filter(|i| known >> i & 1 != 0)
+            .map(|i| std::arch::x86_64::__cpuid_count(0xD, i))
+            .map(|c| (c.ebx + c.eax) as usize) // offset + size
+            .fold(576, usize::max)
+            .min(xsave_size())
+    })
+}
+
 /// Runs the guest thread described by `ctx` until it issues a syscall or faults.
 /// Returns `ctx.stop` (STOP_SYSCALL / STOP_FAULT). `ctx` must stay at a fixed
 /// address while the thread runs guest code (it is reachable from TLS).
