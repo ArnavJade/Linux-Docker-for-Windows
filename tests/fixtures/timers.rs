@@ -278,6 +278,18 @@ fn main() {
         usleep(60_000);
         assert_eq!(ALRM.load(SeqCst), n, "disarmed itimer still fired");
 
+        // a timer on CPU time fires once a period, as a profiler counts on
+        let mut ev = SigEvent { value: 0, signo: 14, notify: 0, pad: [0; 6] };
+        let mut id = 0usize;
+        assert_eq!(timer_create(3, &mut ev, &mut id), 0);
+        let spec = [Ts { s: 0, ns: 10_000_000 }; 2];
+        let before = (ALRM.load(SeqCst), cpu(3));
+        assert_eq!(timer_settime(id, 0, &spec, std::ptr::null_mut()), 0);
+        while cpu(3) - before.1 < 500 {}
+        assert_eq!(timer_delete(id), 0);
+        let n = ALRM.load(SeqCst) - before.0;
+        assert!((38..=55).contains(&n), "{n} expirations in 500 ms of CPU time");
+
         // 3. POSIX timer, SIGEV_SIGNAL SIGUSR1 with a value; SA_SIGINFO sees SI_TIMER.
         handle(10, on_timer as extern "C" fn(i32, *const u8, *const u8) as usize, 4);
         let mut ev = SigEvent { value: 0xfeed, signo: 10, notify: 0, pad: [0; 6] };

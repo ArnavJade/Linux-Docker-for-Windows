@@ -182,6 +182,9 @@ impl Process {
                 s
             }
             FileKind::Pipe(h) => {
+                if let Some((comps, n)) = f.fifo.get() {
+                    return self.live_stat(comps, n);
+                }
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFIFO | 0o600;
                 s.st_size = 0;
@@ -255,7 +258,12 @@ impl Process {
 
     /// The overlay object of an fd (as it is now), for fchmod/fchown/futimens.
     pub(crate) fn fd_node(&self, fd: u64) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
-        match &self.fd(fd)?.kind {
+        let f = self.fd(fd)?;
+        if let Some((comps, node)) = f.fifo.get() {
+            let live = self.vfs.ov.refresh(comps, node);
+            return Ok((comps.clone(), live.unwrap_or_else(|| node.clone())));
+        }
+        match &f.kind {
             FileKind::Host { comps, node, .. }
             | FileKind::Empty { comps, node }
             | FileKind::Dir {
@@ -2695,9 +2703,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         140..=148 | 203 | 204 | 251 | 252 | 314 | 315 => ok(crate::sched::call(p, nr, a)?),
-        // mount/umount2/pivot_root/unshare/setns need CAP_SYS_ADMIN: Docker's
-        // default profile answers EPERM (callers such as unshare(1) expect that).
-        155 | 165 | 166 | 308 => Err(EPERM),
         272 => {
             use crate::fork::*;
             const ALONE: u64 = CLONE_THREAD | CLONE_SIGHAND | CLONE_VM;
@@ -3248,10 +3253,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         436 => crate::files::close_range(p, a),
         // What Docker's seccomp profile keeps from a container without capabilities: syslog,
         // acct, swapon/off, reboot, set{host,domain}name, iopl, ioperm, modules, quotactl,
-        // clock_settime, keys, kexec, perf, fanotify, bpf, userfaultfd, io_uring, mounts
+        // clock_settime, keys, kexec, perf, fanotify, bpf, userfaultfd, io_uring, mounts,
+        // pivot_root, setns (callers such as unshare(1) expect EPERM)
         103
+        | 155
         | 163
-        | 167..=173
+        | 165..=173
+        | 308
         | 175
         | 176
         | 179

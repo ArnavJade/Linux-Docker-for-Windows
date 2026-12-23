@@ -86,17 +86,23 @@ struct Timer {
 
 /// The time on CPU clock `clock`: None for clocks that go with the wall, and once the
 /// thread has ended.
+fn is_cpu(clock: u32) -> bool {
+    clock == 2 || (clock as i32) < 0
+}
+
 fn cpu_now(clock: u32) -> Option<Duration> {
-    if clock != 2 && clock as i32 >= 0 {
+    if !is_cpu(clock) {
         return None;
     }
     crate::sys::clock_time(&*crate::inotify::process()?, clock).ok()
 }
 
-/// When a CPU clock with `left` to go is looked at again: all processors may count for it.
-/// shortcut: ends up to 15 ms late, as Windows counts CPU time in clock ticks.
-fn look_again(left: Duration) -> Instant {
-    let n = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+/// When the CPU clock `clock` with `left` to go is looked at again: all processors may
+/// count for the clock of a process, one for that of a thread.
+fn look_again(clock: u32, left: Duration) -> Instant {
+    let thread = (clock as i32) < 0 && clock & 4 != 0;
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    let n = if thread { 1 } else { all };
     Instant::now() + (left / n).max(Duration::from_millis(1))
 }
 
@@ -113,7 +119,7 @@ impl Timer {
         if self.next.is_none_or(|t| t > now) {
             return 0;
         }
-        if self.clock != 2 && self.clock as i32 >= 0 {
+        if !is_cpu(self.clock) {
             return expire(&mut self.next, self.interval, now);
         }
         let Some(cpu) = cpu_now(self.clock) else {
@@ -121,7 +127,7 @@ impl Timer {
             return 0;
         };
         if cpu < self.due {
-            self.next = Some(look_again(self.due - cpu));
+            self.next = Some(look_again(self.clock, self.due - cpu));
             return 0;
         }
         if self.interval.is_zero() {
@@ -131,7 +137,7 @@ impl Timer {
         let n = 1 + ((cpu - self.due).as_nanos() / self.interval.as_nanos()) as u64;
         let step = self.interval.as_nanos().saturating_mul(n as u128);
         self.due += Duration::from_nanos(step.min(u64::MAX as u128) as u64);
-        self.next = Some(look_again(self.due.saturating_sub(cpu)));
+        self.next = Some(look_again(self.clock, self.due.saturating_sub(cpu)));
         n
     }
 }
@@ -269,7 +275,7 @@ impl Timers {
             _ if value.is_zero() => None,
             Some(now) => {
                 t.due = if abs { value } else { now + value };
-                Some(look_again(t.due.saturating_sub(now)))
+                Some(look_again(t.clock, t.due.saturating_sub(now)))
             }
             None if abs => Some(abs_to_instant(t.clock, value)),
             None => Some(Instant::now() + value),
@@ -290,6 +296,12 @@ impl Timers {
 /// Raises the signals of expired timers until the process is gone.
 fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
     let _reg = sh.w.join();
+    // busy guest threads must not delay their own expirations (Linux fires from the tick)
+    // SAFETY: the pseudo-handle of this thread.
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     loop {
         let mut g = sh.m.lock().unwrap();
         let now = Instant::now();
@@ -309,7 +321,13 @@ fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
                 fire.push((*id, t.tid, info));
             }
         }
-        let next = g.map.values().filter_map(|t| t.next).min();
+        // A time of day is kept to microseconds by spinning at its end; a CPU clock is only
+        // looked at, as our spinning would be counted by the process's clock.
+        let soonest = |cpu: bool| {
+            let of = g.map.values().filter(|t| is_cpu(t.clock) == cpu);
+            of.filter_map(|t| t.next).min()
+        };
+        let (next, look) = (soonest(false), soonest(true));
         drop(g);
         if !fire.is_empty() {
             let Some(p) = weak.upgrade() else { return };
@@ -327,7 +345,7 @@ fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
         }
         // Wake at the earliest deadline, when a timer is (re)armed, or to see the process end.
         let end = now + Duration::from_secs(1);
-        crate::waiter::sleep_or_look(&[], next, Some(end));
+        crate::waiter::sleep_or_look(&[], next, Some(look.map_or(end, |t| t.min(end))));
     }
 }
 

@@ -1140,6 +1140,30 @@ fn listeners() {
     close_fd(d);
 }
 
+/// The listener is left to a child and closed at once (python's forkserver, daemons).
+fn handed_on() {
+    use std::io::{Read, Write};
+    for round in 0..5 {
+        let l = UnixListener::bind("/tmp/hand.sock").unwrap();
+        // SAFETY: the child accepts one connection and exits.
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            let _ = l.accept().unwrap().0.write_all(b"k");
+            // SAFETY: plain exit.
+            unsafe { _exit(0) };
+        }
+        drop(l);
+        let mut c = UnixStream::connect("/tmp/hand.sock").unwrap_or_else(|e| panic!("{round}: {e}"));
+        let mut b = [0u8; 1];
+        c.read_exact(&mut b).unwrap();
+        let mut st = 0;
+        // SAFETY: our child.
+        assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+        std::fs::remove_file("/tmp/hand.sock").unwrap();
+    }
+}
+
 /// A server that listens and leaves accepting to the workers it forks (nginx, postgres).
 fn prefork() {
     use std::io::{Read, Write};
@@ -1194,6 +1218,7 @@ fn main() {
     modes();
     listeners();
     prefork();
+    handed_on();
     unreceived_fds();
     partial_write();
     datagram_at_once();

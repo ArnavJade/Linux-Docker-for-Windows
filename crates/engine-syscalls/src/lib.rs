@@ -611,7 +611,10 @@ impl Process {
             FileKind::Dev(d) => format!("/dev/{}", format!("{d:?}").to_lowercase()).into_bytes(),
             FileKind::Stdio(_) if f.is_tty() => b"/dev/pts/0".to_vec(),
             FileKind::Stdio(s) => format!("pipe:[{}]", *s as u32 + 1).into_bytes(),
-            FileKind::Pipe(h) => format!("pipe:[{}]", h.id().unwrap_or(0)).into_bytes(),
+            FileKind::Pipe(h) => match f.fifo.get() {
+                Some((comps, _)) => join(comps),
+                None => format!("pipe:[{}]", h.id().unwrap_or(0)).into_bytes(),
+            },
             FileKind::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
             FileKind::Unix(u) => format!("socket:[{:p}]", u as *const _).into_bytes(),
             FileKind::Socket(s) => format!("socket:[{}]", s.s()).into_bytes(),
@@ -900,6 +903,8 @@ impl Process {
                 }
             }
         }
+        // the old image's signal stack is unmapped now
+        signal::ALTSTACK.set(signal::NO_ALTSTACK);
         self.timers.clear_posix();
         self.aio.clear();
         self.attrs.dumpable.store(true, Ordering::SeqCst);
