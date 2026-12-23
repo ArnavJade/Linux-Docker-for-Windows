@@ -19,6 +19,7 @@
 //! IPv6 exists only as `::`, `::1` and v4-mapped addresses.
 use crate::R;
 use engine_abi::errno::*;
+use engine_vfs::named::OpenMutexW;
 use std::net::Ipv4Addr;
 use std::sync::OnceLock;
 
@@ -79,11 +80,7 @@ fn own(kind: &str, ip: Ipv4Addr) -> Option<Claim> {
         .collect();
     // SAFETY: creates a named mutex; GetLastError directly after it.
     let (h, exists) = unsafe {
-        let h = windows_sys::Win32::System::Threading::CreateMutexW(
-            engine_vfs::sandbox::shared(),
-            0,
-            name.as_ptr(),
-        );
+        let h = engine_vfs::named::CreateMutexW(engine_vfs::sandbox::shared(), 0, name.as_ptr());
         (h, GetLastError() == ERROR_ALREADY_EXISTS)
     };
     let c = (!h.is_null()).then(|| Claim(h as usize))?;
@@ -118,6 +115,7 @@ fn members_name(ip: Ipv4Addr) -> Vec<u16> {
 
 impl Members {
     pub fn publish(ip: Ipv4Addr, nets: &[NetRef]) -> Option<Members> {
+        use engine_vfs::named::CreateFileMappingW;
         use windows_sys::Win32::System::Memory::*;
         // SAFETY: a named pagefile section and a view of it, both owned by the result.
         let m = unsafe {
@@ -184,6 +182,7 @@ pub struct NetRef {
 
 /// The networks of the container with address `ip`.
 fn networks(ip: Ipv4Addr) -> Vec<NetRef> {
+    use engine_vfs::named::OpenFileMappingW;
     use windows_sys::Win32::System::Memory::*;
     let read = || {
         // SAFETY: a named section of MEMBERS_SIZE bytes, copied out before it is unmapped.
@@ -268,19 +267,14 @@ fn claimed(ip: Ipv4Addr) -> bool {
 pub(crate) fn hold(name: &str) -> Option<Claim> {
     let name = engine_vfs::sandbox::wide(name);
     // SAFETY: NUL-terminated name; the handle is closed by the Claim.
-    let h = unsafe {
-        windows_sys::Win32::System::Threading::CreateMutexW(
-            engine_vfs::sandbox::shared(),
-            0,
-            name.as_ptr(),
-        )
-    };
+    let h =
+        unsafe { engine_vfs::named::CreateMutexW(engine_vfs::sandbox::shared(), 0, name.as_ptr()) };
     (!h.is_null()).then(|| Claim(h as usize))
 }
 
 /// Does anyone hold `name`?
 pub(crate) fn held(name: &str) -> bool {
-    use windows_sys::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    use windows_sys::Win32::System::Threading::SYNCHRONIZATION_SYNCHRONIZE;
     let name = engine_vfs::sandbox::wide(name);
     // SAFETY: NUL-terminated name; the handle is closed by the Claim.
     let h = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr()) };

@@ -7,6 +7,7 @@
 use crate::signal::{self, SigInfo};
 use crate::{Exit, Process, R};
 use engine_abi::errno::*;
+use engine_vfs::named::{CreateEventW, CreateFileMappingW, OpenEventW, OpenFileMappingW};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;

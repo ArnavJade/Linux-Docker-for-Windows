@@ -13,6 +13,7 @@ use crate::waiter::*;
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
+use engine_vfs::named::CreateMutexW;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinSock as ws;
@@ -695,7 +696,6 @@ impl Sock {
     /// same local address take this named mutex and only call accept() when a
     /// zero-timeout poll says a connection is pending. 0 = no lock (name failed).
     fn accept_lock(&self) -> usize {
-        use windows_sys::Win32::System::Threading::CreateMutexW;
         *self.acc.get_or_init(|| {
             let Ok(a) = self.raw_name(false) else {
                 return 0;

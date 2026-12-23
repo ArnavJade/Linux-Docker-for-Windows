@@ -1,9 +1,9 @@
-//! OCI Distribution v1.1 / Docker Registry v2 image puller (anonymous, basic and token logins; see creds.rs).
+//! OCI Distribution v1.1 / Docker Registry v2: pulls and pushes images (anonymous, basic and token logins; see creds.rs).
 //! Resolves image indexes to linux/amd64, verifies every manifest/config/layer SHA-256,
 //! and extracts layers into the blob store + per-layer redb.
 use crate::creds::{Auth, base64, host_of};
-use crate::layer::extract_tar;
-use crate::store::{Store, exists, hex, sha256_bytes};
+use crate::layer::{Layer, extract_tar};
+use crate::store::{Store, copy_hashing, exists, hex, sha256_bytes};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256 as Hasher};
 use std::fs::{self, File};
@@ -84,6 +84,15 @@ struct Client {
     auth: Auth,
     /// The `Authorization` header the registry asked for.
     header: Option<String>,
+    /// What to ask a token for: "pull" or "pull,push".
+    scope: &'static str,
+}
+
+/// What a request sends.
+#[derive(Clone, Copy)]
+enum Body<'a> {
+    Bytes(&'a [u8]),
+    File(&'a std::path::Path),
 }
 
 /// Docker's rule for registries on this machine: no TLS.
@@ -146,6 +155,7 @@ impl Client {
             r,
             auth,
             header,
+            scope: "pull",
         }
     }
 
@@ -213,6 +223,70 @@ impl Client {
         }
     }
 
+    /// Any other request, with login; the caller looks at the status.
+    /// shortcut: not tried again after errors that may pass; the user can push again, what
+    /// is there is not sent twice.
+    fn send(
+        &mut self,
+        method: &str,
+        url: &str,
+        ctype: &str,
+        body: Body,
+    ) -> io::Result<ureq::http::Response<ureq::Body>> {
+        let fail = |e: String| err(format!("{method} {url}: {e}"));
+        let mut logged_in = false;
+        loop {
+            let mut req = ureq::http::Request::builder().method(method).uri(url);
+            if !ctype.is_empty() {
+                req = req.header("Content-Type", ctype);
+            }
+            // the place for an upload may be on another server, which must not get the login
+            let own = url.starts_with(self.base().trim_end_matches("v2/"));
+            if let Some(h) = self.header.as_ref().filter(|_| own) {
+                req = req.header("Authorization", h);
+            }
+            let bad = |e: ureq::http::Error| fail(e.to_string());
+            let r = match body {
+                Body::Bytes([]) => self.agent.run(req.body(()).map_err(bad)?),
+                Body::Bytes(b) => self.agent.run(req.body(b).map_err(bad)?),
+                Body::File(p) => self.agent.run(req.body(File::open(p)?).map_err(bad)?),
+            };
+            let r = r.map_err(|e| fail(e.to_string()))?;
+            if r.status() != 401 || logged_in || !own {
+                return Ok(r);
+            }
+            logged_in = true;
+            self.header = Some(self.log_in(&r)?);
+        }
+    }
+
+    /// Uploads a blob unless the repository has it; true if it was sent.
+    fn upload(&mut self, digest: &str, body: Body) -> io::Result<bool> {
+        let blobs = format!("{}{}/blobs/", self.base(), self.r.repo);
+        let there = self.send("HEAD", &format!("{blobs}{digest}"), "", Body::Bytes(b""))?;
+        if there.status().is_success() {
+            return Ok(false);
+        }
+        let start = self.send("POST", &format!("{blobs}uploads/"), "", Body::Bytes(b""))?;
+        let start = done(start)?;
+        let to = start
+            .headers()
+            .get("location")
+            .and_then(|l| l.to_str().ok());
+        let to = to.ok_or_else(|| err("upload without a location"))?;
+        let root = self.base();
+        let root = root.trim_end_matches("/v2/");
+        let to = if to.starts_with('/') {
+            format!("{root}{to}")
+        } else {
+            to.to_string()
+        };
+        let and = if to.contains('?') { '&' } else { '?' };
+        let url = format!("{to}{and}digest={digest}");
+        done(self.send("PUT", &url, "application/octet-stream", body)?)?;
+        Ok(true)
+    }
+
     /// Answers the 401 `r`: the `Authorization` header for the next request.
     fn log_in(&self, r: &ureq::http::Response<ureq::Body>) -> io::Result<String> {
         let all = r.headers().get_all("www-authenticate");
@@ -250,7 +324,10 @@ impl Client {
         }
         let mut q = vec![("service", get("service").unwrap_or("").to_string())];
         if !self.r.repo.is_empty() {
-            q.push(("scope", format!("repository:{}:pull", self.r.repo)));
+            q.push((
+                "scope",
+                format!("repository:{}:{}", self.r.repo, self.scope),
+            ));
         }
         let resp = if let Auth::Identity(t) = &self.auth {
             q.extend([
@@ -366,6 +443,91 @@ impl Client {
 fn pause(tries: u32, server: Option<u64>) -> Duration {
     let own = 250u64 << tries.min(6);
     Duration::from_millis(server.map_or(own, |s| s * 1000) + std::process::id() as u64 % 250)
+}
+
+/// An answer that must be a success; else what the registry says went wrong.
+fn done(mut r: ureq::http::Response<ureq::Body>) -> io::Result<ureq::http::Response<ureq::Body>> {
+    if r.status().is_success() {
+        return Ok(r);
+    }
+    let v: Value = r.body_mut().read_json().unwrap_or_default();
+    let why = v["errors"][0]["message"].as_str().unwrap_or("");
+    Err(match r.status().as_u16() {
+        401 | 403 => err("denied: requested access to the resource is denied"),
+        s => err(format!("the registry answered HTTP {s} {why}")),
+    })
+}
+
+/// Sends the image `rec` to where its name `image` says; returns the manifest's digest and
+/// size. Layers are packed anew, as in `pack::save`.
+/// shortcut: a layer that came from the same registry is packed and sent too.
+pub fn push(
+    store: &Store,
+    rec: &Value,
+    image: &str,
+    auth: impl FnOnce(&str) -> Auth,
+    log: &mut dyn FnMut(&str, &str),
+) -> io::Result<(String, usize)> {
+    let r = ImageRef::parse(image);
+    let mut c = Client::new(r.clone(), auth(&r.registry));
+    c.scope = "pull,push";
+    let (mut diffs, mut layers) = (Vec::new(), Vec::new());
+    for l in rec["layers"].as_array().into_iter().flatten() {
+        let l = l.as_str().unwrap_or("").trim_start_matches("sha256:");
+        let id = l.get(..12).unwrap_or(l);
+        log(id, "Preparing");
+        let tmp = crate::pack::Cleanup(store.tmp_path("push"));
+        let gz = flate2::write::GzEncoder::new(File::create(&tmp.0)?, flate2::Compression::fast());
+        let mut w = Tee(gz, Hasher::new());
+        crate::pack::export_layer(store, &Layer::open_ro(&store.layer_db_path(l))?, &mut w)?;
+        w.0.finish()?.flush()?;
+        diffs.push(format!("sha256:{}", hex(&w.1.finalize())));
+        let (h, size) = copy_hashing(&mut File::open(&tmp.0)?, &mut io::sink())?;
+        let digest = format!("sha256:{}", hex(&h));
+        log(id, "Pushing");
+        let sent = c.upload(&digest, Body::File(&tmp.0))?;
+        log(
+            id,
+            if sent {
+                "Pushed"
+            } else {
+                "Layer already exists"
+            },
+        );
+        layers.push(
+            json!({"mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
+            "size": size, "digest": digest}),
+        );
+    }
+    let mut cfg = rec["config"].clone();
+    cfg["rootfs"] = json!({"type": "layers", "diff_ids": diffs});
+    let cfg = cfg.to_string();
+    let digest = format!("sha256:{}", hex(&sha256_bytes(cfg.as_bytes())));
+    c.upload(&digest, Body::Bytes(cfg.as_bytes()))?;
+    const TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
+    let m = json!({"schemaVersion": 2, "mediaType": TYPE, "layers": layers,
+        "config": {"mediaType": "application/vnd.docker.container.image.v1+json",
+            "size": cfg.len(), "digest": digest}});
+    let m = m.to_string();
+    let url = format!("{}{}/manifests/{}", c.base(), r.repo, r.reference);
+    done(c.send("PUT", &url, TYPE, Body::Bytes(m.as_bytes()))?)?;
+    Ok((
+        format!("sha256:{}", hex(&sha256_bytes(m.as_bytes()))),
+        m.len(),
+    ))
+}
+
+/// Writes on and hashes what goes through.
+struct Tee<W>(W, Hasher);
+impl<W: Write> Write for Tee<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        let n = self.0.write(b)?;
+        self.1.update(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 /// `docker login`: does the registry accept `auth`?

@@ -6,12 +6,13 @@
 //! wake-up, which futex users must expect.
 //! shortcut: many waiters on one word all wake up for one release, until a program with
 //! hundreds of processes on one lock shows it (then: identify the section in the key).
+use engine_vfs::named::{CreateEventW, CreateFileMappingW};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows_sys::Win32::System::Threading::SetEvent;
 
 const SLOTS: usize = 4096;
 const FREE: u64 = 0;

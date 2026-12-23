@@ -18,6 +18,7 @@
 use crate::R;
 use crate::vfs::{FileKind, OpenFile};
 use engine_abi::errno::*;
+use engine_vfs::named::{CreateEventW, CreateFileMappingW, CreateMutexW, OpenEventW};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};

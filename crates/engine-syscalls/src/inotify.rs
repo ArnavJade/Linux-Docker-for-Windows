@@ -17,6 +17,7 @@
 //! starts the child's queue empty; IN_EXCL_UNLINK is accepted and ignored.
 use crate::Process;
 use engine_abi::errno::*;
+use engine_vfs::named::CreateFileMappingW;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock, Weak};

@@ -7,6 +7,7 @@
 //! Windows process. An exited process keeps its row (a zombie, state Z) until
 //! its parent reaps it or ends; `orphan` moves children to the nearest subreaper.
 use crate::Process;
+use engine_vfs::named::{CreateFileMappingW, OpenFileMappingW};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::*;

@@ -21,6 +21,9 @@ use crate::waiter::{LOOK, WaitSet};
 use crate::{Process, R};
 use engine_abi::errno::*;
 use engine_abi::{Termios, Winsize};
+use engine_vfs::named::{
+    CreateEventW, CreateFileMappingW, CreateMutexW, OpenEventW, OpenFileMappingW,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;

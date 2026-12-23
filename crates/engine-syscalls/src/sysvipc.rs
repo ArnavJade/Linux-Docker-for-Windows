@@ -6,6 +6,7 @@
 //! with headers, until a program needs more; msgrcv has no MSG_COPY.
 use crate::guest::{copy, read_val, write, write_val};
 use crate::sysvshm::{ROWS, Row, SEGS, Seg};
+use engine_vfs::named::{CreateFileMappingW, CreateMutexW, OpenFileMappingW};
 
 use crate::{Cred, Process, R};
 use engine_abi::errno::*;

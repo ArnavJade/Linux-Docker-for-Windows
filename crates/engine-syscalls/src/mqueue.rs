@@ -12,6 +12,7 @@ use crate::{Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_abi::{Stat, Timespec};
+use engine_vfs::named::{CreateFileMappingW, OpenFileMappingW};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

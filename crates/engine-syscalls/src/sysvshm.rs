@@ -12,6 +12,7 @@ use crate::sysvipc::{G, Perm, asked, keep, lock, lock_host, now, unkeep};
 use crate::{Process, R};
 use engine_abi::errno::*;
 use engine_cpu::mem::{At, PAGE, page_down, page_up};
+use engine_vfs::named::{CreateFileMappingW, OpenFileMappingW};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;

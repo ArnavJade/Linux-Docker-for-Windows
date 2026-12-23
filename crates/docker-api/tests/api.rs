@@ -841,6 +841,9 @@ fn images_move_by_id_save_load_commit() {
     let (st, _, b) = d.send("POST", "/v1.45/images/create?fromSrc=-", b"not a tar");
     assert_eq!(st, 500, "{}", String::from_utf8_lossy(&b));
     assert_eq!(d.req("DELETE", &format!("/images/{tag}:imp"), None).0, 200);
+    let (_, v) = d.json("GET", &format!("/containers/{c}/changes"), None);
+    let want = json!([{"Path": "/new", "Kind": 1}, {"Path": "/new2", "Kind": 1}, {"Path": "/version", "Kind": 2}]);
+    assert_eq!(v, want);
     let sh = "cat /new2; stat -c %h /new; echo $A; ls /version";
     assert_eq!(
         output(&d, &format!("{tag}:c"), &["sh", "-c", sh]),
@@ -875,6 +878,91 @@ fn images_move_by_id_save_load_commit() {
     for t in ["latest", "c"] {
         assert_eq!(d.req("DELETE", &format!("/images/{tag}:{t}"), None).0, 200);
     }
+}
+
+/// A registry with a token login that keeps what it gets in memory.
+fn registry() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut kept = std::collections::HashMap::<String, Vec<u8>>::new();
+        for s in l.incoming().flatten() {
+            let mut r = BufReader::new(&s);
+            let mut head = Vec::new();
+            loop {
+                let mut l = String::new();
+                if r.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" {
+                    break;
+                }
+                head.push(l.trim().to_string());
+            }
+            let Some((method, url)) = head.first().and_then(|h| h.split_once(' ')) else {
+                continue;
+            };
+            let url = url.split(' ').next().unwrap();
+            let find = |k: &str| {
+                let mut h = head.iter().filter_map(|h| h.split_once(": "));
+                h.find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v)
+            };
+            let mut body = vec![0; find("content-length").map_or(0, |n| n.parse().unwrap())];
+            r.read_exact(&mut body).unwrap();
+            let name = url.rsplit(['/', '=']).next().unwrap().to_string();
+            let (mut st, mut more, mut out) = ("404 No", String::new(), Vec::new());
+            if url.starts_with("/token") {
+                let rw = url.to_lowercase().replace("%2c", ",").contains("pull,push");
+                (st, out) = ("200 OK", format!(r#"{{"token":"t{}"}}"#, rw as u8).into());
+            } else if find("authorization").is_none_or(|a| method != "GET" && a != "Bearer t1") {
+                st = "401 No";
+                more = format!(
+                    "WWW-Authenticate: Bearer realm=\"http://127.0.0.1:{port}/token\",service=\"x\"\r\n"
+                );
+            } else if method == "POST" {
+                (st, more) = ("202 OK", "Location: /up/1?state=a\r\n".into());
+            } else if method == "PUT" {
+                assert!(url.contains("/manifests/") || url.starts_with("/up/1?state=a&digest="));
+                kept.insert(name, body);
+                st = "201 OK";
+            } else if let Some(b) = kept.get(&name) {
+                (st, out) = ("200 OK", b.clone());
+            }
+            let n = out.len();
+            let _ = write!(
+                &s,
+                "HTTP/1.1 {st}\r\nContent-Length: {n}\r\nConnection: close\r\n{more}\r\n"
+            );
+            let _ = (&s).write_all(if method == "HEAD" { b"" } else { &out });
+        }
+    });
+    port
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn push_and_pull_again() {
+    let d = Daemon::start();
+    let repo = format!("127.0.0.1:{}/a/b", registry());
+    let f = b"FROM alpine:3.20\nRUN echo pushed > /x && rm /etc/motd\nCMD cat /x";
+    let (_, id) = build(&d, &format!("t={repo}:1"), &[("Dockerfile", f)]);
+    id.unwrap();
+    let push = |tag: &str| {
+        let (st, _, b) = d.req("POST", &format!("/images/{repo}/push?tag={tag}"), None);
+        (st, String::from_utf8(b).unwrap())
+    };
+    let (st, out) = push("1");
+    assert!(st == 200 && !out.contains("error"), "{out}");
+    assert_eq!(out.matches("\"Pushed\"").count(), 2, "{out}");
+    assert!(out.contains("\"Digest\":\"sha256:"), "{out}");
+    assert_eq!(push("1").1.matches("Layer already exists").count(), 2);
+    assert_eq!(push("none").0, 404);
+    assert_eq!(d.req("DELETE", &format!("/images/{repo}:1"), None).0, 200);
+    let q = format!("/images/create?fromImage={repo}&tag=1");
+    let (_, _, b) = d.req("POST", &q, None);
+    assert!(!String::from_utf8(b).unwrap().contains("error"));
+    let got = output(&d, &format!("{repo}:1"), &[]);
+    assert_eq!(got, "pushed\n");
+    let got = output(&d, &format!("{repo}:1"), &["ls", "/etc/motd"]);
+    assert!(got.contains("No such file"), "{got}");
+    assert_eq!(d.req("DELETE", &format!("/images/{repo}:1"), None).0, 200);
 }
 
 #[test]

@@ -14,6 +14,7 @@ use crate::pipe::Handle;
 use crate::waiter::{LOOK, WaitSet};
 use engine_abi::errno::*;
 use engine_cpu::cpu::copy_guest;
+use engine_vfs::named::{CreateEventW, CreateFileMappingW, CreateMutexW, OpenEventW};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};

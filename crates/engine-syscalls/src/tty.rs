@@ -11,6 +11,7 @@
 use crate::Process;
 use crate::signal::SigInfo;
 use engine_abi::Termios;
+use engine_vfs::named::CreateFileMappingW;
 use std::sync::{Mutex, OnceLock, Weak};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Console::*;

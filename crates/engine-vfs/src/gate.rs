@@ -8,12 +8,11 @@
 //! LockFileEx on a handle shared by threads deadlocks (the waiter holds the file
 //! object, so the holder's unlock queues behind it), and the mutex is recursive
 //! for its owner thread and is handed over as "abandoned" if a holder dies.
+use crate::named::CreateMutexW;
 use std::io;
 use std::path::Path;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{
-    CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
-};
+use windows_sys::Win32::System::Threading::{INFINITE, ReleaseMutex, WaitForSingleObject};
 
 pub(crate) struct Gate(HANDLE);
 

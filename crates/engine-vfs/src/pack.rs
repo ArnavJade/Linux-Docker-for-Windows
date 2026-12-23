@@ -197,6 +197,59 @@ pub fn export_container(
     b.into_inner()?.flush()
 }
 
+/// What container `cid` changed in the image made of `layers` (`docker diff`): (path, kind)
+/// with the kinds 0 changed, 1 added, 2 deleted.
+pub fn changes(store: &Store, layers: &[String], cid: &str) -> io::Result<Vec<(String, u8)>> {
+    let _using = store.using_blobs()?;
+    let tmp = Cleanup(store.tmp_path("diff"));
+    Layer::open_rw(&tmp.0, None)?.write(|w| container_layer(store, cid, w))?;
+    let (up, image) = (Layer::open_ro(&tmp.0)?, open_layers(store, layers)?);
+    let mut out = Vec::new();
+    // directories that look as before; they count when something in them has changed
+    let mut same = HashSet::new();
+    let mut todo = vec![(String::new(), ROOT_INO, Some(image.root().map_err(errno)?))];
+    while let Some((path, ino, below)) = todo.pop() {
+        let old = match &below {
+            Some(n) if n.inode.is_dir() => image.readdir(n).map_err(errno)?,
+            _ => vec![],
+        };
+        let new = up.list(ino)?;
+        let show = |name: &[u8]| format!("{path}/{}", String::from_utf8_lossy(name));
+        if up.inode(ino)?.is_some_and(|n| n.opaque) {
+            let gone = old.iter().filter(|(o, _)| new.iter().all(|(n, _)| n != o));
+            out.extend(gone.map(|(o, _)| (show(o), 2)));
+        }
+        for (name, c) in new {
+            let was = old.iter().find(|(o, _)| *o == name).map(|(_, n)| n.clone());
+            let p = show(&name);
+            match (c == WHITEOUT, &was) {
+                (true, None) => continue,
+                (true, _) => out.push((p, 2)),
+                (false, _) => {
+                    out.push((p.clone(), was.is_none() as u8));
+                    if let Some(n) = up.inode(c)?.filter(|n| n.is_dir()) {
+                        let meta = |n: &Inode| (n.mode, n.uid, n.gid);
+                        if was.as_ref().is_some_and(|w| meta(&w.inode) == meta(&n)) {
+                            same.insert(p.clone());
+                        }
+                        todo.push((p, c, was));
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    let mut kept: Vec<(String, u8)> = Vec::new();
+    for (p, k) in out.into_iter().rev() {
+        let inside = |c: &(String, u8)| c.0.strip_prefix(&p).is_some_and(|r| r.starts_with('/'));
+        if !same.contains(&p) || kept.iter().rev().any(inside) {
+            kept.push((p, k));
+        }
+    }
+    kept.reverse();
+    Ok(kept)
+}
+
 /// Stores a tar (plain, gzip or zstd) as a layer; returns its digest.
 pub fn import_layer(store: &Store, open: impl Fn() -> io::Result<File>) -> io::Result<String> {
     let h = hex(&copy_hashing(&mut decompress(open()?)?, &mut io::sink())?.0);

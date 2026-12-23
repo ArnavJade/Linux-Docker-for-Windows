@@ -81,6 +81,9 @@ pub fn route(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
         ("GET", ["images", rest @ .., "history"]) if !rest.is_empty() => {
             images::history(d, &rest.join("/"))
         }
+        ("POST", ["images", rest @ .., "push"]) if !rest.is_empty() => {
+            images::push(d, &rest.join("/"), req, conn)
+        }
         ("POST", ["images", rest @ .., "tag"]) if !rest.is_empty() => {
             images::tag(d, &rest.join("/"), req)
         }
@@ -732,6 +735,14 @@ fn container_op(
         ("POST", ["rename"]) => extra::rename(d, c, req),
         ("POST", ["update"]) => extra::update(c, req),
         ("GET", ["top"]) => extra::top(c),
+        ("GET", ["changes"]) => {
+            let Some(img) = find_image(d, &c.image_id) else {
+                return err(404, format!("No such image: {}", c.image_id));
+            };
+            let l = engine_vfs::pack::changes(&d.store, &strs(&img["layers"]), c.cid())?;
+            let l = l.iter().map(|(p, k)| json!({"Path": p, "Kind": k}));
+            Ok(Json(200, l.collect()))
+        }
         ("GET", ["export"]) => {
             let Some(img) = find_image(d, &c.image_id) else {
                 return err(404, format!("No such image: {}", c.image_id));

@@ -3,6 +3,7 @@
 use crate::api::{Resp::*, *};
 use crate::http::*;
 use crate::state::*;
+use engine_vfs::creds::Auth;
 use engine_vfs::registry::ImageRef;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -327,6 +328,48 @@ pub fn save(d: &Daemon, names: &[&str], conn: &mut Conn) -> io::Result<Resp> {
     }
     stream_head(conn.as_mut(), 200, "application/x-tar")?;
     engine_vfs::pack::save(&d.store, &recs, io::BufWriter::with_capacity(1 << 18, conn))?;
+    Ok(Done)
+}
+
+/// `docker push`: the tag that is asked for, or all tags of the repository.
+pub fn push(d: &Daemon, repo: &str, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
+    let tag = req.query.get("tag").map_or("", |s| s.as_str());
+    let want = ImageRef::parse(&format!("{repo}:{tag}"));
+    let mut recs = engine_vfs::image_records(&d.store)?;
+    recs.retain(|r| {
+        let n = ImageRef::parse(r["name"].as_str().unwrap_or(""));
+        n.registry == want.registry && n.repo == want.repo && (tag.is_empty() || n.reference == tag)
+    });
+    if recs.is_empty() {
+        return err(
+            404,
+            format!("An image does not exist locally with the tag: {repo}"),
+        );
+    }
+    stream_head(conn.as_mut(), 200, "application/json")?;
+    let mut line = |v: Value| writeln!(conn, "{v}");
+    line(json!({"status": format!("The push refers to repository [{repo}]")}))?;
+    for rec in recs {
+        let name = rec["name"].as_str().unwrap_or("");
+        let auth = req.headers.get("x-registry-auth");
+        let auth = auth.map_or(Auth::Anonymous, |h| Auth::from_header(h));
+        let mut log = |id: &str, m: &str| {
+            let _ = line(json!({"status": m, "id": id, "progressDetail": {}}));
+        };
+        match engine_vfs::registry::push(&d.store, &rec, name, |_| auth, &mut log) {
+            Ok((digest, size)) => {
+                let tag = ImageRef::parse(name).reference;
+                line(json!({"status": format!("{tag}: digest: {digest} size: {size}")}))?;
+                line(json!({"aux": {"Tag": tag, "Digest": digest, "Size": size}}))?;
+                d.event("image", "push", name, json!({"name": name}));
+            }
+            Err(e) => {
+                let e = e.to_string();
+                line(json!({"errorDetail": {"message": e}, "error": e}))?;
+                break;
+            }
+        }
+    }
     Ok(Done)
 }
 
