@@ -32,7 +32,7 @@ fn put(p: &Process, parent: &[&str], name: &str, data: &[u8], mode: u32) {
         .vfs
         .create_file(&parent, name.as_bytes(), mode, (0, 0))
         .unwrap();
-    std::fs::write(p.vfs.ov.data_path(&n).unwrap(), data).unwrap();
+    std::fs::write(p.vfs.ov.spill(&n).unwrap(), data).unwrap();
 }
 
 fn run(fix: &str, args: &[&str], env: &[&str]) -> i32 {

@@ -98,6 +98,11 @@ impl Quota {
         Ok(Some(q))
     }
 
+    /// Has it a size? Then it counts files on disk, and all are there (body.rs).
+    pub(crate) fn limited(&self) -> bool {
+        self.limit > 0
+    }
+
     fn cell(&self, k: usize) -> &AtomicU64 {
         // SAFETY: a mapping of 16 bytes that is never unmapped before drop.
         unsafe { &*(self.shared as *const AtomicU64).add(k) }

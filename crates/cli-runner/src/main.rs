@@ -765,7 +765,12 @@ fn run_container(
             .vfs
             .create_file(&[], name.as_bytes(), 0o755, (0, 0))
             .map_err(|e| format!("copy {name}: errno {e}"))?;
-        std::fs::write(p.vfs.ov.data_path(&node).unwrap(), data).map_err(|e| e.to_string())?;
+        let to = p
+            .vfs
+            .ov
+            .spill(&node)
+            .map_err(|e| format!("copy {name}: errno {e}"))?;
+        std::fs::write(to, data).map_err(|e| e.to_string())?;
         if cmd.is_empty() {
             cmd.push(format!("/{name}"));
         }

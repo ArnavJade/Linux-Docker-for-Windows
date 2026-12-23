@@ -128,12 +128,17 @@ fn encode_file<T: Write>(
             o.u64(node.layer as u64)?;
             o.u64(node.ino)?;
             o.bytes(&node.inode.encode())?;
-            let host = matches!(f.kind, FileKind::Host { .. });
-            o.u64(host as u64)?;
-            o.u64(match &f.kind {
-                FileKind::Host { file, .. } => put_h(file.as_raw_handle() as u64),
-                _ => 0,
-            })?;
+            // 0 nothing, 1 a file, 2 bytes in the database (and what holds them there)
+            let (host, h) = match &f.kind {
+                FileKind::Host { file, .. } => match (file.opened(), file.hold()) {
+                    (Some(f), _) => (1, f.as_raw_handle() as u64),
+                    (None, Some(h)) => (2, h.0 as u64),
+                    (None, None) => (3, 0),
+                },
+                _ => (0, 0),
+            };
+            o.u64(host)?;
+            o.u64(if h != 0 { put_h(h) } else { 0 })?;
             // the offset is shared with the receiver, as on Linux
             let sh = matches!(f.kind, FileKind::Host { .. })
                 .then(|| f.pos.share())
@@ -287,12 +292,12 @@ fn decode_file<T: Read>(
             let path = i.bytes().map_err(e)?;
             let (layer, ino) = (i.u64().map_err(e)? as usize, i.u64().map_err(e)?);
             let inode = engine_vfs::inode::Inode::decode(&i.bytes().map_err(e)?);
-            let host = i.u64().map_err(e)? != 0;
+            let host = i.u64().map_err(e)?;
             let h = get_h(i.u64().map_err(e)?);
             let (sec, mtx) = (get_h(i.u64().map_err(e)?), get_h(i.u64().map_err(e)?));
             let comps: Vec<Vec<u8>> = engine_vfs::overlay::split(&path).collect();
             let fl = flags & !(O_CREAT | O_EXCL | O_TRUNC);
-            let f = match inode.filter(|_| !host || h != 0) {
+            let f = match inode.filter(|_| matches!(host, 0 | 3) || h != 0) {
                 Some(inode) => {
                     let node = engine_vfs::Node {
                         layer,
@@ -300,9 +305,19 @@ fn decode_file<T: Read>(
                         inode,
                         dirs: Vec::new(),
                     };
-                    if host {
+                    let write = !matches!(fl & O_ACCMODE, O_RDONLY);
+                    let file = match host {
                         // SAFETY: `h` is a file handle duplicated into this process for us.
-                        let file = unsafe { std::fs::File::from_raw_handle(h as _) };
+                        1 => Some(unsafe { std::fs::File::from_raw_handle(h as _) }.into()),
+                        2 => {
+                            let hold = engine_vfs::sandbox::Owned(h as _);
+                            Some(p.vfs.ov.held_body(&node, write, hold))
+                        }
+                        // of an image: it is always there
+                        3 => p.vfs.ov.open_body(&node, false).ok().flatten(),
+                        _ => None,
+                    };
+                    if let Some(file) = file {
                         let quota = p.vfs.ov.quota(&node).cloned();
                         let kind = FileKind::Host {
                             file,

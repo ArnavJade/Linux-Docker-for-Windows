@@ -23,6 +23,8 @@ pub const INODES: TableDefinition<u64, &[u8]> = TableDefinition::new("inodes");
 /// (parent ino, raw name bytes) -> child ino; WHITEOUT marks an overlay tombstone.
 pub const DIRENTS: TableDefinition<(u64, &[u8]), u64> = TableDefinition::new("dirents");
 pub const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// Image layers: the bytes of small files again (body.rs). Layers of older versions have none.
+const SMALL_FILES: TableDefinition<u64, &[u8]> = TableDefinition::new("small");
 pub const ROOT_INO: u64 = 1;
 pub const WHITEOUT: u64 = 0;
 
@@ -40,7 +42,7 @@ pub struct Layer {
     /// Upper layers only: directory holding file bytes named by inode hex.
     pub upper_dir: Option<PathBuf>,
     /// Layers somebody writes to: cross-process lock held around every transaction (F31).
-    gate: Option<Gate>,
+    pub(crate) gate: Option<Gate>,
     /// Upper layers only: the size limit, if it has one.
     pub quota: Option<Arc<Quota>>,
     cache: Mutex<Cache>,
@@ -53,10 +55,22 @@ struct Cache {
     commits: u64,
     inodes: HashMap<u64, Option<Inode>>,
     dirents: HashMap<(u64, Vec<u8>), Option<u64>>,
+    /// Bytes of files in `inodes`.
+    bytes: usize,
 }
 
-/// Entries that a cache holds before it starts again.
+impl Cache {
+    fn put(&mut self, ino: u64, i: &Option<Inode>) {
+        if let Some(Data::Inline(b)) = i.as_ref().map(|i| &i.data) {
+            self.bytes += b.len();
+        }
+        self.inodes.insert(ino, i.clone());
+    }
+}
+
+/// Entries that a cache holds before it starts again, and bytes of files.
 const MAX_CACHED: usize = 50_000;
+const MAX_BYTES: usize = 16 << 20;
 
 /// Opens an upper layer's database, FILE_FLAG_WRITE_THROUGH (see `WriteThrough`) unless
 /// nobody wants it after a power loss.
@@ -162,7 +176,7 @@ impl Layer {
     }
 
     /// Enters the gate (writable layers only); recursive for this thread.
-    fn gated(&self) -> io::Result<Option<GateGuard<'_>>> {
+    pub(crate) fn gated(&self) -> io::Result<Option<GateGuard<'_>>> {
         self.gate.as_ref().map(Gate::enter).transpose()
     }
 
@@ -200,7 +214,8 @@ impl Layer {
         let t = load(&self.rtx()?)?;
         if cached {
             let mut c = self.cache.lock().unwrap();
-            if c.commits != n || c.inodes.len() + c.dirents.len() > MAX_CACHED {
+            let full = c.inodes.len() + c.dirents.len() > MAX_CACHED || c.bytes > MAX_BYTES;
+            if c.commits != n || full {
                 *c = Cache::default();
                 c.commits = n;
             }
@@ -217,8 +232,15 @@ impl Layer {
                 let r = t.get(ino).map_err(dberr)?;
                 Ok(r.and_then(|g| Inode::decode(g.value())))
             },
-            |c, i| drop(c.inodes.insert(ino, i.clone())),
+            |c, i| c.put(ino, i),
         )
+    }
+
+    /// The bytes of file `ino` of an image layer, if they are kept here.
+    pub(crate) fn small_file(&self, ino: u64) -> Option<Vec<u8>> {
+        let _g = self.gated().ok()?; // declared first: dropped after the transaction
+        let t = self.rtx().ok()?.open_table(SMALL_FILES).ok()?;
+        Some(t.get(ino).ok()??.value().to_vec())
     }
 
     /// Adds every blob a file here refers to; an unreadable inode is an error.
@@ -296,7 +318,7 @@ impl Layer {
                 let ino = r.as_ref().map(|r| r.0);
                 c.dirents.insert((parent, name.to_vec()), ino);
                 if let Some((ino, i)) = r.as_ref().filter(|r| r.0 != WHITEOUT) {
-                    c.inodes.insert(*ino, i.clone());
+                    c.put(*ino, i);
                 }
             },
         )
@@ -327,6 +349,10 @@ impl Layer {
                 inodes: tx.open_table(INODES).map_err(dberr)?,
                 dirents: tx.open_table(DIRENTS).map_err(dberr)?,
                 meta: tx.open_table(META).map_err(dberr)?,
+                small: match self.upper_dir {
+                    None => Some(tx.open_table(SMALL_FILES).map_err(dberr)?),
+                    Some(_) => None,
+                },
                 doomed: Vec::new(),
             };
             let r = f(&mut w)?;
@@ -416,6 +442,7 @@ pub struct Writer<'t> {
     inodes: Table<'t, u64, &'static [u8]>,
     dirents: Table<'t, (u64, &'static [u8]), u64>,
     meta: Table<'t, &'static str, u64>,
+    small: Option<Table<'t, u64, &'static [u8]>>,
     /// Inodes whose upper data file goes once the transaction has committed: a
     /// kill before the commit must not leave a dirent without its data.
     pub doomed: Vec<u64>,
@@ -433,6 +460,15 @@ impl Writer<'_> {
         self.inodes
             .insert(ino, n.encode().as_slice())
             .map_err(dberr)?;
+        Ok(())
+    }
+    /// Keeps the bytes of a file of an image layer, if they are few.
+    pub(crate) fn keep_small(&mut self, ino: u64, data: &[u8]) -> io::Result<()> {
+        if let Some(t) = &mut self.small
+            && (1..=crate::body::MAX).contains(&data.len())
+        {
+            t.insert(ino, data).map_err(dberr)?;
+        }
         Ok(())
     }
     pub fn remove_inode(&mut self, ino: u64) -> io::Result<()> {
@@ -664,6 +700,7 @@ fn extract_entries(
             continue;
         }
         let existing = w.lookup(parent, name)?.filter(|&i| i != WHITEOUT);
+        let mut bytes = Vec::new();
         use tar::EntryType as E;
         match et {
             E::Directory => {
@@ -686,6 +723,9 @@ fn extract_entries(
                         let mut data = Vec::with_capacity(node.size as usize);
                         ent.read_to_end(&mut data)?;
                         let (h, n) = (crate::store::sha256_bytes(&data), data.len() as u64);
+                        if data.len() <= crate::body::MAX {
+                            bytes.clone_from(&data);
+                        }
                         small.send((h, data)).map_err(io::Error::other)?;
                         (h, n)
                     } else {
@@ -758,6 +798,7 @@ fn extract_entries(
         }
         let ino = w.alloc_ino()?;
         w.put_inode(ino, &node)?;
+        w.keep_small(ino, &bytes)?;
         w.set_dirent(parent, name, ino)?;
     }
     Ok(st)

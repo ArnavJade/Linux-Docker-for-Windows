@@ -3626,9 +3626,12 @@ pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
                 q.resize(f.size(), len)?;
             }
             crate::files::drop_privs(p, comps, node)?;
-            memory::set_len(p, file, len)?;
-            // also when the size stays
-            let _ = file.set_modified(std::time::SystemTime::now());
+            if !file.resize(len)? {
+                let file = file.file()?;
+                memory::set_len(p, file, len)?;
+                // also when the size stays
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
             crate::inotify::event_at(crate::inotify::IN_MODIFY, comps, node.st_ino(), false);
             ok(0)
         }

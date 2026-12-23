@@ -1034,7 +1034,7 @@ fn unlinked_open_file_stays_until_its_last_close() {
     let s = tmp_store();
     let o = mount(&s, &[tar_bytes(&[E::Dir("d")])]);
     let n = o.create(&comps("d"), b"f", reg()).unwrap();
-    let held = o.open_data(&n, true).unwrap().unwrap();
+    let held = o.open_body(&n, true).unwrap().unwrap();
     let data = o.data_path(&n).unwrap();
     o.remove(&comps("d"), b"f", false).unwrap();
     assert!(found(&o, "/d/f").is_none() && data.exists());
@@ -1043,6 +1043,55 @@ fn unlinked_open_file_stays_until_its_last_close() {
     drop(held);
     assert!(o.release(&n));
     assert!(!data.exists() && o.refresh(&comps("d/f"), &n).is_none());
+}
+
+/// A small new file is in the database, for every process, until one needs it on disk.
+#[test]
+fn small_file_moves_to_disk() {
+    let s = tmp_store();
+    let o = mount(
+        &s,
+        &[tar_bytes(&[E::Dir("d"), E::File("d/image", b"blob")])],
+    );
+    let make = |name: &[u8]| {
+        let n = o.create_to_open(&comps("d"), name, reg()).unwrap();
+        let (a, b) = (o.open_body(&n, true), o.open_body(&n, true));
+        (n, a.unwrap().unwrap(), b.unwrap().unwrap())
+    };
+    let bytes = |b: &engine_vfs::body::Body| b.small(<[u8]>::to_vec).unwrap();
+    let (n, a, b) = make(b"f");
+    assert_eq!(a.write_at(b"one", 2), Ok(3));
+    assert_eq!(b.write_at(b"two", u64::MAX), Ok(3));
+    assert_eq!(bytes(&a).unwrap(), b"\0\0onetwo");
+    let now = o.refresh(&comps("d/f"), &n).unwrap();
+    assert_eq!((o.size_of(&now), o.read_data(&now).unwrap().len()), (8, 8));
+    // the third write of a holder, a large one, a handle
+    assert_eq!((a.write_at(b"3", 0), a.write_at(b"4", 1)), (Ok(1), Ok(1)));
+    assert!(a.opened().is_some() && bytes(&b).is_none());
+    let now = o.refresh(&comps("d/f"), &n).unwrap();
+    assert_eq!(o.read_data(&now).unwrap(), b"34onetwo");
+    assert_eq!((b.resize(3), b.len()), (Ok(false), 8));
+    let (n2, c, _d) = make(b"g");
+    let big = vec![7; engine_vfs::body::MAX + 1];
+    assert_eq!(
+        (c.write_at(&big, 0), c.len()),
+        (Ok(big.len()), big.len() as u64)
+    );
+    // unlinked while open, small or not: kept until the last close
+    let (m, e, e2) = make(b"h");
+    assert_eq!(e.write_at(b"x", 0), Ok(1));
+    for (n, name) in [(&n, b"f"), (&n2, b"g"), (&m, b"h")] {
+        o.remove(&comps("d"), name, false).unwrap();
+        assert!(!o.release(n), "still open");
+    }
+    assert_eq!(bytes(&e2).unwrap(), b"x");
+    drop((e, e2));
+    assert!(o.release(&m) && o.refresh(&comps("d/h"), &m).is_none());
+    // an image's bytes come from its layer
+    let i = found(&o, "/d/image").unwrap();
+    std::fs::remove_file(o.data_path(&i).unwrap()).unwrap();
+    let i = o.open_body(&i, false).unwrap().unwrap();
+    assert_eq!(bytes(&i).unwrap(), b"blob");
 }
 
 /// C6: a layer's hard link to a file of a layer under it names that file.

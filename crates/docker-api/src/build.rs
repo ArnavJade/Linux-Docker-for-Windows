@@ -378,8 +378,8 @@ fn chown(ov: &Overlay, spec: &str) -> Res<(u32, u32)> {
         if let Ok(n) = s.parse() {
             return Ok(n);
         }
-        let data = found(ov, file).and_then(|n| ov.data_path(&n));
-        let text = data.and_then(|p| fs::read(p).ok()).unwrap_or_default();
+        let data = found(ov, file).and_then(|n| ov.read_data(&n).ok());
+        let text = data.unwrap_or_default();
         let text = String::from_utf8_lossy(&text);
         let line = text.lines().find(|l| l.split(':').next() == Some(s));
         line.and_then(|l| l.split(':').nth(2)?.parse().ok())
@@ -549,10 +549,9 @@ pub fn make(
 pub fn text_file(ctx: &Unpacked, path: &str) -> io::Result<Option<String>> {
     let node = found(ctx.overlay(), path).filter(|n| n.inode.is_reg());
     let Some(node) = node else { return Ok(None) };
-    Ok(Some(match ctx.overlay().data_path(&node) {
-        Some(p) => String::from_utf8_lossy(&fs::read(p)?).into_owned(),
-        None => String::new(),
-    }))
+    let data = ctx.overlay().read_data(&node);
+    let data = data.map_err(|e| io::Error::other(format!("errno {e}")))?;
+    Ok(Some(String::from_utf8_lossy(&data).into_owned()))
 }
 
 struct Builder<'a> {

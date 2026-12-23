@@ -10,7 +10,6 @@ use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_cpu::GuestMemory;
 use engine_vfs::inode::Inode;
-use std::os::windows::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -222,8 +221,7 @@ pub fn vectored(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         && is_write
         && let FileKind::Host { file, .. } = &f.kind
     {
-        file.sync_data()
-            .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+        sync_body(file, true)?;
     }
     ret(n)
 }
@@ -500,14 +498,18 @@ pub(crate) fn fsync(f: &OpenFile, data_only: bool) -> R<()> {
     if let FileKind::Host { file, .. } = &f.kind
         && f.writable()
     {
-        let r = if data_only {
-            file.sync_data()
-        } else {
-            file.sync_all()
-        };
-        r.map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+        sync_body(file, data_only)?;
     }
     Ok(())
+}
+
+fn sync_body(b: &engine_vfs::body::Body, data_only: bool) -> R<()> {
+    let r = match b.opened() {
+        None => return Ok(()), // its commits are written through
+        Some(f) if data_only => f.sync_data(),
+        Some(f) => f.sync_all(),
+    };
+    r.map_err(|e| engine_vfs::overlay::io_errno(&e))
 }
 
 /// sync_file_range 277, fadvise64 221, readahead 187: hints, but with Linux's checks.
@@ -598,14 +600,13 @@ pub fn fallocate(p: &Process, a: [u64; 6]) -> R<Flow> {
     }
     drop_privs(p, comps, node)?;
     // even where nothing changes (KEEP_SIZE), the file counts as written
-    let _ = file.set_modified(std::time::SystemTime::now());
+    file.touch()?;
     if punch || zero {
         let zeros = [0u8; 1 << 16];
         let mut at = off as u64;
         while at < end.min(size) {
             let n = zeros.len().min((end.min(size) - at) as usize);
-            file.seek_write(&zeros[..n], at)
-                .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+            file.write_at(&zeros[..n], at)?;
             at += n as u64;
         }
     }

@@ -8,7 +8,8 @@
 //! LockFileEx on a handle shared by threads deadlocks (the waiter holds the file
 //! object, so the holder's unlock queues behind it), and the mutex is recursive
 //! for its owner thread and is handed over as "abandoned" if a holder dies.
-use crate::named::{CreateFileMappingW, CreateMutexW};
+use crate::named::{CreateEventW, CreateFileMappingW, CreateMutexW, OpenEventW};
+use crate::sandbox::Owned;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -16,10 +17,13 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Memory::*;
-use windows_sys::Win32::System::Threading::{INFINITE, ReleaseMutex, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    INFINITE, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+};
 
-/// The mutex, and the count of commits (`Layer::read`), which all processes share.
-pub(crate) struct Gate(HANDLE, HANDLE, &'static AtomicU64);
+/// The mutex, and the count of commits (`Layer::read`), which all processes share; the hash
+/// in the names.
+pub(crate) struct Gate(HANDLE, HANDLE, &'static AtomicU64, u64);
 
 // SAFETY: a mutex handle is a kernel object reference usable from any thread.
 unsafe impl Send for Gate {}
@@ -50,8 +54,28 @@ impl Gate {
                 CloseHandle(s);
                 return Err(e);
             }
-            Ok(Gate(m, s, &*v.cast()))
+            Ok(Gate(m, s, &*v.cast(), h))
         }
+    }
+
+    fn in_use(&self, ino: u64) -> Vec<u16> {
+        crate::sandbox::wide(format!(r"Local\winlinux-use-{:016x}-{ino:x}", self.3))
+    }
+
+    /// Says that file `ino` is open, as long as a handle of it exists.
+    pub(crate) fn hold(&self, ino: u64) -> io::Result<Owned> {
+        // SAFETY: a NUL-terminated name; the new handle is ours.
+        let h = unsafe { CreateEventW(crate::sandbox::shared(), 1, 0, self.in_use(ino).as_ptr()) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Owned(h))
+    }
+
+    pub(crate) fn held(&self, ino: u64) -> bool {
+        // SAFETY: a NUL-terminated name; the new handle is ours.
+        let h = unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, self.in_use(ino).as_ptr()) };
+        !h.is_null() && !Owned(h).0.is_null()
     }
 
     /// The number of commits so far; odd while one is on its way.

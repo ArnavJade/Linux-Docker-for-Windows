@@ -323,6 +323,16 @@ fn container_layer(store: &Store, cid: &str, w: &mut Writer) -> io::Result<()> {
                 let (h, len) = store.put_blob(&mut f)?;
                 n.size = len;
                 n.data = if len > 0 { Data::Blob(h) } else { Data::None };
+            } else if n.is_reg()
+                && let Data::Inline(b) = &n.data
+            {
+                w.keep_small(ino, b)?;
+                let h = store.put_blob(&mut &b[..])?.0;
+                n.data = if n.size > 0 {
+                    Data::Blob(h)
+                } else {
+                    Data::None
+                };
             }
             w.put_inode(ino, &n)?;
             if !n.is_dir() {

@@ -3,7 +3,8 @@
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_abi::{Stat, Statx, StatxTimestamp};
-use engine_vfs::inode::{Data, Inode};
+use engine_cpu::cpu::copy_guest;
+use engine_vfs::inode::Inode;
 use engine_vfs::overlay::{Comps, Resolved, dtype};
 use engine_vfs::{Node, Overlay};
 use std::os::windows::fs::FileExt;
@@ -48,7 +49,7 @@ pub enum VNode {
 pub enum FileKind {
     /// Overlay regular file backed by a host file (blob read-only, or upper read-write).
     Host {
-        file: std::fs::File,
+        file: engine_vfs::body::Body,
         node: Node,
         comps: Comps,
         /// Size limit of the filesystem it is in.
@@ -231,9 +232,20 @@ impl OpenFile {
             FileKind::Host {
                 file, node, comps, ..
             } => {
-                let n = file
-                    .seek_read(buf, at)
-                    .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+                let small = |b: &[u8]| {
+                    let b = &b[(at as usize).min(b.len())..];
+                    let n = buf.len().min(b.len());
+                    // SAFETY: both are `n` bytes long, `buf` may be guest memory.
+                    let ok = unsafe { copy_guest(buf.as_mut_ptr(), b.as_ptr(), n) };
+                    if ok { Ok(n) } else { Err(EFAULT) }
+                };
+                let n = match file.small(small)? {
+                    Some(n) => n?,
+                    None => file
+                        .file()?
+                        .seek_read(buf, at)
+                        .map_err(|e| engine_vfs::overlay::io_errno(&e))?,
+                };
                 // shortcut: once per description, not after its own later writes
                 if self.flags.load(Ordering::Relaxed) & O_NOATIME == 0
                     && !self.atime_done.swap(true, Ordering::Relaxed)
@@ -390,17 +402,13 @@ impl OpenFile {
                 };
                 let mut buf = buf;
                 if let Some(s) = &self.seals {
-                    let size = file.metadata().map_or(0, |m| m.len());
+                    let size = file.len();
                     let from = if append { size } else { at };
                     buf = &buf[..s.clip(from, buf.len(), size)?];
                 }
                 if crate::rlimit::fsize() != u64::MAX {
                     // regular files only: write what fits, EFBIG + SIGXFSZ when nothing does
-                    let end = if at == u64::MAX {
-                        file.metadata().map(|m| m.len()).unwrap_or(0)
-                    } else {
-                        at
-                    };
+                    let end = if at == u64::MAX { file.len() } else { at };
                     let room = crate::rlimit::fsize().saturating_sub(end);
                     if room == 0 && !buf.is_empty() {
                         crate::rlimit::check_fsize(u64::MAX)?;
@@ -410,7 +418,7 @@ impl OpenFile {
                 if let Some(q) = quota
                     && !buf.is_empty()
                 {
-                    let len = file.metadata().map_or(0, |m| m.len());
+                    let len = file.len();
                     let from = if append { len } else { at };
                     let n = q.write(len, from, buf.len() as u64)?;
                     buf = &buf[..n as usize];
@@ -423,11 +431,18 @@ impl OpenFile {
                 {
                     crate::files::drop_privs(&p, comps, node)?;
                 }
-                let n = file
-                    .seek_write(buf, at)
-                    .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+                let n = if file.opened().is_none() && buf.len() <= engine_vfs::body::MAX {
+                    let mut own = vec![0; buf.len()]; // `buf` may be guest memory
+                    // SAFETY: both are as long as `buf`.
+                    if !unsafe { copy_guest(own.as_mut_ptr(), buf.as_ptr(), buf.len()) } {
+                        return Err(EFAULT);
+                    }
+                    file.write_at(&own, at)?
+                } else {
+                    file.write_at(buf, at)?
+                };
                 if append && off.is_none() {
-                    *pos = file.metadata().map(|m| m.len()).unwrap_or(0);
+                    *pos = file.len();
                 } else if off.is_none() {
                     *pos = at + n as u64;
                 }
@@ -500,7 +515,7 @@ impl OpenFile {
 
     pub fn size(&self) -> u64 {
         match &self.kind {
-            FileKind::Host { file, .. } => file.metadata().map(|m| m.len()).unwrap_or(0),
+            FileKind::Host { file, .. } => file.len(),
             FileKind::Mem { data, .. } => data.len() as u64,
             FileKind::Pipe(h) => h.len() as u64,
             FileKind::Unix(u) => u.available(),
@@ -916,21 +931,24 @@ impl Vfs {
             };
         }
         let write = acc != O_RDONLY || flags & O_TRUNC != 0;
-        let node = if write && node.inode.data != Data::Upper {
+        let node = if write && !Overlay::is_upper(&node) {
             self.ov.copy_up(&comps)?
         } else {
             node
         };
-        let Some(file) = self.ov.open_data(&node, write)? else {
+        let Some(file) = self.ov.open_body(&node, write)? else {
             return Ok(OpenFile::new(FileKind::Empty { node, comps }, flags));
         };
         let quota = self.ov.quota(&node).cloned();
         if flags & O_TRUNC != 0 {
             if let Some(q) = &quota {
-                q.resize(file.metadata().map_or(0, |m| m.len()), 0)?;
+                q.resize(file.len(), 0)?;
             }
-            file.set_len(0).map_err(|e| crate::memory::len_errno(&e))?;
-            let _ = file.set_modified(std::time::SystemTime::now());
+            if !file.resize(0)? {
+                let file = file.file()?;
+                file.set_len(0).map_err(|e| crate::memory::len_errno(&e))?;
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
             if let Some(p) = crate::inotify::process() {
                 crate::files::drop_privs(&p, &comps, &node)?;
             }

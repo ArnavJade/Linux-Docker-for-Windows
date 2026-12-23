@@ -1,5 +1,6 @@
 //! Overlay VFS over [upper, layer_N, ..., layer_0] redb layers.
 //! Errors are Linux errno values (positive i32).
+use crate::body::Body;
 use crate::hostfs::{self, HOST, HostMount};
 use crate::inode::{Data, Inode};
 use crate::layer::{Layer, ROOT_INO, WHITEOUT};
@@ -144,7 +145,7 @@ fn untag(n: &Node) -> Node {
 pub struct Overlay {
     pub store: Store,
     /// layers[0] is the writable upper layer.
-    layers: Vec<Layer>,
+    layers: Vec<Arc<Layer>>,
     /// Host bind mounts (hostfs.rs).
     mounts: Vec<HostMount>,
     vols: Vec<Vol>,
@@ -161,8 +162,7 @@ pub const MAX_SYMLINK_HOPS: u32 = 40;
 impl Overlay {
     /// `lower` is ordered top-most first (layer_N .. layer_0).
     pub fn new(store: Store, upper: Layer, lower: Vec<Layer>) -> Overlay {
-        let mut layers = vec![upper];
-        layers.extend(lower);
+        let layers = std::iter::once(upper).chain(lower).map(Arc::new).collect();
         Overlay {
             store,
             layers,
@@ -296,7 +296,8 @@ impl Overlay {
                 Some((c, i)) => (c, i.ok_or(EIO)?),
             };
             // a layer's hard link to a file under it (`extract_tar`)
-            if inode.is_reg()
+            if l > 0
+                && inode.is_reg()
                 && let Data::Inline(target) = &inode.data
             {
                 return self.below(l, target);
@@ -570,7 +571,7 @@ impl Overlay {
                 } else {
                     i.nlink = 1;
                 }
-                if i.is_reg() && !matches!(i.data, Data::Blob(_)) {
+                if i.is_reg() && !matches!(i.data, Data::Blob(_) | Data::Inline(_)) {
                     let to = vol.upper_file(ino);
                     match self.data_path(&n) {
                         Some(from) => drop(std::fs::copy(from, to)?),
@@ -592,7 +593,8 @@ impl Overlay {
         }
     }
 
-    /// Host file holding a regular file's bytes (None = empty file).
+    /// Host file holding a regular file's bytes (None = empty file, or a small one that
+    /// `spill` would move there).
     pub fn data_path(&self, n: &Node) -> Option<PathBuf> {
         if let Some((_, v)) = self.vol_node(n) {
             return v.ov.data_path(&untag(n));
@@ -667,8 +669,57 @@ impl Overlay {
         vols.chain(hosts).collect()
     }
 
-    /// Opens a regular file's bytes (None = empty file).
-    pub fn open_data(&self, n: &Node, write: bool) -> Res<Option<std::fs::File>> {
+    /// The host file of a regular file, also if its bytes were in the database.
+    pub fn spill(&self, n: &Node) -> Res<PathBuf> {
+        if let Some((_, v)) = self.vol_node(n) {
+            return v.ov.spill(&untag(n));
+        }
+        if n.layer == 0 && matches!(n.inode.data, Data::Inline(_)) {
+            return self.layers[0].spill(n.ino);
+        }
+        self.data_path(n).ok_or(ENOENT)
+    }
+
+    /// Opens a regular file's bytes (None = empty file). ENOENT: unlinked meanwhile.
+    pub fn open_body(&self, n: &Node, write: bool) -> Res<Option<Body>> {
+        if let Some((_, v)) = self.vol_node(n) {
+            return v.ov.open_body(&untag(n), write);
+        }
+        let l = (n.layer != HOST).then(|| &self.layers[n.layer]);
+        match (&n.inode.data, l) {
+            (Data::Inline(_), Some(l)) => {
+                let gate = l.gate.as_ref().ok_or(EIO)?;
+                let hold = gate.hold(n.ino).map_err(ioe)?;
+                // An unlink that began before is over once we have the gate.
+                let _g = l.gated().map_err(ioe)?;
+                let i = l.inode(n.ino).map_err(ioe)?.ok_or(ENOENT)?;
+                if i.data == Data::Upper {
+                    let n = Node {
+                        inode: i,
+                        ..n.clone()
+                    };
+                    return self.open_data(&n, write).map(|f| f.map(Body::from));
+                }
+                Ok(Some(self.held_body(n, write, hold)))
+            }
+            (Data::Blob(h), Some(l)) if !write && n.inode.size <= crate::body::MAX as u64 => {
+                Ok(match l.small_file(n.ino) {
+                    Some(b) => Some(Body::image(b, self.store.blob_path(h))),
+                    None => self.open_data(n, write)?.map(Body::from),
+                })
+            }
+            _ => Ok(self.open_data(n, write)?.map(Body::from)),
+        }
+    }
+
+    /// The body of a small upper file whose `hold` another process gave us.
+    pub fn held_body(&self, n: &Node, write: bool, hold: crate::sandbox::Owned) -> Body {
+        let ov = self.vol_node(n).map_or(self, |(_, v)| &v.ov);
+        Body::upper(ov.layers[0].clone(), n.ino, write, hold)
+    }
+
+    /// Opens the host file of a regular file (None = none, see `data_path`).
+    fn open_data(&self, n: &Node, write: bool) -> Res<Option<std::fs::File>> {
         if let Some((_, v)) = self.vol_node(n) {
             return v.ov.open_data(&untag(n), write);
         }
@@ -692,6 +743,9 @@ impl Overlay {
     /// A regular file's bytes.
     pub fn read_data(&self, n: &Node) -> Res<Vec<u8>> {
         let mut b = Vec::new();
+        if let (Data::Inline(b), true) = (&n.inode.data, n.layer != HOST) {
+            return Ok(b.clone());
+        }
         if let Some(mut f) = self.open_data(n, false)? {
             std::io::Read::read_to_end(&mut f, &mut b).map_err(|e| io_errno(&e))?;
         }
@@ -804,7 +858,7 @@ impl Overlay {
             };
         }
         let n = self.copy_up_meta(comps)?;
-        if !n.inode.is_reg() || n.inode.data == Data::Upper {
+        if !n.inode.is_reg() || Self::is_upper(&n) {
             return Ok(n);
         }
         let dst = self.upper_file(n.ino);
@@ -956,21 +1010,38 @@ impl Overlay {
     /// data file. The existence check and the insert are one transaction, so exactly one
     /// of racing O_EXCL / mkdir callers wins.
     pub fn create(&self, parent: &[Vec<u8>], name: &[u8], inode: Inode) -> Res<Node> {
-        let n = self.create_to_open(parent, name, inode)?;
+        let n = self.create_as(parent, name, inode, false)?;
         for ov in self.vols.iter().map(|v| &v.ov).chain([self]) {
             *ov.fresh.lock().unwrap() = None; // or an unlink would take it for a file in use
         }
         Ok(n)
     }
 
-    /// `create` for a caller that calls `open_data` next.
-    pub fn create_to_open(&self, parent: &[Vec<u8>], name: &[u8], mut inode: Inode) -> Res<Node> {
+    /// Are `n`'s bytes in a writable layer (no `copy_up` needed)?
+    pub fn is_upper(n: &Node) -> bool {
+        let inline = n.layer != HOST && n.inode.is_reg() && matches!(n.inode.data, Data::Inline(_));
+        n.inode.data == Data::Upper || inline
+    }
+
+    /// `create` for a caller that calls `open_body` next: a file begins in the database.
+    pub fn create_to_open(&self, parent: &[Vec<u8>], name: &[u8], inode: Inode) -> Res<Node> {
+        self.create_as(parent, name, inode, true)
+    }
+
+    fn create_as(
+        &self,
+        parent: &[Vec<u8>],
+        name: &[u8],
+        mut inode: Inode,
+        small: bool,
+    ) -> Res<Node> {
         if let Some((p, _)) = self.host_target(parent, name)? {
             return hostfs::create(&p, &inode);
         }
         if let Some((k, v, rest)) = self.vol_target(parent, name)? {
-            return Ok(Vol::tag(k, v.ov.create_to_open(rest, name, inode)?));
+            return Ok(Vol::tag(k, v.ov.create_as(rest, name, inode, small)?));
         }
+        let limited = self.layers[0].quota.as_ref().is_some_and(|q| q.limited());
         let t = now();
         (inode.mtime, inode.mtime_nsec) = t;
         (inode.atime, inode.atime_nsec) = t;
@@ -1001,7 +1072,9 @@ impl Overlay {
                         None => {}
                     }
                     let ino = w.alloc_ino()?;
-                    if inode.is_reg() {
+                    if inode.is_reg() && small && !limited {
+                        inode.data = Data::Inline(Vec::new());
+                    } else if inode.is_reg() {
                         self.new_data_file(ino, &mut inode)?;
                     }
                     w.put_inode(ino, &inode)?;
@@ -1144,7 +1217,7 @@ impl Overlay {
             }
         }
         // Still open somewhere: record and data stay, with no name, until `release`.
-        if n.is_reg() && n.data == Data::Upper && held_open(&self.upper_file(ino)) {
+        if n.is_reg() && self.in_use(&n, ino) {
             n.nlink = 0;
             (n.ctime, n.ctime_nsec) = now();
             return w.put_inode(ino, &n);
@@ -1154,6 +1227,13 @@ impl Overlay {
             w.doomed.push(ino); // deleted after the commit (Layer::write)
         }
         Ok(())
+    }
+
+    /// Does any process have the upper file `ino` open?
+    fn in_use(&self, i: &Inode, ino: u64) -> bool {
+        let gate = self.layers[0].gate.as_ref();
+        gate.is_some_and(|g| g.held(ino))
+            || i.data == Data::Upper && held_open(&self.upper_file(ino))
     }
 
     /// A descriptor of `n` was closed: true if that was the last one of an unlinked file,
@@ -1168,10 +1248,8 @@ impl Overlay {
             return v.ov.release(&untag(n));
         }
         let unnamed = |i: Option<Inode>| i.is_some_and(|i| i.nlink == 0 && i.is_reg());
-        if n.layer != 0
-            || !self.layers[0].inode(n.ino).is_ok_and(unnamed)
-            || held_open(&self.upper_file(n.ino))
-        {
+        let last = |i: Inode| !self.in_use(&i, n.ino) && unnamed(Some(i));
+        if n.layer != 0 || !matches!(self.layers[0].inode(n.ino), Ok(Some(i)) if last(i.clone())) {
             return false;
         }
         self.layers[0]
@@ -1550,7 +1628,7 @@ fn touch(w: &mut crate::layer::Writer, ino: u64, entries: bool) -> io::Result<()
     w.put_inode(ino, &i)
 }
 
-fn now() -> (i64, u32) {
+pub(crate) fn now() -> (i64, u32) {
     unix_time(SystemTime::now())
 }
 

@@ -143,7 +143,7 @@ pub fn add(p: &Process, f: &OpenFile, arg: u64) -> R<()> {
     }
     if let FileKind::Host { file, node, .. } = &f.kind {
         // shortcut: only mappings of this process count, not those of forked ones.
-        if new & SEAL_WRITE != 0 && p.mem.writable_view_of(file_id(file)) {
+        if new & SEAL_WRITE != 0 && p.mem.writable_view_of(file_id(file.file()?)) {
             return Err(EBUSY);
         }
         let mode = p.vfs.ov.refresh(&[], node).map_or(0, |n| n.inode.mode);
@@ -169,7 +169,7 @@ pub fn reopen(p: &Process, f: &OpenFile, flags: u32) -> R<Arc<OpenFile>> {
     };
     // the unlinked file cannot be opened by name again; the access mode is in `flags`
     let kind = FileKind::Host {
-        file: file.try_clone().map_err(|_| ENFILE)?,
+        file: file.file()?.try_clone().map_err(|_| ENFILE)?.into(),
         node: node.clone(),
         comps: comps.clone(),
         quota: quota.clone(),

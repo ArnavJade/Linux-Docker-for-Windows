@@ -172,7 +172,7 @@ fn map_file(
             if sealed && prot & PROT_WRITE != 0 {
                 return Err(EPERM);
             }
-            let obj = Object::file(file, f.writable() && !sealed, exec).ok_or(EACCES)?;
+            let obj = Object::file(file.file()?, f.writable() && !sealed, exec).ok_or(EACCES)?;
             return p.mem.map_shared(at, len, prot, &obj, off, &name);
         }
         _ => {} // shortcut: shared mappings of virtual files are private copies
@@ -624,7 +624,7 @@ pub fn open_node(p: &Process, comps: Comps, node: Node, flags: u32) -> R<Arc<Ope
         Err(MAPPED) => {
             let f = p.vfs.open_node(comps, node, flags & !O_TRUNC)?;
             if let FileKind::Host { file, .. } = &f.kind {
-                set_len(p, file, 0)?;
+                set_len(p, file.file()?, 0)?;
             }
             Ok(f)
         }
