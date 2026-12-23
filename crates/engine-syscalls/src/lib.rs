@@ -1023,6 +1023,29 @@ impl Process {
                 .is_ok_and(|n| self.may(&n.inode, perm::MAY_WRITE).is_ok())
     }
 
+    /// Kicks the other threads out of guest code; `ENDING` parks them there.
+    fn stop_others(&self) {
+        let me = TID.get();
+        for _ in 0..50 {
+            let mut retry = false;
+            let Ok(g) = self.gthreads.try_lock() else {
+                return;
+            };
+            for (_, e) in g.iter().filter(|(t, _)| **t != me) {
+                // SAFETY: entries are removed (under this lock) before their thread exits
+                // or frees its ctx, so handle and ctx are live.
+                let k =
+                    unsafe { engine_cpu::cpu::interrupt(e.handle as _, e.ctx as *mut ThreadCtx) };
+                retry |= k == engine_cpu::cpu::Kick::Retry;
+            }
+            drop(g);
+            if !retry {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Ends the whole process from any thread (exit_group with other threads alive,
     /// fatal signal). Closes the fds first: Windows resets sockets left open at
     /// ExitProcess (peer sees RST and loses unread data) instead of sending FIN (B-G10).
@@ -1033,6 +1056,8 @@ impl Process {
             std::thread::sleep(std::time::Duration::from_secs(5));
         }
         ENDER.set(true);
+        // as on Linux, the threads stop before what they hold is let go of
+        self.stop_others();
         // Another thread may hold the table: give up after ~100 ms, never deadlock.
         for _ in 0..100 {
             let fds = match self.fds.try_lock() {

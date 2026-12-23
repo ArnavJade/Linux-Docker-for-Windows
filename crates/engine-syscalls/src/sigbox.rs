@@ -162,6 +162,9 @@ pub fn precreate(p: &Process, pid: u32, child_h: usize) {
 
 fn receive(p: &Arc<Process>, info: SigInfo) {
     let sig = info.signo as u32;
+    if sig == signal::SIGKILL {
+        p.exit_now(Exit::Signal(sig as i32));
+    }
     if sig == signal::SIGCHLD && info.code > 0 {
         // A child stopped or continued: wake wait4(WUNTRACED/WCONTINUED) at once.
         p.children.wake();
@@ -239,31 +242,44 @@ pub fn post_info(host: &[u8], pid: u32, info: SigInfo) -> R<()> {
         }
         let r = if sig == 0 || pid == 1 && (sig == signal::SIGKILL || sig == signal::SIGSTOP) {
             Ok(()) // Linux: init ignores SIGKILL/SIGSTOP from inside its pid namespace
-        } else if sig == signal::SIGKILL {
-            let ph = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            let ok = !ph.is_null() && TerminateProcess(ph, crate::fork::SIGNALED | sig) != 0;
-            if !ph.is_null() {
-                CloseHandle(ph);
-            }
-            if ok {
-                crate::proctab::set_exited(pid, crate::fork::SIGNALED | sig);
-                Ok(())
-            } else {
-                Err(ESRCH)
-            }
         } else {
-            ring(h, &ev, |mb| {
+            let put = ring(h, &ev, |mb| {
                 let i = sig as usize;
                 mb.from[i].store(info.pid, Ordering::SeqCst);
                 mb.code[i].store(info.code as u32, Ordering::SeqCst);
                 mb.uid[i].store(info.uid, Ordering::SeqCst);
                 mb.value[i].store(info.value, Ordering::SeqCst);
                 mb.pending.fetch_or(signal::bit(sig), Ordering::SeqCst);
-            })
+            });
+            if sig == signal::SIGKILL {
+                end(pid)
+            } else {
+                put
+            }
         };
         CloseHandle(h);
         r
     }
+}
+
+/// SIGKILL: the process ends itself on what `post_info` put into its mailbox, so that its
+/// robust futexes are let go of (F110). One that does not within a second is terminated.
+fn end(pid: u32) -> R<()> {
+    let code = crate::fork::SIGNALED | signal::SIGKILL;
+    // SAFETY: a handle that lives for this call.
+    unsafe {
+        let ph = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+        if ph.is_null() {
+            return Err(ESRCH);
+        }
+        let ok = WaitForSingleObject(ph, 1000) == WAIT_OBJECT_0 || TerminateProcess(ph, code) != 0;
+        CloseHandle(ph);
+        if !ok {
+            return Err(ESRCH);
+        }
+    }
+    crate::proctab::set_exited(pid, code);
+    Ok(())
 }
 
 /// Fills the mailbox in section `h` with `f` and wakes its listener (event `ev`).

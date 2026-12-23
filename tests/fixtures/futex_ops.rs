@@ -12,6 +12,7 @@ unsafe extern "C" {
     fn mmap(a: *mut u8, n: usize, prot: i32, fl: i32, fd: i32, off: i64) -> *mut u8;
     fn fork() -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn _exit(c: i32) -> !;
     fn pthread_mutexattr_init(a: *mut [u32; 2]) -> i32;
     fn pthread_mutexattr_setprotocol(a: *mut [u32; 2], p: i32) -> i32;
@@ -295,7 +296,6 @@ fn robust() {
     let held = unsafe { &*held };
     for pi in [0, 1] {
         // another process ends with two locks, while we wait
-        // (killed with SIGKILL is not tested: winlinux does not handle that)
         let m = page as *mut [u64; 5];
         let m2 = m.wrapping_add(1);
         new(m, pi);
@@ -346,6 +346,95 @@ fn robust() {
     }
 }
 
+/// A process that is killed lets go of its robust futexes: of every thread.
+fn killed() {
+    const EOWNERDEAD: i32 = 130;
+    // SAFETY: a new shared anonymous mapping of one page, used only here.
+    let page = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 0x21, -1, 0) };
+    // SAFETY: zeroed, aligned, lives until the process ends.
+    let held = unsafe { &*(page.wrapping_add(2048) as *const AtomicU32) };
+    let m = page as *mut [u64; 5];
+    for (pi, sig) in [(0, 9), (1, 9), (0, 15), (1, 15)] {
+        // SAFETY: valid attribute and mutex storage.
+        unsafe {
+            let mut a = [0u32; 2];
+            assert_eq!(pthread_mutexattr_init(&mut a), 0);
+            assert_eq!(pthread_mutexattr_setrobust(&mut a, 1), 0);
+            assert_eq!(pthread_mutexattr_setpshared(&mut a, 1), 0);
+            assert_eq!(pthread_mutexattr_setprotocol(&mut a, pi), 0);
+            for i in 0..3 {
+                assert_eq!(pthread_mutex_init(m.add(i), &a), 0);
+            }
+        }
+        held.store(0, SeqCst);
+        // SAFETY: the child locks, starts one thread that locks too, and is killed.
+        let c = unsafe { fork() };
+        if c == 0 {
+            let at = m as usize;
+            std::thread::spawn(move || unsafe {
+                pthread_mutex_lock((at as *mut [u64; 5]).add(2));
+                held.fetch_add(1, SeqCst);
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            });
+            unsafe {
+                pthread_mutex_lock(m);
+                pthread_mutex_lock(m.add(1));
+            }
+            until(|| held.load(SeqCst) == 1);
+            held.store(2, SeqCst);
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+        until(|| held.load(SeqCst) == 2);
+        // kill while we wait for the first lock
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: our own child.
+            assert_eq!(unsafe { kill(c, sig) }, 0);
+        });
+        for i in 0..3 {
+            // SAFETY: initialised mutexes in shared memory.
+            unsafe {
+                assert_eq!(pthread_mutex_lock(m.add(i)), EOWNERDEAD, "pi {pi} signal {sig} lock {i}");
+                assert_eq!(pthread_mutex_consistent(m.add(i)), 0);
+                assert_eq!(pthread_mutex_unlock(m.add(i)), 0);
+            }
+        }
+        killer.join().unwrap();
+        let mut st = 0;
+        // SAFETY: waits for our own child.
+        assert_eq!(unsafe { waitpid(c, &mut st, 0) }, c);
+        assert_eq!(st & 0x7f, sig);
+    }
+    // a PI lock without a robust list goes to the one who waits for it
+    let w = held;
+    w.store(0, SeqCst);
+    // SAFETY: the child takes the lock and is killed.
+    let c = unsafe { fork() };
+    if c == 0 {
+        shared(w, LOCK_PI, 0, NT);
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+    until(|| w.load(SeqCst) == c as u32);
+    let killer = std::thread::spawn(move || {
+        until(|| w.load(SeqCst) & WAITERS != 0);
+        std::thread::sleep(Duration::from_millis(100));
+        // SAFETY: our own child.
+        assert_eq!(unsafe { kill(c, 9) }, 0);
+    });
+    assert_eq!(shared(w, LOCK_PI, 0, NT), 0);
+    assert_eq!(w.load(SeqCst) & !WAITERS, tid() | OWNER_DIED);
+    assert_eq!(shared(w, UNLOCK_PI, 0, NT), 0);
+    killer.join().unwrap();
+    // SAFETY: waits for our own child.
+    assert_eq!(unsafe { waitpid(c, std::ptr::null_mut(), 0) }, c);
+}
+
 fn main() {
     requeue_timeout();
     between_processes();
@@ -353,5 +442,6 @@ fn main() {
     pi_ops();
     pi_mutex();
     robust();
+    killed();
     println!("futex_ops OK");
 }

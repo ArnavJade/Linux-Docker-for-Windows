@@ -3512,10 +3512,21 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         // SAFETY: aligned and mapped writable (checked above), accessed atomically.
         Ok(unsafe { AtomicU32::from_ptr(a[4] as *mut u32) })
     };
-    // PI owner check: a private futex's owner tid must be one of our threads.
+    // PI owner check: a private futex's owner tid must be one of our threads. A shared one's
+    // may be anywhere, and of another process only the main thread can be looked up.
     let alive = |t: u32| p.gthreads.lock().unwrap().contains_key(&t);
-    let owner_alive =
-        |cross: Option<Cross>| cross.is_none().then_some(&alive as &dyn Fn(u32) -> bool);
+    let alive_shared = |t: u32| {
+        alive(t)
+            || !t.is_multiple_of(4) // shortcut: another process's thread is taken as alive
+            || crate::proctab::get(t).is_some_and(|i| !i.zombie())
+    };
+    let owner_alive = |cross: Option<Cross>| -> &dyn Fn(u32) -> bool {
+        if cross.is_none() {
+            &alive
+        } else {
+            &alive_shared
+        }
+    };
     match op & 0x7f {
         0 | 9 => {
             let bitset = if op & 0x7f == 9 { a[5] as u32 } else { !0 };
