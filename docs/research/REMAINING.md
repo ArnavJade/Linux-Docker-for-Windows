@@ -158,19 +158,19 @@ page that is written and run more than 512 times; a `syscall` that is entered fr
 the `mov eax` before it. Programs that compare their own code with their file see our patches. A translator (basic blocks with iced-x86, blink's
 `GetJitHook` as the model) would solve all three and is large.
 
-## 8. linux/arm64 images (S6-02): DONE as an interpreter (D146)
+## 8. linux/arm64 images (S6-02): DONE, interpreter and JIT (D146, D153)
 
-Left, by use: speed (blocks average 7 instructions; next direct links between blocks, then a JIT to x86-64 behind the same decoder); `--platform` in the
-containerd shim; ptrace; FP16; about 20 fixtures with x86 numbers. Read the first run of
+Left, by use: speed (native division, FP and SIMD in `a64/jit.rs`; guests that are JITs themselves lose all compiled code at each IC IVAU: drop only what lies on the page);
+`--platform` in the containerd shim; ptrace; FP16; about 20 fixtures with x86 numbers. Read the first run of
 `arm64-reference.yml` before you change semantics.
 
 ## 9. Memory and CPU correctness
 
 Read: `D-memory-cpu.md`, the part named in each line.
 
-**D1 shared mappings at 4 KiB, C10 memfd seals: DONE** (D132, session 13). Large programs are read and copied whole at each exec: ClickHouse (510 MB) 1.7 s and
-about 1 GB of commit per process, so copy-on-write views (2.6) are the next step here. Left of D1: file mappings are private copies, not
-copy-on-write views (2.6); commit on demand (2.7).
+**D1 shared mappings at 4 KiB, C10 memfd seals, 2.6 views of large image files, 2.7 commit on demand: DONE** (D132, D151, D152). Left: executable mappings of large
+libraries (libjvm, libLLVM, torch) are still copied (`map_file` could use `rewrite::prepare` and `untouched` as `elf.rs` does); Go's 64 MiB arenas and MAP_SHARED
+memory are committed at once; SIGBUS beyond the end of a private file mapping.
 
 **D3, decoding (2.2).** The rewriter decodes linearly, only over executable sections (D98), which already
 broke a library once (F67). Better: start from known function starts (`.eh_frame_hdr`, Go's `pclntab`,
@@ -208,19 +208,16 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
 - A11 descriptors are lost when they arrive through plain `read()` or their sender has exited.
 - inotify: mmap writes, fallocate and changes made
-  by Windows are silent. pidfd_getfd works for the own process only.
+  by Windows are silent.
 
 **Processes, signals** (`B-process-signals.md`)
 - MAP_GROWSDOWN grows on a fault of guest code only: a system call buffer below the mapping is EFAULT.
 - setitimer(ITIMER_PROF) with many busy threads gives at most about 500 signals a second (Go uses per-thread
   timers, which are right). kcmp is EPERM, also with --cap-add SYS_PTRACE.
-- Robust futexes of a process killed with SIGKILL stay locked (F110).
-- /proc/PID/fd/N of another process can be read as a link, not opened (procask.rs).
+- Robust futexes of a process whose engine crashed stay locked. Root can list /proc/PID/fd, maps and environ of other users without SYS_PTRACE.
 - B12 ptrace: done (D142), only on x86-64, without: hardware breakpoints (debug registers; gdb needs `set can-use-hw-watchpoints 0`), PTRACE_O_TRACESECCOMP,
   SYSEMU, per-thread tracers, Yama's PR_SET_PTRACER. PEEK of code shows our patched bytes; a step over `mov eax, N; syscall` is one step.
-- Credentials are per process, not per thread (setresuid as a raw call in one thread).
-- A signal for the process may run its handler on any thread; Linux prefers the main thread.
-- seccomp: filters apply to all threads, no TRACE or USER_NOTIF; Docker's default profile is not applied.
+- seccomp: filters apply to all threads, no TRACE or USER_NOTIF; no custom profiles; PR_GET_SECCOMP and `Seccomp:` say 0 under Docker's profile (D154).
 - D2 mprotect over several mappings is not atomic.
 - RLIMIT_STACK, MEMLOCK and RSS are only stored.
 
@@ -241,8 +238,8 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - E2 console: VMIN/VTIME ignored, Ctrl-Z does not send SIGTSTP. B15 extra empty line after Ctrl-C. Both
   end with the pty's line discipline used for the console (note 2.1.5).
 - pty: no flow control (TCOOFF), no ONOCR, BOTHER speeds read as 38400.
-- F3 capabilities are enforced for files, uid/gid changes, chroot and limits; not CAP_NET_BIND_SERVICE,
-  CAP_KILL and others (table in note 2.3.3).
+- F3 capabilities: done but for CAP_NET_ADMIN's calls and a few others (table in note 2.3.3); every port is for everybody, as Docker sets it.
+  `no-new-privileges` and `docker exec --privileged` are not acted on.
 - F5 registry: done (D130). Left: a partial blob is not kept for the next pull; push sends layers of the same registry again.
 
 **dockerd:** list in `docs/S5-docker-api.md`, "Shortcuts".

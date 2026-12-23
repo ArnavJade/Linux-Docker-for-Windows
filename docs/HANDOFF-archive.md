@@ -2451,3 +2451,33 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
   use `.harness/tmp/hang.py` style drivers (Python, `subprocess`) to look for hangs, not a shell loop.
 * The sweep's `fluentbit` failed once with a timeout: its limit of 40 s included the one-time copy of 23 198 small files of an image pulled before D149 (14 s on a quiet machine).
 * State `d8bc8a9`: gate `-Stage 6` ALL GREEN (142 steps), sweep 66 of 66; nextcloud 260 -> 149 s, n8n 39 s. Nothing pushed: no LTP, gVisor or real-Linux run of session 14 yet.
+
+### Session 14, fourth part (2026-12-24): large programs, commit on touch, arm64 JIT, credentials and seccomp
+
+**D151** Large programs are shown from the image file, not copied (`Object::image`, `GuestMemory::map_image`, `Inner::own`, `elf.rs untouched()`). A blob of an image never changes, so for files of 16 MiB and more the runs of 128 KiB and more without a patch are
+views of the file; the rest is copied. ClickHouse: 61 % of 276 MB of code in 190 such runs. Views of a PAGE_EXECUTE_WRITECOPY section, mapped PAGE_EXECUTE_READ, because Windows charges commit for a whole copy-on-write view at once. Who gets write access to such pages (mprotect)
+gets them as private memory first (`own`); another thread that faults meanwhile tries again (`fault_in`). Large private mappings of image files that are not executable work the same way (`memory.rs map_file`).
+- The patch plan of such a program is found by (blob hash, offset, length, entry points), so the code is not read to make a key. A container only names the blob; on a miss the supervisor reads it from the store itself, so nobody can plant a wrong plan (`broker::plan`, `plan::Part`).
+- Patches are prepared from the file's bytes before anything is mapped (`rewrite::prepare`, then `Patches::apply`).
+- PTRACE_POKE there needs VirtualProtectEx with PAGE_EXECUTE_WRITECOPY. shortcut: a child forked later sees the file's bytes again.
+- Median start, before -> after: ClickHouse 1200 -> 966 ms (least 694), node 611 -> 428, grafana 837 -> 661, loki 350 -> 289, mongod 1293 -> 1189. Commit of a ClickHouse process 472 -> 208 MB. After a change of plan.rs or rewrite.rs the first start of each program is slow (all plans are made anew).
+- `/proc/PID/maps` has offset, device, inode and path as Linux (`Vma::file`); programs were "[image]" before.
+**D152** Private mappings of 128 MiB and more are only reserved until they are touched (`Inner::untouched`, `touch`, `commit_lazily`), then committed 4 MiB at a time by a fault of guest code (`fault_in`) or a system call that uses the memory (`check`). Windows counts committed memory against RAM + pagefile whether it is
+used or not. So a program can map 8 TiB for writing (before: ENOMEM above the machine's limit), node 26 has 132 MB of commit instead of 639 (V8's 512 MB of RWX), and fork skips such ranges: a process with an empty 4 GiB mapping 1.7 s -> 20 ms.
+Not for smaller ones: Windows writes the record of a fault below the stack pointer, so no stack may be such memory, nor Go's 64 MiB arenas with the goroutine stacks. Memory that is executable but not writable is committed at once, as it has to be searched.
+shortcut: another process that reads such pages (process_vm_readv, /proc/PID/mem) gets an error, not zeros.
+A touch for which there is no memory (`--memory`, or Windows' limit) ends the process with SIGKILL, exit 137, as Linux's OOM killer (`mem::STARVED`); mappings below 128 MiB still get ENOMEM from mmap. dockerd's `OOMKilled` stays false.
+**D153** (agent) arm64: a baseline JIT to x86-64 for blocks that ran 50 times (`a64/jit.rs`, 32 MB of code per thread, `WINLINUX_NO_JIT=1` turns it off). x0-x3, x19, x20 and sp are in the same host registers in every block, so that links need no moves; everything without a form of its own calls the interpreter's
+`exec`. A NOP behind each load and store carries the distance to its fault stub: no side table. Code is never writable and executable at once. Against the interpreter: integer 4.2x, memory 5.7x, calls 8.2x; Python loops 8.5x, json 9.2x, regex 8.1x. Checked by running 150 random cases of each operation both ways.
+node 22 for arm64 (a JIT inside the JIT; all code is thrown away at each IC IVAU): 11.5 -> 9.4 s for a small script, so it does not lose, but gains little. Next: native `udiv`/`sdiv`, FP and SIMD (39 M helper calls in the Python run: FP 19 M, SIMD 11 M, division 7 M); drop only the pages that changed.
+**D154** (agent) Processes and permissions:
+- Credentials belong to the thread (`cred.rs`): one set, and entries of their own only for threads that differ.
+- `--cap-add`, `--cap-drop`, `--privileged`, `--security-opt seccomp=unconfined`, also through dockerd. NET_RAW, SETFCAP and WAKE_ALARM are enforced as well.
+- **Docker's default seccomp profile is on by default** (`seccomp::profile`, only the answers that differ): clone3 ENOSYS, unshare, mbind, pidfd_getfd without SYS_PTRACE EPERM ... Fixtures and conformance runs that need such calls use `seccomp=unconfined`, as the reference in CI does.
+- SIGKILL goes through the mailbox of the process, so that it lets go of its robust futexes (F110 solved); TerminateProcess after 1 s. The same for PI futexes with a dead owner.
+- A signal for the process goes to the main thread if that does not block it (`reserve_for_leader`), for about 20 ms, then to anybody.
+- `/proc/PID/fd/N` of another process can be opened, and pidfd_getfd works (`procask::file`), with the ptrace access check.
+- Left: robust locks stay held after a crash of the engine; `Seccomp:` in status says 0; root can list another user's /proc/PID/fd without SYS_PTRACE; custom seccomp profiles are refused by the CLI and ignored by dockerd.
+**F119** `winlinux run -i IMAGE node - < file` ended in an assertion of libuv: stdin that is redirected from a file was a pipe for fstat, but EPERM for epoll_ctl, and a nonblocking read gave end of file. It is a pipe everywhere now, as Docker's (found with node for arm64, but it was the same on x86-64).
+**F120** A test without an entrypoint: `--host-elf X node:22-alpine ARG` runs the image's entrypoint script; use `-v .../fixtures:/fx --entrypoint /fx/NAME` for fixtures that need another image's files.
+* State `4dc2ea2`: gate `-Stage 6` ALL GREEN (147 steps), sweep 66 of 66, `stress.sh 10` on seven fixtures without a failure. Nothing pushed: no LTP, gVisor or real-Linux run of session 14 yet.

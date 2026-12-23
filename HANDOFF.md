@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D151, F119.
+> `docs/HANDOFF-archive.md`. Next free numbers: D155, F121.
 
 ## 1. Goal
 
@@ -29,17 +29,17 @@ All tickets but S6-03 (conformance, goes on) are done. Status per ticket:
 | Area | Works |
 |---|---|
 | Images, storage | pull (digest-checked, gzip/zstd, `docker login` credentials, retry and resume), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit/export/import/push, blob collection (`winlinux prune`); small files in the database (`body.rs`, D149) |
-| CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, shared mappings at any page (placeholders, D132), mremap, madvise, mlock, mseal, membarrier, memfd, code that a program writes itself (JITs with raw `syscall`, `mem/jit.rs`, D145) |
-| linux/arm64 | `--platform linux/arm64` for `winlinux run/pull` and `docker run/pull/build`: an interpreter (`engine-cpu/src/a64`, D146) with AES and SHA; it was 5 to 10 times slower than x86-64 before the last speed-up of about 30 % |
+| CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, shared mappings at any page (placeholders, D132), large programs shown from the image (D151), large mappings committed when touched (D152), mremap, madvise, mlock, mseal, membarrier, memfd, code that a program writes itself (JITs with raw `syscall`, `mem/jit.rs`, D145) |
+| linux/arm64 | `--platform linux/arm64` for `winlinux run/pull` and `docker run/pull/build`: an interpreter (`engine-cpu/src/a64`, D146) with AES and SHA, and a JIT for hot blocks that is 4 to 9 times faster (`a64/jit.rs`, D153) |
 | Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection and real-time queues, job control, sessions, /proc (also of other processes: `procask.rs`), rlimits, timers (also on CPU time), ptrace (real `strace -f` and `gdb` work, D142) |
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console, SysV shared memory (D133), semaphores and queues, POSIX message queues, Linux AIO; guest pipes are our own rings (`ring.rs`) |
 | Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
-| Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
+| Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, `--cap-add/--cap-drop/--privileged`, seccomp filters and Docker's default profile (D154), chroot |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, plain `docker build` and `compose build` over BuildKit's protocol (D140), here-documents, secrets, `RUN --mount`) |
 | containerd | `containerd-shim-winlinux-v1` and snapshotter: `ctr run` works with containerd 2.0.7 and 2.4.3 on GitHub's Windows runner (`docs/S5-containerd.md`) |
 
-About 86 % of the goal (estimate: common images 95 %, exact Linux behaviour 77 %, Docker integration 88 %, security 65 %,
-arm64 70 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch: §11.
+About 88 % of the goal (estimate: common images 95 %, exact Linux behaviour 80 %, Docker integration 89 %, security 69 %,
+arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch: §11.
 
 ## 3. Environment and toolchain (not obvious)
 
@@ -121,7 +121,9 @@ token → guest. Syscall: patched site → stub → `sys::dispatch` → result i
   (`elastic` alone, about 150 s).
 - `winlinux run --strace IMAGE CMD`: every syscall; a last line that ends in `...` is where a thread
   is blocked. `WINLINUX_WARN=1`: unimplemented calls. `WINLINUX_TIMING=1`: fork/exec phases.
-- One fixture: `winlinux run --host-elf target/fixtures/NAME alpine:3.20`, parameters with `-e K=V`.
+- One fixture: `winlinux run --security-opt seccomp=unconfined --host-elf target/fixtures/NAME alpine:3.20` (some need calls that
+  Docker's profile refuses), parameters with `-e K=V`.
+- Something fails only here and not without `--security-opt seccomp=unconfined`: see `seccomp::profile` (D154).
 - Hang: first `scripts/stackscan.ps1 -ProcessId PID` for each winlinux.exe of the container, while it hangs. A Go
   program prints its goroutines on `winlinux exec CID kill -QUIT PID`. `--strace` can hide a race (F95).
 - Only fails in the sandbox? Compare with `WINLINUX_NO_SANDBOX=1` (for `run` and `exec`). Who denied
@@ -136,7 +138,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 
 **Tickets**
 - S6-03 conformance runs: LTP and gVisor run in CI; numbers in §10, reasons per test in the CI results [5]
-- S6-02 linux/arm64 runs; left: speed (direct links between blocks, a JIT), the containerd shim, ptrace, FP16 [8]
+- S6-02 linux/arm64 runs, with a JIT; left: division, FP and SIMD in the JIT, the containerd shim, ptrace, FP16 [8]
 - Not started: vDSO
 
 **Security, do not run images you do not trust** (D120 to D123)
@@ -153,7 +155,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - B1 fork + exec about 28 ms, 0.12 s with 300 MB of memory (D139) [4]; B14 `fs:` stubs 2.8 times slower; D6 no vDSO [9]
 
 **Correctness, larger**
-- Programs of 100 MB and more are read and copied whole by each process (ClickHouse 1.7 s, 1 GB of commit) [9]
+- Large shared libraries with code (libjvm, libLLVM) are copied by each process; programs are not any more [9]
 - D3 linear decoding can patch data inside `.text` [9]
 - C16 cause of the redb hang between processes unknown, avoided by the gate [10]
 
@@ -179,7 +181,7 @@ only the section REMAINING.md names, and check the code before you believe an "o
 1. `git switch s14` (session 14; `main` is session 13), `git log --oneline -8`, `git status`. `.archify/` and `.harness/{sweep,ci-mem,ctr2}/` are
    untracked on purpose. Run the quick gate.
 2. If the user has pushed `s14`: read its CI results (§10). New fixture parts never ran on real Linux: `conform` (small, signals, grants), `ptrace`,
-   `inet` (UDP), `unix`, `fsem`, `procs`, `splice`, `sockets`, `fileops`, `gostack`, `jit`, `arch`, `overflow`, `inotify` (F_NOTIFY), `timers`, `futex_ops`, `mapping`, `sysvipc`. A wrong assertion there is a fault of the fixture, not of the engine. If not pushed: ask for
+   `inet` (UDP), `unix`, `fsem`, `procs`, `splice`, `sockets`, `fileops`, `gostack`, `jit`, `arch`, `overflow`, `inotify` (F_NOTIFY), `timers`, `futex_ops`, `mapping`, `sysvipc`, `bigfile`, `perm`, `signals`. A wrong assertion there is a fault of the fixture, not of the engine. If not pushed: ask for
    `git push origin s14` (LTP, fixtures) and `git push origin s14:wip/gvisor` (gVisor, 1 to 3 hours).
 3. After each merge of a branch: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 6`.
    Change `main` only when the user says so.
@@ -260,7 +262,7 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 
 ## 11. State of the branches (end of session 14)
 
-`d8bc8a9` on `s14`: `init.ps1 -Stage 6` ALL GREEN (142 steps), all 66 images of `scripts/sweep.sh` pass (nextcloud 149 s). LTP, gVisor and all new fixtures wait for a push.
+`4dc2ea2` on `s14`: `init.ps1 -Stage 6` ALL GREEN (147 steps), all 66 images of `scripts/sweep.sh` pass (nextcloud 145 s, clickhouse 12 s). LTP, gVisor and all new fixtures wait for a push.
 
 | Branch | State |
 |---|---|
