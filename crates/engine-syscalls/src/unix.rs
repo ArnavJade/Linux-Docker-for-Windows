@@ -486,8 +486,11 @@ impl Unix {
     }
 
     pub fn bind(&self, p: &Process, addr: &[u8]) -> R<()> {
+        if addr.is_empty() {
+            return self.autobind(p);
+        }
         let mut st = self.st.lock().unwrap();
-        if !st.local.is_empty() || addr.is_empty() {
+        if !st.local.is_empty() {
             return Err(EINVAL);
         }
         let name = if addr[0] == 0 {
@@ -525,6 +528,22 @@ impl Unix {
             st.pump = Some(Pump::start(name, true, 0, first));
         }
         Ok(())
+    }
+
+    /// bind() without a name takes a free abstract one.
+    fn autobind(&self, p: &Process) -> R<()> {
+        static N: AtomicU32 = AtomicU32::new(0);
+        if !self.st.lock().unwrap().local.is_empty() {
+            return Ok(());
+        }
+        for _ in 0..1000 {
+            let n = std::process::id().wrapping_mul(64) + N.fetch_add(1, Ordering::Relaxed);
+            match self.bind(p, format!("\0{:05x}", n & 0xf_ffff).as_bytes()) {
+                Err(EADDRINUSE) => {}
+                r => return r,
+            }
+        }
+        Err(EADDRINUSE)
     }
 
     pub fn listen(&self, backlog: usize) -> R<()> {

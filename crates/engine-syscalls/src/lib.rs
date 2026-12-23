@@ -28,6 +28,7 @@ pub mod seccomp;
 pub mod shm;
 pub mod sigbox;
 pub mod signal;
+mod sockopt;
 pub mod splice;
 pub mod sys;
 pub mod sysvipc;

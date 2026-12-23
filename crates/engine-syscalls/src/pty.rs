@@ -418,7 +418,7 @@ impl Pty {
             if crate::signal::interrupted() {
                 return Err(EINTR);
             }
-            crate::waiter::sleep(&[], Some(Instant::now() + nap)); // a signal ends it early
+            crate::waiter::sleep_or_look(&[], deadline, Some(Instant::now() + nap)); // a signal ends it early
             nap = (nap * 2).min(Duration::from_millis(10));
         }
     }

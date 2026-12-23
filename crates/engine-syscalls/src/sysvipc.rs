@@ -495,7 +495,7 @@ pub(crate) fn block<T>(
         // Now and then without a wake-up: processes that died without a parent of ours.
         let look = t + Duration::from_millis(if slot.is_some() { 500 } else { 5 });
         let ev = slot.as_ref().map(|(_, e)| e.event());
-        crate::waiter::sleep(ev.as_slice(), Some(deadline.map_or(look, |d| d.min(look))));
+        crate::waiter::sleep_or_look(ev.as_slice(), deadline, Some(look));
     }
 }
 

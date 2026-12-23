@@ -151,12 +151,31 @@ fn manual_event() -> Event {
 /// Limit of WaitForMultipleObjects.
 const MAX_HANDLES: usize = 64;
 
+/// A timer goes off on a tick of the system clock, up to half a millisecond late: it is set
+/// this much early and the rest is spun away.
+const SPIN: Duration = Duration::from_micros(700);
+
+/// Ticks of 0.5 ms instead of whatever the rest of the system asks for (up to 15.6 ms).
+fn fine_ticks() {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSetTimerResolution(hundred_ns: u32, set: u8, current: *mut u32) -> i32;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut now = 0;
+        // SAFETY: plain call; the output is a local.
+        unsafe { NtSetTimerResolution(5000, 1, &mut now) };
+    });
+}
+
 /// Sets this thread's timer to go off at `t`.
 fn timer(t: Instant) -> HANDLE {
     TOOLS.with_borrow_mut(|k| {
         let h = k
             .timer
             .get_or_insert_with(|| {
+                fine_ticks();
                 // SAFETY: plain creation; high resolution = not rounded up to 15.6 ms.
                 Event(unsafe {
                     CreateWaitableTimerExW(
@@ -179,13 +198,25 @@ fn timer(t: Instant) -> HANDLE {
 /// Sleeps until this thread's wake event is set, one of `hs` is signalled (its index is
 /// returned) or `until` has passed. May return early for no reason.
 pub fn sleep(hs: &[HANDLE], until: Option<Instant>) -> Option<usize> {
+    sleep_or_look(hs, until, None)
+}
+
+/// `sleep` that also ends at `look`: the time to look at something that nothing announces.
+/// `until` is a time the guest asked for and is kept to some microseconds, `look` is not.
+pub fn sleep_or_look(
+    hs: &[HANDLE],
+    until: Option<Instant>,
+    look: Option<Instant>,
+) -> Option<usize> {
     let me = thread_sig();
     let mut v = [std::ptr::null_mut(); MAX_HANDLES];
     let n = hs.len().min(v.len() - 2);
     v[0] = me.wake.ev.0;
     v[1..=n].copy_from_slice(&hs[..n]);
     let mut all = 1 + n;
-    if let Some(t) = until {
+    let early = until.map(|t| t.checked_sub(SPIN).unwrap_or(t));
+    let at = early.into_iter().chain(look).min();
+    if let Some(t) = at {
         v[all] = timer(t);
         all += 1;
     }
@@ -193,7 +224,15 @@ pub fn sleep(hs: &[HANDLE], until: Option<Instant>) -> Option<usize> {
     let r = unsafe { WaitForMultipleObjects(all as u32, v.as_ptr(), 0, INFINITE) };
     match r as usize {
         i @ 1.. if i <= n => Some(i - 1),
-        i if i < all => None,
+        i if i < all => {
+            if i > n && at == early {
+                // the guest's own deadline. Not yield_now: under load it gives a whole slice away.
+                while until.is_some_and(|t| Instant::now() < t) {
+                    std::hint::spin_loop();
+                }
+            }
+            None
+        }
         _ => {
             // a handle that is not valid any more: the caller must look again, not spin
             std::thread::sleep(Duration::from_millis(1));
@@ -260,6 +299,7 @@ pub struct WaitSet {
     futexes: Vec<crate::futex_shared::Entry>,
     epolls: Vec<Waiting>,
     until: Option<Instant>,
+    look: Option<Instant>,
 }
 
 impl WaitSet {
@@ -296,7 +336,8 @@ impl WaitSet {
     }
     /// Look again after `d`: for state that nothing announces.
     pub fn within(&mut self, d: Duration) {
-        self.by(Instant::now() + d);
+        let t = Instant::now() + d;
+        self.look = Some(self.look.map_or(t, |u| u.min(t)));
     }
 
     /// Sleeps; true if a socket, pipe or object woke it.
@@ -326,7 +367,7 @@ impl WaitSet {
             hs.push(r.ev.0);
             reads.push((h, r));
         }
-        let hit = sleep(&hs, self.until).is_some();
+        let hit = sleep_or_look(&hs, self.until, self.look).is_some();
         if !req.is_empty() {
             finish_sockets(&mut io, hs[0]);
         }
@@ -351,7 +392,7 @@ impl Pace {
         if self.spins > 3 && !self.napped {
             self.napped = true;
             let nap = t0 + Duration::from_millis(1 << (self.spins - 4).min(3));
-            sleep(&[], Some(deadline.map_or(nap, |d| d.min(nap))));
+            sleep_or_look(&[], deadline, Some(nap));
             return; // the nap may have used up a wake-up: look before waiting again
         }
         self.napped = false;

@@ -149,6 +149,7 @@ fn encode_file<T: Write>(
                     o.u64(sk.family as u64)?;
                     o.bytes(&info)?;
                     o.u64(sk.guest_port() as u64)?;
+                    o.bytes(&sk.options_to_bytes())?;
                 }
                 None => o.u64(99)?,
             },
@@ -158,6 +159,7 @@ fn encode_file<T: Write>(
                 o.u64(sk.family as u64)?;
                 o.u64(put_h(sk.s as u64))?;
                 o.u64(sk.guest_port() as u64)?;
+                o.bytes(&sk.options_to_bytes())?;
             }
         },
         // shortcut: epoll/eventfd/timerfd/signalfd are copied, not shared, with the
@@ -324,16 +326,21 @@ fn decode_file<T: Read>(
             let fam = i.u64().map_err(e)? as u16;
             let info = i.bytes().map_err(e)?;
             let port = i.u64().map_err(e)? as u16;
-            crate::net::Sock::from_duplicate(&info, ty, fam)
-                .map(|s| OpenFile::new(FileKind::Socket(s.with_guest_port(port)), flags))
+            let opts = i.bytes().map_err(e)?;
+            crate::net::Sock::from_duplicate(&info, ty, fam).map(|s| {
+                s.set_options(&opts);
+                OpenFile::new(FileKind::Socket(s.with_guest_port(port)), flags)
+            })
         }
         8 => {
             let ty = i.u64().map_err(e)? as u32;
             let fam = i.u64().map_err(e)? as u16;
             let h = get_h(i.u64().map_err(e)?);
             let port = i.u64().map_err(e)? as u16;
+            let opts = i.bytes().map_err(e)?;
             (h != 0).then(|| {
                 let s = crate::net::Sock::wrap(h as _, ty, fam).with_guest_port(port);
+                s.set_options(&opts);
                 OpenFile::new(FileKind::Socket(s), flags)
             })
         }
