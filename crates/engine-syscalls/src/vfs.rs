@@ -1509,8 +1509,7 @@ fn mount_fields(m: &engine_vfs::overlay::Mounted) -> (String, String, &'static s
 }
 
 /// /proc/<pid> of another process of the container (proctab.rs).
-/// shortcut: no fd/ and no maps (they would have to be asked for), only the main thread
-/// in task/, and the reader's mount table.
+/// shortcut: the reader's mount table; and fd/N can be read, not opened.
 fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
     let i = crate::proctab::get(pid).ok_or(ENOENT)?;
     let tail = match tail {
@@ -1554,14 +1553,26 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
                 ("mountinfo", 8),
                 ("task", 4),
             ][..],
+            &ASKED,
             &crate::procself::NAMES,
         ]
         .concat()),
-        [b"task"] => VNode::Dir(vec![(pid.to_string().into_bytes(), 4)]),
+        [b"task"] => {
+            let main = || VNode::Dir(vec![(pid.to_string().into_bytes(), 4)]);
+            let more = i.threads > 1 && !i.zombie();
+            let all = more.then(|| crate::procask::ask(&pi.hostname, pid, tail).ok());
+            all.flatten().unwrap_or_else(main)
+        }
+        [b"task", _, ..] if i.threads > 1 => crate::procask::ask(&pi.hostname, pid, tail)?,
+        [n, ..] if ASKED.iter().any(|a| a.0.as_bytes() == *n) => match () {
+            _ if !allowed => return Err(EACCES),
+            _ if i.zombie() => return Err(ENOENT),
+            _ => crate::procask::ask(&pi.hostname, pid, tail)?,
+        },
         [b"exe"] => link(|f| f.exe)?,
         [b"cwd"] => link(|f| f.cwd)?,
         [b"root"] => link(|f| f.root)?,
-        [b"fd", ..] if !allowed => return Err(EACCES),
+
         [b"environ"] => {
             let env = files()?.environ;
             VNode::File(if i.zombie() { Vec::new() } else { env })
@@ -1581,6 +1592,15 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
         _ => return Err(ENOENT),
     })
 }
+
+/// Files of /proc/<pid> that only the process itself knows (procask.rs).
+const ASKED: [(&str, u8); 5] = [
+    ("fd", 4),
+    ("fdinfo", 4),
+    ("maps", 8),
+    ("smaps", 8),
+    ("auxv", 8),
+];
 
 fn mounts(more: &[engine_vfs::overlay::Mounted]) -> String {
     let more = more.iter().map(|m| {

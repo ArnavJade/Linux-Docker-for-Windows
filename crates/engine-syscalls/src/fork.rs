@@ -582,15 +582,20 @@ pub fn fork(
         None => watch_child(p, ch),
         Some(pp) => crate::sigbox::notify_adopt(p, pp),
     }
-    // CLONE_VFORK: the parent goes on once the child has exec'd or ended.
-    // shortcut: the memory is a copy all the same, and this looks every millisecond.
-    if flags & CLONE_VFORK != 0 {
-        use crate::proctab::{EXECED, EXITED, get};
-        while get(pid).is_some_and(|i| i.state & (EXITED | EXECED) == 0) && !p.zapped() {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+    // a traced thread first tells of the child (`trace_forked`)
+    if flags & CLONE_VFORK != 0 && !crate::ptrace::forked() {
+        vfork_wait(p, pid);
     }
     Ok(pid)
+}
+
+/// CLONE_VFORK: the parent goes on once the child has exec'd or ended.
+/// shortcut: the memory is a copy all the same, and this looks every millisecond.
+pub fn vfork_wait(p: &Process, pid: u32) {
+    use crate::proctab::{EXECED, EXITED, get};
+    while get(pid).is_some_and(|i| i.state & (EXITED | EXECED) == 0) && !p.zapped() {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// A started `__fork` child that already has the snapshot header (and so has
@@ -726,6 +731,10 @@ fn write_snapshot<T: Write>(
     // (the header - magic, stub, mount args - was sent by start_child)
     // process
     o.u64(p.strace as u64)?;
+    let (tracer, options, seized) = crate::ptrace::child_of(flags);
+    for v in [tracer, options, seized as u32] {
+        o.u64(v as u64)?;
+    }
     o.bytes(&p.hostname)?;
     o.u64(p.pid as u64)?;
     for dir in [&p.cwd, &p.root] {
@@ -1087,6 +1096,8 @@ pub fn child_main(
     crate::timing("fork child: container mounted");
     let strace = i.u64().map_err(e)? != 0;
     let e = |e: std::io::Error| format!("fork snapshot: {e}");
+    let mut trace = || i.u64().map(|v| v as u32).map_err(e);
+    crate::ptrace::inherit((trace()?, trace()?, trace()? != 0));
     let hostname = String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned();
     let mut p = Process::new(ov, &hostname, strace)?;
     p.mount_args = args;
@@ -1466,8 +1477,17 @@ pub fn wait(
     let c = &p.children;
     let _reg = c.w.join();
     loop {
+        crate::ptrace::adopt(p);
+        let hit = |tid, tgid| match sel {
+            Sel::Any => true,
+            Sel::Pid(pid) => tid == pid,
+            Sel::Pgrp(g) => crate::proctab::get(tgid).is_some_and(|i| i.pgid == g),
+        };
+        let mut any = match crate::ptrace::news(p, hit, nowait, exited) {
+            Ok(told) => return Ok(told),
+            Err(any) => any,
+        };
         let mut m = c.m.lock().unwrap();
-        let mut any = false;
         let mut done = None;
         // dead, but its watcher has not come round yet: a pidfd already says so
         let mut ending = false;
@@ -1490,12 +1510,14 @@ pub fn wait(
             if hit
                 && exited
                 && let Some(&code) = ch.code.get()
+                && !crate::ptrace::threads_left(p, ch.pid)
             {
                 done = Some((ch.pid, code));
                 break;
             }
             ending |= hit && exited && ch.dead();
             if hit
+                && !crate::ptrace::is_tracee(ch.pid)
                 && jobs & 0xa != 0
                 && ch.code.get().is_none()
                 && let Some(i) = crate::proctab::get(ch.pid)
@@ -1520,6 +1542,7 @@ pub fn wait(
                     crate::rusage::reaped(ch.h.0);
                     crate::proctab::free(pid);
                 }
+                crate::ptrace::forget(pid);
             }
             return Ok((pid, wait_status(code)));
         }

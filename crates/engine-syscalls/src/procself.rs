@@ -210,7 +210,7 @@ pub fn fdinfo(p: &Process, fd: i32) -> Option<String> {
 
 /// ptrace_may_access: the target is ours in every id, or CAP_SYS_PTRACE; root's Docker
 /// container has no such capability but all processes there have its ids.
-fn may_access(p: &Process, i: &Info) -> bool {
+pub(crate) fn may_access(p: &Process, i: &Info) -> bool {
     let c = p.cred.lock().unwrap();
     i.pid == p.pid
         || [i.uid, i.ruid, i.suid] == [c.uid[0]; 3] && i.gid == c.gid[0]
@@ -297,7 +297,12 @@ fn pages(addr: u64, n: usize, mut one: impl FnMut(usize, usize) -> bool) -> usiz
 /// the caller may not touch it.
 /// shortcut: the target's own table says which of its pages belong to the guest, and is not
 /// asked; until it is, a wrong address reaches the engine's memory there as well.
-fn with_process<T>(p: &Process, pid: u32, access: u32, f: impl FnOnce(HANDLE) -> T) -> R<T> {
+pub(crate) fn with_process<T>(
+    p: &Process,
+    pid: u32,
+    access: u32,
+    f: impl FnOnce(HANDLE) -> T,
+) -> R<T> {
     let i = proctab::get(pid).filter(|i| !i.zombie()).ok_or(ESRCH)?;
     if !may_access(p, &i) {
         return Err(EPERM);

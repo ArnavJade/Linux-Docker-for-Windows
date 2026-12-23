@@ -170,6 +170,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-futex-ops-fixture' '^futex_ops OK$' { & $wl run --host-elf target/fixtures/futex_ops alpine:3.20 }
     # flags, errors and order of checks in open/exec/clone/futex/wait/mmap, fault siginfo
     Invoke-Expect 's3-conform-fixture' '^conform OK$' { & $wl run --host-elf target/fixtures/conform alpine:3.20 }
+    Invoke-Expect 's3-ptrace-fixture' '^ptrace OK$' { & $wl run --host-elf target/fixtures/ptrace alpine:3.20 }
     Invoke-Expect 's3-fdident-fixture' '^fdident OK$' { & $wl run --host-elf target/fixtures/fdident alpine:3.20 }
     Invoke-Expect 's3-inotify-fixture' '^inotify OK$' { & $wl run --host-elf target/fixtures/inotify alpine:3.20 }
     Invoke-Expect 's3-inotifyd' '^n\s/tmp/w\shello$' { & $wl run alpine:3.20 sh -c 'mkdir -p /tmp/w; inotifyd - /tmp/w:n > /tmp/out & sleep 1; touch /tmp/w/hello; sleep 1; cat /tmp/out; kill %1' }

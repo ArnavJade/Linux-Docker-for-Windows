@@ -123,6 +123,7 @@ pub struct Info {
 struct Table {
     slots: &'static [Slot],
     extra: &'static [Extra],
+    tids: &'static AtomicU32,
     /// This process's slot.
     mine: AtomicU32,
 }
@@ -253,7 +254,7 @@ pub fn peek(host: &[u8]) -> Vec<Info> {
 pub fn register(p: &Process) {
     let t = TABLE.get_or_init(|| {
         let name = section_name(&p.hostname);
-        let size = SLOTS * (size_of::<Slot>() + size_of::<Extra>());
+        let size = SLOTS * (size_of::<Slot>() + size_of::<Extra>()) + size_of::<AtomicU32>();
         // SAFETY: pagefile-backed named section, mapped for the life of the process;
         // all fields are atomics, so concurrent access from other processes is fine.
         unsafe {
@@ -279,6 +280,8 @@ pub fn register(p: &Process) {
             Some(Table {
                 slots,
                 extra,
+                // and the counter of `new_tid` follows that
+                tids: &*(extra.as_ptr().add(SLOTS) as *const AtomicU32),
                 mine: AtomicU32::new(u32::MAX),
             })
         }
@@ -317,6 +320,13 @@ pub fn register_sibling(p: &Process, pid: u32, parent: u32) {
     let Some(t) = table() else { return };
     claim(t, p, pid, pid, parent, my_ids(p));
     set_bit(pid, ORPHAN);
+}
+
+/// A thread id that no other thread of the container has. Process ids are multiples of 4,
+/// these are not.
+pub fn new_tid() -> u32 {
+    let n = table().map_or(0, |t| t.tids.fetch_add(1, SeqCst)) % 2_250_000;
+    1_000_000 + n / 3 * 4 + n % 3 + 1
 }
 
 fn slot(pid: u32) -> Option<&'static Slot> {
@@ -745,7 +755,7 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
     let kb = |b: u64| b / 1024;
     format!(
         "Name:\t{}\nUmask:\t0022\nState:\t{} ({})\nTgid:\t{tgid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
-         TracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n\
+         TracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n\
          VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t{:8} kB\nVmPin:\t       0 kB\nVmHWM:\t{:8} kB\n\
          VmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\n\
          VmData:\t{:8} kB\nVmStk:\t     132 kB\nVmExe:\t       0 kB\nVmLib:\t       0 kB\n\
@@ -761,6 +771,7 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
         i.run_state().0,
         i.run_state().1,
         i.ppid,
+        crate::ptrace::tracer_of(i.pid),
         u[0],
         u[1],
         u[2],

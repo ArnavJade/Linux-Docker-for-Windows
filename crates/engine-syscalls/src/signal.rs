@@ -23,8 +23,8 @@ const STOP_SET: u64 = 0xf << 18;
 /// park in `stop_point` at their delivery points until SIGCONT.
 #[derive(Default)]
 pub struct Stop {
-    sig: std::sync::Mutex<u32>,
-    cv: std::sync::Condvar,
+    pub sig: std::sync::Mutex<u32>,
+    pub cv: std::sync::Condvar,
 }
 
 pub const SIGCHLD: u32 = 17;
@@ -62,6 +62,9 @@ pub struct ThreadSig {
     pub asleep: std::sync::atomic::AtomicBool,
     /// PR_SET_NAME of a thread; the main thread's name is the process's.
     pub comm: std::sync::Mutex<Vec<u8>>,
+    /// Who traces it (ptrace.rs), and that the tracer wants it to stop.
+    pub trace: std::sync::Mutex<Option<Arc<crate::ptrace::Link>>>,
+    pub trap: std::sync::atomic::AtomicBool,
 }
 
 impl Default for ThreadSig {
@@ -74,6 +77,8 @@ impl Default for ThreadSig {
             robust: 0.into(),
             asleep: false.into(),
             comm: Default::default(),
+            trace: Default::default(),
+            trap: false.into(),
         }
     }
 }
@@ -163,6 +168,11 @@ pub fn set_restart(nr: u64, args: &[u64; 6]) {
         _ => false,
     };
     RESTART.set(restartable.then_some(nr));
+}
+
+/// What `set_restart` found.
+pub fn restarts() -> bool {
+    RESTART.get().is_some()
 }
 
 /// A new syscall begins on this thread.
@@ -443,7 +453,7 @@ impl Process {
     /// continued so the caller redoes the call (Linux restarts it: no handler ran).
     pub fn stopped_for(&self) -> bool {
         let pend = (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask();
-        if pend == 0 || pend & !STOP_SET != 0 {
+        if pend == 0 || pend & !STOP_SET != 0 || crate::ptrace::mine().is_some() {
             return false;
         }
         {
@@ -465,7 +475,8 @@ impl Process {
     /// Parks the calling guest thread while the process is stopped.
     fn stop_point(&self) {
         let mut s = self.stop.sig.lock().unwrap();
-        while *s != 0 && !self.zapped() {
+        // a traced thread stops in `trace_point`
+        while *s != 0 && !self.zapped() && crate::ptrace::mine().is_none() {
             s = self.stop.cv.wait(s).unwrap();
         }
     }
@@ -480,8 +491,10 @@ impl Process {
             return;
         }
         *self.stop.sig.lock().unwrap() = sig;
-        crate::proctab::set_job(crate::proctab::JOB_STOPPED, sig);
-        self.notify_parent(5, sig); // CLD_STOPPED
+        if !crate::ptrace::by_parent(self) {
+            crate::proctab::set_job(crate::proctab::JOB_STOPPED, sig);
+            self.notify_parent(5, sig); // CLD_STOPPED
+        }
         let me = crate::current_tid();
         for _ in 0..50 {
             let mut retry = false;
@@ -518,6 +531,9 @@ impl Process {
     /// Linux discards an ignored signal when it is generated (so it never interrupts
     /// a blocking call), unless the target blocks it (sigwait/signalfd may want it).
     fn discards(&self, sig: u32, tid: Option<u32>) -> bool {
+        if crate::ptrace::any() {
+            return false; // the tracer sees it first
+        }
         let h = self.sig.lock().unwrap().actions[sig as usize].handler;
         let ignored = h == 1 || (h == 0 && matches!(sig, 17 | 18 | 23 | 28));
         if !ignored {
@@ -661,13 +677,16 @@ impl Process {
 
     /// A deliverable (unblocked) signal is pending for the calling thread.
     pub fn signal_pending(&self) -> bool {
-        (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask() != 0 || self.zapped()
+        (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask() != 0
+            || self.zapped()
+            || crate::ptrace::trap_pending()
     }
 
     /// Delivers at most one pending signal to the calling thread's `ctx`.
     /// Returns Some(sig) if its default action terminates the process.
     pub fn deliver_pending(&self, ctx: &mut ThreadCtx) -> Option<u32> {
         self.stop_point();
+        self.trace_point(ctx);
         loop {
             let tp = tp() & !mask();
             let pp = self.sig_pending.load(Ordering::SeqCst) & !mask();
@@ -682,9 +701,12 @@ impl Process {
             } else {
                 return None;
             };
+            let Some(info) = self.trace_signal(ctx, info) else {
+                continue;
+            };
             match self.deliver(ctx, info) {
                 Delivery::Handler => return None,
-                Delivery::Ignored => continue,
+                Delivery::Ignored => self.trace_point(ctx),
                 Delivery::Fatal(by) => return Some(by),
             }
         }

@@ -23,10 +23,12 @@ pub mod perm;
 pub mod pidfd;
 pub mod pipe;
 pub mod ports;
+mod procask;
 pub mod procctl;
 pub mod procfs;
 pub mod procself;
 pub mod proctab;
+pub mod ptrace;
 pub mod pty;
 pub mod relay;
 pub mod ring;
@@ -277,7 +279,6 @@ pub struct Process {
     pub futex: futex::Futexes,
     /// Live guest threads.
     pub threads: AtomicUsize,
-    pub next_tid: AtomicU32,
     /// Ends the whole host process when a non-main thread (or main with others
     /// alive) exits the group: docker code for init, win code for forked children.
     pub hard_exit: fn(Exit) -> !,
@@ -377,7 +378,7 @@ impl Process {
             mount_args: Vec::new(),
             futex: Default::default(),
             threads: AtomicUsize::new(0),
-            next_tid: AtomicU32::new(1_000_000),
+
             hard_exit: exit_docker,
             sig_pending: Default::default(),
             sig_info: Default::default(),
@@ -1004,7 +1005,14 @@ impl Process {
     }
 
     /// Starts a guest thread (clone with CLONE_THREAD) on a new host thread.
-    pub fn spawn_thread(self: &Arc<Self>, ctx: Box<ThreadCtx>, tid: u32, clear_tid: u64) -> R<()> {
+    /// `trace`: see `ptrace::child_of`.
+    pub fn spawn_thread(
+        self: &Arc<Self>,
+        ctx: Box<ThreadCtx>,
+        tid: u32,
+        clear_tid: u64,
+        trace: ptrace::Start,
+    ) -> R<()> {
         let p = self.clone();
         let mask = signal::mask();
         let comm = self.comm_of(current_tid());
@@ -1017,6 +1025,7 @@ impl Process {
                 TID.set(tid);
                 CLEAR_TID.set(clear_tid);
                 EPOCH.set(epoch);
+                ptrace::inherit(trace);
                 signal::init_thread(mask);
                 *signal::thread_sig().comm.lock().unwrap() = comm;
                 match p.thread_loop(ctx) {
@@ -1050,17 +1059,28 @@ impl Process {
     }
 
     fn thread_loop(self: &Arc<Self>, mut ctx: Box<ThreadCtx>) -> ThreadEnd {
+        let end = self.guest_loop(&mut ctx);
+        match end {
+            ThreadEnd::Thread(c) => self.trace_exit(&mut ctx, (c & 0xff) << 8, true),
+            ThreadEnd::Zapped(_) => self.trace_exit(&mut ctx, 0, true),
+            ThreadEnd::Group(Exit::Code(c)) => self.trace_exit(&mut ctx, (c & 0xff) << 8, false),
+            ThreadEnd::Group(Exit::Signal(s)) => self.trace_exit(&mut ctx, s, false),
+        }
+        end
+    }
+
+    fn guest_loop(self: &Arc<Self>, ctx: &mut Box<ThreadCtx>) -> ThreadEnd {
         signal::bind_thread(self);
         let tid = TID.get();
         self.gthreads.lock().unwrap().insert(
             tid,
             signal::GThread {
                 handle: engine_cpu::cpu::current_thread_handle() as usize,
-                ctx: &mut *ctx as *mut ThreadCtx as usize,
+                ctx: &mut **ctx as *mut ThreadCtx as usize,
                 sig: signal::thread_sig(),
             },
         );
-        // Unregisters (under the lock) before `ctx` is freed: locals drop before args.
+        // Unregisters (under the lock) before the caller frees `ctx`.
         struct Unregister<'a>(&'a Process, u32);
         impl Drop for Unregister<'_> {
             fn drop(&mut self) {
@@ -1068,14 +1088,23 @@ impl Process {
             }
         }
         let mut reg = Unregister(self, tid);
+        if ptrace::begin(self)
+            && let Some(sig) = self.deliver_pending(ctx)
+        {
+            return ThreadEnd::Group(Exit::Signal(sig as i32));
+        }
         loop {
             if self.zapped() {
                 CLEAR_TID.set(0); // the old image's memory is going away
                 signal::thread_sig().robust.store(0, Ordering::SeqCst);
                 return ThreadEnd::Zapped(0);
             }
-            match self.cpu.run_thread(&mut ctx) {
+            self.trace_step(ctx);
+            match self.cpu.run_thread(ctx) {
                 CpuStopReason::Syscall { mut nr, mut args } => {
+                    if ptrace::any() {
+                        (nr, args) = self.trace_entry(ctx, nr);
+                    }
                     match seccomp::check(nr, ctx.regs.rip, &args) {
                         seccomp::Verdict::Allow => {}
                         seccomp::Verdict::Errno(e) => {
@@ -1098,7 +1127,7 @@ impl Process {
                             };
                             // forced: blocked or ignored SIGSYS kills, as on Linux
                             if signal::mask() & signal::bit(31) == 0
-                                && self.deliver(&mut ctx, info) == signal::Delivery::Handler
+                                && self.deliver(ctx, info) == signal::Delivery::Handler
                             {
                                 continue;
                             }
@@ -1108,7 +1137,11 @@ impl Process {
                     }
                     signal::begin_call();
                     let flow = loop {
-                        match sys::dispatch(self, &mut ctx, nr, args) {
+                        let done = match nr as i64 {
+                            ptrace::NO_CALL => Flow::Ret(ctx.regs.rax),
+                            _ => sys::dispatch(self, ctx, nr, args),
+                        };
+                        match done {
                             Flow::Restart(n) => {
                                 let r = &ctx.regs;
                                 (nr, args) = (n, [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9]);
@@ -1119,13 +1152,18 @@ impl Process {
                                     ctx.regs.r11 = ctx.regs.rflags;
                                     let sp = ctx.regs.rsp;
                                     signal::set_restart(nr, &args);
-                                    let d = self.deliver_pending(&mut ctx);
+                                    self.trace_restart(ctx, nr);
+                                    let d = self.deliver_pending(ctx);
                                     signal::set_restart(u64::MAX, &args); // clear
                                     if let Some(sig) = d {
                                         return ThreadEnd::Group(Exit::Signal(sig as i32));
                                     }
                                     if ctx.regs.rsp != sp || self.zapped() {
                                         break Flow::Resume; // into the handler
+                                    }
+                                    if ptrace::any() {
+                                        ctx.regs.rax = nr;
+                                        (nr, args) = self.trace_entry(ctx, nr);
                                     }
                                 }
                                 signal::redo();
@@ -1137,13 +1175,17 @@ impl Process {
                         Flow::Ret(v) => {
                             ctx.regs.rax = v;
                             ctx.regs.r11 = ctx.regs.rflags;
-                            if let Some(sig) = self.deliver_pending(&mut ctx) {
+                            self.trace_done(ctx, nr);
+                            if let Some(sig) = self.deliver_pending(ctx) {
                                 return ThreadEnd::Group(Exit::Signal(sig as i32));
                             }
                         }
                         Flow::Restart(_) => unreachable!(),
                         Flow::Resume => {
-                            if let Some(sig) = self.deliver_pending(&mut ctx) {
+                            if nr == 15 {
+                                self.trace_done(ctx, nr); // rt_sigreturn, not a new handler
+                            }
+                            if let Some(sig) = self.deliver_pending(ctx) {
                                 return ThreadEnd::Group(Exit::Signal(sig as i32));
                             }
                         }
@@ -1166,12 +1208,18 @@ impl Process {
                             TID.set(self.pid);
                             CLEAR_TID.set(0);
                             signal::thread_sig().robust.store(0, Ordering::SeqCst);
-                            ctx = new; // the old ctx is freed after the registry moved on
+                            *ctx = new; // the old ctx is freed after the registry moved on
+                            self.trace_exec(ctx, tid);
+                            if ptrace::any()
+                                && let Some(sig) = self.deliver_pending(ctx)
+                            {
+                                return ThreadEnd::Group(Exit::Signal(sig as i32));
+                            }
                         }
                     }
                 }
                 CpuStopReason::Interrupted => {
-                    if let Some(sig) = self.deliver_pending(&mut ctx) {
+                    if let Some(sig) = self.deliver_pending(ctx) {
                         return ThreadEnd::Group(Exit::Signal(sig as i32));
                     }
                 }
@@ -1219,11 +1267,16 @@ impl Process {
                         value: 0,
                         uid: 0,
                     };
+                    let Some(info) = self.trace_signal(ctx, info) else {
+                        continue;
+                    };
+                    let sig = info.signo as u32;
                     if signal::mask() & signal::bit(sig) == 0
-                        && self.deliver(&mut ctx, info) == signal::Delivery::Handler
+                        && self.deliver(ctx, info) == signal::Delivery::Handler
                     {
                         continue; // guest handler (SIGSEGV-based runtimes: JVM, Go, wasm)
                     }
+
                     let vma = |a: u64| {
                         self.mem
                             .vma_at(a)
