@@ -172,12 +172,21 @@ pub fn stats(c: &Container, req: &Req, conn: &mut Box<dyn Duplex>) -> io::Result
 
 // ----------------------------------------------------------- pause, rename
 
-/// SIGSTOP/SIGCONT to every guest process. shortcut: init (pid 1) ignores both, so a
-/// paused container's init keeps running; upgrade with a job-object freeze.
+/// Freezes the container's job object: no guest process runs or sees a signal.
 pub fn pause(d: &Daemon, c: &Container, on: bool) -> io::Result<Resp> {
+    let layers = layer_dirs(d, c);
     let mut st = lock(&c.st);
     if st.status != "running" {
         return err(409, format!("Container {} is not running", c.id));
+    }
+    if st.restarting {
+        return err(
+            409,
+            format!(
+                "Container {} is restarting, wait until the container is running",
+                c.id
+            ),
+        );
     }
     if on == st.paused {
         let m = if on {
@@ -187,19 +196,58 @@ pub fn pause(d: &Daemon, c: &Container, on: bool) -> io::Result<Resp> {
         };
         return err(409, format!("Container {} {m}", c.id));
     }
-    for p in engine_syscalls::proctab::peek(c.cid().as_bytes()) {
-        let _ = engine_syscalls::sigbox::post(
-            c.cid().as_bytes(),
-            0,
-            p.pid,
-            if on { 19 } else { 18 },
-            0,
-        );
+    let r = if on {
+        freeze_idle(c.cid(), &layers)
+    } else {
+        engine_vfs::job::freeze(c.cid(), false)
+    };
+    if let Err(e) = r {
+        let what = if on { "pause" } else { "unpause" };
+        return err(500, format!("cannot {what} container {}: {e}", c.id));
     }
     st.paused = on;
     drop(st);
     d.cevent(c, if on { "pause" } else { "unpause" }, json!({}));
     Ok(Empty(204))
+}
+
+/// After a signal to a paused container: Docker thaws it when the signal is the one meant to
+/// end it (SIGKILL, its StopSignal, any signal if it has none), so that it is handled.
+pub fn thaw_for(d: &Daemon, c: &Container, sig: u32) {
+    let own = c.cfg["StopSignal"].as_str().and_then(parse_signal);
+    if sig != 9 && own.is_some_and(|s| s != sig) {
+        return;
+    }
+    let mut st = lock(&c.st);
+    if st.status == "running" && st.paused && engine_vfs::job::freeze(c.cid(), false).is_ok() {
+        st.paused = false;
+        drop(st);
+        d.cevent(c, "unpause", json!({}));
+    }
+}
+
+/// The writable layers the container's processes use: its own, its tmpfs mounts, volumes.
+fn layer_dirs(d: &Daemon, c: &Container) -> Vec<std::path::PathBuf> {
+    let own = d.store.container_dir(c.cid());
+    let tmpfs = std::fs::read_dir(own.join("tmpfs")).into_iter().flatten();
+    let mut dirs: Vec<_> = tmpfs.flatten().map(|e| e.path()).collect();
+    let mounts = d.mount_specs(&c.cfg, &c.id, false).unwrap_or_default();
+    dirs.extend(mounts.into_iter().map(|m| m.source.into()));
+    dirs.push(own);
+    dirs
+}
+
+/// Freezes while we hold the gates of all layers, so that no process is stopped inside a
+/// transaction: `docker cp`, export and other containers on a volume would wait for it.
+/// shortcut: the engine's other shared mutexes are held for a few instructions only; a
+/// process frozen in one delays whoever needs it until `unpause`.
+fn freeze_idle(cid: &str, layers: &[std::path::PathBuf]) -> io::Result<()> {
+    engine_vfs::while_layers_idle(layers, || {
+        engine_vfs::job::freeze(cid, true)?;
+        // the call returns before every thread has stopped
+        std::thread::sleep(Duration::from_millis(10));
+        Ok(())
+    })?
 }
 
 pub fn valid_name(n: &str) -> bool {

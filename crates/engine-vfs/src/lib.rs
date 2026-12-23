@@ -8,6 +8,7 @@ mod gate;
 pub mod gc;
 pub mod hostfs;
 pub mod inode;
+pub mod job;
 pub mod layer;
 pub mod named;
 pub mod overlay;
@@ -186,6 +187,34 @@ pub fn layer_size(store: &Store, digest: &str) -> u64 {
 /// Creates a volume (see `Overlay::add_volume`) in `dir`.
 pub fn create_volume(dir: &std::path::Path) -> io::Result<()> {
     Layer::open_rw(&dir.join(VOLUME_DB), Some(dir.join("upper"))).map(drop)
+}
+
+/// Runs `f` while no process is inside a transaction on a writable layer in `dirs` (of
+/// containers or volumes): a process that is frozen inside one blocks all others who use
+/// the layer.
+pub fn while_layers_idle<R>(dirs: &[std::path::PathBuf], f: impl FnOnce() -> R) -> io::Result<R> {
+    let dbs = dirs
+        .iter()
+        .map(|d| d.join(VOLUME_DB))
+        .filter(|d| d.exists());
+    let gates = dbs
+        .map(|d| gate::Gate::for_db(&d))
+        .collect::<io::Result<Vec<_>>>()?;
+    let t = std::time::Instant::now();
+    loop {
+        // not waiting for one while holding others: a process may hold two the other way round
+        let held: Vec<_> = gates.iter().map_while(|g| g.try_enter(50)).collect();
+        if held.len() == gates.len() {
+            return Ok(f());
+        }
+        drop(held);
+        if t.elapsed().as_secs() >= 10 {
+            return Err(io::Error::other(
+                "a file system of the container stays busy",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
 }
 
 /// Sets the mode of the volume's root directory.

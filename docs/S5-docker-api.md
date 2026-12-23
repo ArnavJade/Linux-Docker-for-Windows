@@ -125,7 +125,10 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - A subnet outside 172.17-31.x.x (compose `ipam`) is replaced by an automatic one; a fixed IPv4 address keeps
   its host part. The gateway is always 172.B.0.1.
 - A port is free for a moment between the daemon's test bind and the container's proxy binding it.
-- pause = SIGSTOP/SIGCONT to every guest process except pid 1 (init ignores both).
+- pause freezes the container's job object (`engine_vfs::job`, `JobObjectFreezeInformation`): no process runs, sees
+  no signal, and `kill`, `stop` and `rm -f` work as in Docker. The daemon holds the gates of the container's layers
+  meanwhile; a process frozen inside one of the engine's other shared mutexes (held for a few instructions; `bridge`,
+  port table, sockets on a volume) delays whoever needs it until `unpause`. `commit` does not pause.
 - The builder is not BuildKit: steps run one after the other, also of stages nobody needs; no `-o`/`--output` other than an image, no
   cache import and export, attestations, `--build-context`, `--check`/`--call`, no platform but linux/amd64 (an error each,
   except cache and attestations, which are ignored, as are `--shm-size` and `--ulimit`). `# syntax=` is ignored. `RUN --mount`: writes into

@@ -193,8 +193,20 @@ pub fn start(
     let Ok(c) = d.find(&ex.cid) else {
         return err(404, format!("No such container: {}", ex.cid));
     };
-    if lock(&c.st).status != "running" {
-        return err(409, format!("Container {} is not running", c.id));
+    {
+        let st = lock(&c.st);
+        if st.status != "running" {
+            return err(409, format!("Container {} is not running", c.id));
+        }
+        if st.paused {
+            return err(
+                409,
+                format!(
+                    "Container {} is paused, unpause the container before exec",
+                    c.id
+                ),
+            );
+        }
     }
     if std::mem::replace(&mut lock(&ex.st).started, true) {
         return err(

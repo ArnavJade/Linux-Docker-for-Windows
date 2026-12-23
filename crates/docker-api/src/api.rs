@@ -701,6 +701,7 @@ fn container_op(
             };
             match c.signal(sig) {
                 Ok(()) => {
+                    extra::thaw_for(d, c, sig);
                     d.cevent(c, "kill", json!({"signal": sig.to_string()}));
                     Ok(Empty(204))
                 }
@@ -768,6 +769,15 @@ fn container_op(
         ("DELETE", []) => {
             if lock(&c.st).status == "running" {
                 if !req.flag("force") {
+                    if lock(&c.st).paused {
+                        return err(
+                            409,
+                            format!(
+                                "cannot remove container \"/{}\": container is paused and must be unpaused first",
+                                c.name()
+                            ),
+                        );
+                    }
                     return err(
                         409,
                         format!(
@@ -810,6 +820,7 @@ fn stop(d: &Daemon, c: &Container, req: &Req) -> Resp {
         .unwrap_or(15);
     lock(&c.st).manual_stop = true;
     if c.signal(sig).is_ok() {
+        extra::thaw_for(d, c, sig);
         d.cevent(c, "kill", json!({"signal": sig.to_string()}));
     }
     if !c.wait_stopped(Duration::from_secs(t)) {
@@ -895,6 +906,15 @@ fn logs(c: &Container, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
 fn attach(c: &Arc<Container>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp> {
     let (sin, so, se) = (req.flag("stdin"), req.flag("stdout"), req.flag("stderr"));
     let tty = c.tty();
+    if lock(&c.st).paused {
+        return err(
+            409,
+            format!(
+                "container {} is paused, unpause the container before attach",
+                c.id
+            ),
+        );
+    }
     let upgrade = req.header("upgrade").eq_ignore_ascii_case("tcp");
     let (old, rx) = c.subscribe(req.flag("logs"), req.flag("stream"));
     if upgrade {

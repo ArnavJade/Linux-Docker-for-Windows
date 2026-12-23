@@ -424,13 +424,6 @@ fn parse_cpus(s: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("invalid --cpus: {s}"))
 }
 
-fn job_name(id: &str) -> Vec<u16> {
-    format!("Local\\winlinux-job-{id}")
-        .encode_utf16()
-        .chain([0])
-        .collect()
-}
-
 /// Puts this process in the job of the running container `id` (its limits, and it
 /// dies with the container's init); false if the container does not run.
 fn join_job(id: &str) -> bool {
@@ -441,7 +434,11 @@ fn join_job(id: &str) -> bool {
     // SAFETY: opens, uses and closes a named job; closing it again keeps init's
     // handle the last one, so kill-on-close still follows init.
     unsafe {
-        let job = OpenJobObjectW(JOB_OBJECT_ASSIGN_PROCESS, 0, job_name(id).as_ptr());
+        let job = OpenJobObjectW(
+            JOB_OBJECT_ASSIGN_PROCESS,
+            0,
+            engine_vfs::job::name(id).as_ptr(),
+        );
         if job.is_null() {
             return false;
         }
@@ -458,7 +455,7 @@ fn create_job(id: &str, lim: Limits) -> std::io::Result<Owned> {
     use windows_sys::Win32::System::JobObjects::*;
     // SAFETY: plain Win32 calls on a job we create.
     unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), job_name(id).as_ptr());
+        let job = CreateJobObjectW(std::ptr::null(), engine_vfs::job::name(id).as_ptr());
         let e = std::io::Error::last_os_error();
         if job.is_null() {
             return Err(e);

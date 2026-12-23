@@ -2019,3 +2019,76 @@ fn serves_only_its_pipe_by_default() {
     assert_eq!(&b, b"HTTP/1.1 200 OK");
     assert_eq!(line.trim(), format!("listening npipe:////./pipe/{name}"));
 }
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn pause_freezes_the_container() {
+    let d = Daemon::start();
+    // pid 1 counts and writes to its layer all the time: SIGSTOP would not stop it
+    let script = "trap 'echo usr' USR1; trap 'echo got; exit 7' TERM
+                  while :; do echo x >> /f; wc -l < /f; sleep 0.02; done";
+    let id = d.create(json!({"Image": IMG, "Cmd": ["sh", "-c", script]}));
+    let post = |p: &str| d.req("POST", &format!("/containers/{id}/{p}"), None).0;
+    let out = || {
+        let (_, _, b) = d.req("GET", &format!("/containers/{id}/logs?stdout=1"), None);
+        demux(&b).0
+    };
+    let paused = || {
+        let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+        c["State"]["Paused"].as_bool().unwrap()
+    };
+    let grows = || {
+        let before = out().len();
+        let t = Instant::now();
+        while out().len() <= before {
+            assert!(t.elapsed() < Duration::from_secs(20), "no more output");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    assert_eq!(post("start"), 204);
+    grows();
+    // frozen: nothing runs; a layer is never left locked (`changes` reads it)
+    for _ in 0..10 {
+        assert_eq!(post("pause"), 204);
+        std::thread::sleep(Duration::from_millis(200)); // output on its way
+        let before = out();
+        let (st, c) = d.json("GET", &format!("/containers/{id}/changes"), None);
+        assert_eq!(st, 200, "{c}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(before, out());
+        assert_eq!(post("unpause"), 204);
+        grows();
+    }
+    assert_eq!(post("pause"), 204);
+    let (st, m) = d.json(
+        "POST",
+        &format!("/containers/{id}/exec"),
+        Some(&json!({"Cmd": ["true"]})),
+    );
+    assert_eq!(st, 409);
+    assert!(m["message"].as_str().unwrap().contains("is paused"), "{m}");
+    assert_eq!(d.req("DELETE", &format!("/containers/{id}"), None).0, 409);
+    // without a StopSignal of its own, any signal thaws (moby's killWithSignal)
+    assert_eq!(post("kill?signal=USR1"), 204);
+    assert!(!paused());
+    grows();
+    assert!(out().contains("usr"));
+    // stop: thawed, so that the trap runs
+    assert_eq!(post("pause"), 204);
+    assert_eq!(post("stop?t=30"), 204);
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    assert_eq!(c["State"]["ExitCode"].as_i64(), Some(7), "{c}");
+    assert!(out().contains("got"));
+    // kill and forced removal of a frozen container
+    assert_eq!(post("start"), 204);
+    grows();
+    assert_eq!(post("pause"), 204);
+    assert_eq!(post("kill"), 204);
+    let (_, w) = d.json("POST", &format!("/containers/{id}/wait"), None);
+    assert_eq!(w["StatusCode"].as_i64(), Some(137));
+    assert_eq!(post("start"), 204);
+    grows();
+    assert_eq!(post("pause"), 204);
+    let rm = d.req("DELETE", &format!("/containers/{id}?force=1"), None);
+    assert_eq!(rm.0, 204);
+}

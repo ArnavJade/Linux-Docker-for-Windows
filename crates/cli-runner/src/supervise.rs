@@ -1,9 +1,10 @@
 //! The outer half of a sandboxed `run`/`exec` (engine_vfs::sandbox): this process stays
 //! outside, starts itself again (same command line) as a confined process of the container,
 //! serves that process's requests and passes on its exit status.
-use crate::{Limits, claim, create_job, job_name, network_of, new_id, valid_id};
+use crate::{Limits, claim, create_job, network_of, new_id, valid_id};
 use engine_vfs::broker::{self, Broker};
 use engine_vfs::hostfs::{HostMount, parse_volume};
+use engine_vfs::job::name as job_name;
 use engine_vfs::sandbox::{self, Launcher, Owned, To};
 use engine_vfs::{Store, open_volume};
 use serde_json::json;
