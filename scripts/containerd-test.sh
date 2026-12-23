@@ -53,6 +53,10 @@ check() { # NAME WANTED-CODE WANTED-OUTPUT COMMAND... (stdin goes to the command
 stopped() { # TASK: `kill` only sends the signal, and `delete` wants the task to have ended
   for _ in $(seq 50); do ctr tasks ls | grep -q "^$1 .*STOPPED" && return; sleep 0.2; done
 }
+deleted() { # `ctr tasks delete` exits with 0 and only warns about the task's own exit code
+  ctr tasks delete "$@" 2>&1 | grep -o "exit code [0-9]*"
+}
+export -f deleted
 image=docker.io/library/alpine:3.20
 run="ctr run --snapshotter winlinux --runtime io.containerd.winlinux.v1"
 
@@ -81,14 +85,14 @@ check exec 5 hello ctr tasks exec --exec-id e1 c1 /bin/sh -c 'cat; exit 5' <<<he
 check exec-ps 0 "*" ctr tasks exec --exec-id e2 c1 ps </dev/null
 check kill-term 0 "*" ctr tasks kill -s SIGTERM c1 </dev/null
 stopped c1
-check delete-code 3 "*" ctr tasks delete c1 </dev/null
+check delete-code 0 "exit code 3" bash -c "deleted c1" </dev/null
 check delete-running 1 "*" ctr tasks delete c2 </dev/null
 check kill-kill 0 "*" ctr tasks kill -s SIGKILL c2 </dev/null
 stopped c2
-check delete-killed 137 "*" ctr tasks delete c2 </dev/null
+check delete-killed 0 "exit code 137" bash -c "deleted c2" </dev/null
 check start-again 0 "*" ctr tasks start -d c2 </dev/null
-check delete-force 137 "*" ctr tasks delete -f c2 </dev/null
-check delete-force-3 137 "*" ctr tasks delete -f c3 </dev/null
+check delete-force 0 "exit code 137" bash -c "deleted -f c2" </dev/null
+check delete-force-3 0 "exit code 137" bash -c "deleted -f c3" </dev/null
 check containers-delete 0 "*" ctr containers delete c1 c2 c3 </dev/null
 check no-active-snapshots 0 "" bash -c "ctr snapshots --snapshotter winlinux ls | awk 'NR > 1 && !/Committed/'" </dev/null
 check image-delete 0 "*" ctr images rm --sync $image "docker.io/library/alpine@$manifest" </dev/null
