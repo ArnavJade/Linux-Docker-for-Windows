@@ -2422,6 +2422,18 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             Err(EPERM)
         }
+        // clock_settime: only CLOCK_REALTIME can be set at all
+        227 => {
+            if a[0] != 0 {
+                return Err(EINVAL);
+            }
+            let [s, ns] = read_val::<[i64; 2]>(m, a[1])?;
+            Err(if s < 0 || !(0..1_000_000_000).contains(&ns) {
+                EINVAL
+            } else {
+                EPERM
+            })
+        }
         // adjtimex, clock_adjtime(CLOCK_REALTIME): only looking is allowed
         159 | 305 => {
             let at = if nr == 159 { a[0] } else { a[1] };

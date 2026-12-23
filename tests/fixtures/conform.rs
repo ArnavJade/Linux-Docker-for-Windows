@@ -558,6 +558,8 @@ fn small() {
     // time: only looked at
     assert_eq!(sc(96, &[at, bad - 4095]), Err(EFAULT));
     assert_eq!(sc(164, &[at, 0]), Err(EPERM), "settimeofday");
+    assert_eq!(sc(227, &[0, at]), Err(EPERM), "clock_settime");
+    assert_eq!(sc(227, &[1, at]), Err(EINVAL), "clock_settime(CLOCK_MONOTONIC)");
     b[1] = 2_000_000;
     assert_eq!(sc(164, &[at, 0]), Err(EINVAL));
     b = [0; 32];
