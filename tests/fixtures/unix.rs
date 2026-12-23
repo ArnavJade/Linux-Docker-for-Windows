@@ -34,6 +34,235 @@ unsafe extern "C" {
     fn write(fd: i32, b: *const c_void, n: usize) -> isize;
     fn poll(fds: *mut [i32; 2], n: u64, timeout: i32) -> i32;
     fn getpid() -> i32;
+    fn socket(d: i32, t: i32, p: i32) -> i32;
+    fn connect(fd: i32, a: *const u8, len: u32) -> i32;
+    fn setsockopt(fd: i32, l: i32, o: i32, v: *const u8, len: u32) -> i32;
+    fn close(fd: i32) -> i32;
+    #[link_name = "getsockopt"]
+    fn getsockopt_(fd: i32, l: i32, o: i32, v: *mut u8, len: *mut u32) -> i32;
+}
+
+const EPERM: i32 = 1;
+const EAGAIN: i32 = 11;
+const EINVAL: i32 = 22;
+const ENOPROTOOPT: i32 = 92;
+const EOPNOTSUPP: i32 = 95;
+
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// A client's connect() has returned: accept() and poll() must see it at once.
+fn accept_right_after_connect() {
+    let l = UnixListener::bind("/tmp/now.sock").unwrap();
+    l.set_nonblocking(true).unwrap();
+    for i in 0..300 {
+        let c = UnixStream::connect("/tmp/now.sock").unwrap();
+        if i % 2 == 0 {
+            let mut pfd = [l.as_raw_fd(), 1];
+            // SAFETY: valid pollfd.
+            assert_eq!(unsafe { poll(&mut pfd, 1, 0) }, 1, "poll after connect {i}");
+        }
+        l.accept().unwrap_or_else(|e| panic!("accept after connect {i}: {e}"));
+        drop(c);
+    }
+    // several non-blocking connects before the first accept all get through
+    let mut sa = [0u8; 110];
+    sa[0] = 1;
+    sa[2..15].copy_from_slice(b"/tmp/now.sock");
+    for round in 0..50 {
+        let fds: Vec<i32> = (0..3)
+            .map(|i| {
+                // SAFETY: AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, a sockaddr_un.
+                unsafe {
+                    let c = socket(1, 1 | 0x800, 0);
+                    assert_eq!(connect(c, sa.as_ptr(), 110), 0, "connect {round}/{i}: {}", errno());
+                    c
+                }
+            })
+            .collect();
+        for c in fds {
+            l.accept().unwrap_or_else(|e| panic!("accept {round}: {e}"));
+            // SAFETY: our fd.
+            unsafe { close(c) };
+        }
+    }
+    std::fs::remove_file("/tmp/now.sock").unwrap();
+}
+
+fn pair(ty: i32) -> [i32; 2] {
+    let mut sv = [0i32; 2];
+    // SAFETY: valid out array.
+    assert_eq!(unsafe { socketpair(1, ty, 0, sv.as_mut_ptr()) }, 0, "socketpair {ty}");
+    sv
+}
+
+fn opt(fd: i32, level: i32, name: i32) -> Result<Vec<u8>, i32> {
+    let mut v = [0u8; 32];
+    let mut len = 32u32;
+    // SAFETY: valid buffer and length.
+    match unsafe { getsockopt_(fd, level, name, v.as_mut_ptr(), &mut len) } {
+        0 => Ok(v[..len as usize].to_vec()),
+        _ => Err(errno()),
+    }
+}
+
+fn int(fd: i32, name: i32) -> i32 {
+    i32::from_le_bytes(opt(fd, 1, name).unwrap().try_into().unwrap())
+}
+
+fn set(fd: i32, name: i32, v: &[u8]) {
+    // SAFETY: valid buffer of that length.
+    assert_eq!(unsafe { setsockopt(fd, 1, name, v.as_ptr(), v.len() as u32) }, 0, "set {name}");
+}
+
+fn say(fd: i32, b: &[u8]) {
+    // SAFETY: valid buffer.
+    assert_eq!(unsafe { send(fd, b.as_ptr().cast(), b.len(), 0) }, b.len() as isize);
+}
+
+/// recvmsg of up to `room` bytes: (data, control bytes, msg_flags).
+fn hear(fd: i32, room: usize, ctl_room: usize, fl: i32) -> (Vec<u8>, Vec<u8>, i32) {
+    let mut buf = vec![0u8; room];
+    let mut iov = [buf.as_mut_ptr() as usize, buf.len()];
+    let mut ctl = vec![0u8; ctl_room];
+    let mut m = MsgHdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: ctl.as_mut_ptr(),
+        controllen: ctl_room,
+        flags: 0,
+    };
+    // SAFETY: m points at valid locals.
+    let n = unsafe { recvmsg(fd, &mut m, fl) };
+    assert!(n >= 0, "recvmsg: {}", errno());
+    buf.truncate(n as usize);
+    ctl.truncate(m.controllen);
+    (buf, ctl, m.flags)
+}
+
+/// (pid, uid, gid) of an SCM_CREDENTIALS message.
+fn creds(ctl: &[u8]) -> [u32; 3] {
+    assert_eq!(&ctl[8..16], [1, 0, 0, 0, 2, 0, 0, 0], "SCM_CREDENTIALS");
+    [16, 20, 24].map(|i| u32::from_le_bytes(ctl[i..i + 4].try_into().unwrap()))
+}
+
+fn send_creds(fd: i32, c: [u32; 3], cmsg_len: u64) -> Result<isize, i32> {
+    let mut data = *b"c";
+    let mut iov = [data.as_mut_ptr() as usize, 1];
+    let mut ctl = [0u8; 32];
+    ctl[..8].copy_from_slice(&cmsg_len.to_le_bytes());
+    ctl[8..12].copy_from_slice(&1i32.to_le_bytes());
+    ctl[12..16].copy_from_slice(&2i32.to_le_bytes());
+    for (i, v) in c.iter().enumerate() {
+        ctl[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let m = MsgHdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: ctl.as_mut_ptr(),
+        controllen: 32,
+        flags: 0,
+    };
+    // SAFETY: m points at valid locals.
+    match unsafe { sendmsg(fd, &m, 0) } {
+        -1 => Err(errno()),
+        n => Ok(n),
+    }
+}
+
+fn credentials() {
+    let [a, b] = pair(1);
+    let me = [unsafe { getpid() } as u32, 0, 0];
+    say(a, b"early");
+    set(b, 16, &1i32.to_le_bytes()); // SO_PASSCRED
+    let (d, c, _) = hear(b, 16, 64, 0);
+    assert_eq!((&d[..], creds(&c)), (&b"early"[..], [0, 65534, 65534]), "sent before SO_PASSCRED");
+    say(a, b"late");
+    let (d, c, fl) = hear(b, 16, 64, 0);
+    assert_eq!((&d[..], creds(&c), fl & 8), (&b"late"[..], me, 0));
+    // a short control buffer cuts the message off and says so (MSG_CTRUNC)
+    for room in [20, 16] {
+        say(a, b"x");
+        let (_, c, fl) = hear(b, 16, room, 0);
+        assert_eq!((c.len(), fl & 8), (room, 8), "control of {room} bytes");
+        assert_eq!(u64::from_le_bytes(c[..8].try_into().unwrap()), room as u64);
+    }
+    assert_eq!(send_creds(a, me, 28), Ok(1));
+    assert_eq!(creds(&hear(b, 16, 64, 0).1), me);
+    assert_eq!(send_creds(a, [999_999, 0, 0], 28), Err(EPERM), "another pid");
+    assert_eq!(send_creds(a, me, 24), Err(EINVAL), "short credentials");
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b)) };
+}
+
+/// A stream read takes all that is there; MSG_TRUNC and msg_flags know no truncation.
+fn stream_reads() {
+    let [a, b] = pair(1);
+    say(a, b"ab");
+    say(a, b"cd");
+    let (d, _, fl) = hear(b, 16, 0, 0);
+    assert_eq!((&d[..], fl & 0x20), (&b"abcd"[..], 0));
+    say(a, b"efgh");
+    let (d, _, fl) = hear(b, 2, 0, 0x20);
+    assert_eq!((&d[..], fl & 0x20), (&b"ef"[..], 0));
+    assert_eq!(hear(b, 16, 0, 0).0, b"gh", "the rest stays");
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b)) };
+}
+
+fn options() {
+    let [a, b] = pair(3); // SOCK_RAW is a datagram socket on AF_UNIX
+    assert_eq!(int(a, 3), 2, "SO_TYPE");
+    say(a, b"raw");
+    assert_eq!(hear(b, 16, 0, 0).0, b"raw");
+    set(a, 8, &0i32.to_le_bytes());
+    assert_eq!(int(a, 8), 2304, "SO_RCVBUF minimum");
+    set(a, 7, &10_000i32.to_le_bytes());
+    assert_eq!(int(a, 7), 20_000, "SO_SNDBUF is doubled");
+    assert_eq!((int(a, 18), int(a, 19)), (1, 1), "SO_RCVLOWAT, SO_SNDLOWAT");
+    assert_eq!(opt(a, 1, 13), Ok(vec![0; 8]), "SO_LINGER");
+    set(a, 13, &[1, 0, 0, 0, 7, 0, 0, 0]);
+    assert_eq!(opt(a, 1, 13), Ok(vec![1, 0, 0, 0, 7, 0, 0, 0]));
+    assert_eq!(opt(a, 263, 3), Err(EOPNOTSUPP));
+    assert_eq!(opt(a, 1, -1), Err(ENOPROTOOPT));
+    // timeouts: 50 ms, as a struct timeval
+    let tv: Vec<u8> = [0i64, 50_000].iter().flat_map(|v| v.to_le_bytes()).collect();
+    set(a, 20, &tv);
+    assert_eq!(opt(a, 1, 20), Ok(tv.clone()));
+    let t0 = std::time::Instant::now();
+    let mut buf = [0u8; 4];
+    // SAFETY: valid buffer.
+    let r = unsafe { recv(a, buf.as_mut_ptr().cast(), 4, 0) };
+    assert_eq!((r, errno()), (-1, EAGAIN), "SO_RCVTIMEO");
+    assert!(t0.elapsed().as_millis() >= 45);
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b)) };
+    let [a, b] = pair(1);
+    set(a, 21, &tv);
+    let big = vec![0u8; 65536];
+    // fill the buffer until a blocking send gives up
+    let mut sent = 0;
+    loop {
+        // SAFETY: valid buffer.
+        let n = unsafe { send(a, big.as_ptr().cast(), big.len(), 0) };
+        if n < 0 {
+            assert_eq!(errno(), EAGAIN, "SO_SNDTIMEO");
+            break;
+        }
+        sent += n;
+        assert!(sent < 1 << 26, "nothing bounds the buffer");
+    }
+    // SAFETY: our fds.
+    unsafe { (close(a), close(b)) };
+    let l = UnixListener::bind("/tmp/timeo.sock").unwrap();
+    set(l.as_raw_fd(), 20, &tv);
+    assert_eq!(l.accept().unwrap_err().kind(), ErrorKind::WouldBlock, "accept timeout");
+    std::fs::remove_file("/tmp/timeo.sock").unwrap();
 }
 
 /// Sends `data` with one fd attached (SCM_RIGHTS).
@@ -137,6 +366,10 @@ fn poll_while_receiving() {
 
 fn main() {
     poll_while_receiving();
+    accept_right_after_connect();
+    credentials();
+    stream_reads();
+    options();
     // stream over a path; socket file type; errors for missing / non-listening names
     let l = UnixListener::bind("/tmp/a.sock").unwrap();
     let md = std::fs::metadata("/tmp/a.sock").unwrap();

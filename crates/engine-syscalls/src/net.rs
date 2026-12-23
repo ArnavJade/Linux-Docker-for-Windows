@@ -845,10 +845,10 @@ fn sendmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
                 None
             };
             let (ctl, ctllen): (u64, u64) = (read_val(m, msg + 32)?, read_val(m, msg + 40)?);
-            let files = if ctl != 0 && ctllen != 0 {
-                crate::unix::cmsg_fds(p, &copy(m, ctl, ctllen.min(1 << 16) as usize)?)?
+            let (files, creds) = if ctl != 0 && ctllen != 0 {
+                crate::unix::cmsg_parse(p, &copy(m, ctl, ctllen.min(1 << 16) as usize)?)?
             } else {
-                Vec::new()
+                Default::default()
             };
             let blob = if files.is_empty() {
                 Vec::new()
@@ -856,7 +856,7 @@ fn sendmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
                 crate::unix::give_fds(&files)
             };
             let nb = f.nonblock() || flags & MSG_DONTWAIT != 0;
-            u.send(Some(p), &data, &blob, to.as_deref(), nb)
+            u.send_as(Some(p), creds, &data, &blob, to.as_deref(), nb)
         }
         _ => Err(ENOTSOCK),
     }
@@ -1376,12 +1376,15 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
             ok(0)
         }
         54 => {
-            u.setopt(a[1], a[2], &copy(m, a[3], (a[4] as usize).min(256))?);
+            u.setopt(a[1], a[2], &copy(m, a[3], (a[4] as usize).min(256))?)?;
             ok(0)
         }
         55 => {
             let v = u.getopt(a[1], a[2])?;
             let cap: u32 = read_val(m, a[4])?;
+            if (cap as i32) < 0 {
+                return Err(EINVAL);
+            }
             let n = (cap as usize).min(v.len());
             write(m, a[3], &v[..n])?;
             write_val(m, a[4], &(n as u32))?;
