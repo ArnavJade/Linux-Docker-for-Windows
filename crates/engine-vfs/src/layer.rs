@@ -617,7 +617,19 @@ fn extract_entries(
                         w.put_inode(i, &n)?;
                         w.set_dirent(parent, name, i)?;
                     }
-                    // shortcut: hardlink to a file in a lower layer is skipped; resolve against lower layers if an image needs it.
+                    // Not in this layer. Which layers are below is only known at mount
+                    // time: keep the path, the overlay looks it up (`below`).
+                    None => {
+                        let node = Inode {
+                            mode: S_IFREG,
+                            nlink: 1,
+                            data: Data::Inline(split_path(&t)?.join(&b'/')),
+                            ..Default::default()
+                        };
+                        let ino = w.alloc_ino()?;
+                        w.put_inode(ino, &node)?;
+                        w.set_dirent(parent, name, ino)?;
+                    }
                     _ => st.skipped.push(format!(
                         "hardlink {} -> {}",
                         String::from_utf8_lossy(&path),

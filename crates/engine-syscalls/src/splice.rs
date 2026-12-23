@@ -1,7 +1,9 @@
 //! splice(275), tee(276), copy_file_range(326) (A13). vmsplice(278) is writev/readv
 //! (sys.rs). No zero-copy: bytes go through a bounce buffer, the semantics
 //! (which fds are allowed, offset pointers, short counts) follow Linux.
+use crate::events::{EPOLLERR, EPOLLIN, EPOLLOUT, block_on};
 use crate::guest::{read_val, write_val};
+use crate::ring::Pipe;
 use crate::vfs::{Dev, FileKind, OpenFile};
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
@@ -63,8 +65,34 @@ fn off_ptr(p: &Process, f: &OpenFile, ptr: u64) -> R<Option<u64>> {
     Ok(Some(o as u64))
 }
 
-/// Moves up to `len` bytes `inp` -> `out`. A file input advances only by what was
-/// written (like sendfile); bytes taken from a pipe are written whole.
+/// Waits for data in the input pipe and copies it, not consuming; 0 = writer gone.
+fn peek_wait(inp: &Arc<OpenFile>, h: &Pipe, buf: &mut [u8], nb: bool) -> R<usize> {
+    loop {
+        match h.peek(buf)? {
+            Some(n) => return Ok(n),
+            None if nb || inp.nonblock() => return Err(EAGAIN),
+            None if crate::signal::interrupted() => return Err(EINTR),
+            None => block_on(inp, EPOLLIN, None),
+        }
+    }
+}
+
+/// Free bytes of an output pipe, waiting for some: what does not fit stays in the input.
+fn room(out: &Arc<OpenFile>, h: &Pipe, nb: bool) -> R<usize> {
+    loop {
+        let gone = h.poll(EPOLLERR) != 0; // also maps the pipe, before its size is read
+        match h.capacity() - h.len() {
+            0 if gone => return Ok(1), // the write gets its EPIPE
+            0 if nb || out.nonblock() => return Err(EAGAIN),
+            0 if crate::signal::interrupted() => return Err(EINTR),
+            0 => block_on(out, EPOLLOUT, None),
+            n => return Ok(n),
+        }
+    }
+}
+
+/// Moves up to `len` bytes `inp` -> `out`. An input file or pipe gives up only what
+/// was written.
 fn xfer(
     p: &Process,
     inp: &Arc<OpenFile>,
@@ -72,11 +100,29 @@ fn xfer(
     out: &Arc<OpenFile>,
     out_ptr: u64,
     len: usize,
+    nb: bool,
 ) -> R<usize> {
     let (oin, oout) = (off_ptr(p, inp, in_ptr)?, off_ptr(p, out, out_ptr)?);
-    let mut buf = vec![0u8; len.min(CHUNK)];
+    let past_end = |o: u64| o.saturating_add(len as u64) > i64::MAX as u64;
+    if [oin, oout].into_iter().flatten().any(past_end) {
+        return Err(EINVAL);
+    }
+    let mut len = len.min(CHUNK);
+    if len == 0 {
+        return Ok(0);
+    }
+    if let FileKind::Pipe(h) = &out.kind {
+        len = len.min(room(out, h, nb)?);
+    }
+    let mut buf = vec![0u8; len];
     let start = oin.unwrap_or_else(|| *inp.pos.lock().unwrap());
-    let n = if is_file(inp) {
+    let pipe = match &inp.kind {
+        FileKind::Pipe(h) => Some(h),
+        _ => None,
+    };
+    let n = if let Some(h) = pipe {
+        peek_wait(inp, h, &mut buf, nb)?
+    } else if is_file(inp) {
         inp.read(&mut buf, Some(start))?
     } else {
         inp.read(&mut buf, None).map_err(|e| match e {
@@ -93,12 +139,18 @@ fn xfer(
             Ok(0) => break,
             Ok(k) => w += k,
             Err(e) if w == 0 => return Err(e),
-            // shortcut: pipe bytes already read are dropped if a later write fails.
+            // shortcut: what a socket already gave is dropped if a later write fails.
             Err(_) => break,
         }
         if is_file(inp) {
             break; // the unsent rest stays in the file
         }
+    }
+    // shortcut: a second reader of the input pipe can get the same bytes meanwhile.
+    if let Some(h) = pipe
+        && w > 0
+    {
+        h.read(&mut buf[..w], true)?;
     }
     if let Some(o) = oout {
         write_val(&p.mem, out_ptr, &(o + w as u64))?;
@@ -129,13 +181,8 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             {
                 return Err(EINVAL);
             }
-            if let FileKind::Pipe(h) = &inp.kind
-                && a[5] & SPLICE_F_NONBLOCK != 0
-                && h.peek(&mut [0])?.is_none()
-            {
-                return Err(EAGAIN);
-            }
-            ret(xfer(p, &inp, a[1], &out, a[3], a[4] as usize)?)
+            let nb = a[5] & SPLICE_F_NONBLOCK != 0;
+            ret(xfer(p, &inp, a[1], &out, a[3], a[4] as usize, nb)?)
         }
         // tee(fd_in, fd_out, len, flags): copy without consuming
         276 => {
@@ -143,28 +190,21 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             if !inp.readable() || !out.writable() {
                 return Err(EBADF);
             }
-            let (FileKind::Pipe(hi), FileKind::Pipe(_)) = (&inp.kind, &out.kind) else {
+            let (FileKind::Pipe(hi), FileKind::Pipe(ho)) = (&inp.kind, &out.kind) else {
                 return Err(EINVAL);
             };
             if a[3] & !0xf != 0 || same_pipe(&inp, &out) {
                 return Err(EINVAL);
             }
-            let mut buf = vec![0u8; (a[2] as usize).min(CHUNK)];
-            if buf.is_empty() {
+            if a[2] == 0 {
                 return ret(0);
             }
-            let n = loop {
-                match hi.peek(&mut buf)? {
-                    Some(0) => return ret(0), // writer gone: EOF
-                    Some(n) => break n,
-                    None if inp.nonblock() || a[3] & SPLICE_F_NONBLOCK != 0 => {
-                        return Err(EAGAIN);
-                    }
-                    None if crate::signal::interrupted() => return Err(EINTR),
-                    None => crate::events::block_on(&inp, crate::events::EPOLLIN, None),
-                }
-            };
-            ret(out.write(&buf[..n], None)?)
+            let nb = a[3] & SPLICE_F_NONBLOCK != 0;
+            let mut buf = vec![0u8; (a[2] as usize).min(CHUNK).min(room(&out, ho, nb)?)];
+            match peek_wait(&inp, hi, &mut buf, nb)? {
+                0 => ret(0), // writer gone: EOF
+                n => ret(out.write(&buf[..n], None)?),
+            }
         }
         // copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)
         326 => {
@@ -206,7 +246,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             // xfer re-reads and advances the guest offsets (or file positions) each round.
             let (mut done, len) = (0usize, (a[4] as usize).min(16 << 20));
             while done < len {
-                match xfer(p, &inp, a[1], &out, a[3], len - done) {
+                match xfer(p, &inp, a[1], &out, a[3], len - done, false) {
                     Ok(0) => break,
                     Ok(n) => done += n,
                     Err(e) if done == 0 => return Err(e),

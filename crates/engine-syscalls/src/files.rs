@@ -2,12 +2,14 @@
 //! read/write, sendfile, dup, close_range, sync, advice, fallocate. Lengths, counts and
 //! offsets come from the guest: check them before any arithmetic.
 use crate::guest::{self, cstr, drain, fill, read_val, slice, slice_mut, write, write_val};
-use crate::vfs::{FdEntry, FileKind, OpenFile};
+use crate::perm::{S_ISGID, S_ISUID};
+use crate::vfs::{Dev, FdEntry, FileKind, OpenFile, Target};
 use crate::{Flow, Process, R};
 use engine_abi::Iovec;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_cpu::GuestMemory;
+use engine_vfs::inode::Inode;
 use std::os::windows::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -21,6 +23,67 @@ fn ret(v: u64) -> R<Flow> {
     Ok(Flow::Ret(v))
 }
 
+/// Where a program's addresses end (access_ok): a vector beyond it moves nothing.
+const TASK_SIZE: u64 = 0x7fff_ffff_f000;
+
+/// open(dir, O_TMPFILE): a regular file of `dir` without a name; linkat may give it one.
+pub(crate) fn tmpfile(p: &Process, dirfd: u64, path: &[u8], flags: u32, mode: u32) -> R<Flow> {
+    // the flag includes O_DIRECTORY, and the file is there to be written
+    if flags & O_DIRECTORY == 0 || flags & O_CREAT != 0 || flags & O_ACCMODE == O_RDONLY {
+        return Err(EINVAL);
+    }
+    let (mut comps, node) = match p.lookup(dirfd as i32, path, flags & O_NOFOLLOW == 0)? {
+        Target::Ov { comps, node } => (comps, node),
+        Target::OvMissing { .. } => return Err(ENOENT),
+        Target::Virt { .. } => return Err(EOPNOTSUPP),
+    };
+    if !node.inode.is_dir() {
+        return Err(ENOTDIR);
+    }
+    p.may_dir(&comps)?;
+    let (uid, gid) = p.owner();
+    let inode = Inode {
+        mode: S_IFREG | (mode & 0o7777 & !p.umask.load(Ordering::Relaxed)),
+        uid,
+        gid,
+        ..Default::default()
+    };
+    let linkable = flags & O_EXCL == 0;
+    let node = p.vfs.ov.create_unnamed(&comps, inode, linkable)?;
+    // what /proc/self/fd shows of it
+    comps.push(format!("#{} (deleted)", node.ino).into_bytes());
+    let kept = flags & !(O_TMPFILE | O_EXCL | O_TRUNC);
+    let file = p.vfs.open_node_raw(comps, node, kept | O_LARGEFILE)?;
+    let cloexec = flags & O_CLOEXEC != 0;
+    ret(p.fds.lock().unwrap().insert(file, cloexec)? as u64)
+}
+
+/// What a change of a file's content takes from it: file capabilities whoever writes,
+/// set-user-ID and (group-executable) set-group-ID unless the writer has CAP_FSETID.
+pub(crate) fn drop_privs(p: &Process, comps: &[Vec<u8>], node: &engine_vfs::Node) -> R<()> {
+    const CAP_FSETID: u32 = 4;
+    let Some(n) = p.vfs.ov.refresh(comps, node) else {
+        return Ok(());
+    };
+    let mut kill = 0;
+    if !p.cred.lock().unwrap().cap(CAP_FSETID) {
+        kill = n.inode.mode & S_ISUID;
+        if n.inode.mode & 0o010 != 0 {
+            kill |= n.inode.mode & S_ISGID;
+        }
+    }
+    let caps = n.inode.xattrs.iter().any(|(k, _)| k == CAPABILITY);
+    if kill != 0 || caps {
+        p.vfs.ov.set_meta_node(comps, &n, |i| {
+            i.mode &= !kill;
+            i.xattrs.retain(|(k, _)| k != CAPABILITY);
+        })?;
+    }
+    Ok(())
+}
+
+pub(crate) const CAPABILITY: &[u8] = b"security.capability";
+
 /// The guest's iovec array, checked and cut to `MAX_RW` in total.
 pub fn iovecs(mem: &GuestMemory, iov: u64, cnt: u64) -> R<Vec<Iovec>> {
     if cnt > 1024 {
@@ -33,9 +96,37 @@ pub fn iovecs(mem: &GuestMemory, iov: u64, cnt: u64) -> R<Vec<Iovec>> {
         if (v.iov_len as i64) < 0 {
             return Err(EINVAL);
         }
+        if v.iov_base
+            .checked_add(v.iov_len)
+            .is_none_or(|e| e > TASK_SIZE)
+        {
+            return Err(EFAULT);
+        }
         v.iov_len = v.iov_len.min(left);
         left -= v.iov_len;
         out.push(v);
+    }
+    Ok(out)
+}
+
+/// The vector up to the first byte that is not there: a transfer stops at a hole in the
+/// buffers (and moves no file position beyond it), EFAULT only if nothing can move.
+fn up_to_hole(mem: &GuestMemory, vs: &[Iovec], prot: u32) -> R<Vec<Iovec>> {
+    let mut out: Vec<Iovec> = Vec::with_capacity(vs.len());
+    for v in vs {
+        match guest::usable(mem, v.iov_base, v.iov_len as usize, prot) {
+            Ok(n) => {
+                out.push(Iovec {
+                    iov_base: v.iov_base,
+                    iov_len: n as u64,
+                });
+                if (n as u64) < v.iov_len {
+                    break;
+                }
+            }
+            Err(e) if out.iter().all(|v| v.iov_len == 0) => return Err(e),
+            Err(_) => break,
+        }
     }
     Ok(out)
 }
@@ -67,7 +158,18 @@ pub fn rw(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         if !f.readable() {
             return Err(EBADF);
         }
-        fill(&p.mem, a[1], n, f.direct_io(false), |b| f.read(b, off))?
+        let mut done = fill(&p.mem, a[1], n, f.direct_io(false), |b| f.read(b, off))?;
+        // /dev/zero and friends give a large request whole, whatever one bounce holds
+        if matches!(f.kind, FileKind::Dev(Dev::Zero | Dev::Full | Dev::Random)) {
+            while done < n
+                && let Ok(k @ 1..) = fill(&p.mem, a[1] + done as u64, n - done, false, |b| {
+                    f.read(b, off)
+                })
+            {
+                done += k;
+            }
+        }
+        done
     } else {
         if !f.writable() {
             return Err(EBADF);
@@ -134,6 +236,8 @@ pub(crate) fn transfer(
     off: Option<u64>,
     is_write: bool,
 ) -> R<u64> {
+    let prot = if is_write { PROT_READ } else { PROT_WRITE };
+    let vs = up_to_hole(&p.mem, vs, prot)?;
     let sum: u64 = vs.iter().map(|v| v.iov_len).sum();
     // One operation for the whole vector, as on Linux: a datagram writev is one
     // datagram, a readv returns once some data arrived (not after the first iovec
@@ -142,11 +246,11 @@ pub(crate) fn transfer(
         let mut buf = vec![0u8; sum as usize];
         if is_write {
             let mut at = 0;
-            for v in vs {
+            for v in &vs {
                 let l = v.iov_len as usize;
                 match slice(&p.mem, v.iov_base, l) {
                     Ok(s) => buf[at..at + l].copy_from_slice(s),
-                    // a bad buffer after good ones: a short write
+                    // unmapped meanwhile: a short write
                     Err(_) if at > 0 => break,
                     Err(e) => return Err(e),
                 }
@@ -156,7 +260,7 @@ pub(crate) fn transfer(
         }
         let n = f.read(&mut buf, off)?;
         let mut at = 0;
-        for v in vs {
+        for v in &vs {
             if at >= n {
                 break;
             }
@@ -170,7 +274,7 @@ pub(crate) fn transfer(
         return Ok(at as u64);
     }
     let mut total = 0u64;
-    for v in vs {
+    for v in &vs {
         if v.iov_len == 0 {
             continue;
         }
@@ -466,11 +570,16 @@ pub fn fallocate(p: &Process, a: [u64; 6]) -> R<Flow> {
     {
         return Err(EOPNOTSUPP);
     }
+    if matches!(f.kind, FileKind::Socket(_) | FileKind::Unix(_)) {
+        return Err(ENODEV); // whatever it was opened for
+    }
     if !f.writable() {
         return Err(EBADF);
     }
-    let file = match &f.kind {
-        FileKind::Host { file, .. } => file,
+    let (file, comps, node) = match &f.kind {
+        FileKind::Host {
+            file, comps, node, ..
+        } => (file, comps, node),
         FileKind::Pipe(_) => return Err(ESPIPE),
         _ => return Err(ENODEV),
     };
@@ -487,6 +596,9 @@ pub fn fallocate(p: &Process, a: [u64; 6]) -> R<Flow> {
             return Err(EPERM);
         }
     }
+    drop_privs(p, comps, node)?;
+    // even where nothing changes (KEEP_SIZE), the file counts as written
+    let _ = file.set_modified(std::time::SystemTime::now());
     if punch || zero {
         let zeros = [0u8; 1 << 16];
         let mut at = off as u64;

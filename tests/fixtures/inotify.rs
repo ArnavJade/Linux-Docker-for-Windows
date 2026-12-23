@@ -2,7 +2,8 @@
 // a watched dir, IN_ISDIR, a forked child's change seen by the parent's watch,
 // IN_ONESHOT, rm_watch -> IN_IGNORED, EAGAIN, EINVAL for a short buffer, FIONREAD,
 // epoll readiness, a blocking read woken by a child, and a watched file's
-// ATTRIB/MODIFY/DELETE_SELF + IGNORED. Prints "inotify OK".
+// ATTRIB/MODIFY/DELETE_SELF + IGNORED, the watch in fdinfo, and an overflow as the last
+// event of a queue. Prints "inotify OK".
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
@@ -267,11 +268,59 @@ fn held_by_child() {
     assert_eq!(st, 0);
 }
 
+/// The watch is shown in fdinfo, and a queue that overflows ends in IN_Q_OVERFLOW.
+fn overflow_and_fdinfo() {
+    use std::io::{Read, Seek};
+    const IN_ALL: u32 = 0xfff;
+    const IN_EXCL_UNLINK: u32 = 0x0400_0000;
+    const IN_Q_OVERFLOW: u32 = 0x4000;
+    fs::write("/tmp/loud", "x").unwrap();
+    // SAFETY: plain syscall.
+    let fd = unsafe { inotify_init1(IN_NONBLOCK) };
+    let wd = watch(fd, "/tmp/loud", IN_ALL | IN_EXCL_UNLINK);
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+    let line = info.lines().find(|l| l.starts_with("inotify ")).unwrap();
+    assert!(line.starts_with(&format!("inotify wd:{wd} ino:")), "{line}");
+    let mask = line.split(' ').find_map(|f| f.strip_prefix("mask:"));
+    assert_eq!(
+        u32::from_str_radix(mask.unwrap(), 16),
+        Ok(IN_ALL | IN_EXCL_UNLINK),
+        "{line}"
+    );
+    let mut f = fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/tmp/loud")
+        .unwrap();
+    let mut b = [0u8];
+    // more than max_queued_events (16384), none equal to the one before it
+    for _ in 0..9000 {
+        f.rewind().unwrap();
+        f.read_exact(&mut b).unwrap();
+        f.rewind().unwrap();
+        f.write_all(&b).unwrap();
+    }
+    let mut last = None;
+    loop {
+        let events = drain(fd);
+        let Some(e) = events.last() else { break };
+        assert!(
+            events[..events.len() - 1]
+                .iter()
+                .all(|e| e.1 != IN_Q_OVERFLOW),
+            "overflow is not the last event"
+        );
+        last = Some(e.clone());
+    }
+    assert_eq!(last, Some((-1, IN_Q_OVERFLOW, 0, String::new())));
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("exit") {
         return;
     }
     held_by_child();
+    overflow_and_fdinfo();
     more();
     fs::create_dir_all("/tmp/w").unwrap();
     // SAFETY: plain syscall.

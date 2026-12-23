@@ -128,6 +128,11 @@ pub struct OpenFile {
     pub seals: Option<crate::memfd::Seals>,
     /// Identity for OFD/flock locks (locks.rs).
     pub lock: crate::locks::Desc,
+    /// F_SETLEASE: 0 none, 1 read, 2 write.
+    pub lease: std::sync::atomic::AtomicU8,
+    /// atime was looked at by a read, the set-id bits by a write.
+    atime_done: std::sync::atomic::AtomicBool,
+    privs_done: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for OpenFile {
@@ -177,6 +182,9 @@ impl OpenFile {
             seals: crate::memfd::Seals::of(&kind),
             kind,
             lock: Default::default(),
+            atime_done: Default::default(),
+            privs_done: Default::default(),
+            lease: Default::default(),
         })
     }
     pub fn edges(&self) -> [u32; 2] {
@@ -223,6 +231,13 @@ impl OpenFile {
                 let n = file
                     .seek_read(buf, at)
                     .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+                // shortcut: once per description, not after its own later writes
+                if self.flags.load(Ordering::Relaxed) & O_NOATIME == 0
+                    && !self.atime_done.swap(true, Ordering::Relaxed)
+                    && let Some(p) = crate::inotify::process()
+                {
+                    p.vfs.ov.accessed(node);
+                }
                 if n > 0 {
                     let mask = crate::inotify::IN_ACCESS;
                     crate::inotify::io_event(mask, comps, node.st_ino(), &self.parent_key);
@@ -396,6 +411,14 @@ impl OpenFile {
                     let from = if append { len } else { at };
                     let n = q.write(len, from, buf.len() as u64)?;
                     buf = &buf[..n as usize];
+                }
+                // shortcut: looked at before the first write only; a chmod +s after it
+                // survives the later writes of this description
+                if !buf.is_empty()
+                    && !self.privs_done.swap(true, Ordering::Relaxed)
+                    && let Some(p) = crate::inotify::process()
+                {
+                    crate::files::drop_privs(&p, comps, node)?;
                 }
                 let n = file
                     .seek_write(buf, at)
@@ -772,14 +795,20 @@ impl Vfs {
         Stat {
             st_dev: Overlay::device(n),
             st_ino: n.st_ino(),
-            st_nlink: i.nlink.max(1) as u64,
+            // 1 = not counted, as overlayfs says of a merged directory: a wrong count
+            // would make `find` skip subdirectories
+            st_nlink: if i.is_dir() { 1 } else { i.nlink.max(1) as u64 },
             st_mode: i.mode,
             st_uid: i.uid,
             st_gid: i.gid,
             st_rdev: i.rdev,
             st_size: if i.is_dir() { 4096 } else { size as i64 },
             st_blksize: 4096,
-            st_blocks: size.div_ceil(512) as i64,
+            st_blocks: match i.kind() {
+                S_IFDIR => 8,
+                S_IFLNK => 0, // short links live in the inode
+                _ => blocks(size),
+            },
             st_atime: a.0,
             st_atime_nsec: a.1 as i64,
             st_mtime: m.0,
@@ -896,6 +925,10 @@ impl Vfs {
                 q.resize(file.metadata().map_or(0, |m| m.len()), 0)?;
             }
             file.set_len(0).map_err(|e| crate::memory::len_errno(&e))?;
+            let _ = file.set_modified(std::time::SystemTime::now());
+            if let Some(p) = crate::inotify::process() {
+                crate::files::drop_privs(&p, &comps, &node)?;
+            }
         }
         let kind = FileKind::Host {
             file,
@@ -944,7 +977,13 @@ impl Vfs {
         };
         let mut s = snap.lock().unwrap();
         if s.is_none() {
-            let mut v = vec![(b".".to_vec(), 1, 4u8), (b"..".to_vec(), 1, 4u8)];
+            let (mut dot, mut dotdot) = (1, 1);
+            if let Some(n) = node {
+                let up = &comps[..comps.len().saturating_sub(1)];
+                dot = n.st_ino();
+                dotdot = self.ov.walk(up).map_or(dot, |n| n.st_ino());
+            }
+            let mut v = vec![(b".".to_vec(), dot, 4u8), (b"..".to_vec(), dotdot, 4u8)];
             if let Some(n) = node {
                 for (name, c) in self.ov.readdir(n)? {
                     v.push((name, c.st_ino(), dtype(c.inode.mode)));
@@ -980,6 +1019,12 @@ fn check_dir_flags(flags: u32) -> R<()> {
         return Err(EINVAL);
     }
     Ok(())
+}
+
+/// st_blocks: 512-byte units of whole 4 KiB pages, as ext4 and tmpfs allocate.
+/// shortcut: holes count as allocated (upper files are not NTFS sparse files).
+pub fn blocks(size: u64) -> i64 {
+    (size.div_ceil(4096) * 8) as i64
 }
 
 pub fn now_secs() -> i64 {
@@ -1056,8 +1101,17 @@ pub fn stat_to_statx(s: &Stat) -> Statx {
         tv_nsec: nsec as u32,
         __reserved: 0,
     };
+    // the id of the mount in /proc/self/mountinfo
+    let mnt = match s.st_dev {
+        d if d == engine_vfs::overlay::ROOT_DEV => 1,
+        d if d > engine_vfs::overlay::ROOT_DEV => d - engine_vfs::overlay::ROOT_DEV + 7,
+        _ => 2,
+    };
+    let mut spare = [0; 14];
+    spare[0] = mnt; // stx_mnt_id
     Statx {
-        stx_mask: engine_abi::STATX_BASIC_STATS,
+        stx_mask: engine_abi::STATX_BASIC_STATS | 0x1000, // STATX_MNT_ID
+        __spare: spare,
         stx_blksize: s.st_blksize as u32,
         stx_nlink: s.st_nlink as u32,
         stx_uid: s.st_uid,
