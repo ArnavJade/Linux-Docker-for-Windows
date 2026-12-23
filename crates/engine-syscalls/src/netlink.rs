@@ -373,7 +373,7 @@ impl Netlink {
         while off + 16 <= data.len() {
             let len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
             if len < 16 || off + len > data.len() {
-                return Err(EINVAL);
+                break; // the kernel ignores the rest (iproute2 sends zeros after a request)
             }
             let ty = u16::from_le_bytes([data[off + 4], data[off + 5]]);
             let flags = u16::from_le_bytes([data[off + 6], data[off + 7]]);

@@ -368,7 +368,7 @@ fn netlink() {
     const TRUNC: i32 = 0x20;
     let fd = ok(unsafe { socket(16, 3, 0) }) as i32;
     // struct nlmsghdr + rtgenmsg: RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP
-    let mut req = [0u8; 20];
+    let mut req = [0u8; 64]; // more than the request: zeros behind it are ignored
     req[0] = 20;
     req[4] = 22;
     req[6..8].copy_from_slice(&0x301u16.to_le_bytes());
@@ -390,7 +390,7 @@ fn netlink() {
     };
     let lens = dump(&mut || {
         // SAFETY: valid buffer.
-        ok(unsafe { send(fd, req.as_ptr(), 20, 0) } as i64);
+        ok(unsafe { send(fd, req.as_ptr(), 64, 0) } as i64);
     });
     assert!(lens.len() >= 2 && lens[0] != lens[lens.len() - 1], "{lens:?}");
     let mut p = [0i32; 2];
