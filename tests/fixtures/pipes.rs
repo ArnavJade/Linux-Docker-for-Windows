@@ -32,6 +32,7 @@ unsafe extern "C" {
     fn getrlimit(r: i32, l: *mut [u64; 2]) -> i32;
     fn setrlimit(r: i32, l: *const [u64; 2]) -> i32;
     fn alarm(s: u32) -> u32;
+    fn vmsplice(fd: i32, iov: *const [usize; 2], n: usize, flags: u32) -> isize;
     fn __errno_location() -> *mut i32;
 }
 
@@ -182,6 +183,13 @@ fn capacity() {
         assert_eq!(put(w, &vec![3; 2 << 20]), 1 << 20);
         let mut n = 0;
         while n < 1 << 20 {
+            n += get(r, &mut b);
+        }
+        // vmsplice fills what the pipe holds, not just the default 64 KiB
+        let data = vec![8u8; 200_000];
+        assert_eq!(vmsplice(w, &[data.as_ptr() as usize, data.len()], 1, 0), 200_000);
+        let mut n = 0;
+        while n < 200_000 {
             n += get(r, &mut b);
         }
         assert_eq!(fcntl(w, SETPIPE, 0), 4096);
