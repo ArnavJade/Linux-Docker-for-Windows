@@ -1,6 +1,6 @@
 //! AdvSIMD (NEON) instructions and structure loads/stores. A V register is a u128; lanes are
 //! `es` bits wide. Scalar forms are the vector ones with a single lane.
-//! Not here (and not announced in HWCAP): SHA-512, SHA-3, dot products, half precision
+//! Not here (and not announced in HWCAP): SHA-512, SHA-3, half precision
 //! arithmetic, FRECPE/FRSQRTE/URECPE (SIGILL names them).
 use super::Regs;
 use super::crypto;
@@ -248,6 +248,10 @@ pub fn exec(c: &mut Regs, i: &Insn) -> bool {
             table(c, &f)
         } else if f.scalar && !f.u && !bit(15) && f.bits(10, 2) == 0 && f.size == 0 {
             sha_three(c, &f)
+        } else if !f.scalar && f.size == 2 && f.bits(10, 6) == 0b100101 {
+            let m = c.v[f.rm];
+            dot(c, &f, |k| get(m, k, 32));
+            true
         } else {
             false
         }
@@ -337,6 +341,25 @@ fn same(c: &mut Regs, f: &F) -> bool {
     }
     c.v[f.rd] = r;
     true
+}
+
+/// SDOT, UDOT: each 32-bit lane gathers the products of four bytes.
+fn dot(c: &mut Regs, f: &F, group: impl Fn(u32) -> u64) {
+    let (n, d) = (c.v[f.rn], c.v[f.rd]);
+    c.v[f.rd] = build(f.lanes(32), 32, |k| {
+        let (x, y) = (get(n, k, 32), group(k));
+        let sum: i64 = (0..4)
+            .map(|b| {
+                let byte = |v: u64| (v >> (8 * b)) & 0xff;
+                if f.u {
+                    (byte(x) * byte(y)) as i64
+                } else {
+                    sx(byte(x), 8) * sx(byte(y), 8)
+                }
+            })
+            .sum();
+        get(d, k, 32).wrapping_add(sum as u64)
+    });
 }
 
 /// AESE, AESD, AESMC, AESIMC and, as scalars, SHA1H, SHA1SU1, SHA256SU0.
@@ -945,6 +968,12 @@ fn by_element(c: &mut Regs, f: &F) -> bool {
             put(&mut r, k, es, v);
         }
         c.v[f.rd] = r;
+        return true;
+    }
+    if opc == 14 && f.size == 2 && !f.scalar {
+        // SDOT, UDOT with one group of four bytes for all lanes
+        let group = get(c.v[f.rm], h << 1 | l, 32);
+        dot(c, f, |_| group);
         return true;
     }
     let (es, index, rm) = match f.size {

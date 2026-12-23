@@ -456,14 +456,14 @@ fn op(word: u32, d: u128, n: u128, m: u128) -> u128 {
 
 const AESE: u32 = 0x4e28_4820;
 const AESD: u32 = 0x4e28_5820;
-const AESMC: u32 = 0x4e28_6800;
+const AESMC: u32 = 0x4e28_6820; // v0 from v1
 const AESIMC: u32 = 0x4e28_7800;
 
 /// AES-128 round keys, SubWord done by AESE (ShiftRows leaves equal columns alone).
 fn round_keys(key: u128) -> [u128; 11] {
     let mut w = [0u32; 44];
-    for i in 0..4 {
-        w[i] = (key >> (32 * i)) as u32;
+    for (i, word) in w.iter_mut().take(4).enumerate() {
+        *word = (key >> (32 * i)) as u32;
     }
     let mut rcon = 1u32;
     for i in 4..44 {
@@ -481,9 +481,8 @@ fn round_keys(key: u128) -> [u128; 11] {
 fn encrypt(key: u128, block: u128) -> u128 {
     let k = round_keys(key);
     let mut s = block;
-    for r in 0..9 {
-        // AESMC v0, v0 takes what op() passes as v0
-        s = op(AESMC, op(AESE, s, k[r], 0), 0, 0);
+    for &round in &k[..9] {
+        s = op(AESMC, 0, op(AESE, s, round, 0), 0);
     }
     op(AESE, s, k[9], 0) ^ k[10]
 }
@@ -712,4 +711,21 @@ fn fused_compare_and_branch() {
             }
         }
     }
+}
+
+/// SDOT and UDOT, by vector and by element, on top of what the lane already holds.
+#[test]
+fn dot_products() {
+    // lane k of v1 is four bytes of value k + 1; v2 holds -1, 2, 3, 4 in every lane
+    let n = s4([0x0101_0101, 0x0202_0202, 0x0303_0303, 0x0404_0404]);
+    let m = s4([0x0403_02ff; 4]);
+    let acc = s4([100; 4]);
+    let signed = s4([108, 116, 124, 132]); // -1 + 2 + 3 + 4 = 8
+    let unsigned = s4([364, 628, 892, 1156]); // 255 + 2 + 3 + 4 = 264
+    assert_eq!(op(0x4e82_9420, acc, n, m), signed); // sdot v0.4s, v1.16b, v2.16b
+    assert_eq!(op(0x6e82_9420, acc, n, m), unsigned); // udot
+    // by element: only group 3 counts
+    let last = m & !(u128::MAX >> 32);
+    assert_eq!(op(0x4fa2_e820, acc, n, last), signed); // sdot v0.4s, v1.16b, v2.4b[3]
+    assert_eq!(op(0x6fa2_e820, acc, n, last), unsigned);
 }

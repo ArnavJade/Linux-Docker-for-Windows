@@ -24,9 +24,9 @@ use windows_sys::Win32::System::Memory::*;
 
 pub(crate) use mem::fixup;
 
-/// AT_HWCAP: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, LSE atomics and the ID registers.
-/// Nothing that is not here.
-pub const HWCAP: u64 = 1 | 1 << 1 | 0xf << 3 | 1 << 7 | 1 << 8 | 1 << 11;
+/// AT_HWCAP: FP, ASIMD, AES, PMULL, SHA1, SHA2, CRC32, LSE atomics, the ID registers and
+/// the dot products. Nothing that is not here.
+pub const HWCAP: u64 = 1 | 1 << 1 | 0xf << 3 | 1 << 7 | 1 << 8 | 1 << 11 | 1 << 20;
 
 /// The guest's registers.
 #[derive(Clone)]
@@ -156,8 +156,8 @@ impl Regs {
             r if r == id(3, 0, 0, 0, 0) => 0x410f_d034, // MIDR_EL1: a Cortex-A53
             r if r == id(3, 0, 0, 0, 5) => 0x8000_0000, // MPIDR_EL1
             r if r == id(3, 0, 0, 0, 6) => 0,
-            // atomics, CRC32, SHA-256, SHA-1, AES with PMULL
-            ISAR0 => 2 << 20 | 1 << 16 | 1 << 12 | 1 << 8 | 2 << 4,
+            // dot product, atomics, CRC32, SHA-256, SHA-1, AES with PMULL
+            ISAR0 => 1 << 44 | 2 << 20 | 1 << 16 | 1 << 12 | 1 << 8 | 2 << 4,
             PFR0 => 0x11, // EL0 and EL1 in AArch64, FP and AdvSIMD
             ID_FIRST..=ID_LAST => 0,
             _ => return None,
