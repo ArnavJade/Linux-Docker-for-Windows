@@ -691,6 +691,16 @@ impl Process {
                 write_val(&self.mem, arg, &(left.min(i32::MAX as u64) as i32))?;
                 ok(0)
             }
+            // SIOCGSTAMP, SIOCGSTAMPNS
+            0x8906 | 0x8907 if matches!(&f.kind, FileKind::Socket(s) if s.ty == 2) => {
+                let FileKind::Socket(s) = &f.kind else {
+                    return Err(ENOTTY);
+                };
+                let ns = s.dgram.stamp()?;
+                let frac = ns % 1_000_000_000 / if req == 0x8906 { 1000 } else { 1 };
+                write_val(&self.mem, arg, &[ns / 1_000_000_000, frac])?;
+                ok(0)
+            }
             // TIOCOUTQ (SIOCOUTQ)
             0x5411 if matches!(f.kind, FileKind::Unix(_)) => {
                 let FileKind::Unix(u) = &f.kind else {

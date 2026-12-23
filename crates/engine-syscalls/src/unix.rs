@@ -68,7 +68,7 @@ const NO_CRED: Cred = [0, 65534, 65534];
 const BUF_MAX: u32 = 212_992;
 const MSG_PEEK: u32 = 2;
 const MSG_TRUNC: u32 = 0x20;
-const MSG_CTRUNC: u32 = 8;
+pub(crate) const MSG_CTRUNC: u32 = 8;
 const MSG_DONTWAIT: u32 = 0x40;
 const MSG_WAITALL: u32 = 0x100;
 const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
@@ -2293,6 +2293,23 @@ fn check_creds(p: &Process, [pid, uid, gid]: Cred) -> R<()> {
     Ok(())
 }
 
+/// Appends a control message to `out`, `cap` bytes at most. As Linux's put_cmsg: what does not
+/// fit is cut off, header and all if need be; false then.
+pub(crate) fn put_cmsg(cap: usize, level: i32, ty: i32, data: &[u8], out: &mut Vec<u8>) -> bool {
+    let room = cap - out.len();
+    let len = (16 + data.len()).min(room);
+    if len < 16 {
+        return false;
+    }
+    let end = out.len() + ((len + 7) & !7).min(room);
+    out.extend_from_slice(&(len as u64).to_le_bytes());
+    out.extend_from_slice(&level.to_le_bytes());
+    out.extend_from_slice(&ty.to_le_bytes());
+    out.extend_from_slice(&data[..len - 16]);
+    out.resize(end, 0);
+    len == 16 + data.len()
+}
+
 /// Builds recvmsg ancillary data into `cap` bytes; returns (bytes, msg_flags).
 /// Received files are installed in the fd table.
 pub fn cmsg_build(
@@ -2304,21 +2321,7 @@ pub fn cmsg_build(
 ) -> R<(Vec<u8>, u32)> {
     let mut out = Vec::new();
     let mut mflags = 0;
-    // As put_cmsg: what does not fit is cut off, header and all if need be; false then.
-    let push = |ty: i32, data: &[u8], out: &mut Vec<u8>| {
-        let room = cap - out.len();
-        let len = (16 + data.len()).min(room);
-        if len < 16 {
-            return false;
-        }
-        let end = out.len() + ((len + 7) & !7).min(room);
-        out.extend_from_slice(&(len as u64).to_le_bytes());
-        out.extend_from_slice(&1i32.to_le_bytes());
-        out.extend_from_slice(&ty.to_le_bytes());
-        out.extend_from_slice(&data[..len - 16]);
-        out.resize(end, 0);
-        len == 16 + data.len()
-    };
+    let push = |ty: i32, data: &[u8], out: &mut Vec<u8>| put_cmsg(cap, 1, ty, data, out);
     if passcred {
         let c: Vec<u8> = r.cred.iter().flat_map(|v| v.to_le_bytes()).collect();
         if !push(SCM_CREDENTIALS, &c, &mut out) {

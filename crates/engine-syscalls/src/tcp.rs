@@ -88,6 +88,21 @@ impl Conn {
         self.st.load(SeqCst)
     }
 
+    /// An error that the next call reports.
+    pub(crate) fn fail(&self, e: i32) {
+        self.err.store(e, SeqCst);
+        self.changed();
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.err.load(SeqCst) != 0
+    }
+
+    /// The error to report, once.
+    pub(crate) fn pending(&self) -> Option<i32> {
+        Some(self.err.swap(0, SeqCst)).filter(|&e| e != 0)
+    }
+
     fn changed(&self) {
         self.epoch.fetch_add(1, SeqCst);
         self.wake.notify();
@@ -250,6 +265,9 @@ impl Sock {
     /// SO_ERROR
     pub(crate) fn take_error(&self) -> i32 {
         self.settle();
+        if self.ty == 2 && self.conn.get() == UP {
+            self.sift();
+        }
         self.conn.err.swap(0, SeqCst)
     }
 
@@ -278,6 +296,7 @@ impl Sock {
     pub(crate) fn quiet(&self) -> bool {
         !self.conn.rd_shut.load(SeqCst)
             && (self.ty != 1 || !matches!(self.conn.get(), NEW | DEAD | REFUSED))
+            && (self.ty == 1 || !self.conn.failed())
             && self.redial().is_none()
     }
 
@@ -419,7 +438,7 @@ impl Sock {
 
     /// Back to an unconnected socket with the same options, and the same name if the guest
     /// chose its port (a listener keeps any port, its connections hold it on Linux).
-    fn renew(&self) {
+    pub(crate) fn renew(&self) {
         let listener = self.conn.get() == LISTENING;
         let domain = if self.is_v6() { 10 } else { 2 };
         let Ok(new) = Sock::new(domain, self.ty, 0) else {

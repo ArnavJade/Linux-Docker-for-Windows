@@ -7,6 +7,7 @@ use crate::R;
 use crate::net::Sock;
 use engine_abi::errno::*;
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering::Relaxed;
 use windows_sys::Win32::Networking::WinSock as ws;
 
@@ -20,6 +21,7 @@ const GROUP: u32 = u32::MAX;
 const TIMES: u32 = u32::MAX - 1;
 /// The connection's state (tcp.rs) in a fork copy.
 const STATE: u32 = u32::MAX - 2;
+const ANY: (Ipv4Addr, i32) = (Ipv4Addr::UNSPECIFIED, 0);
 const WMEM_MAX: u32 = 212_992;
 
 /// A timeout of a negative tv_sec: do not block.
@@ -50,8 +52,8 @@ fn boolean(level: u32, name: u32) -> bool {
     match level {
         SOL_SOCKET => matches!(name, 2 | 5 | 6 | 9 | 10 | 11 | 15 | 16 | 29 | 34 | 35),
         TCP => matches!(name, 1 | 3),
-        IP => matches!(name, 3 | 6 | 8 | 11 | 12 | 13),
-        IPV6 => matches!(name, 25 | 26 | 49 | 51 | 66),
+        IP => matches!(name, 3 | 6 | 8 | 11 | 12 | 13 | 20),
+        IPV6 => matches!(name, 25 | 26 | 49 | 51 | 66 | 74),
         _ => false,
     }
 }
@@ -91,11 +93,12 @@ impl Sock {
             (IPV6, 18) => (41, 10),              // IPV6_MULTICAST_HOPS
             (IPV6, 19) => (41, 11),              // IPV6_MULTICAST_LOOP
             (IPV6, 26) => (41, 27),              // IPV6_V6ONLY
+            (IPV6, 67) => (41, 39),              // IPV6_TCLASS
             _ => return None,
         })
     }
 
-    fn win_set(&self, level: i32, name: i32, val: &[u8]) -> R<()> {
+    pub(crate) fn win_set(&self, level: i32, name: i32, val: &[u8]) -> R<()> {
         // SAFETY: valid socket; `val` is that long.
         let r = unsafe { ws::setsockopt(self.s(), level, name, val.as_ptr(), val.len() as i32) };
         if r != 0 {
@@ -143,8 +146,9 @@ impl Sock {
         self.opts.lock().unwrap().insert((level, name), v.to_vec());
     }
 
-    /// Join or leave the group `addr`; EADDRINUSE and EADDRNOTAVAIL as Linux.
-    fn membership(&self, join: bool, addr: &[u8]) -> R<()> {
+    /// Join or leave the group `addr` on the interface with that address and index (IPv4;
+    /// 0 = any); EADDRINUSE and EADDRNOTAVAIL as Linux.
+    fn membership(&self, join: bool, addr: &[u8], by: (Ipv4Addr, i32)) -> R<()> {
         let multicast = match addr.len() {
             4 => addr[0] & 0xf0 == 0xe0,
             _ => addr[0] == 0xff,
@@ -152,7 +156,9 @@ impl Sock {
         if !multicast {
             return Err(EINVAL);
         }
-        let h = addr.iter().fold(0u32, |h, &b| h.rotate_left(5) ^ b as u32);
+        let index = by.1.to_le_bytes();
+        let all = addr.iter().chain(&index);
+        let h = all.fold(0u32, |h, &b| h.rotate_left(5) ^ b as u32);
         let mut o = self.opts.lock().unwrap();
         if join == o.contains_key(&(GROUP, h)) {
             return Err(if join { EADDRINUSE } else { EADDRNOTAVAIL });
@@ -161,7 +167,7 @@ impl Sock {
         // container's), so no multicast arrives; TCP sockets only remember, as on Linux.
         if self.ty == 2 && crate::bridge::net().is_none() {
             let mut req = addr.to_vec();
-            req.extend_from_slice(&[0; 4]); // any interface
+            req.extend_from_slice(&by.0.octets());
             let (level, name) = match addr.len() {
                 4 => (0, if join { 12 } else { 13 }),
                 _ => (41, if join { 12 } else { 13 }),
@@ -182,6 +188,9 @@ impl Sock {
             return Err(ENOPROTOOPT);
         }
         let part = |from: usize, n: usize| val.get(from..from + n).ok_or(EINVAL);
+        // an address, and an interface's number (0 if there is no room for one)
+        let ip = |b: &[u8]| Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+        let index = |at| part(at, 4).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap()));
         match (level, name) {
             (SOL_SOCKET, 20 | 21) => {
                 let ms = match timeout(val)? {
@@ -231,19 +240,27 @@ impl Sock {
                 part(0, 20)?;
                 return Err(EPROTO);
             }
-            (IP, 35 | 36) => return self.membership(name == 35, part(0, 4)?),
-            (IPV6, 20 | 21) => return self.membership(name == 20, part(0, 16)?),
+            (IP, 35 | 36) => {
+                let (group, by) = (part(0, 4)?, ip(part(4, 4)?));
+                let by = crate::udp::interface(by, index(8));
+                return self.membership(name == 35, group, by.ok_or(ENODEV)?);
+            }
+            (IPV6, 20 | 21) => return self.membership(name == 20, part(0, 16)?, ANY),
             // MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP: {u32 interface; pad; sockaddr_storage}
-            (IP, 42 | 45) => return self.membership(name == 42, part(12, 4)?),
-            (IPV6, 42 | 45) => return self.membership(name == 42, part(16, 16)?),
+            (IP, 42 | 45) => {
+                let by = crate::udp::interface(ANY.0, index(0)).ok_or(ENODEV)?;
+                return self.membership(name == 42, part(12, 4)?, by);
+            }
+            (IPV6, 42 | 45) => return self.membership(name == 42, part(16, 16)?, ANY),
             (IP, 32) => {
                 // IP_MULTICAST_IF: in_addr, or ip_mreq(n) with the address second
                 let at = if val.len() >= 8 { 4 } else { 0 };
-                let ip = part(at, 4)?.to_vec();
+                let addr = part(at, 4)?;
+                let by = crate::udp::interface(ip(addr), index(8)).ok_or(EADDRNOTAVAIL)?;
                 if crate::bridge::net().is_none() {
-                    self.win_set(0, 9, &ip)?;
+                    self.win_set(0, 9, &by.0.octets())?;
                 }
-                self.keep(level, name, &ip);
+                self.keep(level, name, addr);
                 return Ok(());
             }
             _ => {}
@@ -317,7 +334,7 @@ impl Sock {
         if let Some((w, n)) = Sock::winsock(level, name) {
             let r = self.win_set(w, n, &v.to_le_bytes());
             // hints: Windows takes fewer values
-            if (level, name) != (IP, 1) {
+            if !matches!((level, name), (IP, 1) | (IPV6, 67)) {
                 r?;
             }
         }
@@ -335,6 +352,10 @@ impl Sock {
                 }
             }
             (TCP, 1) if v != 0 => self.flush()?,
+            (SOL_SOCKET, 29 | 35)
+            | (IP, 8 | 12 | 13 | 20)
+            | (IPV6, 49 | 51 | 66 | 74)
+            | (TCP, 36) => self.ask_control(),
             _ => {}
         }
         Ok(())
@@ -389,11 +410,7 @@ impl Sock {
         let connected = || self.name(true).is_ok();
         let v = match (level, name) {
             (SOL_SOCKET, 3) => self.ty as i32, // SO_TYPE
-            (SOL_SOCKET, 4) if self.ty == 1 => self.take_error(),
-            (SOL_SOCKET, 4) => match self.win_get(0xffff, 0x1007)? {
-                0 => 0,
-                e => crate::net::map_err(e),
-            },
+            (SOL_SOCKET, 4) => self.take_error(),
             (SOL_SOCKET, 38) => match self.ty {
                 1 => 6,
                 2 => 17,
@@ -466,6 +483,7 @@ impl Sock {
                 let _ = self.win_set(w, n, &v.to_le_bytes());
             }
         }
+        self.ask_control();
         if self.share.lock().unwrap().is_some() {
             let _ = self.win_set(0xffff, 4, &1i32.to_le_bytes());
         }
@@ -509,6 +527,8 @@ impl Sock {
                 .is_some_and(|v| v.first().is_some_and(|&b| b != 0))
         });
         self.corked.store(cork, Relaxed);
+        drop(opts);
+        self.ask_control();
     }
 
     /// accept(): Linux gives the new socket its listener's options, not its groups.
@@ -522,19 +542,30 @@ impl Sock {
     /// port if both asked to (SO_REUSEPORT, for UDP also SO_REUSEADDR). Windows allows it only
     /// if both carry SO_REUSEADDR, which on its own would let a container take a port from any
     /// host service: only a port that is free, or held by such a socket of ours, gets it.
+    /// Two UDP sockets must have one of the two options in common.
     /// shortcut: Winsock does not balance the load between the sharing sockets.
     pub(crate) fn bind_shared(&self, addr: &[u8], bind: impl FnOnce() -> R<()>) -> R<()> {
-        let shares =
-            self.flag(SOL_SOCKET, 15) != 0 || self.ty == 2 && self.flag(SOL_SOCKET, 2) != 0;
-        if !shares || addr.len() < 8 {
-            return bind();
-        }
-        let name = |port: u16| {
+        let (port, addr_too) = (
+            self.flag(SOL_SOCKET, 15) != 0,
+            self.ty == 2 && self.flag(SOL_SOCKET, 2) != 0,
+        );
+        let how = match (port, addr_too) {
+            _ if addr.len() < 8 => return bind(),
+            (false, false) => return bind(),
+            (true, false) => "p",
+            (false, true) => "a",
+            (true, true) => "ap",
+        };
+        let name = |port: u16, how: &str| {
             let ip: String = addr[4..].iter().map(|b| format!("{b:02x}")).collect();
-            format!("Local\\winlinux-share-{}-{port}-{ip}", self.ty)
+            format!("Local\\winlinux-share-{}-{port}-{ip}-{how}", self.ty)
         };
         let asked = u16::from_be_bytes([addr[2], addr[3]]);
-        if asked != 0 && !crate::bridge::held(&name(asked)) {
+        let held = |how| asked != 0 && crate::bridge::held(&name(asked, how));
+        if how == "p" && held("a") || how == "a" && held("p") {
+            return Err(EADDRINUSE);
+        }
+        if asked != 0 && !["p", "a", "ap"].into_iter().any(held) {
             let probe = Sock::new(if self.is_v6() { 10 } else { 2 }, self.ty, 0)?;
             // SAFETY: valid socket and sockaddr buffer.
             if unsafe { ws::bind(probe.s(), addr.as_ptr() as _, addr.len() as i32) } != 0 {
@@ -549,7 +580,7 @@ impl Sock {
             let a = self.name(false)?;
             u16::from_be_bytes([a[2], a[3]])
         };
-        *self.share.lock().unwrap() = crate::bridge::hold(&name(real));
+        *self.share.lock().unwrap() = crate::bridge::hold(&name(real, how));
         Ok(())
     }
 }

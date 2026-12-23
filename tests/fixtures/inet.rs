@@ -25,10 +25,24 @@ unsafe extern "C" {
     fn send(fd: i32, b: *const u8, n: usize, fl: i32) -> isize;
     fn recv(fd: i32, b: *mut u8, n: usize, fl: i32) -> isize;
     fn sendto(fd: i32, b: *const u8, n: usize, fl: i32, a: *const u8, l: u32) -> isize;
+    fn sendmsg(fd: i32, m: *const Msg, fl: i32) -> isize;
+    fn recvmsg(fd: i32, m: *mut Msg, fl: i32) -> isize;
+    fn ioctl(fd: i32, r: u64, v: *mut u8) -> i32;
     fn shutdown(fd: i32, how: i32) -> i32;
     fn close(fd: i32) -> i32;
     fn poll(p: *mut PollFd, n: u64, ms: i32) -> i32;
     fn __errno_location() -> *mut i32;
+}
+
+#[repr(C)]
+struct Msg {
+    name: *mut u8,
+    namelen: u32,
+    iov: *mut (*mut u8, usize),
+    iovlen: usize,
+    ctl: *mut u8,
+    ctllen: usize,
+    flags: i32,
 }
 
 const STREAM: i32 = 1;
@@ -172,6 +186,43 @@ impl Fd {
         let linger = [1i32, 0];
         ok(unsafe { setsockopt(self.0, 1, 13, linger.as_ptr().cast(), 8) });
     }
+}
+
+/// (level, type, data) of each control message
+type Ctl = Vec<(i32, i32, Vec<u8>)>;
+
+/// recvmsg with room for `cap` bytes of control messages: (length or -errno, flags, messages)
+fn take(fd: &Fd, cap: usize, flags: i32) -> (i32, i32, Ctl) {
+    let (mut b, mut c) = ([0u8; 512], [0u64; 64]);
+    let mut iov = (b.as_mut_ptr(), b.len());
+    let ctl = c.as_mut_ptr().cast();
+    let (name, namelen, iov, iovlen) = (std::ptr::null_mut(), 0, &raw mut iov, 1);
+    let mut m = Msg { name, namelen, iov, iovlen, ctl, ctllen: cap, flags: 0 };
+    let n = r(unsafe { recvmsg(fd.0, &mut m, flags) } as i64);
+    let c: Vec<u8> = c.iter().flat_map(|w| w.to_ne_bytes()).collect();
+    let (mut out, mut at) = (Vec::new(), 0);
+    while n >= 0 && at + 16 <= m.ctllen {
+        let int = |i: usize| i32::from_ne_bytes(c[at + i..at + i + 4].try_into().unwrap());
+        let len = int(0) as usize;
+        out.push((int(8), int(12), c[at + 16..at + len].to_vec()));
+        at += (len + 7) & !7;
+    }
+    (n, m.flags, out)
+}
+
+/// sendmsg of "abc" with one control message
+fn give(fd: &Fd, to: &[u8], level: i32, ty: i32, data: &[u8]) -> i32 {
+    let mut c = vec![0u8; 16 + ((data.len() + 7) & !7)];
+    c[..8].copy_from_slice(&(16 + data.len()).to_ne_bytes());
+    c[8..12].copy_from_slice(&level.to_ne_bytes());
+    c[12..16].copy_from_slice(&ty.to_ne_bytes());
+    c[16..16 + data.len()].copy_from_slice(data);
+    let mut b = *b"abc";
+    let mut iov = (b.as_mut_ptr(), 3);
+    let (name, namelen) = (to.as_ptr() as *mut u8, to.len() as u32);
+    let (ctl, ctllen, iovlen) = (c.as_mut_ptr(), c.len(), 1);
+    let m = Msg { name, namelen, iov: &mut iov, iovlen, ctl, ctllen, flags: 0 };
+    r(unsafe { sendmsg(fd.0, &m, 0) } as i64)
 }
 
 fn nap(ms: u64) {
@@ -634,6 +685,264 @@ fn datagrams() {
     assert_eq!((v.recv(0), v.recv(DONTWAIT)), (5, -EAGAIN));
 }
 
+/// Associations: made, changed and dissolved; errors of the peer.
+fn associations() {
+    let v = Fd::new(DGRAM);
+    ok(v.bind(0));
+    let mut six = [0u8; 28];
+    six[0] = 10;
+    let unspec = |s: &Fd| r(unsafe { connect(s.0, [0u8; 16].as_ptr(), 2) });
+    // a name that was not asked for goes with the peer, one from bind() stays
+    let u = Fd::new(DGRAM);
+    assert_eq!(u.port(), 0);
+    ok(u.connect(v.port()));
+    assert_ne!(u.port(), 0);
+    ok(unspec(&u));
+    assert_eq!((u.port(), u.peer()), (0, -ENOTCONN));
+    let other = Fd::new(DGRAM);
+    ok(other.bind(0));
+    let p = other.port();
+    drop(other);
+    ok(u.bind(p));
+    ok(u.connect(v.port()));
+    ok(unspec(&u));
+    assert_eq!((u.port(), u.peer()), (p, -ENOTCONN));
+    ok(u.connect(0));
+    assert_eq!(u.peer(), -ENOTCONN);
+
+    // nobody there: the next call says so, once
+    let u = Fd::new(DGRAM);
+    ok(u.connect(v.port()));
+    drop(v);
+    for by_send in [true, false] {
+        assert_eq!((u.send(4), u.poll(0, 2000)), (4, ERR));
+        let e = if by_send { u.send(4) } else { u.recv(0) };
+        assert_eq!((e, u.error()), (-ECONNREFUSED, 0));
+        assert_eq!(u.recv(DONTWAIT), -EAGAIN);
+    }
+    ok(u.send(4));
+    assert_eq!((u.poll(IN, 2000), u.error(), u.poll(IN, 0)), (ERR, ECONNREFUSED, 0));
+    ok(u.send(4));
+    assert_eq!(blocked_or(|| u.recv(0)), -ECONNREFUSED);
+
+    // FIONREAD: the size of the next datagram
+    let (a, b) = (Fd::new(DGRAM), Fd::new(DGRAM));
+    ok(a.bind(0));
+    ok(b.connect(a.port()));
+    let size = || {
+        let mut n = -1i32;
+        ok(unsafe { ioctl(a.0, 0x541b, (&raw mut n).cast()) });
+        n
+    };
+    assert_eq!(size(), 0);
+    ok(b.send(7));
+    ok(b.send(5));
+    assert_eq!(a.poll(IN, 2000), IN);
+    nap(20);
+    assert_eq!(size(), 7);
+    let stamp = |fd: &Fd| {
+        let mut t = [0i64; 2];
+        let e = r(unsafe { ioctl(fd.0, 0x8906, t.as_mut_ptr().cast()) }); // SIOCGSTAMP
+        (e, t[0] > 1_700_000_000)
+    };
+    assert_eq!((stamp(&a), a.recv(0), stamp(&a)), ((-2, false), 7, (0, true)));
+}
+
+fn blocked_or(f: impl FnOnce() -> i32) -> i32 {
+    let t0 = Instant::now();
+    let v = f();
+    assert!(t0.elapsed() < Duration::from_secs(3), "late");
+    v
+}
+
+/// What recvmsg tells beside the data, and sendmsg takes.
+fn control() {
+    let (a, b) = (Fd::new(DGRAM), Fd::new(DGRAM));
+    ok(a.bind(0));
+    ok(b.connect(a.port()));
+    let got = |cap| {
+        assert_eq!(a.poll(IN, 2000), IN);
+        take(&a, cap, 0)
+    };
+    ok(b.send(3));
+    assert_eq!(got(200), (3, 0, vec![]));
+    for name in [8, 12, 13, 20] {
+        ok(a.set(0, name, 1)); // IP_PKTINFO, RECVTTL, RECVTOS, RECVORIGDSTADDR
+        assert_eq!(a.get(0, name), 1);
+    }
+    ok(b.set(0, 2, 21));
+    ok(b.set(0, 1, 0x10));
+    ok(b.send(3));
+    let info = [[1, 0, 0, 0], [127, 0, 0, 1], [127, 0, 0, 1]].concat();
+    let int = |v: i32| v.to_ne_bytes().to_vec();
+    let all = |ttl, tos| {
+        vec![
+            (0, 8, info.clone()),
+            (0, 2, int(ttl)),
+            (0, 1, vec![tos]),
+            (0, 20, sa(a.port()).to_vec()),
+        ]
+    };
+    assert_eq!(got(200), (3, 0, all(21, 0x10)));
+    // too little room: cut, and said so
+    ok(b.send(3));
+    let (n, flags, c) = got(32 + 16 + 2);
+    assert_eq!((n, flags, c), (3, 8, vec![all(0, 0)[0].clone(), (0, 2, vec![21, 0])]));
+    // for one datagram only
+    assert_eq!(give(&b, &[], 0, 2, &int(33)), 3);
+    assert_eq!(got(200), (3, 0, all(33, 0x10)));
+    assert_eq!(give(&b, &[], 0, 1, &[0x20]), 3);
+    assert_eq!(got(200), (3, 0, all(21, 0x20)));
+    let from = Fd::new(DGRAM);
+    assert_eq!(give(&from, &sa(a.port()), 0, 8, &info), 3); // by way of lo, from 127.0.0.1
+    assert_eq!(got(16 + 12).2, [(0, 8, info.clone())]);
+    for (level, ty, data) in [(0, 2, int(0)), (0, 2, vec![1]), (0, 99, int(1)), (0, 1, vec![])] {
+        assert_eq!(give(&b, &[], level, ty, &data), -EINVAL, "{level}/{ty}");
+    }
+    for name in [8, 12, 13, 20] {
+        ok(a.set(0, name, 0));
+    }
+    ok(a.set(1, 29, 1)); // SO_TIMESTAMP
+    ok(b.send(3));
+    let (_, _, c) = got(200);
+    assert_eq!((c.len(), c[0].0, c[0].1, c[0].2.len()), (1, 1, 29, 16));
+    assert!(i64::from_ne_bytes(c[0].2[..8].try_into().unwrap()) > 1_700_000_000);
+
+    // IPv6 sockets, reached by both families
+    let a = Fd(ok(unsafe { socket(10, DGRAM, 0) }));
+    let mut any = [0u8; 28];
+    any[0] = 10;
+    ok(unsafe { bind(a.0, any.as_ptr(), 28) });
+    for name in [49, 51, 66] {
+        ok(a.set(41, name, 1)); // IPV6_RECVPKTINFO, RECVHOPLIMIT, RECVTCLASS
+    }
+    ok(b.connect(a.port()));
+    ok(b.send(3));
+    assert_eq!(a.poll(IN, 2000), IN);
+    let mut info = vec![0u8; 20];
+    info[10..16].copy_from_slice(&[0xff, 0xff, 127, 0, 0, 1]);
+    info[16] = 1;
+    assert_eq!(take(&a, 200, 0), (3, 0, vec![(41, 50, info.clone())]));
+    let c = Fd(ok(unsafe { socket(10, DGRAM, 0) }));
+    let mut to = any;
+    to[2..4].copy_from_slice(&a.port().to_be_bytes());
+    to[23] = 1;
+    ok(c.set(41, 67, 0x20));
+    if r(unsafe { connect(c.0, to.as_ptr(), 28) }) == 0 {
+        assert_eq!(give(&c, &[], 41, 52, &int(42)), 3);
+        assert_eq!(a.poll(IN, 2000), IN);
+        info[..16].fill(0);
+        info[15] = 1;
+        let want = vec![(41, 50, info), (41, 52, int(42)), (41, 67, int(0x20))];
+        assert_eq!(take(&a, 200, 0), (3, 0, want));
+    }
+
+    // TCP_INQ: what is left to read
+    let (c, a) = pair();
+    ok(a.set(6, 36, 1));
+    ok(c.send(600));
+    while a.recv(2 | DONTWAIT) < 600 {
+        nap(1);
+    }
+    assert_eq!(take(&a, 200, 0), (512, 0, vec![(6, 36, int(88))]));
+}
+
+/// SO_REUSEADDR and SO_REUSEPORT share a UDP port only with their like.
+fn sharing() {
+    const ADDR: &[i32] = &[2];
+    const PORT: &[i32] = &[15];
+    const BOTH: &[i32] = &[2, 15];
+    let new = |how: &[i32], port| {
+        let s = Fd::new(DGRAM);
+        for &h in how {
+            ok(s.set(1, h, 1));
+        }
+        let e = s.bind(port);
+        (s, e)
+    };
+    for (one, two, can) in [
+        (ADDR, ADDR, true),
+        (PORT, PORT, true),
+        (ADDR, PORT, false),
+        (PORT, ADDR, false),
+        (BOTH, ADDR, true),
+        (BOTH, PORT, true),
+    ] {
+        let (a, _) = new(one, 0);
+        let p = a.port();
+        let want = if can { 0 } else { -EADDRINUSE };
+        let b = new(two, p);
+        assert_eq!(b.1, want, "{one:?} {two:?}");
+        assert_eq!(new(&[], p).1, -EADDRINUSE);
+        if one == BOTH {
+            let other = if two == ADDR { PORT } else { ADDR };
+            assert_eq!(new(other, p).1, -EADDRINUSE);
+            drop(b);
+            assert_eq!(new(other, p).1, 0);
+        }
+    }
+}
+
+/// Groups on the loopback interface.
+fn multicast() {
+    const GROUP: [u8; 4] = [224, 1, 1, 7];
+    let opt = |s: &Fd, name, v: &[u8]| {
+        r(unsafe { setsockopt(s.0, 0, name, v.as_ptr(), v.len() as u32) })
+    };
+    let mreqn = |addr: [u8; 4], index: i32| {
+        [GROUP.to_vec(), addr.to_vec(), index.to_ne_bytes().to_vec()].concat()
+    };
+    const LO: [u8; 4] = [127, 0, 0, 1];
+    // IP_MULTICAST_IF
+    let s = Fd::new(DGRAM);
+    let back = |s: &Fd| {
+        let (mut v, mut l) = ([0xffu8; 12], 12u32);
+        ok(unsafe { getsockopt(s.0, 0, 32, v.as_mut_ptr(), &mut l) });
+        (v[..4].to_vec(), l)
+    };
+    assert_eq!(back(&s), (vec![0; 4], 4));
+    ok(opt(&s, 32, &LO));
+    assert_eq!(back(&s), (LO.to_vec(), 4));
+    ok(opt(&s, 32, &mreqn([0; 4], 1)));
+    assert_eq!(back(&s), (vec![0; 4], 4));
+    for (v, e) in [
+        (mreqn([0; 4], -1), -99),
+        (mreqn([255, 255, 0, 255], 0)[..8].to_vec(), -99),
+        (vec![1], -EINVAL),
+    ] {
+        assert_eq!(opt(&s, 32, &v), e);
+    }
+    // joining and leaving: per interface
+    assert_eq!(opt(&s, 36, &mreqn(LO, 0)), -99);
+    assert_eq!(opt(&s, 35, &mreqn([255, 255, 0, 255], 0)), -19); // ENODEV
+    ok(opt(&s, 35, &mreqn([0; 4], 1)));
+    assert_eq!(opt(&s, 35, &mreqn(LO, 0)), -EADDRINUSE);
+    ok(opt(&s, 36, &mreqn([0; 4], 1)));
+
+    // from a socket that is bound to 127.0.0.1, and from one told to use it
+    let mut group = [0u8; 16];
+    for on_group in [false, true] {
+        let to = Fd::new(DGRAM);
+        group[..8].copy_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0]);
+        if on_group {
+            group[4..8].copy_from_slice(&GROUP);
+        }
+        ok(unsafe { bind(to.0, group.as_ptr(), 16) });
+        group[2..4].copy_from_slice(&to.port().to_be_bytes());
+        group[4..8].copy_from_slice(&GROUP);
+        let send = |s: &Fd| r(unsafe { sendto(s.0, b"hi".as_ptr(), 2, 0, group.as_ptr(), 16) } as i64);
+        let (bound, told) = (Fd::new(DGRAM), Fd::new(DGRAM));
+        ok(bound.bind(0));
+        ok(opt(&told, 32, &LO));
+        ok(opt(&to, 35, &mreqn([0; 4], 1)));
+        for from in [&bound, &told] {
+            assert_eq!((send(from), to.poll(IN, 2000), to.recv(0)), (2, IN, 2));
+        }
+        ok(opt(&to, 36, &mreqn([0; 4], 1)));
+        assert_eq!((send(&told), to.poll(IN, 100)), (2, 0));
+    }
+}
+
 fn main() {
     listeners();
     connects();
@@ -644,5 +953,9 @@ fn main() {
     options();
     families();
     datagrams();
+    associations();
+    control();
+    sharing();
+    multicast();
     println!("inet OK");
 }

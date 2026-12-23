@@ -46,6 +46,7 @@ pub mod sysvshm;
 mod tcp;
 pub mod timer;
 pub mod tty;
+mod udp;
 pub mod unix;
 pub mod vfs;
 pub mod waiter;
