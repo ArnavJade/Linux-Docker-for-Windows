@@ -904,9 +904,8 @@ fn write_snapshot<T: Write>(
     };
     o.u64(ctx.regs.rsp)?;
     o.u64(loan)?;
-    p.mem.frozen(|(bb, bc), arena, views, vmas| {
-        snapshot_memory(o, child_h, loan != 0, (bb, bc), arena, views, vmas)
-    })?;
+    p.mem
+        .frozen(|map| snapshot_memory(o, child_h, loan != 0, map))?;
     o.0.flush()
 }
 
@@ -918,14 +917,12 @@ fn snapshot_memory<T: Write>(
     o: &mut W<T>,
     child_h: usize,
     lend: bool,
-    (bb, bc): (u64, u64),
-    arena: u64,
-    views: Vec<(u64, View)>,
-    vmas: Vec<(u64, Vma)>,
+    map: mem::Frozen,
 ) -> std::io::Result<()> {
-    o.u64(bb)?;
-    o.u64(bc)?;
-    o.u64(arena)?;
+    let (views, vmas) = (map.views, map.vmas);
+    o.u64(map.brk.0)?;
+    o.u64(map.brk.1)?;
+    o.u64(map.arena)?;
     o.u64(crate::memory::BARRIER.load(Ordering::SeqCst) as u64)?;
     // MAP_SHARED views and what is shown of images: the child maps the same at the same bases.
     // shortcut: what a debugger wrote into code that is shown stays with the parent.
@@ -991,7 +988,10 @@ fn snapshot_memory<T: Write>(
     }
     let mut direct = false;
     let images = views.iter().filter(|(_, v)| v.obj.image);
-    let shown: Vec<_> = images.map(|(b, v)| *b..b + v.size).collect();
+    // the child has these pages already: shown from an image, or never touched
+    let images = images.map(|(b, v)| *b..b + v.size);
+    let mut there: Vec<_> = images.chain(map.untouched).collect();
+    there.sort_by_key(|r| r.start);
     o.u64(vmas.len() as u64)?;
     for (start, v) in vmas {
         o.u64(start)?;
@@ -1011,11 +1011,11 @@ fn snapshot_memory<T: Write>(
             o.u64(0)?;
             continue;
         }
-        // SAFETY: a non-PROT_NONE VMA is committed and host-readable (win_prot never
-        // produces write-only or execute-only pages); the map is frozen by the caller.
+        // SAFETY: a non-PROT_NONE VMA is host-readable (win_prot never produces write-only or
+        // execute-only pages), but for what is in `there`; the map is frozen by the caller.
         let mem =
             unsafe { std::slice::from_raw_parts(start as *const u8, (v.end - start) as usize) };
-        let inside = shown.iter().filter(|r| r.end > start && r.start < v.end);
+        let inside = there.iter().filter(|r| r.end > start && r.start < v.end);
         let skip = inside.map(|r| {
             let at = |a: u64| a.saturating_sub(start) as usize;
             at(r.start)..at(r.end)
@@ -1050,18 +1050,22 @@ fn snapshot_memory<T: Write>(
 fn nonzero_runs(mem: &[u8], skip: &[Range<usize>]) -> Vec<(usize, usize)> {
     const ZERO: [u8; PAGE as usize] = [0; PAGE as usize];
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut skip = skip.iter().peekable();
-    for (i, pg) in mem.chunks(PAGE as usize).enumerate() {
-        let at = i * PAGE as usize;
-        while skip.next_if(|r| r.end <= at).is_some() {}
-        if skip.peek().is_some_and(|r| r.contains(&at)) || *pg == ZERO {
-            continue;
+    let mut from = 0;
+    for r in skip.iter().chain([&(mem.len()..mem.len())]) {
+        let to = r.start.min(mem.len());
+        let part = mem.get(from..to).unwrap_or_default();
+        for (i, pg) in part.chunks(PAGE as usize).enumerate() {
+            if *pg == ZERO {
+                continue;
+            }
+            let a = from + i * PAGE as usize;
+            let b = a + pg.len();
+            match runs.last_mut() {
+                Some(r) if r.1 == a => r.1 = b,
+                _ => runs.push((a, b)),
+            }
         }
-        let (a, b) = (i * PAGE as usize, i * PAGE as usize + pg.len());
-        match runs.last_mut() {
-            Some(r) if r.1 == a => r.1 = b,
-            _ => runs.push((a, b)),
-        }
+        from = r.end;
     }
     runs
 }
@@ -1505,6 +1509,9 @@ pub fn child_main(
                 return Err("fork: run outside VMA".into());
             }
             if i.u64().map_err(e)? == 0 {
+                if !p.mem.check(start + off, n, PROT_WRITE) {
+                    return Err("fork: no memory".into());
+                }
                 pull.runs.push((start + off, n as usize));
                 continue;
             }
@@ -1900,6 +1907,19 @@ pub fn kill_child(p: &Process, pid: u32, sig: u64) -> R<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn runs_leave_out_zeros_and_skipped_pages() {
+        let mut m = vec![0u8; 9 * 4096];
+        for page in [0, 1, 3, 5, 6, 8] {
+            m[page * 4096 + 7] = 1;
+        }
+        let p = |a: usize, b: usize| (a * 4096, b * 4096);
+        let runs = |s: &[_]| super::nonzero_runs(&m, s);
+        assert_eq!(runs(&[]), [p(0, 2), p(3, 4), p(5, 7), p(8, 9)]);
+        let skip = [0..4096, 4 * 4096..6 * 4096, 8 * 4096..20 * 4096];
+        assert_eq!(runs(&skip), [p(1, 2), p(3, 4), p(6, 7)]);
+    }
+
     #[test]
     fn changed_runs() {
         let (a, b) = ([1, 2, 3, 4, 5, 6, 7], [1, 0, 0, 4, 5, 6, 0]);

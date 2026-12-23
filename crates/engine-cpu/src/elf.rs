@@ -219,6 +219,9 @@ pub fn load_elf(
             }
             mapped_to = e;
         }
+        if !mem.check(at, b.len() as u64, PROT_WRITE) {
+            return Err(ENOMEM); // commits all of a large one, too
+        }
         let mut cur = at;
         for &(a, next) in shown.iter().chain([&(at + b.len() as u64, 0)]) {
             // SAFETY: the part of [at, + filesz) in front of `a` lies inside the RW pages

@@ -394,8 +394,48 @@ fn hints() {
     }
 }
 
+/// Far more memory than there is, of which little is used (V8, Java, databases).
+fn huge() {
+    const NORESERVE: i64 = 0x4000;
+    let pages = 1 << 28; // 1 TiB
+    let a = mmap(0, pages, RW, PRIVATE | ANON | NORESERVE, -1, 0);
+    assert!(a > 0, "mmap of 1 TiB: {a}");
+    let at = |page: i64| (a + page * PG) as *mut u8;
+    let mid = pages / 2 + 77;
+    let zero = File::open("/proc/self/exe").unwrap();
+    // SAFETY: pages of our mapping.
+    unsafe {
+        assert_eq!(at(5).read(), 0);
+        at(mid).write(9);
+        // a system call is the first to touch its buffer, which is at no page's border
+        let n = sys(0, [zero.as_raw_fd() as i64, a + 3000 * PG - 2, 4, 0, 0, 0]);
+        assert_eq!((n, *at(3000)), (4, b'L'));
+        assert_eq!(
+            sys(4, [a + 9000 * PG, a + 9001 * PG, 0, 0, 0, 0]),
+            -2,
+            "an empty path: ENOENT"
+        );
+        let st = child(|| {
+            assert_eq!(
+                (at(mid).read(), at(3000).read(), at(20000).read()),
+                (9, b'L', 0)
+            );
+            at(mid + 1).write(1);
+        });
+        assert_eq!((st, at(mid + 1).read()), (0, 0));
+        assert_eq!(mprotect(a, pages, R), 0);
+        assert_eq!((at(mid).read(), at(40000).read()), (9, 0));
+        assert_eq!(child(|| at(50000).write(1)), SIGSEGV);
+        assert_eq!(mprotect(a, pages, RW), 0);
+        assert_eq!(sys(28, [a, pages * PG, 4, 0, 0, 0]), 0); // MADV_DONTNEED
+        assert_eq!(at(mid).read(), 0);
+    }
+    assert_eq!(munmap(a, pages), 0);
+}
+
 fn main() {
     hints();
+    huge();
     shared_at_any_page();
     split_and_move();
     file_changes_size();

@@ -435,3 +435,56 @@ fn image_is_shown_until_written() {
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     std::fs::remove_file(&path).unwrap();
 }
+
+#[test]
+fn a_large_mapping_is_committed_when_touched() {
+    const MB: u64 = 1 << 20;
+    let m = mem();
+    let state = |at: u64| {
+        // SAFETY: queries our own memory into a local.
+        unsafe {
+            let mut i: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(at as _, &mut i, size_of::<MEMORY_BASIC_INFORMATION>());
+            i.State == MEM_COMMIT
+        }
+    };
+    // more than any machine has
+    let len = 4 << 40;
+    let at = m.map_at(At::Any, len, RW, "").unwrap();
+    let mid = at + len / 2 + 5 * MB;
+    assert!(!state(mid));
+    assert_eq!(m.fault_in(mid, PROT_WRITE, 0), Some(true));
+    assert!(state(mid) && !state(mid + 8 * MB) && !state(mid - 8 * MB));
+    // SAFETY: committed for writing now.
+    unsafe { (mid as *mut u8).write(7) };
+    // the buffer of a system call, over the border of two pieces
+    assert!(m.check(at + 8 * MB - 1, 2, PROT_WRITE));
+    assert!(state(at + 8 * MB - PAGE) && state(at + 8 * MB) && !state(at + 16 * MB));
+    // protection of all, of a part, and none
+    m.protect(at, len, PROT_READ).unwrap();
+    assert!(!state(at + 100 * MB) && page(mid) == 7);
+    assert_eq!(m.fault_in(at + 100 * MB, PROT_WRITE, 0), None);
+    assert_eq!(m.fault_in(at + 100 * MB, PROT_READ, 0), Some(true));
+    m.protect(at + 200 * MB, MB, PROT_NONE).unwrap();
+    assert_eq!(m.fault_in(at + 200 * MB, PROT_READ, 0), None);
+    assert!(!m.check(at + 199 * MB, 2 * MB, PROT_READ));
+    m.protect(at, len, RW).unwrap();
+    assert!(m.check(at + 200 * MB, MB, PROT_WRITE) && page(mid) == 7);
+    // code that the program writes itself, as V8's
+    m.protect(at, len, RW | PROT_EXEC).unwrap();
+    assert!(!state(at + 400 * MB));
+    assert_eq!(m.fault_in(at + 400 * MB, PROT_EXEC, 0), Some(true));
+    assert_eq!(page(at + 400 * MB), 0);
+    m.protect(at, len, RW).unwrap();
+    // moved with what is in it; given back; cut
+    let to = m.remap(at, len / 2 + 64 * MB, len / 2 + 256 * MB, 1, 0);
+    let to = to.unwrap();
+    assert_eq!(page(to + (mid - at)), 7);
+    assert!(!state(to + 160 * MB));
+    m.discard(to, to + len / 2, false, false, &mut |_, _, _| ())
+        .unwrap();
+    m.unmap(to + 300 * MB, 10 * MB).unwrap();
+    assert_eq!(m.fault_in(to + 300 * MB, PROT_READ, 0), None);
+    assert!(m.check(to + 299 * MB, MB, PROT_READ));
+    m.clear();
+}

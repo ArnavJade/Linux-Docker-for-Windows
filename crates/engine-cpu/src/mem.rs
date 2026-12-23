@@ -188,6 +188,26 @@ struct Inner {
     lock_new: bool,
     /// Pages of code that the program writes itself: how often they changed (`jit.rs`).
     flips: BTreeMap<u64, u16>,
+    /// Parts of large accessible private mappings that nobody has touched yet: start -> end.
+    /// They are only reserved, since Windows counts committed memory whether used or not.
+    untouched: BTreeMap<u64, u64>,
+}
+
+/// Private memory from this size on is committed when it is touched, `TOUCH` at a time.
+/// Not less: Windows writes the record of a fault below the stack pointer, so no stack may
+/// be such memory, nor Go's 64 MiB arenas, in which its small stacks are.
+const LAZY: u64 = 128 << 20;
+const TOUCH: u64 = 4 << 20;
+
+/// What fork has to know of the map.
+pub struct Frozen {
+    /// Base and current end of the heap.
+    pub brk: (u64, u64),
+    pub arena: u64,
+    pub views: Vec<(u64, View)>,
+    pub vmas: Vec<(u64, Vma)>,
+    /// Accessible, but only reserved: such pages read as zeros and must not be read here.
+    pub untouched: Vec<std::ops::Range<u64>>,
 }
 
 pub struct GuestMemory {
@@ -344,8 +364,77 @@ impl Inner {
         (top - self.arena.0 >= len).then(|| top - len)
     }
 
+    /// [lo, hi) is not `untouched` any more.
+    fn forget(&mut self, lo: u64, hi: u64) {
+        let first = self
+            .untouched
+            .range(..lo)
+            .next_back()
+            .map_or(lo, |(&a, _)| a);
+        let parts = self.untouched.range(first..hi).map(|(&a, &b)| (a, b));
+        for (a, b) in parts.filter(|p| p.1 > lo).collect::<Vec<_>>() {
+            self.untouched.remove(&a);
+            if a < lo {
+                self.untouched.insert(a, lo);
+            }
+            if b > hi {
+                self.untouched.insert(hi, b);
+            }
+        }
+    }
+
+    /// The untouched parts of [lo, hi).
+    fn untouched_in(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        let first = self
+            .untouched
+            .range(..lo)
+            .next_back()
+            .map_or(lo, |(&a, _)| a);
+        (self.untouched.range(first..hi))
+            .map(|(&a, &b)| (a.max(lo), b.min(hi)))
+            .filter(|(a, b)| a < b)
+            .collect()
+    }
+
+    /// Somebody touches [lo, hi): commits what is only reserved there, and a bit more.
+    fn touch(&mut self, lo: u64, hi: u64) -> Result<(), i32> {
+        if self.untouched.is_empty() || self.untouched_in(lo, hi).is_empty() {
+            return Ok(());
+        }
+        let (lo, hi) = (lo & !(TOUCH - 1), hi.next_multiple_of(TOUCH));
+        for (a, b) in self.untouched_in(lo, hi) {
+            for (_, a, b, v) in self.pieces(a, b) {
+                self.commit(a, b, v.prot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `commit` for a mapping of the guest: of a large one only what is committed already.
+    fn commit_lazily(&mut self, lo: u64, hi: u64, prot: u32) -> Result<(), i32> {
+        // executable memory that is not writable is searched for system calls at once (`arm`)
+        let search = prot & (PROT_EXEC | PROT_WRITE) == PROT_EXEC;
+        if hi - lo < LAZY || search || !self.view_parts(lo, hi).is_empty() {
+            return self.commit(lo, hi, prot);
+        }
+        let mut cur = lo;
+        while cur < hi {
+            let (state, end) = region(cur);
+            let end = end.min(hi);
+            if state == MEM_COMMIT {
+                self.commit(cur, end, prot)?;
+            } else {
+                self.forget(cur, end);
+                self.untouched.insert(cur, end);
+            }
+            cur = end;
+        }
+        Ok(())
+    }
+
     /// Pages for writing and running are not executable until they run (`jit.rs`).
-    fn commit(&self, lo: u64, hi: u64, prot: u32) -> Result<(), i32> {
+    fn commit(&mut self, lo: u64, hi: u64, prot: u32) -> Result<(), i32> {
+        self.forget(lo, hi);
         let host = match win_prot(prot) {
             PAGE_EXECUTE_READWRITE => PAGE_READWRITE,
             p => p,
@@ -364,7 +453,8 @@ impl Inner {
         })
     }
 
-    fn decommit(&self, lo: u64, hi: u64) -> Result<(), i32> {
+    fn decommit(&mut self, lo: u64, hi: u64) -> Result<(), i32> {
+        self.forget(lo, hi);
         self.chunks(lo, hi, |a, b| {
             // SAFETY: decommitting pages of our own reservation; uncommitted pages are ignored.
             unsafe { VirtualFree(a as _, (b - a) as usize, MEM_DECOMMIT) };
@@ -605,7 +695,7 @@ impl Inner {
         }
         let start = self.place(at, len, false)?;
         if prot != PROT_NONE {
-            self.commit(start, start + len, prot)?;
+            self.commit_lazily(start, start + len, prot)?;
         }
         self.insert(
             start,
@@ -687,6 +777,7 @@ impl GuestMemory {
                 cuts: BTreeSet::new(),
                 lock_new: false,
                 flips: BTreeMap::new(),
+                untouched: BTreeMap::new(),
             }),
         })
     }
@@ -776,14 +867,20 @@ impl GuestMemory {
     /// mapping: Some(true) = the page is usable now (its file has grown, or its view was
     /// away for a moment), Some(false) = past the end of the file (SIGBUS), None for any
     /// other fault. Also in private code that the instruction at `rip` runs or changes.
-    /// shortcut: only guest instructions get here; a syscall buffer in such a page is
-    /// EFAULT until the guest has touched it.
+    /// The same for private memory that was `untouched`.
+    /// shortcut: only guest instructions get here; a syscall buffer in such a page of a
+    /// shared mapping is EFAULT until the guest has touched it. Where Windows has no more
+    /// memory for an untouched page, the guest gets SIGSEGV; Linux would kill a process.
     pub fn fault_in(&self, addr: u64, need: u32, rip: u64) -> Option<bool> {
         let mut m = self.inner.lock().unwrap();
         let (_, v) = m.vmas.range(..=addr).next_back()?;
         if !v.shared {
-            // `own` had it away for a moment
-            let there = v.end > addr && v.page_prot() & need != 0 && allows(addr, need);
+            let may = v.end > addr && v.page_prot() & need != 0;
+            if may && m.touch(addr, addr + 1).is_err() {
+                return None;
+            }
+            // just touched, or `own` had it away for a moment
+            let there = may && allows(addr, need);
             return (there || m.turn(addr, need, rip)).then_some(true);
         }
         let prot = v.page_prot();
@@ -840,17 +937,17 @@ impl GuestMemory {
         Ok(())
     }
 
-    /// fork: runs `f` on (brk base/cur, arena base, views, VMAs) with the map frozen,
-    /// so another thread's munmap/mprotect cannot pull pages from under the copy.
+    /// fork: runs `f` on the map while it is frozen, so another thread's munmap/mprotect cannot pull pages from under the copy.
     /// `f` must not call back into this GuestMemory (the lock is not reentrant).
-    pub fn frozen<R>(
-        &self,
-        f: impl FnOnce((u64, u64), u64, Vec<(u64, View)>, Vec<(u64, Vma)>) -> R,
-    ) -> R {
+    pub fn frozen<R>(&self, f: impl FnOnce(Frozen) -> R) -> R {
         let m = self.inner.lock().unwrap();
-        let views = m.views.iter().map(|(&b, v)| (b, v.clone())).collect();
-        let vmas = m.vmas.iter().map(|(&s, v)| (s, v.clone())).collect();
-        f((m.brk_base, m.brk_cur), m.arena.0, views, vmas)
+        f(Frozen {
+            brk: (m.brk_base, m.brk_cur),
+            arena: m.arena.0,
+            views: m.views.iter().map(|(&b, v)| (b, v.clone())).collect(),
+            vmas: m.vmas.iter().map(|(&s, v)| (s, v.clone())).collect(),
+            untouched: m.untouched.iter().map(|(&a, &b)| a..b).collect(),
+        })
     }
 
     pub fn arena(&self) -> (u64, u64) {
@@ -1015,7 +1112,7 @@ impl GuestMemory {
                 if own && prot & PROT_WRITE != 0 {
                     Inner::unpatch(cur, end);
                 }
-                m.commit(cur, end, prot)?;
+                m.commit_lazily(cur, end, prot)?;
                 if own && prot & (PROT_EXEC | PROT_WRITE) == PROT_EXEC {
                     m.arm(cur, end);
                 }
@@ -1080,7 +1177,7 @@ impl GuestMemory {
                 _ => return false,
             }
         }
-        true
+        m.touch(addr, hi).is_ok()
     }
 
     /// Offset of `addr` in its section, if it is MAP_SHARED memory. The same place has the
@@ -1203,17 +1300,28 @@ fn readable(page: u64) -> bool {
     }
 }
 
+/// State of the page at `addr` and where the run of pages like it ends.
+fn region(addr: u64) -> (u32, u64) {
+    // SAFETY: plain integers; the call fills them in for an address of ours.
+    let mbi = unsafe {
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(addr as _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>());
+        mbi
+    };
+    let end = mbi.BaseAddress as u64 + mbi.RegionSize as u64;
+    (mbi.State, end.max(addr + PAGE))
+}
+
 impl Inner {
     /// Makes the committed pages of private [lo, hi) PAGE_NOACCESS (reserved ones stay).
-    fn noaccess(&self, lo: u64, hi: u64) -> Result<(), i32> {
+    fn noaccess(&mut self, lo: u64, hi: u64) -> Result<(), i32> {
+        self.forget(lo, hi);
         self.chunks(lo, hi, |a, b| {
             let mut cur = a;
             while cur < b {
-                let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                // SAFETY: querying our own address range into a local struct.
-                unsafe { VirtualQuery(cur as _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
-                let end = (mbi.BaseAddress as u64 + mbi.RegionSize as u64).min(b);
-                if mbi.State == MEM_COMMIT {
+                let (state, end) = region(cur);
+                let end = end.min(b);
+                if state == MEM_COMMIT {
                     let mut old = 0;
                     // SAFETY: committed pages of our reservation.
                     unsafe {
@@ -1233,8 +1341,10 @@ impl Inner {
         let mut start = s;
         for _ in 0..256 {
             let v = &self.vmas[&start];
-            // SAFETY: a private VMA that is not PROT_NONE is committed and host-readable.
+            // SAFETY: a private VMA that is not PROT_NONE nor untouched is committed and
+            // host-readable.
             if v.page_prot() != PROT_NONE
+                && self.untouched_in(start, start + 1).is_empty()
                 && unsafe { (start as *const [u8; 4]).read() } == *b"\x7fELF"
             {
                 return true;

@@ -90,7 +90,7 @@ impl GuestMemory {
         } else if !v.shared {
             m.decommit(old, old_end)?;
             if v.page_prot() != PROT_NONE {
-                m.commit(old, old_end, v.page_prot())?;
+                m.commit_lazily(old, old_end, v.page_prot())?;
             }
         }
         Ok(new)
@@ -131,7 +131,7 @@ impl Inner {
             let (obj, offset) = (view.obj.clone(), view.offset + (at - base));
             self.show(lo, hi, v.page_prot(), &obj, offset)?;
         } else if v.page_prot() != PROT_NONE {
-            self.commit(lo, hi, v.prot)?;
+            self.commit_lazily(lo, hi, v.prot)?;
         }
         let mut v = Vma {
             end: hi,
@@ -146,17 +146,12 @@ impl Inner {
     }
 
     /// Copies the committed pages of private [old, old + len) to `new` and gives them `prot`.
-    fn copy_pages(&self, old: u64, new: u64, len: u64, prot: u32) -> Result<(), i32> {
+    fn copy_pages(&mut self, old: u64, new: u64, len: u64, prot: u32) -> Result<(), i32> {
         let mut cur = old;
         while cur < old + len {
-            // SAFETY: querying our own address range into a local struct.
-            let mbi = unsafe {
-                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                VirtualQuery(cur as _, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>());
-                mbi
-            };
-            let end = (mbi.BaseAddress as u64 + mbi.RegionSize as u64).clamp(cur + PAGE, old + len);
-            if mbi.State == MEM_COMMIT {
+            let (state, end) = region(cur);
+            let end = end.min(old + len);
+            if state == MEM_COMMIT {
                 let (at, n) = (cur - old + new, end - cur);
                 self.commit(at, at + n, PROT_READ | PROT_WRITE)?;
                 if prot == PROT_NONE {
@@ -173,7 +168,7 @@ impl Inner {
         if prot == PROT_NONE {
             self.noaccess(new, new + len)
         } else {
-            self.commit(new, new + len, prot)
+            self.commit_lazily(new, new + len, prot)
         }
     }
 }
