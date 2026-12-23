@@ -2417,8 +2417,8 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
   processes; MSG_CMSG_CLOEXEC in msg_flags; /proc/net/igmp, igmp6. Go's net/netip, net/rpc, net/smtp, net/textproto, internal/poll and syscall pass completely. `net`: left are three tests that need NET_ADMIN, TestLookupCNAME (DNS answer differs),
   and TestTCPSpuriousConnSetupCompletion, which passes alone in 171 s (probably Windows' 16384 dynamic ports in TIME_WAIT, not proven). On the bridge network: no IPv6, and the `inet` fixture fails in `left_names` (old).
   A non-blocking connect to a unix listener under load once gave EAGAIN (`open_server` waits 20 ms for a free pipe instance).
-* Images new in `scripts/sweep.sh`: consul, etcd, mosquitto, gitea, ghost, kafka, cassandra, clickhouse, valkey, nginx, jenkins, dart, varnish, meilisearch, qdrant, loki, fluent-bit, telegraf, s6 nginx, drupal, nextcloud, neo4j, cockroach, n8n, numpy. All pass
-  but nextcloud, whose start copies 30 000 files (317 s; the machine was busy). MinIO cannot be pulled any more without a login.
+* Images new in `scripts/sweep.sh`: consul, etcd, mosquitto, gitea, ghost, kafka, cassandra, clickhouse, valkey, nginx, jenkins, dart, varnish, meilisearch, qdrant, loki, fluent-bit, telegraf, s6 nginx, drupal, nextcloud, neo4j, cockroach, n8n, numpy. All pass (66 of 66 images in all)
+; nextcloud needs 260 s, its start copies 30 000 files. MinIO cannot be pulled any more without a login.
 * Agent for Go's and CPython's own tests. **mmap hints below the arena were ignored**, so later mappings filled a hole that the program then replaced with MAP_FIXED: heap corruption in Go's `runtime` tests (3 of 3 runs, now 0 of 3). A free
   hint is honoured anywhere (outside the arena at most 256 reservations, they are never released). CPU timers count cycles, not 15.6 ms ticks: a 3 s spin gives 306 SIGPROF, before 416. An exec'd program kept its parent's signal
   stack; an open FIFO knows its inode; an EPOLLET edge reports all that is ready; a unix listener handed to a child goes on accepting; `int3` in Go programs.

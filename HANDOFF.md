@@ -260,6 +260,8 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 
 ## 11. State of the branches (end of session 14)
 
+`3017901` on `s14`: `init.ps1 -Stage 6` ALL GREEN, all 66 images of `scripts/sweep.sh` pass. LTP, gVisor and all new fixtures wait for a push.
+
 | Branch | State |
 |---|---|
 | `main`, `s12` | everything of sessions 12 and 13 |
