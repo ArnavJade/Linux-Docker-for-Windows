@@ -50,7 +50,7 @@ impl Regs {
 }
 
 /// Per condition, a bit for every NZCV: a lookup instead of branches the host cannot guess.
-const CONDITIONS: [u16; 16] = {
+pub(super) const CONDITIONS: [u16; 16] = {
     let mut t = [0; 16];
     let mut k = 0;
     while k < 16 * 16 {

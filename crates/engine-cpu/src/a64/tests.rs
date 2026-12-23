@@ -1,7 +1,11 @@
 //! One table per instruction group: an instruction word (from the assembler), the inputs
 //! and what the Arm ARM says comes out.
-use super::decode::decode;
-use super::{Regs, exec};
+use super::decode::{self, Insn, Op, ZR, decode, mode};
+use super::{Cache, Regs, State, exec, jit};
+use crate::backend::CpuStopReason;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows_sys::Win32::System::Memory::*;
 
 fn step(r: &mut Regs, word: u32) {
     let i = decode(word);
@@ -728,4 +732,443 @@ fn dot_products() {
     let last = m & !(u128::MAX >> 32);
     assert_eq!(op(0x4fa2_e820, acc, n, last), signed); // sdot v0.4s, v1.16b, v2.4b[3]
     assert_eq!(op(0x6fa2_e820, acc, n, last), unsigned);
+}
+
+// The compiled code against the interpreter.
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    /// Often an edge of the arithmetic.
+    fn value(&mut self) -> u64 {
+        const EDGES: [u64; 8] = [0, 1, !0, 63, 1 << 31, 0xffff_ffff, 1 << 63, (1 << 63) - 1];
+        match self.next() % 3 {
+            0 => EDGES[self.next() as usize % 8],
+            1 => self.next() % 512,
+            _ => self.next(),
+        }
+    }
+}
+
+/// Committed pages with nothing mapped around them.
+struct Pages {
+    at: u64,
+    len: usize,
+}
+
+impl Pages {
+    const ROOM: usize = 1 << 20;
+
+    fn new(len: usize, protect: u32) -> Pages {
+        // SAFETY: a reservation of our own with a committed part in its middle.
+        let at = unsafe {
+            let room = VirtualAlloc(std::ptr::null(), Self::ROOM, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!room.is_null());
+            VirtualAlloc(room.add(Self::ROOM / 2), len, MEM_COMMIT, protect) as u64
+        };
+        assert!(at != 0);
+        Pages { at, len }
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the committed part, which only this test uses.
+        unsafe { std::slice::from_raw_parts_mut(self.at as *mut u8, self.len) }
+    }
+}
+
+impl Drop for Pages {
+    fn drop(&mut self) {
+        // SAFETY: the reservation of `new`.
+        unsafe { VirtualFree((self.at - Self::ROOM as u64 / 2) as _, 0, MEM_RELEASE) };
+    }
+}
+
+/// The ops that jit.rs has code for, and how many random cases of each at least.
+const COMPILED: &[Op] = &[
+    Op::Nop,
+    Op::Fence,
+    Op::Mrs,
+    Op::B,
+    Op::Bl,
+    Op::Br,
+    Op::Blr,
+    Op::Bcond,
+    Op::Cbz,
+    Op::Cbnz,
+    Op::Tbz,
+    Op::Tbnz,
+    Op::MovImm,
+    Op::MovK,
+    Op::Adr,
+    Op::Adrp,
+    Op::MovReg,
+    Op::AddImm,
+    Op::SubImm,
+    Op::AndImm,
+    Op::OrrImm,
+    Op::EorImm,
+    Op::AddsImm,
+    Op::SubsImm,
+    Op::AndsImm,
+    Op::AddReg,
+    Op::SubReg,
+    Op::AndReg,
+    Op::OrrReg,
+    Op::EorReg,
+    Op::AddsReg,
+    Op::SubsReg,
+    Op::AndsReg,
+    Op::AddExt,
+    Op::SubExt,
+    Op::AddsExt,
+    Op::SubsExt,
+    Op::Sbfm,
+    Op::Ubfm,
+    Op::Bfm,
+    Op::Extr,
+    Op::Madd,
+    Op::Msub,
+    Op::Smaddl,
+    Op::Smsubl,
+    Op::Umaddl,
+    Op::Umsubl,
+    Op::Smulh,
+    Op::Umulh,
+    Op::Lslv,
+    Op::Lsrv,
+    Op::Asrv,
+    Op::Rorv,
+    Op::Ccmp,
+    Op::Csel,
+    Op::Csinc,
+    Op::Csinv,
+    Op::Csneg,
+    Op::LdrX,
+    Op::LdrW,
+    Op::LdrB,
+    Op::StrX,
+    Op::StrW,
+    Op::StrB,
+    Op::Load,
+    Op::Store,
+    Op::LdpX,
+    Op::StpX,
+    Op::Ldp,
+    Op::Stp,
+    Op::LoadV,
+    Op::StoreV,
+    Op::LdpV,
+    Op::StpV,
+    Op::LoadLit,
+    Op::SubsImmB,
+    Op::SubsRegB,
+    // and these go through `exec` from compiled code
+    Op::Svc,
+    Op::Brk,
+    Op::Undef,
+    Op::Udiv,
+    Op::Sdiv,
+    Op::Ldar,
+    Op::Stlr,
+];
+const PER_OP: u32 = 150;
+
+/// Forms that random words hardly find.
+fn rare_word(rng: &mut Rng) -> u32 {
+    let (d, n) = (rng.next() as u32 & 31, rng.next() as u32 & 31);
+    match rng.next() % 9 {
+        0 => 0xd61f_0000 | n << 5, // br
+        1 => 0xd63f_0000 | n << 5, // blr
+        2 => 0xd503_201f,          // nop
+        3 => 0xd503_3bbf,          // dmb ish
+        4 => 0xd53b_d040 | d,      // mrs xd, tpidr_el0
+        5 => 0xd400_0001,          // svc
+        6 => 0xd420_0000,          // brk
+        // mov xd, xm / mov wd, wm
+        7 => 0x2a00_03e0 | (rng.next() as u32 & 0x801f_0000) | d,
+        _ => 0x9bc0_7c00 | (rng.next() as u32 & 0x001f_03ff), // umulh
+    }
+}
+
+fn reaches_memory(op: Op) -> bool {
+    use Op::*;
+    matches!(
+        op,
+        LdrX | LdrW
+            | LdrB
+            | StrX
+            | StrW
+            | StrB
+            | Load
+            | Store
+            | LdpX
+            | StpX
+            | Ldp
+            | Stp
+            | LoadV
+            | StoreV
+            | LdpV
+            | StpV
+            | LoadLit
+            | Ldar
+            | Stlr
+    )
+}
+
+/// Registers that make the access of `i` hit `target`; returns the address of the code.
+fn aim(r: &mut Regs, i: &Insn, target: u64, rng: &mut Rng) -> Option<u64> {
+    use Op::*;
+    if i.op == LoadLit {
+        return Some((target & !3).wrapping_sub(i.imm));
+    }
+    let offset = if matches!(i.op, Ldar | Stlr) {
+        0
+    } else if matches!(i.op, LdrX | LdrW | LdrB | StrX | StrW | StrB) {
+        i.imm
+    } else {
+        match i.x & mode::MASK {
+            mode::OFFSET | mode::PRE => i.imm,
+            mode::POST => 0,
+            _ => {
+                // the same register twice would make an address far from the pages
+                if i.rm == i.rn {
+                    return None;
+                }
+                if i.rm != ZR {
+                    r.x[i.rm as usize] = (rng.next() % 512).wrapping_sub(256);
+                }
+                let mut at = r.clone();
+                at.x[i.rn as usize] = 0;
+                let option = i.x >> mode::EXT;
+                let v = at.x[i.rm as usize];
+                let extended = match option & 7 {
+                    2 => v as u32 as u64,
+                    6 => v as i32 as u64,
+                    _ => v,
+                };
+                // a zero-extended negative number is 4 GB away: a fault, as it should be
+                extended << i.imm
+            }
+        }
+    };
+    r.x[i.rn as usize] = target.wrapping_sub(offset);
+    Some(0x40_0000 + (rng.next() % 0x1000) * 4)
+}
+
+#[test]
+fn compiled_code_does_what_the_interpreter_does() {
+    super::activate();
+    crate::cpu::install_handler();
+    let mut pages = Pages::new(1 << 14, PAGE_READWRITE);
+    let mut jit = jit::Jit::new().unwrap();
+    let kick = AtomicBool::new(false);
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let mut seen: HashMap<&str, u32> = HashMap::new();
+    let names: Vec<String> = COMPILED.iter().map(|op| format!("{op:?}")).collect();
+    let mut left = COMPILED.len();
+    let mut faults = 0;
+    for _ in 0..20_000_000 {
+        if left == 0 {
+            break;
+        }
+        let word = if rng.next().is_multiple_of(64) {
+            rare_word(&mut rng)
+        } else {
+            rng.next() as u32
+        };
+        let mut first = decode::decode(word);
+        let mut block = vec![first];
+        // every fourth compare gets a branch, with which it becomes one instruction
+        if matches!(first.op, Op::SubsImm | Op::SubsReg) && rng.next().is_multiple_of(2) {
+            let branch = decode::decode(0x5400_0000 | (rng.next() as u32 & 0x00ff_ffef));
+            first = decode::fuse(&first, &branch).unwrap();
+            block = vec![first, branch];
+        }
+        let Some(k) = COMPILED.iter().position(|&op| op == first.op) else {
+            continue;
+        };
+        let n = seen.entry(&names[k]).or_default();
+        if *n >= PER_OP {
+            continue;
+        }
+
+        let mut r = Regs::default();
+        for k in (0..32).chain([33]) {
+            r.x[k] = rng.value();
+        }
+        for v in &mut r.v {
+            *v = rng.value() as u128 | (rng.value() as u128) << 64;
+        }
+        r.nzcv = rng.next() as u32 & 15;
+        r.tpidr = rng.next();
+        let mut pc = 0x40_0000 + (rng.next() % 0x1000) * 4;
+        if reaches_memory(first.op) {
+            // some near the end, where the next page is missing
+            let near_end = rng.next().is_multiple_of(4);
+            let mut target = if near_end {
+                pages.at + pages.len as u64 - rng.next() % 40
+            } else {
+                pages.at + 64 + rng.next() % (pages.len as u64 - 128)
+            };
+            if rng.next().is_multiple_of(2) {
+                target &= !15;
+            }
+            match aim(&mut r, &first, target, &mut rng) {
+                Some(at) => pc = at,
+                None => continue,
+            }
+        }
+        *n += 1;
+        if *n == PER_OP {
+            left -= 1;
+        }
+        for b in pages.bytes().chunks_mut(8) {
+            b.copy_from_slice(&rng.next().to_le_bytes());
+        }
+        let before = pages.bytes().to_vec();
+
+        let mut one = r.clone();
+        let stop_one = super::one_block(&mut one, &block, pc);
+        let after = pages.bytes().to_vec();
+        pages.bytes().copy_from_slice(&before);
+
+        jit.clear();
+        let code = jit.compile(&block, pc).unwrap();
+        let mut two = r.clone();
+        let stop_two = jit.run(
+            &mut two,
+            &kick,
+            super::CHANGES.load(Ordering::SeqCst),
+            pc,
+            code,
+        );
+
+        let what = format!(
+            "{word:#010x} {first:?} at {pc:#x}\nfrom {:x?} nzcv {}",
+            r.x, r.nzcv
+        );
+        faults += matches!(stop_one, Some(CpuStopReason::Fault { .. })) as u32;
+        assert_eq!(stop_one, stop_two, "{what}");
+        assert_eq!(one.x[..32], two.x[..32], "{what}");
+        assert_eq!(one.save(), two.save(), "{what}");
+        assert!(after == pages.bytes(), "memory: {what}");
+    }
+    let few: Vec<&String> = names
+        .iter()
+        .filter(|n| seen.get(n.as_str()).is_none_or(|&c| c < 20))
+        .collect();
+    assert!(few.is_empty(), "too few cases of {few:?}");
+    assert!(faults > 200, "{faults} faults");
+}
+
+/// A program in executable memory, run by the dispatcher until it stops.
+fn program(words: &[u32], x: &[(usize, u64)], compile: bool) -> (Pages, Box<State>, Cache) {
+    super::activate();
+    crate::cpu::install_handler();
+    let mut code = Pages::new(4096, PAGE_EXECUTE_READWRITE);
+    for (k, w) in words.iter().enumerate() {
+        code.bytes()[4 * k..4 * k + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let mut s = State::new(Regs::at(code.at, 0, 0));
+    for &(n, v) in x {
+        s.regs.x[n] = v;
+    }
+    (code, s, Cache::new(compile))
+}
+
+/// Loops, calls, a jump through a register and code that changes itself; all hot enough to
+/// be compiled, and linked to each other.
+#[test]
+fn compiled_programs() {
+    // x0 = sum of 1..=x1, then SVC
+    let sum = [
+        0x8b01_0000, // add x0, x0, x1
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_ffc1, // b.ne .-8
+        0xd400_0001, // svc #0
+    ];
+    // calls f 100 times, writes `mov w0, #2` over its first instruction, calls it once more
+    let mut patch = vec![
+        0xd280_0c93, // mov x19, #100
+        0x9400_000f, // bl f
+        0xf100_0673, // subs x19, x19, #1
+        0x54ff_ffc1, // b.ne .-8
+        0xb900_0043, // str w3, [x2]
+        0xd50b_7522, // ic ivau, x2
+        0xd503_3fdf, // isb
+        0x9400_0009, // bl f
+        0xd400_0001, // svc #0
+    ];
+    patch.resize(16, 0);
+    patch.extend([0x5280_0020, 0xd65f_03c0]); // f: mov w0, #1; ret
+    for compile in [false, true] {
+        let (_code, mut s, mut cache) = program(&sum, &[(1, 100_000)], compile);
+        let stop = super::blocks(&mut s, &mut cache);
+        assert!(matches!(stop, CpuStopReason::Syscall { .. }), "{stop:?}");
+        assert_eq!((s.regs.x[0], s.regs.x[1]), (5_000_050_000, 0));
+        assert_eq!(cache.blocks.iter().any(|b| b.code != 0), compile);
+
+        let (code, mut s, mut cache) = program(&patch, &[(3, 0x5280_0040)], compile);
+        s.regs.x[2] = code.at + 0x40;
+        let stop = super::blocks(&mut s, &mut cache);
+        assert!(matches!(stop, CpuStopReason::Syscall { .. }), "{stop:?}");
+        assert_eq!(s.regs.x[0], 2, "compile {compile}");
+    }
+}
+
+/// A store that runs off the end of its page, in a loop that is compiled by then: the
+/// registers and the pc are those of the instruction that faulted.
+#[test]
+fn compiled_fault_is_exact() {
+    let words = [
+        0xf800_8420, // str x0, [x1], #8
+        0x9100_0400, // add x0, x0, #1
+        0x17ff_fffe, // b .-8
+    ];
+    let data = Pages::new(4096, PAGE_READWRITE);
+    for compile in [false, true] {
+        let (code, mut s, mut cache) = program(&words, &[(1, data.at)], compile);
+        let stop = super::blocks(&mut s, &mut cache);
+        assert_eq!(
+            stop,
+            CpuStopReason::Fault {
+                code: 0xC000_0005,
+                addr: data.at + 4096,
+                access: 1,
+                rip: code.at
+            }
+        );
+        assert_eq!(
+            (s.regs.x[0], s.regs.x[1], s.regs.pc),
+            (512, data.at + 4096, code.at)
+        );
+    }
+}
+
+/// Loops that never leave compiled code on their own still stop for `interrupt`.
+#[test]
+fn compiled_loops_can_be_interrupted() {
+    for words in [
+        &[0x1400_0000u32][..],              // b .
+        &[0x1000_0001, 0xd61f_0020][..],    // adr x1, .; br x1
+        &[0x9100_0400, 0xb5ff_ffe0, 0][..], // add x0, x0, #1; cbnz x0, .-4
+    ] {
+        let (_code, mut s, mut cache) = program(words, &[], true);
+        let state = &*s as *const State as usize;
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            // SAFETY: `s` lives until this thread is joined; only its atomics are touched.
+            unsafe { (*(state as *const State)).interrupt() };
+        });
+        let stop = super::blocks(&mut s, &mut cache);
+        other.join().unwrap();
+        assert_eq!(stop, CpuStopReason::Interrupted);
+        assert!(cache.blocks.iter().any(|b| b.code != 0));
+    }
 }
