@@ -40,6 +40,7 @@ unsafe extern "C" {
     fn connect(fd: i32, a: *const u8, len: u32) -> i32;
     fn setsockopt(fd: i32, l: i32, o: i32, v: *const u8, len: u32) -> i32;
     fn close(fd: i32) -> i32;
+    fn mmap(at: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn bind(fd: i32, a: *const u8, len: u32) -> i32;
     fn listen(fd: i32, n: i32) -> i32;
     fn accept(fd: i32, a: *mut u8, len: *mut u32) -> i32;
@@ -55,6 +56,7 @@ unsafe extern "C" {
 
 const EDOM: i32 = 33;
 const ENXIO: i32 = 6;
+const EFAULT: i32 = 14;
 const EISCONN: i32 = 106;
 const ECONNREFUSED: i32 = 111;
 const PEEK: i32 = 2;
@@ -810,6 +812,73 @@ fn peer_end() {
     }
 }
 
+/// Socket options, bad arguments, and passed files that nobody takes out.
+fn options_and_edges() {
+    let [a, b] = pair(1);
+    // SO_REUSEADDR, SO_BROADCAST, SO_KEEPALIVE, SO_NO_CHECK, SO_PASSCRED
+    for name in [2, 6, 9, 11, 16] {
+        let get = || i32::from_le_bytes(opt(a, 1, name).unwrap().try_into().unwrap());
+        assert_eq!(get(), 0, "option {name}");
+        set_int(a, name, 1);
+        assert_eq!(get(), 1, "option {name}");
+    }
+    assert_eq!(opt(a, 1, -1), Err(ENOPROTOOPT));
+    assert_eq!(opt(a, 263, 3), Err(EOPNOTSUPP));
+    set_int(a, 16, 0);
+    close_fd(a);
+    close_fd(b);
+    // MSG_WAITALL gives up with what it has when SO_RCVTIMEO passes
+    let [a, b] = pair(1);
+    let tv = [0i64, 100_000];
+    // SAFETY: a struct timeval.
+    assert_eq!(unsafe { setsockopt(b, 1, 20, tv.as_ptr().cast(), 16) }, 0);
+    assert_eq!(wr(a), Ok(3));
+    assert_eq!(peek_len(b, 16, 0x100).0, Ok(3), "MSG_WAITALL");
+    // what was queued is still there after both sides shut down
+    assert_eq!(wr(a), Ok(3));
+    // SAFETY: our fds.
+    unsafe { assert_eq!((shutdown(a, 2), shutdown(b, 2)), (0, 0)) };
+    assert_eq!(rd(b), Ok(3));
+    close_fd(a);
+    close_fd(b);
+    // read() takes the bytes and closes the files that came with them
+    for ty in [1, 2, 5] {
+        let [a, b] = pair(ty);
+        let mut p = [0i32; 2];
+        // SAFETY: valid out array; O_NONBLOCK.
+        assert_eq!(unsafe { pipe2(p.as_mut_ptr(), NONBLOCK) }, 0);
+        send_fd(a, b"f", p[1]);
+        close_fd(p[1]);
+        assert_eq!(rd(b), Ok(1));
+        assert_eq!(rd(p[0]), Ok(0), "type {ty}");
+        close_fd(p[0]);
+        // a receive without any buffer gets the files
+        send_fd(a, b"f", a);
+        let (n, got) = recv_fd(b, &mut []);
+        assert!(n == 0 && got >= 0, "type {ty}: {n} {got}");
+        close_fd(got);
+        if ty == 1 {
+            assert_eq!(rd(b), Ok(1), "the byte stays in a stream");
+        } else {
+            assert_eq!(peek_len(b, 8, DONTWAIT).0, Err(EAGAIN), "the packet is gone");
+        }
+        close_fd(a);
+        close_fd(b);
+    }
+    // a mapping beyond the end of its file cannot be sent
+    let [a, b] = pair(1);
+    let f = std::fs::File::create_new("/tmp-mapped").unwrap();
+    // SAFETY: a new read-only shared mapping of one page.
+    let m = unsafe { mmap(std::ptr::null_mut(), 4096, 1, 1, f.as_raw_fd(), 0) };
+    assert_ne!(m as isize, -1);
+    // SAFETY: the kernel checks the buffer.
+    let r = unsafe { send(a, m.cast(), 4096, NOSIGNAL) };
+    assert_eq!((r, errno()), (-1, EFAULT), "beyond the end of the file");
+    std::fs::remove_file("/tmp-mapped").unwrap();
+    close_fd(a);
+    close_fd(b);
+}
+
 /// listen(), credentials and what a listener's close does to those still waiting.
 fn listeners() {
     let name = b"\0winlinux-fixture-listen";
@@ -955,6 +1024,7 @@ fn main() {
     timeouts();
     send_buffer();
     peer_end();
+    options_and_edges();
     listeners();
     prefork();
     unreceived_fds();

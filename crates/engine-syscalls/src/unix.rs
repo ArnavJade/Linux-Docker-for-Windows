@@ -1539,9 +1539,13 @@ impl Unix {
             let fds = match (blob.is_empty(), p) {
                 (true, _) => Vec::new(),
                 (false, Some(p)) => take_fds(p, u32_at(&m, 4), blob),
-                // shortcut: fds that arrive through read() (no Process) are dropped,
-                // and their duplicates leak in the sender.
-                (false, None) => Vec::new(),
+                // read() takes the bytes only: the files are closed, as Linux does
+                (false, None) => {
+                    if close_fds(&m) {
+                        crate::futex_shared::recheck();
+                    }
+                    Vec::new()
+                }
             };
             let data = m[HDR + flen + dlen..].to_vec();
             if let Some(l) = &self.st.lock().unwrap().link {
@@ -1565,10 +1569,14 @@ impl Unix {
         let mut rx = self.rx.lock().unwrap();
         let mut out = Recv::default();
         let waitall = flags & MSG_WAITALL != 0 && !nonblock;
-        if !nonblock && let Some(by) = self.deadline(0) {
-            self.wait_input(p, &mut rx, by)?;
-        }
+        let by = self.deadline(0).filter(|_| !nonblock);
         loop {
+            if let Some(by) = by
+                && (out.n == 0 || waitall)
+                && let Err(e) = self.wait_input(p, &mut rx, by)
+            {
+                return if out.n > 0 { Ok(out) } else { Err(e) };
+            }
             if rx.eof {
                 return if self.reset(true) {
                     Err(ECONNRESET)
