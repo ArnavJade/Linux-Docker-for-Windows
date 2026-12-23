@@ -344,7 +344,7 @@ impl Layer {
         };
         let _g = self.gated()?;
         let tx = db.begin_write().map_err(dberr)?;
-        let (r, doomed) = {
+        let (r, (doomed, changed)) = {
             let mut w = Writer {
                 inodes: tx.open_table(INODES).map_err(dberr)?,
                 dirents: tx.open_table(DIRENTS).map_err(dberr)?,
@@ -354,11 +354,13 @@ impl Layer {
                     Some(_) => None,
                 },
                 doomed: Vec::new(),
+                changed: Cache::default(),
             };
             let r = f(&mut w)?;
-            (r, std::mem::take(&mut w.doomed))
+            (r, (std::mem::take(&mut w.doomed), w.changed))
         };
         let commits = self.gate.as_ref().map(Gate::commits);
+        let before = commits.map(|c| c.load(SeqCst));
         if let Some(c) = commits {
             c.fetch_or(1, SeqCst); // it is already, if a writer was killed
         }
@@ -367,6 +369,15 @@ impl Layer {
             c.fetch_add(1, SeqCst);
         }
         done?;
+        if let (Some(c), Some(before)) = (commits, before) {
+            // what this process knew is still true, but for what it has just changed
+            let mut known = self.cache.lock().unwrap();
+            if known.commits == before {
+                changed.inodes.iter().for_each(|(k, i)| known.put(*k, i));
+                known.dirents.extend(changed.dirents);
+                known.commits = c.load(SeqCst);
+            }
+        }
         // Opened with FILE_SHARE_DELETE, so open FDs keep reading unlinked data.
         // A kill right here leaves orphan data files (space only); inos are never reused.
         for ino in doomed {
@@ -446,6 +457,8 @@ pub struct Writer<'t> {
     /// Inodes whose upper data file goes once the transaction has committed: a
     /// kill before the commit must not leave a dirent without its data.
     pub doomed: Vec<u64>,
+    /// What this transaction has written.
+    changed: Cache,
 }
 
 impl Writer<'_> {
@@ -460,6 +473,7 @@ impl Writer<'_> {
         self.inodes
             .insert(ino, n.encode().as_slice())
             .map_err(dberr)?;
+        self.changed.put(ino, &Some(n.clone()));
         Ok(())
     }
     /// Keeps the bytes of a file of an image layer, if they are few.
@@ -473,6 +487,7 @@ impl Writer<'_> {
     }
     pub fn remove_inode(&mut self, ino: u64) -> io::Result<()> {
         self.inodes.remove(ino).map_err(dberr)?;
+        self.changed.put(ino, &None);
         Ok(())
     }
     pub fn lookup(&self, parent: u64, name: &[u8]) -> io::Result<Option<u64>> {
@@ -484,10 +499,13 @@ impl Writer<'_> {
     }
     pub fn set_dirent(&mut self, parent: u64, name: &[u8], ino: u64) -> io::Result<()> {
         self.dirents.insert((parent, name), ino).map_err(dberr)?;
+        let key = (parent, name.to_vec());
+        self.changed.dirents.insert(key, Some(ino));
         Ok(())
     }
     pub fn remove_dirent(&mut self, parent: u64, name: &[u8]) -> io::Result<()> {
         self.dirents.remove((parent, name)).map_err(dberr)?;
+        self.changed.dirents.insert((parent, name.to_vec()), None);
         Ok(())
     }
     /// Entries of `parent` as seen by this transaction (see `Layer::list`).
@@ -882,6 +900,15 @@ mod cache_tests {
             assert_eq!(mode(&b, b"x"), Some(0o700 + i));
             assert_eq!(b.lookup(ROOT_INO, b"y").unwrap(), None);
         }
+        // a commit of our own leaves the rest known, and says what it changed
+        put(&a, b"own", 0o755);
+        assert_eq!(mode(&a, b"x"), Some(0o700 + 49));
+        put(&a, b"own", 0o750);
+        let n = a.gate.as_ref().unwrap().commits().load(SeqCst);
+        let c = a.cache.lock().unwrap();
+        assert!(c.commits == n && c.dirents.contains_key(&(ROOT_INO, b"x".to_vec())));
+        drop(c);
+        assert_eq!(mode(&a, b"own"), Some(0o750));
         // a writer that fails changes nothing; one that is killed leaves an odd count
         let e = a.write(|_| Err::<(), _>(io::Error::other("no")));
         assert!(e.is_err() && mode(&b, b"x") == Some(0o700 + 49));
