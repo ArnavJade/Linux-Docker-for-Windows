@@ -120,6 +120,8 @@ pub struct OpenFile {
     pub waiters: Arc<crate::waiter::Waiters>,
     /// Our own shutdown(SHUT_RD) of this socket.
     pub rd_shut: std::sync::atomic::AtomicBool,
+    /// Who gets SIGIO (sigsend.rs).
+    pub sigio: crate::sigsend::Sigio,
     /// Seals of a memfd (memfd.rs).
     pub seals: Option<crate::memfd::Seals>,
     /// Identity for OFD/flock locks (locks.rs).
@@ -159,6 +161,7 @@ impl OpenFile {
             edges: Default::default(),
             waiters: Default::default(),
             rd_shut: Default::default(),
+            sigio: Default::default(),
             seals: crate::memfd::Seals::of(&kind),
             kind,
             lock: Default::default(),

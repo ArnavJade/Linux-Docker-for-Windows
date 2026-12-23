@@ -584,9 +584,18 @@ impl Process {
                 }
                 ok(0)
             }
-            // FIOASYNC (O_ASYNC). shortcut: accepted, but no SIGIO is ever sent; nginx
-            // sets it on its master/worker channel and only uses it as a wakeup hint.
-            0x5452 => ok(0),
+            // FIOASYNC (O_ASYNC)
+            0x5452 => {
+                let on: i32 = read_val(&self.mem, arg)?;
+                let f = self.fd(fd)?;
+                if on != 0 {
+                    f.flags.fetch_or(crate::sigsend::O_ASYNC, Ordering::SeqCst);
+                } else {
+                    f.flags
+                        .fetch_and(!crate::sigsend::O_ASYNC, Ordering::SeqCst);
+                }
+                ok(0)
+            }
             FIOCLEX | 0x5450 => {
                 let mut t = self.fds.lock().unwrap();
                 if let Some(Some(e)) = t.fds.get_mut(fd as usize) {
@@ -690,11 +699,9 @@ impl Process {
             }
             F_GETFL => ok(f.flags.load(Ordering::Relaxed) & !O_CLOEXEC),
             F_SETFL => {
-                let keep = f.flags.load(Ordering::Relaxed) & !(O_APPEND | O_NONBLOCK);
-                f.flags.store(
-                    keep | (arg as u32 & (O_APPEND | O_NONBLOCK)),
-                    Ordering::Relaxed,
-                );
+                let set = O_APPEND | O_NONBLOCK | crate::sigsend::O_ASYNC;
+                let keep = f.flags.load(Ordering::Relaxed) & !set;
+                f.flags.store(keep | (arg as u32 & set), Ordering::Relaxed);
                 ok(0)
             }
             // F_SETPIPE_SZ / F_GETPIPE_SZ
@@ -711,12 +718,45 @@ impl Process {
             },
             1033 => crate::memfd::add(self, &f, arg).and(ok(0)),
             1034 => ok(f.seals.as_ref().ok_or(EINVAL)?.get()),
-            // F_SETOWN/F_GETOWN/F_SETSIG/F_GETSIG/F_SETOWN_EX/F_GETOWN_EX. shortcut: no
-            // SIGIO/SIGURG delivery for O_ASYNC, so the owner is not recorded.
-            8 | 10 | 15 => ok(0),
-            9 | 11 => ok(0),
+            // F_SETOWN: a pid, or a process group as a negative number
+            8 => {
+                let v = arg as i32;
+                if v == i32::MIN {
+                    return Err(EINVAL);
+                }
+                f.sigio.kind.store(1 + (v < 0) as u32, Ordering::SeqCst);
+                f.sigio.id.store(v.unsigned_abs(), Ordering::SeqCst);
+                ok(0)
+            }
+            // F_GETOWN
+            9 => {
+                let id = f.sigio.id.load(Ordering::SeqCst) as i64;
+                let group = f.sigio.kind.load(Ordering::SeqCst) == 2;
+                ok(if group { -id } else { id })
+            }
+            // F_SETSIG, F_GETSIG
+            10 => {
+                if arg > 64 {
+                    return Err(EINVAL);
+                }
+                f.sigio.sig.store(arg as u32, Ordering::SeqCst);
+                ok(0)
+            }
+            11 => ok(f.sigio.sig.load(Ordering::SeqCst)),
+            // F_SETOWN_EX, F_GETOWN_EX: {type, pid}
+            15 => {
+                let [kind, id]: [u32; 2] = read_val(&self.mem, arg)?;
+                if kind > 2 {
+                    return Err(EINVAL);
+                }
+                f.sigio.kind.store(kind, Ordering::SeqCst);
+                f.sigio.id.store(id, Ordering::SeqCst);
+                ok(0)
+            }
             16 => {
-                write_val(&self.mem, arg, &[0u32; 2])?;
+                let kind = f.sigio.kind.load(Ordering::SeqCst);
+                let id = f.sigio.id.load(Ordering::SeqCst);
+                write_val(&self.mem, arg, &[kind, id])?;
                 ok(0)
             }
             _ => Err(EINVAL),
@@ -950,6 +990,38 @@ pub(crate) fn console_size() -> (u16, u16) {
 }
 
 /// prlimit64/getrlimit/setrlimit on this process; `pid` 0 = self.
+/// clock_gettime of clock `id`.
+fn clock_time(p: &Process, id: u32) -> R<std::time::Duration> {
+    Ok(match id {
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | 8 | 11 => now(), // _ALARM, TAI
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME | 9 => {
+            crate::timer::mono()
+        }
+        CLOCK_PROCESS_CPUTIME_ID => crate::rusage::cpu_time(None),
+        CLOCK_THREAD_CPUTIME_ID => {
+            // SAFETY: pseudo-handle of this thread.
+            let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
+            crate::rusage::cpu_time(Some(me))
+        }
+        // pthread_getcpuclockid, clock_getcpuclockid: ~id << 3 | (4 = thread) | kind
+        id if (id as i32) < 0 && id & 3 != 3 => {
+            let who = !(id as i32 >> 3) as u32;
+            if id & 4 == 0 {
+                // shortcut: of this process only
+                if who != 0 && who != p.pid {
+                    return Err(EINVAL);
+                }
+                crate::rusage::cpu_time(None)
+            } else {
+                let who = if who == 0 { crate::current_tid() } else { who };
+                let g = p.gthreads.lock().unwrap();
+                crate::rusage::cpu_time(Some(g.get(&who).ok_or(EINVAL)?.handle as _))
+            }
+        }
+        _ => return Err(EINVAL),
+    })
+}
+
 fn prlimit(p: &Arc<Process>, pid: u32, res: u64, new: u64, old: u64) -> R<Flow> {
     if pid != 0 && pid != p.pid && pid != crate::current_tid() {
         // shortcut: other processes' limits live in their own address space.
@@ -1165,7 +1237,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             crate::signal::set_suspend_restore(Some(old));
             Err(EINTR)
         }
-        16 => p.ioctl(a[0], a[1] as u32, a[2]),
+        16 => {
+            let r = p.ioctl(a[0], a[1] as u32, a[2])?;
+            if a[1] as u32 == 0x5452 {
+                crate::sigsend::watch_async(p, &p.fd(a[0])?);
+            }
+            Ok(r)
+        }
         19 | 20 | 295 | 296 | 327 | 328 => crate::files::vectored(p, nr, a),
         21 | 269 | 439 => {
             let (dirfd, pathp, mode, flags) = if nr == 21 {
@@ -1362,6 +1440,14 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 let (signo, notify) = (ev[1] as u32, (ev[1] >> 32) as u32);
                 match notify {
                     1 => (0, Some(ev[0])),
+                    4 if !p
+                        .gthreads
+                        .lock()
+                        .unwrap()
+                        .contains_key(&read_val(m, a[1] + 16)?) =>
+                    {
+                        return Err(EINVAL);
+                    }
                     0 | 4 if (1..=64).contains(&signo) => (signo, Some(ev[0])),
                     _ => return Err(EINVAL),
                 }
@@ -1650,7 +1736,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             write_val(m, a[0], &u)?;
             ok(0)
         }
-        72 => p.fcntl(a[0], a[1] as u32, a[2]),
+        72 => {
+            let r = p.fcntl(a[0], a[1] as u32, a[2])?;
+            if a[1] as u32 == 4 {
+                crate::sigsend::watch_async(p, &p.fd(a[0])?);
+            }
+            Ok(r)
+        }
         73 => {
             // flock(fd, LOCK_SH 1 | LOCK_EX 2 | LOCK_UN 8, LOCK_NB 4)
             let f = p.fd(a[0])?;
@@ -2380,38 +2472,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(crate::current_tid())
         }
         228 => {
-            let d = match a[0] as u32 {
-                CLOCK_REALTIME | CLOCK_REALTIME_COARSE => now(),
-                CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
-                    crate::timer::mono()
-                }
-                CLOCK_PROCESS_CPUTIME_ID => crate::rusage::cpu_time(None),
-                CLOCK_THREAD_CPUTIME_ID => {
-                    // SAFETY: pseudo-handle of this thread.
-                    let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
-                    crate::rusage::cpu_time(Some(me))
-                }
-                // pthread_getcpuclockid, clock_getcpuclockid: ~id << 3 | (4 = thread) | kind
-                id if (id as i32) < 0 && id & 3 != 3 => {
-                    let who = !(id as i32 >> 3) as u32;
-                    if id & 4 == 0 {
-                        // shortcut: of this process only
-                        if who != 0 && who != p.pid {
-                            return Err(EINVAL);
-                        }
-                        crate::rusage::cpu_time(None)
-                    } else {
-                        let who = if who == 0 { crate::current_tid() } else { who };
-                        let g = p.gthreads.lock().unwrap();
-                        crate::rusage::cpu_time(Some(g.get(&who).ok_or(EINVAL)?.handle as _))
-                    }
-                }
-                _ => return Err(EINVAL),
-            };
-            write_val(m, a[1], &ts(d))?;
+            write_val(m, a[1], &ts(clock_time(p, a[0] as u32)?))?;
             ok(0)
         }
         229 => {
+            clock_time(p, a[0] as u32)?;
             if a[1] != 0 {
                 write_val(
                     m,
@@ -2425,6 +2490,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         230 => {
+            match a[0] as i32 {
+                // no sleeping on _RAW, _COARSE and the thread's CPU time
+                3..=6 => return Err(EOPNOTSUPP),
+                c if c > 11 || c == 10 => return Err(EINVAL),
+                _ => {}
+            }
             let d = read_ts(p, a[2])?;
             let d = if a[1] & 1 != 0 {
                 // TIMER_ABSTIME
@@ -2495,6 +2566,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let t = p.ov_node(d, pp, fl & AT_SYMLINK_NOFOLLOW == 0, true)?;
             p.set_times(t, times)
         }
+        // shortcut: robust lists are not walked when their thread ends
+        273 if a[1] != 24 => Err(EINVAL),
         273 => ok(0),
         213 | 291 => {
             if nr == 291 && a[0] as u32 & !O_CLOEXEC != 0 || nr == 213 && a[0] as i32 <= 0 {

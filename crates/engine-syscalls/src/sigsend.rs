@@ -2,8 +2,12 @@
 //! whom, and how it reaches a process or thread of this or another process.
 use crate::signal::{self, SIGCONT, SigInfo};
 use crate::vfs::FileKind;
+use crate::vfs::OpenFile;
 use crate::{Process, R};
 use engine_abi::errno::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::time::{Duration, Instant};
 
 const CAP_KILL: u32 = 5;
 const SI_TKILL: i32 = -6;
@@ -57,6 +61,57 @@ fn to_process(p: &Process, pid: u32, info: SigInfo) -> R<()> {
     // a child whose mailbox could not be made is ended the old way
     crate::sigbox::post_info(&p.hostname, pid, info)
         .or_else(|e| crate::fork::kill_child(p, pid, sig as u64).map_err(|_| e))
+}
+
+/// F_SETOWN and F_SETSIG of an open file.
+#[derive(Default)]
+pub struct Sigio {
+    /// F_OWNER_TID 0, F_OWNER_PID 1, F_OWNER_PGRP 2; the id (0 = nobody).
+    pub kind: AtomicU32,
+    pub id: AtomicU32,
+    /// 0 = SIGIO.
+    pub sig: AtomicU32,
+    watched: AtomicBool,
+}
+
+pub const O_ASYNC: u32 = 0x2000;
+
+/// Signals the owner of `f` when input comes up, for as long as O_ASYNC is set.
+/// shortcut: a thread per such file that looks for the change from "nothing to read", so
+/// data that follows unread data is not announced; no si_fd, nothing for output space.
+pub fn watch_async(p: &Arc<Process>, f: &Arc<OpenFile>) {
+    if f.flags.load(SeqCst) & O_ASYNC == 0 || f.sigio.watched.swap(true, SeqCst) {
+        return;
+    }
+    // looked at before fcntl returns: input that comes right after it must count
+    let mut was = crate::events::readiness(f, 1) != 0;
+    let (p, f) = (Arc::downgrade(p), Arc::downgrade(f));
+    std::thread::spawn(move || {
+        loop {
+            let (p, f) = (p.upgrade()?, f.upgrade()?);
+            if f.flags.load(SeqCst) & O_ASYNC == 0 {
+                f.sigio.watched.store(false, SeqCst);
+                return None::<()>;
+            }
+            let ready = crate::events::readiness(&f, 1) != 0;
+            let (id, sig) = (f.sigio.id.load(SeqCst), f.sigio.sig.load(SeqCst));
+            let sig = if sig == 0 { 29 } else { sig as u64 };
+            if ready && !was && id != 0 {
+                let _ = match f.sigio.kind.load(SeqCst) {
+                    0 => tkill(&p, None, id as i32, sig),
+                    1 => kill(&p, id as i32, sig),
+                    _ => kill(&p, -(id as i32), sig),
+                };
+            }
+            was = ready;
+            let next = Instant::now() + Duration::from_millis(100);
+            if ready {
+                std::thread::sleep(Duration::from_millis(10));
+            } else {
+                crate::events::block_on(&f, 1, Some(next));
+            }
+        }
+    });
 }
 
 pub fn kill(p: &Process, pid: i32, sig: u64) -> R<u64> {
