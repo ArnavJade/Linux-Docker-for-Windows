@@ -124,7 +124,7 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - pause = SIGSTOP/SIGCONT to every guest process except pid 1 (init ignores both).
 - No BuildKit itself (`DOCKER_BUILDKIT=0`), but most of its Dockerfile syntax: here-documents, `ADD` of http(s) URLs with
   `--checksum`, `RUN --mount` of type cache (a volume `buildcache-*`), bind and tmpfs. Limits: writes into a bind mount
-  end up in no layer but are seen by the rest of that RUN; a URL is loaded again by every build; a secret or ssh mount
+  end up in the layer (BuildKit drops them); a URL is loaded again by every build; a secret or ssh mount
   that is not `required` is left out. Errors: required secrets, `RUN --security`, `ADD` of git or of xz/bzip2 archives,
   `COPY --exclude/--parents`.
 - `docker load` needs docker's manifest.json (no plain OCI layouts). `docker import` reads plain, gzip and zstd tars.
