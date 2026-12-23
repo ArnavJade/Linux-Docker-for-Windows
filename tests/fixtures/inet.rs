@@ -913,6 +913,14 @@ fn multicast() {
         assert!(s.contains(group), "{file}: {s}");
     }
     const GROUP: [u8; 4] = [224, 1, 1, 7];
+    // a joined group is listed
+    let member = Fd::new(DGRAM);
+    let join = [GROUP, [127, 0, 0, 1]].concat();
+    ok(unsafe { setsockopt(member.0, 0, 35, join.as_ptr(), 8) }); // IP_ADD_MEMBERSHIP
+    let listed = || std::fs::read_to_string("/proc/net/igmp").unwrap().contains("070101E0");
+    assert!(listed());
+    drop(member);
+    assert!(!listed());
     let opt = |s: &Fd, name, v: &[u8]| {
         r(unsafe { setsockopt(s.0, 0, name, v.as_ptr(), v.len() as u32) })
     };

@@ -182,6 +182,15 @@ impl Sock {
         Ok(())
     }
 
+    /// The multicast groups joined: 4 bytes of address, or 16.
+    pub(crate) fn groups(&self) -> Vec<Vec<u8>> {
+        let o = self.opts.lock().unwrap();
+        o.iter()
+            .filter(|(k, _)| k.0 == GROUP)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
     pub(crate) fn setopt(&self, level: u64, name: u64, val: &[u8]) -> R<()> {
         let (level, name) = (level as u32, name as u32);
         if !self.knows(level, name) {
