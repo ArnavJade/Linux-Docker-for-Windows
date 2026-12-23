@@ -263,7 +263,7 @@ fn auth(req: &Req) -> io::Result<Resp> {
 fn images_create(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
     let from = req.query.get("fromImage").map_or("", |s| s.as_str());
     if from.is_empty() {
-        return err(501, "image import is not implemented");
+        return build::import(d, req, conn);
     }
     let tag = req.query.get("tag").map_or("", |s| s.as_str());
     let image = match tag {
@@ -732,6 +732,15 @@ fn container_op(
         ("POST", ["rename"]) => extra::rename(d, c, req),
         ("POST", ["update"]) => extra::update(c, req),
         ("GET", ["top"]) => extra::top(c),
+        ("GET", ["export"]) => {
+            let Some(img) = find_image(d, &c.image_id) else {
+                return err(404, format!("No such image: {}", c.image_id));
+            };
+            stream_head(conn.as_mut(), 200, "application/x-tar")?;
+            let w = io::BufWriter::with_capacity(1 << 18, conn);
+            engine_vfs::pack::export_container(&d.store, &strs(&img["layers"]), c.cid(), w)?;
+            Ok(Done)
+        }
         ("GET", ["stats"]) => extra::stats(c, req, conn),
         ("GET" | "PUT" | "HEAD", ["archive"]) => extra::archive(d, c, req, conn),
         ("DELETE", []) => {

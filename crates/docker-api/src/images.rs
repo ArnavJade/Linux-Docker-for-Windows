@@ -352,14 +352,42 @@ pub fn load(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
     Ok(Done)
 }
 
-/// Shell-style `*` / `?` match (docker `reference` filter).
+/// Shell-style match with `*`, `?`, `[a-z]`, `[^a]` and `\` (Go's path.Match).
 pub fn glob(p: &str, s: &str) -> bool {
-    match (p.as_bytes().first(), s.as_bytes().first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => glob(&p[1..], s) || (!s.is_empty() && glob(p, &s[1..])),
-        (Some(a), Some(b)) if *a == b'?' || a == b => glob(&p[1..], &s[1..]),
-        _ => false,
+    /// `c` against the class behind `[`; and the pattern behind it.
+    fn class(p: &[char], c: char) -> Option<(bool, &[char])> {
+        let (not, mut p) = match p {
+            ['^', r @ ..] => (true, r),
+            _ => (false, p),
+        };
+        let (mut hit, mut first) = (false, true);
+        loop {
+            let (lo, r) = match p {
+                [']', r @ ..] if !first => return Some((hit != not, r)),
+                ['\\', a, r @ ..] | [a, r @ ..] => (*a, r),
+                [] => return None,
+            };
+            let (hi, r) = match r {
+                ['-', '\\', b, r @ ..] => (*b, r),
+                ['-', b, r @ ..] if *b != ']' => (*b, r),
+                _ => (lo, r),
+            };
+            hit |= (lo..=hi).contains(&c);
+            (p, first) = (r, false);
+        }
     }
+    fn go(p: &[char], s: &[char]) -> bool {
+        match (p, s) {
+            ([], []) => true,
+            (['*', r @ ..], _) => go(r, s) || !s.is_empty() && go(p, &s[1..]),
+            (['?', r @ ..], [_, t @ ..]) => go(r, t),
+            (['[', r @ ..], [c, t @ ..]) => class(r, *c).is_some_and(|(hit, r)| hit && go(r, t)),
+            (['\\', a, r @ ..] | [a, r @ ..], [c, t @ ..]) => a == c && go(r, t),
+            _ => false,
+        }
+    }
+    let chars = |s: &str| s.chars().collect::<Vec<_>>();
+    go(&chars(p), &chars(s))
 }
 
 /// `k` or `k=v` against a Labels object.
@@ -376,6 +404,8 @@ mod tests {
     #[test]
     fn globs_and_labels() {
         assert!(glob("wl*/x:?", "wltest/x:1") && !glob("a*", "ba") && glob("*", ""));
+        assert!(glob("[a-c]?.t*", "bé.txt") && !glob("[^a-c]*", "b") && glob("\\*", "*"));
+        assert!(!glob("[a", "a") && !glob("\\*", "x"));
         let l = json!({"a": "b"});
         assert!(
             has_label(&l, "a")

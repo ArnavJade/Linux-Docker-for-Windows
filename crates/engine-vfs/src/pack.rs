@@ -124,25 +124,87 @@ pub fn export_layer(store: &Store, l: &Layer, w: impl Write) -> io::Result<()> {
         if n.nlink > 1 {
             names.insert(ino, path.clone());
         }
-        match (n.kind(), &n.data) {
-            (S_IFREG, Data::Blob(h)) => {
-                let mut f = File::open(store.blob_path(h))?;
-                entry(&mut b, &path, &n, E::Regular, b"", &mut f)?;
+        leaf(store, &mut b, &path, &n)?;
+    }
+    b.into_inner()?.flush()
+}
+
+/// The tar entry of anything but a directory.
+fn leaf(store: &Store, b: &mut tar::Builder<impl Write>, path: &[u8], n: &Inode) -> io::Result<()> {
+    use tar::EntryType as E;
+    let none = &mut io::empty();
+    match (n.kind(), &n.data) {
+        (S_IFREG, Data::Blob(h)) => {
+            let mut f = File::open(store.blob_path(h))?;
+            entry(b, path, n, E::Regular, b"", &mut f)
+        }
+        (S_IFREG, _) => {
+            let n = Inode {
+                size: 0,
+                ..n.clone()
+            };
+            entry(b, path, &n, E::Regular, b"", none)
+        }
+        (S_IFLNK, Data::Inline(t)) => entry(b, path, n, E::Symlink, t, none),
+        (S_IFCHR, _) => entry(b, path, n, E::Char, b"", none),
+        (S_IFBLK, _) => entry(b, path, n, E::Block, b"", none),
+        (S_IFIFO, _) => entry(b, path, n, E::Fifo, b"", none),
+        _ => Err(err("layer: entry of unknown type")),
+    }
+}
+
+/// Writes the files of container `cid`, made from the image layers `layers`, as one tar
+/// (`docker export`).
+pub fn export_container(
+    store: &Store,
+    layers: &[String],
+    cid: &str,
+    w: impl Write,
+) -> io::Result<()> {
+    let _using = store.using_blobs()?;
+    let tmp = Cleanup(store.tmp_path("export"));
+    Layer::open_rw(&tmp.0, None)?.write(|w| container_layer(store, cid, w))?;
+    let layers = layers.iter().rev();
+    let lower = layers
+        .map(|d| Layer::open_ro(&store.layer_db_path(d.trim_start_matches("sha256:"))))
+        .collect::<io::Result<Vec<_>>>()?;
+    let ov = Overlay::new(store.clone(), Layer::open_ro(&tmp.0)?, lower);
+    let mut b = tar::Builder::new(w);
+    let mut names: HashMap<u64, Vec<u8>> = HashMap::new(); // hard links
+    let mut todo = vec![(Vec::new(), ov.root().map_err(errno)?)];
+    while let Some((path, n)) = todo.pop() {
+        if n.inode.is_dir() {
+            if !path.is_empty() {
+                let et = tar::EntryType::Directory;
+                entry(&mut b, &path, &n.inode, et, b"", &mut io::empty())?;
             }
-            (S_IFREG, _) => {
-                let n = Inode { size: 0, ..n };
-                entry(&mut b, &path, &n, E::Regular, b"", &mut io::empty())?;
+            let mut l = ov.readdir(&n).map_err(errno)?;
+            l.sort_by(|a, b| b.0.cmp(&a.0));
+            for (name, c) in l {
+                let slash: &[u8] = if c.inode.is_dir() { b"/" } else { b"" };
+                todo.push(([&path, name.as_slice(), slash].concat(), c));
             }
-            (S_IFLNK, Data::Inline(t)) => {
-                entry(&mut b, &path, &n, E::Symlink, t, &mut io::empty())?
+        } else if let Some(first) = names.get(&n.st_ino()) {
+            let et = tar::EntryType::Link;
+            entry(&mut b, &path, &n.inode, et, first, &mut io::empty())?;
+        } else {
+            if n.inode.nlink > 1 {
+                names.insert(n.st_ino(), path.clone());
             }
-            (S_IFCHR, _) => entry(&mut b, &path, &n, E::Char, b"", &mut io::empty())?,
-            (S_IFBLK, _) => entry(&mut b, &path, &n, E::Block, b"", &mut io::empty())?,
-            (S_IFIFO, _) => entry(&mut b, &path, &n, E::Fifo, b"", &mut io::empty())?,
-            _ => return Err(err("layer: entry of unknown type")),
+            leaf(store, &mut b, &path, &n.inode)?;
         }
     }
     b.into_inner()?.flush()
+}
+
+/// Stores a tar (plain, gzip or zstd) as a layer; returns its digest.
+pub fn import_layer(store: &Store, open: impl Fn() -> io::Result<File>) -> io::Result<String> {
+    let h = hex(&copy_hashing(&mut decompress(open()?)?, &mut io::sink())?.0);
+    let db = store.layer_db_path(&h);
+    if !exists(&db) {
+        extract_tar(store, decompress(open()?)?, &db)?;
+    }
+    Ok(format!("sha256:{h}"))
 }
 
 struct HashSink(Hasher);
@@ -182,11 +244,15 @@ pub fn new_layer(
 /// Turns the writable layer of container `cid` into an image layer. What every
 /// container gets at its start (/dev, hosts, resolv.conf, hostname) stays out, as do sockets.
 pub fn commit_container(store: &Store, cid: &str) -> io::Result<String> {
+    new_layer(store, |w| container_layer(store, cid, w))
+}
+
+fn container_layer(store: &Store, cid: &str, w: &mut Writer) -> io::Result<()> {
     let dir = store.container_dir(cid);
     let up = Layer::open_rw(&dir.join("upper.redb"), Some(dir.join("upper")))?;
     let etc = up.lookup(ROOT_INO, b"etc")?.filter(|i| *i != WHITEOUT);
     let bad = || err("container layer: dangling directory entry");
-    new_layer(store, |w| {
+    {
         let mut seen = HashSet::new();
         let mut todo = vec![ROOT_INO];
         while let Some(ino) = todo.pop() {
@@ -225,7 +291,7 @@ pub fn commit_container(store: &Store, cid: &str) -> io::Result<String> {
             }
         }
         Ok(())
-    })
+    }
 }
 
 /// Opens image layers (bottom first) for reading.
@@ -258,6 +324,26 @@ impl Unpacked {
         extract_tar(store, decompress(tar)?, &db)?;
         let ov = Some(Overlay::new(store.clone(), Layer::open_ro(&db)?, vec![]));
         Ok(Unpacked { ov, db, _using })
+    }
+    /// A tree of the regular files `files`: (mode, contents), named "0", "1" and so on.
+    pub fn of_files(store: &Store, files: Vec<(u32, File)>) -> io::Result<Unpacked> {
+        let tmp = store.tmp_path("files");
+        let _gone = Cleanup(tmp.clone());
+        let mut b = tar::Builder::new(io::BufWriter::new(File::create(&tmp)?));
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        for (k, (mode, mut f)) in files.into_iter().enumerate() {
+            f.rewind()?;
+            let n = Inode {
+                mode: S_IFREG | mode,
+                size: f.metadata()?.len(),
+                mtime: now.as_ref().map_or(0, |d| d.as_secs()) as _,
+                ..Default::default()
+            };
+            let et = tar::EntryType::Regular;
+            entry(&mut b, k.to_string().as_bytes(), &n, et, b"", &mut f)?;
+        }
+        b.into_inner()?.flush()?;
+        Unpacked::new(store, File::open(&tmp)?)
     }
     pub fn overlay(&self) -> &Overlay {
         self.ov.as_ref().expect("set until drop")
@@ -513,7 +599,8 @@ pub fn load(store: &Store, mut f: File) -> io::Result<Vec<Value>> {
     r
 }
 
-struct Cleanup(std::path::PathBuf);
+/// Deletes the file when dropped.
+pub struct Cleanup(pub std::path::PathBuf);
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);

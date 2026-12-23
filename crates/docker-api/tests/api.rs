@@ -3,7 +3,7 @@
 //! the Stage 5 gate runs them with `-- --ignored`.
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -658,7 +658,11 @@ CMD ["sh", "-c", "id -u; cat /copied/L /bin/tool.sh; stat -c '%u:%g %N' /copied/
         ("FROM alpine:3.20\nCOPY nope /", "file does not exist"),
         ("FROM alpine:3.20\nCOPY sub /etc/passwd", "non-directory"),
         ("FROM alpine:3.20\nNOPE x", "unknown instruction"),
-        ("FROM alpine:3.20\nRUN <<EOF\nls\nEOF", "BuildKit"),
+        ("FROM alpine:3.20\nRUN --security=insecure ls", "BuildKit"),
+        (
+            "FROM alpine:3.20\nRUN --mount=type=secret,id=s,required ls",
+            "BuildKit",
+        ),
         ("RUN x", "no build stage"),
     ] {
         let (_, e) = build(&d, "", &[("Dockerfile", f.as_bytes()), ("sub/c", b"C")]);
@@ -668,6 +672,102 @@ CMD ["sh", "-c", "id -u; cat /copied/L /bin/tool.sh; stat -c '%u:%g %N' /copied/
     for t in ["1", "2", "one"] {
         assert_eq!(d.req("DELETE", &format!("/images/{tag}:{t}"), None).0, 200);
     }
+}
+
+/// What people know as BuildKit's Dockerfile syntax.
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn build_heredocs_urls_and_mounts() {
+    let d = Daemon::start();
+    let tag = format!("wlsyntax{}", std::process::id());
+    let web = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = web.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in web.incoming().flatten() {
+            let mut l = String::new();
+            let _ = BufReader::new(&s).read_line(&mut l);
+            let (st, b) = if l.contains("gone") {
+                ("404 No", "")
+            } else {
+                ("200 OK", "web")
+            };
+            let n = b.len();
+            let _ = write!(
+                s,
+                "HTTP/1.1 {st}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{b}"
+            );
+        }
+    });
+    let sum = "sha256:2e0ce5bb4a80bc07eab87bd4b32d2fd6b7a7c7a5e7d6e7c4b5d1e0a4c1f6a7b8";
+    let id = std::process::id();
+    let file = format!(
+        r#"FROM alpine:3.20 AS lib
+RUN echo lib > /lib.txt
+FROM alpine:3.20
+ENV WHO=me
+RUN <<EOF
+echo "script $WHO" > /a
+# a comment of the script
+
+echo 'two' >> /a
+EOF
+RUN <<A cat > /b && cat <<-'B' >> /b
+one $WHO
+A
+	quoted $WHO
+	B
+RUN <<EOF
+#!/usr/bin/awk -f
+BEGIN {{ print "by awk" > "/c" }}
+EOF
+COPY <<EOF <<"Q" /conf/
+who=$WHO
+EOF
+who=$WHO
+Q
+COPY --chmod=755 <<EOF /bin/one
+#!/bin/sh
+echo ran
+EOF
+ADD http://127.0.0.1:{port}/dir/file.txt?x=1 /web/
+ADD http://127.0.0.1:{port}/f /web/named
+COPY [a-c]?.txt /m/
+RUN --mount=type=cache,target=/cache,id=k{id} echo x >> /cache/n; wc -l < /cache/n > /n1
+RUN --mount=type=cache,target=/cache,id=k{id} echo x >> /cache/n; wc -l < /cache/n > /n2
+RUN --mount=from=lib,source=/lib.txt,target=/mnt/l --mount=type=bind,target=/ctx --mount=type=tmpfs,target=/tt cat /mnt/l /ctx/a1.txt > /l && touch /tt/x
+"#
+    );
+    let files: &[(&str, &[u8])] = &[
+        ("Dockerfile", file.as_bytes()),
+        ("a1.txt", b"A1"),
+        ("d1.txt", b"D1"),
+    ];
+    let (text, r) = build(&d, &format!("t={tag}"), files);
+    r.unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let sh = "cat /a /b /c /conf/EOF /conf/Q; one; cat /web/file.txt /web/named; echo; \
+              stat -c %a /web/named /conf/Q; ls /m; cat /n1 /n2 /l; echo; ls -A /tt; ls -d /cache /ctx";
+    assert_eq!(
+        output(&d, &tag, &["sh", "-c", sh]),
+        "script me\ntwo\none me\nquoted $WHO\nby awk\nwho=me\nwho=$WHO\nran\nwebweb\n\
+         600\n644\na1.txt\n1\n2\nlib\nA1\nls: /cache: No such file or directory\nls: /ctx: No such file or directory\n"
+    );
+    let (text, r) = build(&d, "", files);
+    assert!(r.is_ok() && !text.contains("Running in"), "{text}");
+    for (f, why) in [
+        (format!("ADD http://127.0.0.1:{port}/gone /"), "404"),
+        (
+            format!("ADD --checksum={sum} http://127.0.0.1:{port}/f /"),
+            "digest",
+        ),
+        (format!("ADD http://127.0.0.1:{port}/ /x/"), "filename"),
+    ] {
+        let f = format!("FROM alpine:3.20\n{f}");
+        let e = build(&d, "", &[("Dockerfile", f.as_bytes())])
+            .1
+            .unwrap_err();
+        assert!(e.contains(why), "{f}: {e}");
+    }
+    assert_eq!(d.req("DELETE", &format!("/images/{tag}"), None).0, 200);
 }
 
 #[test]
@@ -712,6 +812,35 @@ fn images_move_by_id_save_load_commit() {
     let q = format!("/commit?container={c}&repo={tag}&tag=c&changes=ENV%20A%3Db");
     let (st, v) = d.json("POST", &q, None);
     assert_eq!(st, 201, "{v}");
+    // export and import: the same files, without the image's settings
+    let (st, _, tar) = d.req("GET", &format!("/containers/{c}/export"), None);
+    assert_eq!(st, 200);
+    let mut names = std::collections::HashMap::new();
+    for e in tar::Archive::new(&tar[..]).entries().unwrap() {
+        let e = e.unwrap();
+        let name = e.path().unwrap().to_string_lossy().into_owned();
+        assert!(names.insert(name, e.header().entry_type()).is_none());
+    }
+    assert_eq!(names["bin/busybox"], tar::EntryType::Regular);
+    assert_eq!(names["new2"], tar::EntryType::Link);
+    assert!(!names.contains_key("version") && !names.contains_key("etc/.wh.x"));
+    let q = format!("fromSrc=-&repo={tag}&tag=imp&changes=ENV%20A%3Di&message=hi");
+    let (st, _, b) = d.send("POST", &format!("/v1.45/images/create?{q}"), &tar);
+    let b = String::from_utf8(b).unwrap();
+    assert!(st == 200 && b.contains("sha256:"), "{b}");
+    let sh = "cat /new2; stat -c %h /new; stat -c %u:%g /etc/shadow; echo $A; ls /version";
+    assert_eq!(
+        output(&d, &format!("{tag}:imp"), &["sh", "-c", sh]),
+        "c\n2\n0:42\ni\nls: /version: No such file or directory\n"
+    );
+    let (_, h) = d.json("GET", &format!("/images/{tag}:imp/history"), None);
+    assert!(
+        h[0]["Comment"] == "hi" && h[0]["Size"].as_u64() > Some(1 << 20),
+        "{h}"
+    );
+    let (st, _, b) = d.send("POST", "/v1.45/images/create?fromSrc=-", b"not a tar");
+    assert_eq!(st, 500, "{}", String::from_utf8_lossy(&b));
+    assert_eq!(d.req("DELETE", &format!("/images/{tag}:imp"), None).0, 200);
     let sh = "cat /new2; stat -c %h /new; echo $A; ls /version";
     assert_eq!(
         output(&d, &format!("{tag}:c"), &["sh", "-c", sh]),
@@ -1732,6 +1861,8 @@ fn serves_only_its_pipe_by_default() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_winlinux-dockerd"))
         .args(["--pipe", &name, "--state-dir"])
         .arg(&dir)
+        // no container is started; `cargo test` alone does not build winlinux.exe
+        .env("WINLINUX_EXE", env!("CARGO_BIN_EXE_winlinux-dockerd"))
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -1741,7 +1872,7 @@ fn serves_only_its_pipe_by_default() {
     let path = format!(r"\\.\pipe\{name}");
     let mut open = std::fs::File::options();
     let open = open.read(true).write(true);
-    let mut p = (0..1000)
+    let mut p = (0..100)
         .find_map(|_| {
             std::thread::sleep(Duration::from_millis(20));
             open.open(&path).ok()

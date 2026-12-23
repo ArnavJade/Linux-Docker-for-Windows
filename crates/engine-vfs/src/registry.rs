@@ -108,21 +108,35 @@ fn params(challenge: &str) -> Vec<(String, String)> {
     v
 }
 
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .build(),
+        )
+        .user_agent("winlinux/0.1")
+        .build()
+        .into()
+}
+
+/// Writes what `url` answers to `to` (`ADD URL`).
+pub fn download(url: &str, to: &mut impl io::Write) -> io::Result<()> {
+    let r = agent().get(url).call().map_err(io::Error::other)?;
+    if !r.status().is_success() {
+        return Err(io::Error::other(format!("{url}: status {}", r.status())));
+    }
+    io::copy(&mut r.into_body().into_reader(), to)?;
+    Ok(())
+}
+
 impl Client {
     fn new(r: ImageRef, auth: Auth) -> Client {
         // ureq does not send `Authorization` on to another host after a redirect
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(30)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
-            .tls_config(
-                ureq::tls::TlsConfig::builder()
-                    .provider(ureq::tls::TlsProvider::NativeTls)
-                    .build(),
-            )
-            .user_agent("winlinux/0.1")
-            .build()
-            .into();
+        let agent = agent();
         let header = match &auth {
             Auth::Bearer(t) => Some(format!("Bearer {t}")),
             _ => None,

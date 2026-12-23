@@ -122,13 +122,15 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   its host part. The gateway is always 172.B.0.1.
 - A port is free for a moment between the daemon's test bind and the container's proxy binding it.
 - pause = SIGSTOP/SIGCONT to every guest process except pid 1 (init ignores both).
-- No BuildKit: `RUN --mount` other than cache/tmpfs, here-documents, `ADD` of URLs, git or xz/bzip2 archives,
-  `COPY --exclude/--parents` are errors; `[a-z]` wildcards do not match. Cache and tmpfs mounts are ignored: their
-  files end up in the layer.
-- `docker load` needs docker's manifest.json (no plain OCI layouts). `export`/`import` are missing.
+- No BuildKit itself (`DOCKER_BUILDKIT=0`), but most of its Dockerfile syntax: here-documents, `ADD` of http(s) URLs with
+  `--checksum`, `RUN --mount` of type cache (a volume `buildcache-*`), bind and tmpfs. Limits: writes into a bind mount
+  end up in no layer but are seen by the rest of that RUN; a URL is loaded again by every build; a secret or ssh mount
+  that is not `required` is left out. Errors: required secrets, `RUN --security`, `ADD` of git or of xz/bzip2 archives,
+  `COPY --exclude/--parents`.
+- `docker load` needs docker's manifest.json (no plain OCI layouts). `docker import` reads plain, gzip and zstd tars.
 - Image id is the manifest digest for pulled images, the config digest (as in docker) for built ones. Blobs of deleted layers stay on disk.
   Untagging a tag a container was created from is refused (409), stricter than docker.
-- tmpfs is on disk; `size=` is a limit (ENOSPC). `ShmSize` is ignored. `StorageOpt: {size}` works,
+- tmpfs is on disk; `size=` is a limit (ENOSPC). `ShmSize` is ignored: /dev/shm has no limit. `StorageOpt: {size}` works,
   other storage options are ignored. `:nocopy` and volume `driver_opts` are ignored.
 - Volume contents are not readable as files on Windows; use `docker cp`.
 - `top` has fixed `ps -ef` columns (ps_args ignored); stats one-shot sleeps 250 ms between two samples.
