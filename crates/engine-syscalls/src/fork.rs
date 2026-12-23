@@ -1487,6 +1487,9 @@ pub fn child_main(
         if flags != 0 {
             p.mem.restore_flags(start, end, flags);
         }
+        if flags & mem::GROWSDOWN != 0 {
+            crate::watch_faults();
+        }
         if prot & PROT_EXEC != 0 {
             // SAFETY: flushing our own freshly written code range.
             unsafe {

@@ -1297,6 +1297,12 @@ impl Process {
                         0xC000_0005 => self.mem.fault_in(addr, need, rip),
                         _ => None,
                     };
+                    if code == 0xC000_0005 && past_eof.is_none() {
+                        let limit = rlimit::get(3).map_or(0, |r| r.rlim_cur); // RLIMIT_STACK
+                        if self.mem.grow_down(addr, limit) {
+                            continue;
+                        }
+                    }
                     let (sig, si_code) = match past_eof {
                         Some(true) => continue,
                         Some(false) => (7, 2), // SIGBUS, BUS_ADRERR

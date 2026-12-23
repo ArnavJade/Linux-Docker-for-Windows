@@ -110,6 +110,10 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
     if flags & MAP_FIXED != 0 {
         crate::sysvshm::sync(p); // it may have been put over a segment
     }
+    if flags & MAP_GROWSDOWN != 0 && anon && !shared {
+        p.mem.grows_down(start);
+        crate::watch_faults(); // the fault that makes it grow may be on this very stack
+    }
     if let Some(max) = limit
         && let Err(e) = p.mem.lock(start, start + page_up(len), max, false)
     {
