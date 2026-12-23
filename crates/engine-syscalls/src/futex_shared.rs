@@ -72,12 +72,18 @@ pub fn death_event() -> Option<HANDLE> {
     })
 }
 
-/// A process of container `host` ended. Before anybody can reap it.
-pub fn died(host: &[u8]) {
-    if let Some(t) = table(host) {
+/// Handles went away that nobody announced: whoever counts holders looks again.
+pub fn recheck() {
+    if let Some(t) = T.get().and_then(|t| t.as_ref()) {
         t.sh.deaths.fetch_add(1, SeqCst);
         t.wake(DEATHS);
     }
+}
+
+/// A process of container `host` ended. Before anybody can reap it.
+pub fn died(host: &[u8]) {
+    table(host);
+    recheck();
 }
 
 /// The container's table; None if it cannot be made (then waiters poll).

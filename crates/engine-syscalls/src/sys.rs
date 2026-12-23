@@ -426,6 +426,13 @@ impl Process {
                 ..
             } => {
                 let f = self.fd(fd as u64)?;
+                let socket = matches!(
+                    f.kind,
+                    FileKind::Socket(_) | FileKind::Unix(_) | FileKind::Netlink(_)
+                );
+                if socket && flags & O_PATH == 0 {
+                    return Err(ENXIO);
+                }
                 // /proc/self/fd/N of an O_PATH descriptor is opened anew, with these flags
                 if f.seals.is_some() && flags & O_PATH == 0 {
                     crate::memfd::reopen(self, &f, flags)?
@@ -652,6 +659,14 @@ impl Process {
                     _ => f.size().saturating_sub(*f.pos.lock().unwrap()),
                 };
                 write_val(&self.mem, arg, &(left.min(i32::MAX as u64) as i32))?;
+                ok(0)
+            }
+            // TIOCOUTQ (SIOCOUTQ)
+            0x5411 if matches!(f.kind, FileKind::Unix(_)) => {
+                let FileKind::Unix(u) = &f.kind else {
+                    return Err(ENOTTY);
+                };
+                write_val(&self.mem, arg, &(u.unsent().min(i32::MAX as u64) as i32))?;
                 ok(0)
             }
             FIONBIO => {

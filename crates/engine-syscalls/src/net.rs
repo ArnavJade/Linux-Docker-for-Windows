@@ -1364,7 +1364,7 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
             ok(0)
         }
         50 => {
-            u.listen(a[1] as usize)?;
+            u.listen(p, a[1] as usize)?;
             ok(0)
         }
         51 | 52 => {
