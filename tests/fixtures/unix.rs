@@ -205,8 +205,9 @@ fn credentials() {
     let (d, c, _) = hear(b, 16, 64, 0);
     assert_eq!((&d[..], creds(&c)), (&b"early"[..], [0, 65534, 65534]), "sent before SO_PASSCRED");
     say(a, b"late");
-    let (d, c, fl) = hear(b, 16, 64, 0);
-    assert_eq!((&d[..], creds(&c), fl & 8), (&b"late"[..], me, 0));
+    // MSG_CMSG_CLOEXEC comes back in msg_flags
+    let (d, c, fl) = hear(b, 16, 64, 0x4000_0000);
+    assert_eq!((&d[..], creds(&c), fl & 0x4000_0008), (&b"late"[..], me, 0x4000_0000));
     // a short control buffer cuts the message off and says so (MSG_CTRUNC)
     for room in [20, 16] {
         say(a, b"x");
@@ -220,6 +221,59 @@ fn credentials() {
     assert_eq!(send_creds(a, me, 24), Err(EINVAL), "short credentials");
     // SAFETY: our fds.
     unsafe { (close(a), close(b)) };
+}
+
+/// A writer that waits for EPOLLOUT with EPOLLET hears of every time the reader makes room.
+fn edge_when_room() {
+    let [a, b] = pair(1 | 0x800); // SOCK_NONBLOCK
+    set_int(a, 7, 16384); // SO_SNDBUF
+    const TOTAL: usize = 16 << 20;
+    let reader = std::thread::spawn(move || {
+        let (mut buf, mut got) = (vec![0u8; 1 << 16], 0);
+        while got < TOTAL {
+            // SAFETY: valid buffer.
+            match unsafe { read(b, buf.as_mut_ptr().cast(), buf.len()) } {
+                -1 => assert_eq!(errno(), EAGAIN),
+                n => got += n as usize,
+            }
+        }
+        b
+    });
+    // struct epoll_event: u32 events, then u64 data, packed
+    let mut ev = [0u8; 12];
+    ev[..4].copy_from_slice(&(4u32 | 1 << 31).to_le_bytes()); // EPOLLOUT | EPOLLET
+    // SAFETY: valid fds and event.
+    let ep = unsafe { epoll_create1(0) };
+    assert_eq!(unsafe { epoll_ctl(ep, 1, a, ev.as_mut_ptr()) }, 0);
+    let (data, mut sent) = (vec![7u8; 1 << 14], 0);
+    while sent < TOTAL {
+        let n = data.len().min(TOTAL - sent);
+        // SAFETY: valid buffer.
+        match unsafe { write(a, data.as_ptr().cast(), n) } {
+            -1 => {
+                assert_eq!(errno(), EAGAIN);
+                // SAFETY: room for one event.
+                let woke = unsafe { epoll_wait(ep, ev.as_mut_ptr(), 1, 5000) };
+                assert_eq!(woke, 1, "no EPOLLOUT after {sent} bytes");
+            }
+            n => sent += n as usize,
+        }
+    }
+    let b = reader.join().unwrap();
+    // SAFETY: our fds.
+    unsafe { (close(ep), close(a), close(b)) };
+}
+
+/// A datagram of a socket without a name comes with an address of length 0.
+fn unnamed_sender() {
+    let rx = UnixDatagram::bind("/tmp/unnamed.sock").unwrap();
+    let tx = UnixDatagram::unbound().unwrap();
+    tx.send_to(b"u", "/tmp/unnamed.sock").unwrap();
+    let (mut b, mut from, mut len) = ([0u8; 4], [0u8; 110], 110u32);
+    // SAFETY: valid buffers of the given lengths.
+    let n = unsafe { syscall(45, rx.as_raw_fd(), b.as_mut_ptr(), 4usize, 0, from.as_mut_ptr(), &mut len) };
+    assert_eq!((n, len), (1, 0));
+    std::fs::remove_file("/tmp/unnamed.sock").unwrap();
 }
 
 /// A stream read takes all that is there; MSG_TRUNC and msg_flags know no truncation.
@@ -1147,6 +1201,8 @@ fn main() {
     poll_while_receiving();
     accept_right_after_connect();
     credentials();
+    unnamed_sender();
+    edge_when_room();
     stream_reads();
     options();
     // stream over a path; socket file type; errors for missing / non-listening names

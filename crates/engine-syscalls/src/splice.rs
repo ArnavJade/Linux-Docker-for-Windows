@@ -13,6 +13,7 @@ use std::sync::atomic::Ordering;
 
 const SPLICE_F_NONBLOCK: u64 = 2;
 const CHUNK: usize = 1 << 20;
+const MSG_PEEK: u32 = 2;
 
 fn is_pipe(f: &OpenFile) -> bool {
     matches!(f.kind, FileKind::Pipe(_) | FileKind::Stdio(_))
@@ -91,7 +92,16 @@ fn room(out: &Arc<OpenFile>, h: &Pipe, nb: bool) -> R<usize> {
     }
 }
 
-/// Moves up to `len` bytes `inp` -> `out`. An input file or pipe gives up only what
+/// recv() of a socket of either kind.
+fn receive(inp: &OpenFile, buf: &mut [u8], flags: u32) -> R<usize> {
+    match &inp.kind {
+        FileKind::Socket(s) => s.recv(buf, flags, inp.nonblock(), None),
+        FileKind::Unix(u) => Ok(u.recv(None, buf, flags, inp.nonblock())?.n),
+        _ => Err(ENOTSOCK),
+    }
+}
+
+/// Moves up to `len` bytes `inp` -> `out`. An input file, pipe or socket gives up only what
 /// was written.
 fn xfer(
     p: &Process,
@@ -120,15 +130,18 @@ fn xfer(
         FileKind::Pipe(h) => Some(h),
         _ => None,
     };
+    let sock = matches!(inp.kind, FileKind::Socket(_) | FileKind::Unix(_));
     let n = if let Some(h) = pipe {
         peek_wait(inp, h, &mut buf, nb)?
     } else if is_file(inp) {
         inp.read(&mut buf, Some(start))?
-    } else {
-        inp.read(&mut buf, None).map_err(|e| match e {
+    } else if sock {
+        receive(inp, &mut buf, MSG_PEEK).map_err(|e| match e {
             ENOTCONN => EINVAL, // an unconnected socket has nothing to splice
             e => e,
         })?
+    } else {
+        inp.read(&mut buf, None)?
     };
     if n == 0 {
         return Ok(0);
@@ -139,18 +152,24 @@ fn xfer(
             Ok(0) => break,
             Ok(k) => w += k,
             Err(e) if w == 0 => return Err(e),
-            // shortcut: what a socket already gave is dropped if a later write fails.
             Err(_) => break,
         }
         if is_file(inp) {
             break; // the unsent rest stays in the file
         }
     }
-    // shortcut: a second reader of the input pipe can get the same bytes meanwhile.
+    // shortcut: a second reader of the input pipe or socket can get the same bytes meanwhile.
     if let Some(h) = pipe
         && w > 0
     {
         h.read(&mut buf[..w], true)?;
+    }
+    let mut taken = 0;
+    while sock && taken < w {
+        match receive(inp, &mut buf[taken..w], 0) {
+            Ok(0) | Err(_) => break, // reset meanwhile
+            Ok(k) => taken += k,
+        }
     }
     if let Some(o) = oout {
         write_val(&p.mem, out_ptr, &(o + w as u64))?;

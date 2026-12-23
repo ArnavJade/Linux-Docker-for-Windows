@@ -629,6 +629,74 @@ pub fn proc_net_route() -> Vec<u8> {
     s.into_bytes()
 }
 
+/// The groups of `len` address bytes that sockets of this process joined.
+/// shortcut: not those of other processes, and all are listed under lo.
+fn joined(len: usize) -> Vec<Vec<u8>> {
+    let Some(p) = crate::inotify::process() else {
+        return Vec::new();
+    };
+    let files: Vec<_> = {
+        let table = p.fds.lock().unwrap();
+        table.fds.iter().flatten().map(|e| e.file.clone()).collect()
+    };
+    let mut all: Vec<_> = files
+        .iter()
+        .filter_map(|f| match &f.kind {
+            crate::vfs::FileKind::Socket(s) => Some(s.groups()),
+            _ => None,
+        })
+        .flatten()
+        .filter(|g| g.len() == len)
+        .collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+/// /proc/net/igmp: every interface is in the all-hosts group, 224.0.0.1.
+pub fn proc_net_igmp() -> Vec<u8> {
+    let mut s = String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
+    for i in ifaces() {
+        let mut groups = vec![[224, 0, 0, 1]];
+        if i.loopback {
+            let joined = joined(4).into_iter();
+            groups.extend(joined.filter_map(|g| <[u8; 4]>::try_from(g).ok()));
+        }
+        s += &format!("{}\t{:<10}: {:>5}      V3\n", i.index, i.name, groups.len());
+        for g in groups {
+            // the address as the number it is on a little-endian machine
+            let g = u32::from_le_bytes(g);
+            s += &format!("\t\t\t\t{g:08X}     1 0:00000000\t\t0\n");
+        }
+    }
+    s.into_bytes()
+}
+
+/// /proc/net/igmp6: all nodes (interface and link scope), and the solicited-node group of
+/// each address.
+pub fn proc_net_igmp6() -> Vec<u8> {
+    let mut s = String::new();
+    for i in ifaces() {
+        let mut groups = vec![0xff02u128 << 112 | 1, 0xff01 << 112 | 1];
+        if i.loopback {
+            let joined = joined(16).into_iter().filter_map(|g| g.try_into().ok());
+            groups.extend(joined.map(u128::from_be_bytes));
+        }
+        for (a, _) in i.addrs.iter().filter(|_| !i.loopback) {
+            if let IpAddr::V6(v) = a {
+                let g = 0xff02 << 112 | 0x1_ff00_0000 | u128::from(*v) & 0xff_ffff;
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+            }
+        }
+        for g in groups {
+            s += &format!("{:<4} {:<15} {g:032x}     1 0000000C 0\n", i.index, i.name);
+        }
+    }
+    s.into_bytes()
+}
+
 /// /proc/net/if_inet6
 pub fn proc_net_if_inet6() -> Vec<u8> {
     let mut s = String::new();

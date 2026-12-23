@@ -1058,6 +1058,11 @@ fn sendmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
     }
 }
 
+/// recvmsg gives this one of its flags back in msg_flags, for every family.
+fn cloexec_flag(flags: u32) -> u32 {
+    flags & crate::unix::MSG_CMSG_CLOEXEC
+}
+
 fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
     let m = &p.mem;
     let (name, iov, cnt): (u64, u64, u64) = (
@@ -1121,7 +1126,7 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
             let (c, mflags) = crate::unix::cmsg_build(p, &r, u.passcred(), cap, flags)?;
             write(m, ctl, &c)?;
             write_val(m, msg + 40, &(c.len() as u64))?;
-            write_val(m, msg + 48, &mflags)?;
+            write_val(m, msg + 48, &(mflags | cloexec_flag(flags)))?;
             return Ok(if flags & MSG_TRUNC != 0 { r.full } else { r.n });
         }
         _ => return Err(ENOTSOCK),
@@ -1135,7 +1140,7 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
         write_val(m, msg + 8, &0u32)?;
     }
     write_val(m, msg + 40, &ctllen)?;
-    write_val(m, msg + 48, &mflags)?;
+    write_val(m, msg + 48, &(mflags as u32 | cloexec_flag(flags)))?;
     Ok(n)
 }
 
@@ -1484,7 +1489,8 @@ fn netlink_call(
                 put_addr(p, name, msg + 8, &kernel)?;
             }
             write_val(m, msg + 40, &0u64)?;
-            write_val(m, msg + 48, &(if full > k { MSG_TRUNC as i32 } else { 0 }))?;
+            let trunc = if full > k { MSG_TRUNC } else { 0 };
+            write_val(m, msg + 48, &(trunc | cloexec_flag(flags)))?;
             ok(if flags & MSG_TRUNC != 0 { full } else { k })
         }
         49 | 54 => ok(0), // bind (port = pid), setsockopt (buffer sizes, groups) accepted
@@ -1574,7 +1580,12 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
             })?;
             let r = r.unwrap();
             if a[4] != 0 {
-                put_addr(p, a[4], a[5], &crate::unix::sockaddr(&r.from))?;
+                // an unnamed sender has no address at all: length 0
+                let from = match r.from.is_empty() {
+                    true => Vec::new(),
+                    false => crate::unix::sockaddr(&r.from),
+                };
+                put_addr(p, a[4], a[5], &from)?;
             }
             ok(if a[3] as u32 & MSG_TRUNC != 0 {
                 r.full

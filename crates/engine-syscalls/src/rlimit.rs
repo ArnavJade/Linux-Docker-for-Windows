@@ -68,14 +68,21 @@ pub fn get(res: u64) -> R<Rlimit> {
 
 /// setrlimit rules: soft <= hard, raising the hard limit needs CAP_SYS_RESOURCE,
 /// NOFILE never above nr_open.
-pub fn set(res: u64, new: Rlimit, cap_eff: u64) -> R<()> {
+pub fn set(res: u64, new: Rlimit, cap_eff: u64) -> R<Rlimit> {
     let mut t = LIMITS.lock().unwrap();
     let old = t.get_mut(res as usize).ok_or(EINVAL)?;
     check(old, &new, cap_eff, res as usize)?;
-    *old = new;
+    let was = std::mem::replace(old, new);
     drop(t);
     apply();
-    Ok(())
+    Ok(was)
+}
+
+/// Limit `res` in the `save` of another process.
+pub fn of(saved: &[u8], res: u64) -> R<Rlimit> {
+    let mut t = DEFAULTS;
+    parse(saved, &mut t);
+    t.get(res as usize).copied().ok_or(EINVAL)
 }
 
 /// Publishes the AS/DATA soft limits to the memory manager.

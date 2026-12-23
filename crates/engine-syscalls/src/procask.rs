@@ -1,10 +1,12 @@
-//! /proc/<pid>/{maps,smaps,auxv,fd,fdinfo,task} of another process: only that one knows, so
-//! its mailbox listener is asked. The question and the answer are in a section of the one
+//! /proc/<pid>/{maps,smaps,auxv,fd,fdinfo,task} and prlimit64 of another process: only that
+//! one knows, so its mailbox listener is asked. The question and the answer are in a section of the one
 //! who asks, `Local\winlinux-ask-<container>-<number>`.
 use crate::vfs::VNode;
 use crate::{Process, R};
+use engine_abi::Rlimit;
 use engine_abi::errno::*;
 use engine_vfs::named::{CreateEventW, CreateFileMappingW, OpenEventW, OpenFileMappingW};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;
@@ -97,18 +99,64 @@ impl Page {
     }
 }
 
-/// /proc/<pid>/<tail> as that process sees it.
-pub fn ask(host: &[u8], pid: u32, tail: &[&[u8]]) -> R<VNode> {
+/// Question `kind` with its bytes to process `pid`; the answer's kind and bytes.
+fn question(host: &[u8], pid: u32, kind: u32, b: &[u8]) -> R<(u32, Vec<u8>)> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let id = (std::process::id() as u64) << 32 | NEXT.fetch_add(1, SeqCst) as u64;
     let page = Page::open(host, id, true).ok_or(ENOMEM)?;
-    page.put(0, &tail.join(&b'/'));
+    page.put(kind, b);
     crate::sigbox::ask(host, pid, id)?;
     // SAFETY: a live event handle.
     if unsafe { WaitForSingleObject(page.done, PATIENCE_MS) } != WAIT_OBJECT_0 {
         return Err(ENOENT);
     }
-    let (kind, b) = page.take();
+    Ok(page.take())
+}
+
+/// Question: /proc/<pid>/<path>.
+const PROC: u32 = 0;
+/// Question: prlimit64 with a new limit, {resource, soft, hard, the asker's capabilities}. The
+/// answer's kind is an errno, its bytes the limit that was.
+const LIMIT: u32 = 1;
+
+/// Sets a limit of process `pid`.
+pub fn set_limit(host: &[u8], pid: u32, res: u64, new: Rlimit, caps: u64) -> R<Rlimit> {
+    let q = [res, new.rlim_cur, new.rlim_max, caps].map(u64::to_le_bytes);
+    let (e, b) = question(host, pid, LIMIT, q.as_flattened())?;
+    if e != 0 {
+        return Err(e as i32);
+    }
+    let v = |i: usize| {
+        let b = b.get(i * 8..i * 8 + 8).and_then(|b| b.try_into().ok());
+        u64::from_le_bytes(b.unwrap_or_default())
+    };
+    Ok(Rlimit {
+        rlim_cur: v(0),
+        rlim_max: v(1),
+    })
+}
+
+fn answer_limit(p: &Arc<Process>, q: &[u8]) -> (u32, Vec<u8>) {
+    let Ok(q) = <[u8; 32]>::try_from(q) else {
+        return (EINVAL as u32, vec![]);
+    };
+    let [res, rlim_cur, rlim_max, caps] =
+        std::array::from_fn(|i| u64::from_le_bytes(q[i * 8..i * 8 + 8].try_into().unwrap()));
+    match crate::sys::set_limit(p, res, Rlimit { rlim_cur, rlim_max }, caps) {
+        Ok(was) => (
+            0,
+            [was.rlim_cur, was.rlim_max]
+                .map(u64::to_le_bytes)
+                .as_flattened()
+                .to_vec(),
+        ),
+        Err(e) => (e as u32, vec![]),
+    }
+}
+
+/// /proc/<pid>/<tail> as that process sees it.
+pub fn ask(host: &[u8], pid: u32, tail: &[&[u8]]) -> R<VNode> {
+    let (kind, b) = question(host, pid, PROC, &tail.join(&b'/'))?;
     match kind {
         1 => Ok(VNode::File(b)),
         2 => Ok(VNode::Symlink(b)),
@@ -123,14 +171,24 @@ pub fn ask(host: &[u8], pid: u32, tail: &[&[u8]]) -> R<VNode> {
 }
 
 /// Answers question `id`; on the listener thread.
-pub fn answer(p: &Process, id: u64) {
+pub fn answer(p: &Arc<Process>, id: u64) {
     let Some(page) = Page::open(&p.hostname, id, false) else {
         return; // it did not wait
     };
-    let (_, path) = page.take();
+    let (kind, b) = page.take();
+    let (kind, b) = match kind {
+        LIMIT => answer_limit(p, &b),
+        _ => answer_proc(p, &b),
+    };
+    page.put(kind, &b);
+    // SAFETY: a live event handle.
+    unsafe { SetEvent(page.done) };
+}
+
+fn answer_proc(p: &Process, path: &[u8]) -> (u32, Vec<u8>) {
     let mut rest = vec![p.pid.to_string().into_bytes()];
     rest.extend(path.split(|&c| c == b'/').map(<[u8]>::to_vec));
-    let (kind, b) = match crate::vfs::virt_lookup(b"proc", &rest, &p.proc_info()) {
+    match crate::vfs::virt_lookup(b"proc", &rest, &p.proc_info()) {
         Ok(VNode::File(b)) => (1, b),
         Ok(VNode::Symlink(b) | VNode::FdLink(_, b)) => (2, b),
         Ok(VNode::Dir(l)) => {
@@ -138,8 +196,5 @@ pub fn answer(p: &Process, id: u64) {
             (3, l.into_iter().flat_map(line).collect())
         }
         _ => (0, vec![]),
-    };
-    page.put(kind, &b);
-    // SAFETY: a live event handle.
-    unsafe { SetEvent(page.done) };
+    }
 }

@@ -366,9 +366,22 @@ fn other_processes() {
         assert_eq!(unsafe { syscall(302, 0, 7, &lim, 0usize) }, 0);
         send(ready[1], 0);
         recv(go[0]);
+        let mut now = [0u64; 2];
+        // SAFETY: prlimit64 of ourselves with room for an rlimit.
+        assert_eq!(unsafe { syscall(302, 0, 7, 0usize, &mut now) }, 0);
+        assert_eq!(now, [76, 1000], "set by our parent");
         0
     });
     recv(ready[0]);
+    // prlimit64 reads and sets the limits of another process of ours
+    let (new, mut old) = ([76u64, 1000], [0u64; 2]);
+    // SAFETY: prlimit64 with valid rlimits.
+    unsafe {
+        assert_eq!(syscall(302, child, 7, &new, &mut old), 0, "{}", errno());
+        assert_eq!(old, [77, 1024]);
+        assert_eq!(syscall(302, child, 7, 0usize, &mut old), 0);
+        assert_eq!(old, new);
+    }
     let at = format!("/proc/{child}");
     assert_eq!(link(&format!("{at}/exe")), link("/proc/self/exe"), "exe");
     assert_eq!(link(&format!("{at}/cwd")).to_str(), Some("/tmp"), "cwd");
@@ -376,7 +389,7 @@ fn other_processes() {
     assert_eq!(read(&format!("{at}/environ")), read("/proc/self/environ"), "environ");
     let limits = String::from_utf8(read(&format!("{at}/limits"))).unwrap();
     let files = limits.lines().find(|l| l.starts_with("Max open files")).unwrap();
-    assert!(files.split_whitespace().nth(3) == Some("77"), "{files}");
+    assert!(files.split_whitespace().nth(3) == Some("76"), "{files}");
     for f in ["mounts", "mountinfo", "cmdline", "stat", "status"] {
         assert!(!read(&format!("{at}/{f}")).is_empty(), "{f}");
     }
@@ -408,6 +421,10 @@ fn other_processes() {
     let stranger = spawn(move || {
         // SAFETY: setresuid to an unprivileged id.
         assert_eq!(unsafe { syscall(117, 1000, 1000, 1000) }, 0);
+        let mut lim = [0u64; 2];
+        // SAFETY: prlimit64 with room for an rlimit.
+        let got = unsafe { syscall(302, me, 7, 0usize, &mut lim) };
+        assert_eq!((got, errno()), (-1, 1), "prlimit of another user");
         for f in ["exe", "cwd", "root"] {
             let r = std::fs::read_link(format!("/proc/{me}/{f}")).map(drop);
             assert_eq!(fails(r), Some(EACCES), "{f} of another user");
