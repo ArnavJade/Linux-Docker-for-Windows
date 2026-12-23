@@ -124,6 +124,14 @@ impl Sock {
             .map_or(0, |v| i32::from_le_bytes(v[..4].try_into().unwrap()))
     }
 
+    /// SO_SNDBUF
+    pub(crate) fn send_room(&self) -> usize {
+        match self.flag(SOL_SOCKET, 7) {
+            0 => self.unset(SOL_SOCKET, 7) as usize,
+            n => n as usize,
+        }
+    }
+
     /// SO_LINGER in seconds, if it is on.
     pub(crate) fn lingers(&self) -> Option<i32> {
         let o = self.opts.lock().unwrap();
@@ -199,12 +207,30 @@ impl Sock {
                 self.keep(level, name, v);
                 return Ok(());
             }
+            (TCP, 13) if !matches!(val.split(|&b| b == 0).next(), Some(b"cubic" | b"reno")) => {
+                return Err(ENOENT);
+            }
             (SOL_SOCKET, 25) | (TCP, 13) => {
                 // SO_BINDTODEVICE, TCP_CONGESTION: a name
                 self.keep(level, name, &val[..val.len().min(16)]);
                 return Ok(());
             }
-            (SOL_SOCKET, 26 | 27 | 50..=52) | (IP, 41 | 43 | 44 | 48) => return Ok(()), // filters
+            // SO_DETACH_FILTER
+            (SOL_SOCKET, 27) => {
+                let there = self.opts.lock().unwrap().remove(&(level, 26));
+                return there.map(|_| ()).ok_or(ENOENT);
+            }
+            (SOL_SOCKET, 26 | 50..=52) => {
+                self.keep(level, 26, &[0; 4]);
+                return Ok(());
+            }
+            (IP, 41 | 43 | 44 | 48) => return Ok(()), // filters
+            // Linux joins no group with TCP
+            (IP, 35 | 36) if self.ty == 1 => return Err(EPROTO),
+            (IPV6, 20 | 21) if self.ty == 1 => {
+                part(0, 20)?;
+                return Err(EPROTO);
+            }
             (IP, 35 | 36) => return self.membership(name == 35, part(0, 4)?),
             (IPV6, 20 | 21) => return self.membership(name == 20, part(0, 16)?),
             // MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP: {u32 interface; pad; sockaddr_storage}
@@ -226,12 +252,30 @@ impl Sock {
         let v = match val.len() {
             4.. => i32::from_le_bytes(val[..4].try_into().unwrap()),
             1.. if level == IP => val[0] as i32,
+            0 if level == IP && !matches!(name, 2 | 33 | 34) => 0,
             _ => return Err(EINVAL),
         };
-        let v = if boolean(level, name) {
-            (v != 0) as i32
-        } else {
-            v
+        let v = match (level, name) {
+            _ if boolean(level, name) => (v != 0) as i32,
+            // IP_TOS is a byte; TCP keeps the ECN bits to itself
+            (IP, 1) => v & if self.ty == 1 { 0xfc } else { 0xff },
+            (IPV6, 67) if v == -1 => 0,
+            (TCP, 8) => match v {
+                ..0 => -1, // no FIN_WAIT2 at all
+                0 => 60,
+                _ => v.min(120),
+            },
+            (TCP, 9) => {
+                // the time the SYN's timer needs to get there: 1, 1 + 2, 1 + 2 + 4...
+                let (mut sum, mut step) = (v.clamp(0, 1), 1);
+                while sum < v && sum < 20_000 {
+                    step = (step * 2).min(120);
+                    sum += step;
+                }
+                sum
+            }
+            (TCP, 10) if v != 0 => v.max(1152),
+            _ => v,
         };
         match (level, name) {
             // options that need CAP_NET_ADMIN, which a container does not have
@@ -241,7 +285,20 @@ impl Sock {
             (SOL_SOCKET, 12) if !(0..=6).contains(&v) => return Err(EPERM),
             // read-only
             (SOL_SOCKET, 3 | 4 | 19 | 28 | 30 | 38 | 39) => return Err(ENOPROTOOPT),
-            (IP, 2) if v == -1 => return Ok(()),
+            (IP, 2) | (IPV6, 16) if v == -1 => {
+                self.opts.lock().unwrap().remove(&(level, name));
+                return match level {
+                    IP => self.win_set(0, 4, &64i32.to_le_bytes()),
+                    _ => Ok(()),
+                };
+            }
+            (IPV6, 16) if !(0..=255).contains(&v) => return Err(EINVAL),
+            (IPV6, 67) if !(-1..=255).contains(&v) => return Err(EINVAL),
+            (IP, 10) | (IPV6, 23) if !(0..=5).contains(&v) => return Err(EINVAL),
+            (TCP, 2) if v != 0 && !(88..=32767).contains(&v) => return Err(EINVAL),
+            (TCP, 7) if !(1..=127).contains(&v) => return Err(EINVAL),
+            (TCP, 10) if v == 0 && self.conn.get() != crate::tcp::NEW => return Err(EINVAL),
+            (TCP, 18) if v < 0 => return Err(EINVAL),
             (IP, 2) if !(1..=255).contains(&v) => return Err(EINVAL),
             (TCP, 4 | 5) if !(1..=32767).contains(&v) => return Err(EINVAL),
             (TCP, 6) if !(1..=127).contains(&v) => return Err(EINVAL),
@@ -258,7 +315,16 @@ impl Sock {
             _ => {}
         }
         if let Some((w, n)) = Sock::winsock(level, name) {
-            self.win_set(w, n, &v.to_le_bytes())?;
+            let r = self.win_set(w, n, &v.to_le_bytes());
+            // hints: Windows takes fewer values
+            if (level, name) != (IP, 1) {
+                r?;
+            }
+        }
+        if (level, name) == (TCP, 2) && v != 0 && self.conn.get() != crate::tcp::UP {
+            // TCP_MAXSEG as IP(V6)_USER_MTU, with room for the headers; settled once connected
+            let (w, head) = if self.is_v6() { (41, 60) } else { (0, 40) };
+            let _ = self.win_set(w, 76, &(v + head).to_le_bytes());
         }
         self.keep(level, name, &v.to_le_bytes());
         match (level, name) {
@@ -279,7 +345,9 @@ impl Sock {
         let stream = self.ty == 1;
         match (level, name) {
             (SOL_SOCKET, 7) => {
-                if stream {
+                if stream && self.conn.get() == crate::tcp::UP {
+                    2_626_560 // Linux lets it grow
+                } else if stream {
                     16384
                 } else {
                     WMEM_MAX as i32
@@ -315,6 +383,9 @@ impl Sock {
             return Err(if level_there { ENOPROTOOPT } else { EOPNOTSUPP });
         }
         let stored = self.opts.lock().unwrap().get(&(level, name)).cloned();
+        if (level, name) == (SOL_SOCKET, 27) {
+            return Err(ENOPROTOOPT);
+        }
         let connected = || self.name(true).is_ok();
         let v = match (level, name) {
             (SOL_SOCKET, 3) => self.ty as i32, // SO_TYPE
@@ -361,13 +432,11 @@ impl Sock {
             }
             (IP, 14) if !connected() => return Err(ENOTCONN), // IP_MTU
             (IP, 14) => 65535,
-            (TCP, 2) => {
-                if connected() {
-                    1448
-                } else {
-                    536
-                }
-            }
+            (TCP, 2) => match (self.info(), stored) {
+                (Some(i), _) => i.Mss as i32,
+                (None, Some(v)) => return Ok(v),
+                (None, None) => 536,
+            },
             (TCP, 11) => return Ok(self.tcp_info()),
             (TCP, 13) => {
                 let mut n = stored.unwrap_or_else(|| b"cubic".to_vec());
