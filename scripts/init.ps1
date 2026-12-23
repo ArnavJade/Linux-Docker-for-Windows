@@ -153,6 +153,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-dac-nobody' '^denied-denied-ok$' { & $wl run --user nobody alpine:3.20 sh -c 'cat /etc/shadow 2>/dev/null || printf denied-; touch /x 2>/dev/null || printf denied-; touch /tmp/y && echo ok' }
     # pidfd_open/send_signal/waitid(P_PIDFD), clone3 thread + fork + CLONE_PIDFD (B7/B8)
     Invoke-Expect 's3-pidfd-fixture' '^pidfd OK$' { & $wl run --host-elf target/fixtures/pidfd alpine:3.20 }
+    # shared memory at any page, files that change size under a mapping, mlock, mseal (D1, D2)
+    Invoke-Expect 's3-mapping-fixture' '^mapping OK$' { & $wl run --host-elf target/fixtures/mapping alpine:3.20 }
     # SysV semaphores and message queues; shared memory outlives its creator (A15)
     Invoke-Expect 's3-sysvipc-fixture' '^sysvipc OK$' { & $wl run --host-elf target/fixtures/sysvipc alpine:3.20 }
     # POSIX message queues (A15) and Linux AIO (A14)
@@ -306,6 +308,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     # cargo does not rebuild target/debug/winlinux.exe for this package's tests: use the gate's build
     $env:WINLINUX_EXE = $wl
     Invoke-Step 's5-dockerd-tests' { cargo test -p docker-api -- --ignored --test-threads=2 }
+    Invoke-Step 's5-containerd-tests' { cargo test -p containerd-shim -- --ignored }
     $dd = Join-Path $root 'target/release/winlinux-dockerd.exe'
     $dp = Start-Process -FilePath $dd -ArgumentList '--host', 'tcp://127.0.0.1:23750', '--pipe', 'wl_gate', '--state-dir', '.harness/tmp/dockerd-gate' -PassThru -WindowStyle Hidden
     try {

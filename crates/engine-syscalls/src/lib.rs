@@ -11,6 +11,7 @@ pub mod futex_shared;
 pub mod guest;
 pub mod inotify;
 pub mod locks;
+pub mod memory;
 pub mod mqueue;
 pub mod net;
 pub mod netlink;
@@ -43,6 +44,7 @@ pub mod waiter;
 
 use engine_abi::KSigaction;
 use engine_abi::errno::*;
+use engine_abi::flags::{PROT_EXEC, PROT_READ, PROT_WRITE};
 pub use engine_cpu::ThreadCtx;
 use engine_cpu::elf::{brk_base_after, build_stack, load_elf};
 use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend};
@@ -156,7 +158,7 @@ pub struct Signals {
 }
 
 pub struct Process {
-    pub mem: GuestMemory,
+    pub mem: Arc<GuestMemory>,
     pub cpu: Box<dyn CpuBackend>,
     pub vfs: Vfs,
     pub fds: Mutex<FdTable>,
@@ -262,7 +264,7 @@ impl Process {
                 .unwrap();
         }
         Ok(Process {
-            mem: GuestMemory::new()?,
+            mem: Arc::new(GuestMemory::new()?),
             cpu: Box::new(NativeRewriterBackend),
             vfs: Vfs { ov },
             fds: Mutex::new(fds),
@@ -395,25 +397,6 @@ impl Process {
                 .filter_map(|(i, e)| e.as_ref().map(|e| (i as i32, self.file_path(&e.file))))
                 .collect()
         };
-        let mut maps = String::new();
-        for (s, v) in self.mem.vmas() {
-            let p = |b: u32, c: char| if v.prot & b != 0 { c } else { '-' };
-            // Linux shows no guard VMA under the stack; a second "[stack]" line made
-            // musl Ruby's get_main_stack take the guard page as the stack top.
-            let name = if v.prot == 0 && v.name == "[stack]" {
-                ""
-            } else {
-                &v.name
-            };
-            maps += &format!(
-                "{s:x}-{:x} {}{}{}p 00000000 00:00 0 {}\n",
-                v.end,
-                p(1, 'r'),
-                p(2, 'w'),
-                p(4, 'x'),
-                name
-            );
-        }
         let vsize = self.mem.vmas().iter().map(|(s, v)| v.end - s).sum();
         let (pgid, sid) = crate::proctab::my_ids(self);
         let row = crate::proctab::get(self.pid).unwrap_or_default();
@@ -444,7 +427,7 @@ impl Process {
             environ: self.environ.lock().unwrap().clone(),
             hostname: self.hostname.clone(),
             fd_paths,
-            maps,
+            mem: self.mem.clone(),
             cwd: join(&self.cwd.lock().unwrap()),
             mounts,
         }
@@ -587,9 +570,9 @@ impl Process {
         // down the old image they could still be running in.
         self.zap_other_threads();
         for (s, v) in self.mem.vmas() {
-            let _ = self.mem.unmap(s, v.end - s);
             self.cpu.on_code_invalidate(s, v.end - s);
         }
+        self.mem.clear();
         timing("exec: files read");
         let main = load_elf(&self.mem, &*self.cpu, &data, true)?;
         timing("exec: main ELF loaded + rewritten");
@@ -937,8 +920,13 @@ impl Process {
                     access,
                     rip,
                 } => {
+                    let need = match access {
+                        1 => PROT_WRITE,
+                        8 => PROT_EXEC,
+                        _ => PROT_READ | PROT_WRITE | PROT_EXEC,
+                    };
                     let past_eof = match code {
-                        0xC000_0005 => self.mem.grow_to(addr, access == 1),
+                        0xC000_0005 => self.mem.fault_in(addr, need),
                         _ => None,
                     };
                     let (sig, si_code) = match past_eof {

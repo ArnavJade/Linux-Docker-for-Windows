@@ -624,7 +624,7 @@ pub fn statm(i: &Info, vsize: u64) -> String {
     )
 }
 
-pub fn status(i: &Info, vsize: u64) -> String {
+pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
     let (rss, vsize) = mem(i, vsize);
     let (_, peak, commit) = crate::rusage::mem_of(i.winpid);
     // others: caps implied by the euid (Docker's set for root, none otherwise)
@@ -645,7 +645,7 @@ pub fn status(i: &Info, vsize: u64) -> String {
     format!(
         "Name:\t{}\nUmask:\t0022\nState:\t{} ({})\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
          TracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n\
-         VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t       0 kB\nVmPin:\t       0 kB\nVmHWM:\t{:8} kB\n\
+         VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t{:8} kB\nVmPin:\t       0 kB\nVmHWM:\t{:8} kB\n\
          VmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\n\
          VmData:\t{:8} kB\nVmStk:\t     132 kB\nVmExe:\t       0 kB\nVmLib:\t       0 kB\n\
          VmPTE:\t       0 kB\nVmSwap:\t       0 kB\n\
@@ -667,6 +667,7 @@ pub fn status(i: &Info, vsize: u64) -> String {
         g[1],
         kb(vsize.max(peak)),
         kb(vsize),
+        kb(locked),
         kb(peak),
         kb(rss),
         kb(rss),

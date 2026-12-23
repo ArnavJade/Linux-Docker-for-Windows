@@ -6,6 +6,7 @@ pub mod elf;
 pub mod mem;
 pub mod plan;
 pub mod rewrite;
+pub mod section;
 
 pub use backend::{CpuBackend, CpuStopReason, GuestRegs, NativeRewriterBackend};
 pub use cpu::ThreadCtx;
