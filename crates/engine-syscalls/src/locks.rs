@@ -504,6 +504,10 @@ pub fn get(f: &OpenFile, ofd: bool, wr: bool, start: u64, end: u64) -> R<Option<
 
 /// close() of any fd of `f` in this process: drops our POSIX locks on the file.
 pub fn fd_closed(f: &OpenFile) {
+    // every close path comes here; a message queue drops its notification then
+    if let crate::vfs::FileKind::Mq(m) = &f.kind {
+        m.closed();
+    }
     let Some(key) = key(f) else { return };
     let held = POSIX_KEYS
         .lock()

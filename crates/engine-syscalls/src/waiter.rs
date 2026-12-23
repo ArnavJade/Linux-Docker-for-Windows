@@ -257,6 +257,7 @@ pub struct WaitSet {
     /// Handles to wait on directly, kept open by their files.
     objs: Vec<HANDLE>,
     keep: Vec<Arc<crate::vfs::OpenFile>>,
+    futexes: Vec<crate::futex_shared::Entry>,
     epolls: Vec<Waiting>,
     until: Option<Instant>,
 }
@@ -278,6 +279,11 @@ impl WaitSet {
     pub fn object(&mut self, f: &Arc<crate::vfs::OpenFile>, h: HANDLE) {
         self.keep.push(f.clone());
         self.objs.push(h);
+    }
+    /// Wake up when another process wakes the futex key of `e`.
+    pub fn futex(&mut self, e: crate::futex_shared::Entry) {
+        self.objs.push(e.event());
+        self.futexes.push(e);
     }
     /// Wake up when something changes in the epoll instance of `w`. Before looking at it.
     pub fn epoll(&mut self, w: &Arc<Wake>) {

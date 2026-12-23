@@ -100,12 +100,38 @@ struct Tables {
 /// Start of the message regions in the section (64 KiB pages are committed one by one).
 const DATA: usize = size_of::<Tables>().next_multiple_of(REGION);
 
-struct Shared {
-    view: usize,
+/// A named section of the container and the mutex that guards it.
+pub(crate) struct Shared {
+    pub(crate) view: usize,
     mutex: usize,
 }
 
+/// Holds the mutex of a `Shared` until drop.
+pub(crate) struct Locked(usize);
+
+impl Shared {
+    pub(crate) fn lock(&self) -> Locked {
+        // SAFETY: a mutex handle of ours. WAIT_ABANDONED also grants ownership (its holder
+        // died in between; the tables are plain values).
+        unsafe { WaitForSingleObject(self.mutex as _, INFINITE) };
+        Locked(self.mutex)
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        // SAFETY: releases the mutex that `lock` acquired on this thread.
+        unsafe { ReleaseMutex(self.0 as _) };
+    }
+}
+
 static SH: OnceLock<Option<Shared>> = OnceLock::new();
+/// The container's name, for callers that have no `Process` (mqueue's poll).
+static HOST: OnceLock<Vec<u8>> = OnceLock::new();
+
+pub(crate) fn host() -> &'static [u8] {
+    HOST.get().map_or(&[], |h| h)
+}
 
 /// Gives the container's init a handle to `h`, so that a named object outlives us; the
 /// value of that handle (0 = not needed or not possible).
@@ -145,11 +171,12 @@ pub(crate) fn unkeep(there: usize) {
     }
 }
 
-fn open(host: &[u8]) -> Option<Shared> {
+/// Section `what` of the container, `size` bytes of which the first `commit` are usable.
+pub(crate) fn open(host: &[u8], what: &str, size: usize, commit: usize) -> Option<Shared> {
+    HOST.get_or_init(|| host.to_vec());
     let host = String::from_utf8_lossy(host);
-    let name = |s: &str| engine_vfs::sandbox::wide(format!("Local\\winlinux-sysvipc{s}-{host}"));
+    let name = |s: &str| engine_vfs::sandbox::wide(format!("Local\\winlinux-{what}{s}-{host}"));
     let sa = engine_vfs::sandbox::private();
-    let size = DATA + QUEUES * REGION;
     // SAFETY: a named section, reserved and committed as needed, mapped for the life of the
     // process; the tables are plain integers, for which zero is a valid start.
     unsafe {
@@ -167,7 +194,8 @@ fn open(host: &[u8]) -> Option<Shared> {
             return None;
         }
         let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
-        if v.Value.is_null() || VirtualAlloc(v.Value, DATA, MEM_COMMIT, PAGE_READWRITE).is_null() {
+        if v.Value.is_null() || VirtualAlloc(v.Value, commit, MEM_COMMIT, PAGE_READWRITE).is_null()
+        {
             return None;
         }
         if new {
@@ -184,29 +212,19 @@ fn open(host: &[u8]) -> Option<Shared> {
 struct G {
     t: &'static mut Tables,
     s: &'static Shared,
-}
-
-impl Drop for G {
-    fn drop(&mut self) {
-        // SAFETY: releases the mutex that `lock` acquired on this thread.
-        unsafe { ReleaseMutex(self.s.mutex as _) };
-    }
+    _locked: Locked,
 }
 
 fn lock(p: &Process) -> R<G> {
+    let size = DATA + QUEUES * REGION;
     let s = SH
-        .get_or_init(|| open(&p.hostname))
+        .get_or_init(|| open(&p.hostname, "sysvipc", size, DATA))
         .as_ref()
         .ok_or(ENOMEM)?;
-    // SAFETY: WAIT_ABANDONED also grants ownership (its holder died in between; the rows are
-    // plain values). While we own the mutex nobody else touches the view.
-    unsafe {
-        WaitForSingleObject(s.mutex as _, INFINITE);
-        Ok(G {
-            t: &mut *(s.view as *mut Tables),
-            s,
-        })
-    }
+    let _locked = s.lock();
+    // SAFETY: while we own the mutex nobody else touches the view.
+    let t = unsafe { &mut *(s.view as *mut Tables) };
+    Ok(G { t, s, _locked })
 }
 
 fn now() -> u64 {
@@ -221,7 +239,7 @@ fn msg_key(id: i32, sender: bool) -> u64 {
     1 << 62 | 1 << 61 | (id as u64) << 4 | (sender as u64) << 3
 }
 
-fn wake(p: &Process, keys: impl IntoIterator<Item = u64>) {
+pub(crate) fn wake(p: &Process, keys: impl IntoIterator<Item = u64>) {
     if let Some(t) = crate::futex_shared::table(&p.hostname) {
         keys.into_iter().for_each(|k| {
             t.wake(k);
@@ -447,7 +465,7 @@ pub fn gone(p: &Process, winpid: u32) {
 }
 
 /// Repeats `step` until it does not say Err(Ok(key)) = "wait under `key`".
-fn block<T>(
+pub(crate) fn block<T>(
     p: &Process,
     deadline: Option<Instant>,
     late: i32,

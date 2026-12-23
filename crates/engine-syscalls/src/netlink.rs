@@ -7,10 +7,11 @@
 //! shortcut: no multicast groups / change notifications, no RTM_NEW*/DEL*
 //! (they get EPERM like an unprivileged container), IPv4 routes only.
 use crate::R;
+use crate::waiter::Waiters;
 use engine_abi::errno::*;
 use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const AF_NETLINK: u64 = 16;
 const NLMSG_ERROR: u16 = 2;
@@ -460,8 +461,7 @@ impl Netlink {
         q.push_back(dg);
     }
 
-    /// recv: one datagram -> (bytes copied, full length). Empty queue => EAGAIN
-    /// (no event source would ever wake a blocking reader).
+    /// recv: one datagram -> (bytes copied, full length). Empty queue => EAGAIN.
     pub fn recv(&self, buf: &mut [u8], peek: bool) -> R<(usize, usize)> {
         let mut q = self.q.lock().unwrap();
         let d = q.front().ok_or(EAGAIN)?;
@@ -476,6 +476,23 @@ impl Netlink {
 
     pub fn readable(&self) -> bool {
         !self.q.lock().unwrap().is_empty()
+    }
+
+    /// What a blocking reader does before `recv`; `w`: the waiters of the open file.
+    pub fn wait(&self, w: &Arc<Waiters>) -> R<()> {
+        let _reg = w.join();
+        while !self.readable() {
+            if crate::signal::interrupted() {
+                return Err(EINTR);
+            }
+            crate::waiter::sleep(&[], None);
+        }
+        Ok(())
+    }
+
+    /// A datagram from the engine itself (mq_notify's cookie).
+    pub fn push(&self, d: Vec<u8>) {
+        self.q.lock().unwrap().push_back(d);
     }
 
     /// sockaddr_nl of this socket (or of the kernel, port 0, for recvfrom).

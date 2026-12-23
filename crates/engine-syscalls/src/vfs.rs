@@ -90,6 +90,8 @@ pub enum FileKind {
     Socket(crate::net::Sock),
     /// AF_NETLINK (NETLINK_ROUTE) socket, synthesized (netlink.rs).
     Netlink(crate::netlink::Netlink),
+    /// POSIX message queue (mqueue.rs).
+    Mq(crate::mqueue::Mq),
     /// One end of a software pseudo-terminal (pty.rs).
     Pty(crate::pty::Pty),
 }
@@ -222,7 +224,12 @@ impl OpenFile {
             }
             FileKind::Pipe(h) => crate::pipe::read(h.0, buf, self.nonblock())?,
             FileKind::Unix(u) => u.recv(None, buf, 0, self.nonblock())?.n,
-            FileKind::Netlink(n) => n.recv(buf, false)?.0,
+            FileKind::Netlink(n) => {
+                if !self.nonblock() {
+                    n.wait(&self.waiters)?;
+                }
+                n.recv(buf, false)?.0
+            }
             FileKind::EventFd(e) => {
                 if buf.len() < 8 {
                     return Err(EINVAL);
@@ -265,7 +272,9 @@ impl OpenFile {
             }
             FileKind::Inotify(i) => return i.read(buf, self.nonblock()),
             FileKind::Pty(t) => t.read(buf, self.nonblock())?,
-            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) => return Err(EINVAL),
+            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) | FileKind::Mq(_) => {
+                return Err(EINVAL);
+            }
             FileKind::Dir { .. } => return Err(EISDIR),
         };
         if let (None, Some(p)) = (off, pos.as_deref_mut()) {
@@ -372,6 +381,7 @@ impl OpenFile {
             | FileKind::TimerFd(_)
             | FileKind::PidFd(_)
             | FileKind::Inotify(_)
+            | FileKind::Mq(_)
             | FileKind::SignalFd(_) => return Err(EINVAL),
             FileKind::Dev(Dev::Full) => return Err(ENOSPC),
             FileKind::Dev(_) => buf.len(),
