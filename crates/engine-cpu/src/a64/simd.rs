@@ -128,7 +128,13 @@ fn pmul(x: u64, y: u64) -> u64 {
 
 /// Floating "three same" on one lane, by (U, bit 23, opcode).
 fn fp3(c: &mut Regs, key: (bool, bool, u32), d: bool, x: u64, y: u64, acc: u64) -> Option<u64> {
-    let all = |t: bool| if t { if d { !0 } else { 0xffff_ffff } } else { 0 };
+    let all = |t: bool| {
+        if t {
+            if d { !0 } else { 0xffff_ffff }
+        } else {
+            0
+        }
+    };
     let (vx, vy) = (fp::value(x, d), fp::value(y, d));
     Some(match key {
         (_, false, 0x18) => fp::bin(c, Bin::MaxNum, x, y, d),
@@ -148,7 +154,11 @@ fn fp3(c: &mut Regs, key: (bool, bool, u32), d: bool, x: u64, y: u64, acc: u64) 
         (_, false, 0x1e) => fp::bin(c, Bin::Max, x, y, d),
         (_, true, 0x1e) => fp::bin(c, Bin::Min, x, y, d),
         (false, false, 0x1f) => {
-            let two = if d { 2.0f64.to_bits() } else { 2.0f32.to_bits() as u64 };
+            let two = if d {
+                2.0f64.to_bits()
+            } else {
+                2.0f32.to_bits() as u64
+            };
             fp::fma(c, two, fp::neg(x, d), y, d)
         }
         (false, true, 0x1f) => {
@@ -263,7 +273,13 @@ fn same(c: &mut Regs, f: &F) -> bool {
         let mut r = 0;
         for k in 0..count {
             let (x, y) = if pairs {
-                let at = |j: u32| if j < count { get(n, j, es) } else { get(m, j - count, es) };
+                let at = |j: u32| {
+                    if j < count {
+                        get(n, j, es)
+                    } else {
+                        get(m, j - count, es)
+                    }
+                };
                 (at(2 * k), at(2 * k + 1))
             } else {
                 (get(n, k, es), get(m, k, es))
@@ -286,8 +302,8 @@ fn same(c: &mut Regs, f: &F) -> bool {
             (false, 2) => n | m,
             (false, _) => n | !m,
             (true, 0) => n ^ m,
-            (true, 1) => m ^ ((m ^ n) & d),  // BSL: d selects n over m
-            (true, 2) => d ^ ((d ^ n) & m),  // BIT: m selects n over d
+            (true, 1) => m ^ ((m ^ n) & d), // BSL: d selects n over m
+            (true, 2) => d ^ ((d ^ n) & m), // BIT: m selects n over d
             (true, _) => d ^ ((d ^ n) & !m), // BIF
         };
         c.v[f.rd] = if f.q { r } else { r as u64 as u128 };
@@ -299,7 +315,13 @@ fn same(c: &mut Regs, f: &F) -> bool {
     let mut r = 0;
     for k in 0..count {
         let (x, y) = if pairs {
-            let at = |j: u32| if j < count { get(n, j, es) } else { get(m, j - count, es) };
+            let at = |j: u32| {
+                if j < count {
+                    get(n, j, es)
+                } else {
+                    get(m, j - count, es)
+                }
+            };
             (at(2 * k), at(2 * k + 1))
         } else {
             (get(n, k, es), get(m, k, es))
@@ -425,7 +447,11 @@ fn misc(c: &mut Regs, f: &F) -> bool {
         }),
         0x04 => build(count, es, |k| {
             let x = get(n, k, es);
-            let x = if u { x } else { (x ^ (sx(x, es) >> 63) as u64) & ones(es) };
+            let x = if u {
+                x
+            } else {
+                (x ^ (sx(x, es) >> 63) as u64) & ones(es)
+            };
             (x.leading_zeros() - (64 - es)) as u64 - !u as u64
         }),
         0x05 => match (u, f.size) {
@@ -451,7 +477,11 @@ fn misc(c: &mut Regs, f: &F) -> bool {
         0x0a if !u => build(count, es, |k| all(sx(get(n, k, es), es) < 0)),
         0x0b => build(count, es, |k| {
             let x = sx(get(n, k, es), es);
-            (if u { x.wrapping_neg() } else { x.wrapping_abs() }) as u64
+            (if u {
+                x.wrapping_neg()
+            } else {
+                x.wrapping_abs()
+            }) as u64
         }),
         0x12 | 0x14 => {
             if f.size == 3 || f.scalar && opc == 0x12 && !u {
@@ -679,7 +709,11 @@ fn permute(c: &mut Regs, f: &F) -> bool {
         1 => build(count, es, |k| {
             // UZP
             let j = 2 * k + odd;
-            if j < count { get(n, j, es) } else { get(m, j - count, es) }
+            if j < count {
+                get(n, j, es)
+            } else {
+                get(m, j - count, es)
+            }
         }),
         2 => build(count, es, |k| {
             // TRN
@@ -752,7 +786,7 @@ fn immediate(c: &mut Regs, f: &F) -> bool {
         6 => rep32(imm8 << 16 | 0xffff),
         _ => match (cmode & 1, op) {
             (0, false) => rep16(imm8 | imm8 << 8),
-            (0, true) => (0..8).fold(0, |v, k| v | (imm8 >> k & 1) * (0xff << (8 * k))),
+            (0, true) => (0..8).fold(0, |v, k| v | ((imm8 >> k & 1) * (0xff << (8 * k)))),
             (_, false) => rep32(fp::expand_imm(imm8 as u32, false)),
             (_, true) => fp::expand_imm(imm8 as u32, true),
         },

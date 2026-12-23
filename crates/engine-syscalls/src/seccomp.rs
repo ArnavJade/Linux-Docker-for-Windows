@@ -66,7 +66,11 @@ pub fn check(arm: bool, nr: u64, x86: u64, ip: u64, args: &[u64; 6]) -> Verdict 
     }
     let mut data = [0u8; 64];
     data[0..4].copy_from_slice(&(nr as u32).to_le_bytes());
-    let arch = if arm { AUDIT_ARCH_AARCH64 } else { AUDIT_ARCH_X86_64 };
+    let arch = if arm {
+        AUDIT_ARCH_AARCH64
+    } else {
+        AUDIT_ARCH_X86_64
+    };
     data[4..8].copy_from_slice(&arch.to_le_bytes());
     data[8..16].copy_from_slice(&ip.to_le_bytes());
     for (k, a) in args.iter().enumerate() {

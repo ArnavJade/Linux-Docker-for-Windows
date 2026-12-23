@@ -65,10 +65,8 @@ fn add_flags(a: u64, b: u64, carry: u64, sf: bool) -> (u64, u32) {
         let (r, c1) = a.overflowing_add(b);
         let (r, c2) = r.overflowing_add(carry);
         let v = (!(a ^ b) & (a ^ r)) >> 63;
-        let f = ((r >> 63) as u32) << 3
-            | ((r == 0) as u32) << 2
-            | ((c1 | c2) as u32) << 1
-            | v as u32;
+        let f =
+            ((r >> 63) as u32) << 3 | ((r == 0) as u32) << 2 | ((c1 | c2) as u32) << 1 | v as u32;
         (r, f)
     } else {
         let (a, b) = (a as u32, b as u32);
@@ -235,7 +233,11 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
             return Ok(Step::Jump);
         }
         Op::Cbz | Op::Cbnz => {
-            let v = if sf { c.x(i.rn) } else { c.x(i.rn) & 0xffff_ffff };
+            let v = if sf {
+                c.x(i.rn)
+            } else {
+                c.x(i.rn) & 0xffff_ffff
+            };
             c.pc = if (v == 0) == (i.op == Op::Cbz) {
                 pc.wrapping_add(i.imm)
             } else {
@@ -373,14 +375,8 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
             c.nzcv = f;
             c.set_x(i.rd, r);
         }
-        Op::Madd => c.put(
-            i,
-            c.x(i.ra).wrapping_add(c.x(i.rn).wrapping_mul(c.x(i.rm))),
-        ),
-        Op::Msub => c.put(
-            i,
-            c.x(i.ra).wrapping_sub(c.x(i.rn).wrapping_mul(c.x(i.rm))),
-        ),
+        Op::Madd => c.put(i, c.x(i.ra).wrapping_add(c.x(i.rn).wrapping_mul(c.x(i.rm)))),
+        Op::Msub => c.put(i, c.x(i.ra).wrapping_sub(c.x(i.rn).wrapping_mul(c.x(i.rm)))),
         Op::Smaddl | Op::Smsubl | Op::Umaddl | Op::Umsubl => {
             let (a, b) = (c.x(i.rn), c.x(i.rm));
             let p = if matches!(i.op, Op::Smaddl | Op::Smsubl) {

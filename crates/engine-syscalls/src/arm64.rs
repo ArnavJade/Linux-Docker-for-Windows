@@ -139,16 +139,26 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, mut a: [u64; 6])
     match nr {
         // newfstatat, fstat
         79 => {
-            return answer(p, x, &a, p.stat_at(a[0], a[1], a[3] as u32).and_then(|s| {
-                write_val(&p.mem, a[2], &stat(&s))?;
-                Ok(0)
-            }));
+            return answer(
+                p,
+                x,
+                &a,
+                p.stat_at(a[0], a[1], a[3] as u32).and_then(|s| {
+                    write_val(&p.mem, a[2], &stat(&s))?;
+                    Ok(0)
+                }),
+            );
         }
         80 => {
-            return answer(p, x, &a, p.fd(a[0]).and_then(|f| {
-                write_val(&p.mem, a[1], &stat(&p.fstat_file(&f)))?;
-                Ok(0)
-            }));
+            return answer(
+                p,
+                x,
+                &a,
+                p.fd(a[0]).and_then(|f| {
+                    write_val(&p.mem, a[1], &stat(&p.fstat_file(&f)))?;
+                    Ok(0)
+                }),
+            );
         }
         139 => {
             return match crate::signal::a64::sigreturn(p, ctx) {

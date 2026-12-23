@@ -187,7 +187,9 @@ const TPIDR: u16 = 0xde82;
 
 fn monotonic_ns() -> u64 {
     static FROM: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    FROM.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    FROM.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
 }
 
 fn mxcsr_get() -> u32 {

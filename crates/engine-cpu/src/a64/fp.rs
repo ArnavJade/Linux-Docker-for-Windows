@@ -90,7 +90,8 @@ pub fn bin(c: &mut Regs, op: Bin, mut a: u64, mut b: u64, d: bool) -> u64 {
     use Bin::*;
     if matches!(op, MaxNum | MinNum) {
         // a quiet NaN beside a number is not there
-        let worst = sign_bit(d) * (op == MaxNum) as u64 | if d { 0x7ff << 52 } else { 0xff << 23 };
+        let worst =
+            (sign_bit(d) * (op == MaxNum) as u64) | if d { 0x7ff << 52 } else { 0xff << 23 };
         let quiet = |v| is_nan(v, d) && !is_snan(v, d);
         if quiet(a) && !is_nan(b, d) {
             a = worst;
@@ -115,10 +116,7 @@ pub fn bin(c: &mut Regs, op: Bin, mut a: u64, mut b: u64, d: bool) -> u64 {
             };
         }
         _ if d => {
-            let (x, y) = (
-                black_box(f64::from_bits(a)),
-                black_box(f64::from_bits(b)),
-            );
+            let (x, y) = (black_box(f64::from_bits(a)), black_box(f64::from_bits(b)));
             (match op {
                 Add => x + y,
                 Sub | Abd => x - y,
@@ -187,13 +185,13 @@ pub fn fma(c: &mut Regs, a: u64, n: u64, m: u64, d: bool) -> u64 {
     }
     let hw = std::arch::is_x86_feature_detected!("fma");
     let r = if d {
-        let (a, n, m) = (
-            f64::from_bits(a),
-            f64::from_bits(n),
-            f64::from_bits(m),
-        );
+        let (a, n, m) = (f64::from_bits(a), f64::from_bits(n), f64::from_bits(m));
         // SAFETY: only with the feature detected.
-        let r = if hw { unsafe { fma64(n, m, a) } } else { n.mul_add(m, a) };
+        let r = if hw {
+            unsafe { fma64(n, m, a) }
+        } else {
+            n.mul_add(m, a)
+        };
         r.to_bits()
     } else {
         let (a, n, m) = (
@@ -202,7 +200,11 @@ pub fn fma(c: &mut Regs, a: u64, n: u64, m: u64, d: bool) -> u64 {
             f32::from_bits(m as u32),
         );
         // SAFETY: only with the feature detected.
-        let r = if hw { unsafe { fma32(n, m, a) } } else { n.mul_add(m, a) };
+        let r = if hw {
+            unsafe { fma32(n, m, a) }
+        } else {
+            n.mul_add(m, a)
+        };
         r.to_bits() as u64
     };
     if is_nan(r, d) { default_nan(d) } else { r }
@@ -264,15 +266,7 @@ pub fn rint(c: &mut Regs, a: u64, d: bool, mode: u8, exact: bool) -> u64 {
 }
 
 /// FCVT*S / FCVT*U with `fbits` of fraction, saturating.
-pub fn to_int(
-    c: &mut Regs,
-    a: u64,
-    d: bool,
-    signed: bool,
-    bits: u32,
-    mode: u8,
-    fbits: u32,
-) -> u64 {
+pub fn to_int(c: &mut Regs, a: u64, d: bool, signed: bool, bits: u32, mode: u8, fbits: u32) -> u64 {
     let x = value(a, d);
     if x.is_nan() {
         c.fpsr |= IOC;
@@ -366,7 +360,12 @@ pub fn to_half(c: &mut Regs, v: u64, d: bool) -> u16 {
     }
     if r >= 65536.0 {
         c.fpsr |= OFC | IXC;
-        return sign | if matches!(mode, ZERO | DOWN) { 0x7bff } else { 0x7c00 };
+        return sign
+            | if matches!(mode, ZERO | DOWN) {
+                0x7bff
+            } else {
+                0x7c00
+            };
     }
     if r < (2.0f64).powi(-14) {
         return sign | (r * (2.0f64).powi(24)) as u16;

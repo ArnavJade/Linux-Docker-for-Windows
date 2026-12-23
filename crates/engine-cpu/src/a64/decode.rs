@@ -260,10 +260,8 @@ pub fn decode(w: u32) -> Insn {
                     (0, imms + 1, size - immr)
                 };
             }
-            7 => {
-                if bits(29, 2) == 0 && !bit(21) && bits(22, 1) == sf as u32 && (sf || !bit(15)) {
-                    (i.op, i.x) = (Op::Extr, bits(10, 6) as u8);
-                }
+            7 if bits(29, 2) == 0 && !bit(21) && bits(22, 1) == sf as u32 && (sf || !bit(15)) => {
+                (i.op, i.x) = (Op::Extr, bits(10, 6) as u8);
             }
             _ => {}
         },
@@ -485,7 +483,11 @@ fn decode_ldst(w: u32, i: &mut Insn) {
         if !post && bits(16, 5) != 0 || !single && bit(21) {
             return;
         }
-        i.op = if single { Op::SimdSingle } else { Op::SimdMulti };
+        i.op = if single {
+            Op::SimdSingle
+        } else {
+            Op::SimdMulti
+        };
         return;
     }
     match bits(27, 3) {

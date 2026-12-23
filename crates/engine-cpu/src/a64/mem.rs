@@ -26,7 +26,10 @@ pub(crate) fn fixup(rec: &EXCEPTION_RECORD, c: &mut CONTEXT) -> bool {
     if !matches!(code, 0xC000_0005 | 0xC000_0006 | 0x8000_0001) {
         return false;
     }
-    let (access, addr) = (rec.ExceptionInformation[0] as u64, rec.ExceptionInformation[1] as u64);
+    let (access, addr) = (
+        rec.ExceptionInformation[0] as u64,
+        rec.ExceptionInformation[1] as u64,
+    );
     if access == 8 {
         return false;
     }
