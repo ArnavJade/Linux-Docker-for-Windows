@@ -18,6 +18,8 @@ const ENOTDIR: i64 = -20;
 const EINVAL: i64 = -22;
 const EROFS: i64 = -30;
 const ENODATA: i64 = -61;
+const ENODEV: i64 = -19;
+const EFBIG: i64 = -27;
 
 const O_RDONLY: i64 = 0;
 const O_WRONLY: i64 = 1;
@@ -533,6 +535,19 @@ fn paths() {
     check!(sys!(73, path, 1i64 | 4), EBADF);
     close(path);
     check!(openat("/tmp/fsem-p", O_CREAT | O_EXCL | O_WRONLY, 0o600), EEXIST);
+
+    // a signalfd is open for both, and is no file to allocate in
+    let mask = 0u64;
+    let sfd = sys!(289, -1i64, &mask as *const u64, 8i64, 0i64);
+    check!(sys!(72, sfd, 3i64) & 3, 2);
+    check!(sys!(285, sfd, 0i64, 0i64, 10i64), ENODEV);
+    close(sfd);
+    let fd = open("/tmp/fsem-p", O_RDWR);
+    check!(sys!(77, fd, 1i64 << 62), EFBIG);
+    close(fd);
+    let fd = open("/tmp", O_RDONLY);
+    check!(sys!(77, fd, 0i64), EINVAL);
+    close(fd);
 }
 
 fn main() {

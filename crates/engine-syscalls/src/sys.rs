@@ -1749,7 +1749,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             let f = OpenFile::new(
                 FileKind::SignalFd(mask.into()),
-                O_RDONLY | (flags & O_NONBLOCK),
+                O_RDWR | (flags & O_NONBLOCK),
             );
             ok(p.fds.lock().unwrap().insert(f, flags & O_CLOEXEC != 0)?)
         }
@@ -3508,6 +3508,10 @@ pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
             comps,
             quota,
         } if f.writable() => {
+            // ext4's largest file
+            if len > 1 << 44 {
+                return Err(EFBIG);
+            }
             if let Some(s) = &f.seals {
                 let (s, size) = (s.get(), f.size());
                 if len < size && s & crate::memfd::SEAL_SHRINK != 0

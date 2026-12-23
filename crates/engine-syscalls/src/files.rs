@@ -570,6 +570,9 @@ pub fn fallocate(p: &Process, a: [u64; 6]) -> R<Flow> {
     {
         return Err(EOPNOTSUPP);
     }
+    if matches!(f.kind, FileKind::Socket(_) | FileKind::Unix(_)) {
+        return Err(ENODEV); // whatever it was opened for
+    }
     if !f.writable() {
         return Err(EBADF);
     }
