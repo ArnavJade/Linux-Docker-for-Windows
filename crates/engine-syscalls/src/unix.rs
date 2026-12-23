@@ -1756,14 +1756,16 @@ impl Unix {
             let st = self.st.lock().unwrap();
             (st.conn.clone(), st.link.clone())
         };
-        if output
-            && let Some(l) = link
-            && !self.writable(&l)
-        {
-            let room = l.want_room(self.buffer(7) as usize);
-            set.object(l, room);
-            // the event wakes one of those who wait
-            set.within(Duration::from_millis(10));
+        if output && let Some(l) = link {
+            if self.writable(&l) {
+                // the peer read since we were asked: nothing else will say so
+                set.within(Duration::ZERO);
+            } else {
+                let room = l.want_room(self.buffer(7) as usize);
+                set.object(l, room);
+                // the event wakes one of those who wait
+                set.within(Duration::from_millis(10));
+            }
         }
         if let Some(h) = conn {
             // unread data would end a wait for the hangup alone at once, every time

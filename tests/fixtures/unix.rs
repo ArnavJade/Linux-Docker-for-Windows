@@ -223,6 +223,47 @@ fn credentials() {
     unsafe { (close(a), close(b)) };
 }
 
+/// A writer that waits for EPOLLOUT with EPOLLET hears of every time the reader makes room.
+fn edge_when_room() {
+    let [a, b] = pair(1 | 0x800); // SOCK_NONBLOCK
+    set_int(a, 7, 16384); // SO_SNDBUF
+    const TOTAL: usize = 16 << 20;
+    let reader = std::thread::spawn(move || {
+        let (mut buf, mut got) = (vec![0u8; 1 << 16], 0);
+        while got < TOTAL {
+            // SAFETY: valid buffer.
+            match unsafe { read(b, buf.as_mut_ptr().cast(), buf.len()) } {
+                -1 => assert_eq!(errno(), EAGAIN),
+                n => got += n as usize,
+            }
+        }
+        b
+    });
+    // struct epoll_event: u32 events, then u64 data, packed
+    let mut ev = [0u8; 12];
+    ev[..4].copy_from_slice(&(4u32 | 1 << 31).to_le_bytes()); // EPOLLOUT | EPOLLET
+    // SAFETY: valid fds and event.
+    let ep = unsafe { epoll_create1(0) };
+    assert_eq!(unsafe { epoll_ctl(ep, 1, a, ev.as_mut_ptr()) }, 0);
+    let (data, mut sent) = (vec![7u8; 1 << 14], 0);
+    while sent < TOTAL {
+        let n = data.len().min(TOTAL - sent);
+        // SAFETY: valid buffer.
+        match unsafe { write(a, data.as_ptr().cast(), n) } {
+            -1 => {
+                assert_eq!(errno(), EAGAIN);
+                // SAFETY: room for one event.
+                let woke = unsafe { epoll_wait(ep, ev.as_mut_ptr(), 1, 5000) };
+                assert_eq!(woke, 1, "no EPOLLOUT after {sent} bytes");
+            }
+            n => sent += n as usize,
+        }
+    }
+    let b = reader.join().unwrap();
+    // SAFETY: our fds.
+    unsafe { (close(ep), close(a), close(b)) };
+}
+
 /// A datagram of a socket without a name comes with an address of length 0.
 fn unnamed_sender() {
     let rx = UnixDatagram::bind("/tmp/unnamed.sock").unwrap();
@@ -1161,6 +1202,7 @@ fn main() {
     accept_right_after_connect();
     credentials();
     unnamed_sender();
+    edge_when_room();
     stream_reads();
     options();
     // stream over a path; socket file type; errors for missing / non-listening names
