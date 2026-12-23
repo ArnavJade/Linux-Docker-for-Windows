@@ -1430,6 +1430,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if a[2] != 0 {
                 write_val(m, a[2], &old)?;
             }
+            if new.is_some_and(|n| crate::signal::wants_watch(sig, &n)) {
+                crate::watch_faults();
+            }
             ok(0)
         }
         // rt_sigprocmask / rt_sigsuspend with a sigset of another size

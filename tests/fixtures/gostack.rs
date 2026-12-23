@@ -1,6 +1,5 @@
 // Faults on small stacks, as Go has them: with a handler on another stack, neither a fault nor
-// a signal that comes with it may write below the stack pointer. The note makes this a "Go
-// program" for winlinux, which looks after the faults of those only. Prints "gostack OK".
+// a signal that comes with it may write below the stack pointer. Prints "gostack OK".
 use std::arch::asm;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -19,11 +18,6 @@ unsafe extern "C" {
     fn syscall(n: i64, ...) -> i64;
     fn getpid() -> i32;
 }
-
-/// The note of Go's linker: name size, size, type 4, "Go", the id.
-#[used]
-#[unsafe(link_section = ".note.go.buildid")]
-static NOTE: [u8; 20] = *b"\x04\0\0\0\x04\0\0\0\x04\0\0\0Go\0\0test";
 
 const SIGUSR1: i32 = 10;
 const SIGSEGV: i32 = 11;

@@ -827,28 +827,6 @@ impl Process {
             None => None,
         };
         self.mem.set_brk_base(brk_base_after(&self.mem, main.hi));
-        // shortcut: only Go is known to have stacks so small that a fault on one damages the
-        // next. Without the sandbox there is nobody to ask.
-        static WATCHED: AtomicBool = AtomicBool::new(false);
-        if engine_vfs::sandbox::active()
-            && !arm
-            && elf::is_go(&data)
-            && !WATCHED.swap(true, Ordering::SeqCst)
-        {
-            let [slot, in_guest, host_rsp, fault, code, moved] = engine_cpu::cpu::fault_entry();
-            let e = engine_vfs::faults::Entry {
-                slot,
-                in_guest,
-                host_rsp,
-                fault,
-                code,
-                moved,
-            };
-            if let Err(e) = e.ask() {
-                eprintln!("winlinux: faults of this Go program can damage its stacks: errno {e}");
-            }
-            timing("exec: faults watched");
-        }
         timing("exec: interpreter loaded + rewritten");
         let rsp = build_stack(&self.mem, &argv, &envp, &path, &main, interp.as_ref())?;
         {
@@ -1417,6 +1395,29 @@ fn exit_docker(e: Exit) -> ! {
     crate::relay::drain();
     crate::tty::restore_console();
     std::process::exit(e.docker_code())
+}
+
+/// The supervisor becomes our debugger, so that a fault on a used-up stack reaches the
+/// handler on the other one (engine-vfs, faults.rs). Once for the process, also after exec.
+pub(crate) fn watch_faults() {
+    static WATCHED: AtomicBool = AtomicBool::new(false);
+    // shortcut: without the sandbox there is nobody to ask
+    if !engine_vfs::sandbox::active() || WATCHED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let [slot, in_guest, host_rsp, fault, code, moved] = engine_cpu::cpu::fault_entry();
+    let e = engine_vfs::faults::Entry {
+        slot,
+        in_guest,
+        host_rsp,
+        fault,
+        code,
+        moved,
+    };
+    if let Err(e) = e.ask() {
+        eprintln!("winlinux: a stack overflow will not reach its handler: errno {e}");
+    }
+    timing("faults watched");
 }
 
 /// Debug aid: with `WINLINUX_TIMING` set, prints `what` and the milliseconds since
