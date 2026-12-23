@@ -58,6 +58,8 @@ pub struct ThreadSig {
     pub queued: std::sync::Mutex<std::collections::BTreeMap<u32, SigInfo>>,
     /// `set_robust_list`: address of the list head.
     pub robust: AtomicU64,
+    /// It is in a blocking call: /proc shows S.
+    pub asleep: std::sync::atomic::AtomicBool,
 }
 
 impl Default for ThreadSig {
@@ -68,14 +70,17 @@ impl Default for ThreadSig {
             wake: crate::waiter::Wake::thread(),
             queued: Default::default(),
             robust: 0.into(),
+            asleep: false.into(),
         }
     }
 }
 
+pub const NO_ALTSTACK: (u64, u64, i32) = (0, 0, SS_DISABLE);
+
 thread_local! {
     static TSIG: Arc<ThreadSig> = Arc::new(ThreadSig::default());
     /// sigaltstack: (sp, size, flags)
-    static ALTSTACK: Cell<(u64, u64, i32)> = const { Cell::new((0, 0, SS_DISABLE)) };
+    pub static ALTSTACK: Cell<(u64, u64, i32)> = const { Cell::new(NO_ALTSTACK) };
     /// rt_sigsuspend: the mask to restore after the handler (saved in the frame).
     static SUSPEND_RESTORE: Cell<Option<u64>> = const { Cell::new(None) };
     /// The syscall that just returned EINTR and may restart (see `set_restart`).
@@ -823,15 +828,36 @@ pub fn raise_thread(sig: u32) {
 pub fn init_thread(mask: u64) {
     set_mask(mask);
     TSIG.with(|t| t.pending.store(0, Ordering::SeqCst));
-    ALTSTACK.set((0, 0, SS_DISABLE));
+    ALTSTACK.set(NO_ALTSTACK);
+}
+
+pub const SI_KERNEL: i32 = 0x80;
+
+/// si_code of SIGFPE for x87/SSE exception flags (Linux: fpu__exception_code).
+pub fn fpe_code(flags: u32) -> i32 {
+    match flags {
+        f if f & 1 != 0 => 7,    // FPE_FLTINV
+        f if f & 4 != 0 => 3,    // FPE_FLTDIV
+        f if f & 8 != 0 => 4,    // FPE_FLTOVF
+        f if f & 0x12 != 0 => 5, // FPE_FLTUND, also denormal
+        _ => 6,                  // FPE_FLTRES
+    }
 }
 
 /// Windows exception code -> (Linux signal, si_code).
 pub fn fault_signal(code: u32, access: u64) -> (u32, i32) {
     match code {
-        0xC000_001D | 0xC000_0096 => (4, 1), // ILLEGAL_INSTRUCTION / PRIV -> SIGILL
+        0xC000_001D => (4, 2),               // ILLEGAL_INSTRUCTION -> ILL_ILLOPN
+        0xC000_0096 => (11, SI_KERNEL),      // PRIV_INSTRUCTION: #GP
+        0xC000_008D | 0xC000_0093 => (8, 5), // denormal, underflow -> FPE_FLTUND
+        0xC000_008E => (8, 3),
+        0xC000_008F => (8, 6),
+        0xC000_0090 | 0xC000_0092 => (8, 7), // invalid, x87 stack
+        0xC000_0091 => (8, 4),
+        0xC000_02B4 | 0xC000_02B5 => (8, 0), // the caller reads MXCSR
         0xC000_0094 | 0xC000_0095 => (8, 1), // INT_DIVIDE_BY_ZERO / OVERFLOW -> SIGFPE
-        0x8000_0003 | 0x8000_0004 => (5, 1), // BREAKPOINT / SINGLE_STEP -> SIGTRAP
+        0x8000_0003 => (5, SI_KERNEL),       // BREAKPOINT -> SIGTRAP
+        0x8000_0004 => (5, 2),               // SINGLE_STEP -> TRAP_TRACE
         0xC000_0005 if access == 8 => (11, 2), // exec fault -> SEGV_ACCERR
         0xC000_0005 => (11, 1),              // SEGV_MAPERR (approx.)
         0x8000_0002 => (7, 1),               // DATATYPE_MISALIGNMENT -> SIGBUS

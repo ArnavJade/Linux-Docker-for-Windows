@@ -195,10 +195,10 @@ impl OpenFile {
         self.flags.load(Ordering::Relaxed) & O_PATH != 0
     }
     pub fn readable(&self) -> bool {
-        self.acc() != O_WRONLY && !self.is_path()
+        matches!(self.acc(), O_RDONLY | O_RDWR) && !self.is_path()
     }
     pub fn writable(&self) -> bool {
-        self.acc() != O_RDONLY && !self.is_path()
+        matches!(self.acc(), O_WRONLY | O_RDWR) && !self.is_path()
     }
     pub fn nonblock(&self) -> bool {
         self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0
@@ -567,7 +567,8 @@ pub struct ProcInfo {
     pub environ: Vec<u8>,
     pub hostname: Vec<u8>,
     pub fd_paths: Vec<(i32, Vec<u8>)>,
-    pub tids: Vec<u32>,
+    /// The threads, and `proctab` state bits of each.
+    pub tids: std::collections::BTreeMap<u32, u32>,
     pub mem: Arc<engine_cpu::GuestMemory>,
     pub cwd: Vec<u8>,
     pub mounts: Vec<engine_vfs::overlay::Mounted>,
@@ -668,23 +669,26 @@ impl Vfs {
                         return Err(EXDEV);
                     }
                     let info = pi();
-                    let node = virt_lookup(&at[0], &inner, &info);
-                    // A symlink on the way (/dev/fd/63, /proc/self/cwd/x) is followed first.
-                    if node.is_err()
-                        && let Some((k, t)) = (1..inner.len()).find_map(|k| {
-                            match virt_lookup(&at[0], &inner[..k], &info) {
-                                Ok(VNode::Symlink(t)) => Some((k, t)),
-                                _ => None,
+                    let node = match rest.iter().any(|c| c == b"." || c == b"..") {
+                        false => virt_lookup(&at[0], &inner, &info),
+                        true => Err(ENOENT),
+                    };
+                    let (full, node) = match node {
+                        Ok(n) => (full, n),
+                        Err(_) => match virt_walk(&at, &rest, &info)? {
+                            Walk::Node(inner, n) => (join(&[&at[..1], &inner].concat()), n),
+                            Walk::Elsewhere { to, link } => {
+                                if link {
+                                    virt_link?;
+                                }
+                                path = to;
+                                base = Vec::new();
+                                root = &[];
+                                continue;
                             }
-                        })
-                    {
-                        virt_link?;
-                        path = [&t, &b"/"[..], &inner[k..].join(&b'/')].concat();
-                        base = Vec::new();
-                        root = &[];
-                        continue;
-                    }
-                    match node? {
+                        },
+                    };
+                    match node {
                         // Symlinks inside virtual mounts (/proc/self/exe, /dev/stdout) restart
                         // resolution from the root when followed.
                         VNode::Symlink(t) if follow => {
@@ -769,7 +773,7 @@ impl Vfs {
             | FileKind::Dir { comps, .. } = &f.kind
         {
             event_at(IN_OPEN, comps, key, dir);
-            if flags & O_TRUNC != 0 && f.writable() {
+            if flags & O_TRUNC != 0 {
                 event_at(IN_MODIFY, comps, key, false);
             }
         }
@@ -779,9 +783,7 @@ impl Vfs {
     pub(crate) fn open_node_raw(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
         let acc = flags & O_ACCMODE;
         if node.inode.is_dir() {
-            if acc != O_RDONLY {
-                return Err(EISDIR);
-            }
+            check_dir_flags(flags)?;
             return Ok(OpenFile::new(
                 FileKind::Dir {
                     comps,
@@ -822,7 +824,7 @@ impl Vfs {
             return Ok(OpenFile::new(FileKind::Empty { node, comps }, flags));
         };
         let quota = self.ov.quota(&node).cloned();
-        if flags & O_TRUNC != 0 && acc != O_RDONLY {
+        if flags & O_TRUNC != 0 {
             if let Some(q) = &quota {
                 q.resize(file.metadata().map_or(0, |m| m.len()), 0)?;
             }
@@ -840,6 +842,7 @@ impl Vfs {
     pub fn open_virt(&self, path: Vec<u8>, node: VNode, flags: u32) -> R<Arc<OpenFile>> {
         Ok(match node {
             VNode::Dir(list) => {
+                check_dir_flags(flags)?;
                 let comps = engine_vfs::overlay::split(&path).collect();
                 OpenFile::new(
                     FileKind::Dir {
@@ -899,6 +902,17 @@ impl Vfs {
         }
         Ok(s.clone().unwrap())
     }
+}
+
+/// A directory is only opened for reading, and never created, cut or read directly.
+fn check_dir_flags(flags: u32) -> R<()> {
+    if flags & (O_ACCMODE | O_CREAT | O_TRUNC) != 0 {
+        return Err(EISDIR);
+    }
+    if flags & O_DIRECT != 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
 }
 
 pub fn now_secs() -> i64 {
@@ -1005,6 +1019,45 @@ fn dev_dir() -> VNode {
 }
 
 /// /dev, /proc, /sys contents. `rest` is the path below the mount point.
+enum Walk {
+    /// Path below the mount, and what is there.
+    Node(Comps, VNode),
+    /// The walk goes on at this path: behind a `link`, or out of the mount by "..".
+    Elsewhere { to: Vec<u8>, link: bool },
+}
+
+/// `virt_lookup` step by step, for a path with ".", ".." or a link on its way
+/// (/dev/fd/63, /proc/self/cwd/x, /proc/self/fd/3/x).
+fn virt_walk(at: &[Vec<u8>], rest: &[Vec<u8>], pi: &ProcInfo) -> R<Walk> {
+    let mut cur = at[1..].to_vec();
+    for (k, c) in rest.iter().enumerate() {
+        let on = |to: &[u8], k: usize| [to, &b"/"[..], &rest[k..].join(&b'/')].concat();
+        match virt_lookup(&at[0], &cur, pi)? {
+            VNode::Symlink(t) => {
+                let (to, link) = (on(&t, k), true);
+                return Ok(Walk::Elsewhere { to, link });
+            }
+            VNode::FdLink(_, t) if t.starts_with(b"/") => {
+                let (to, link) = (on(&t, k), true);
+                return Ok(Walk::Elsewhere { to, link });
+            }
+            VNode::Dir(_) => {}
+            _ => return Err(ENOTDIR),
+        }
+        match c.as_slice() {
+            b"." => {}
+            b".." if cur.len() < at.len() => {
+                let to = on(&join(&at[..at.len() - 1]), k + 1);
+                return Ok(Walk::Elsewhere { to, link: false });
+            }
+            b".." => _ = cur.pop(),
+            _ => cur.push(c.clone()),
+        }
+    }
+    let n = virt_lookup(&at[0], &cur, pi)?;
+    Ok(Walk::Node(cur, n))
+}
+
 pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
     let r: Vec<&[u8]> = rest.iter().map(|v| v.as_slice()).collect();
     match mount {
@@ -1059,7 +1112,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             };
             let r = match r.as_slice() {
                 [b"self", b"task", t, tail @ ..] => {
-                    let t = pid_of(t).filter(|t| pi.tids.contains(t)).ok_or(ENOENT)?;
+                    let t = (pid_of(t).filter(|t| pi.tids.contains_key(t))).ok_or(ENOENT)?;
                     tid = Some(t);
                     [&[&b"self"[..]][..], tail].concat()
                 }
@@ -1067,7 +1120,9 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             };
             let me = || {
                 let mut me = pi.me.clone();
-                me.pid = tid.unwrap_or(me.pid);
+                if let Some(t) = tid {
+                    (me.pid, me.state) = (t, pi.tids[&t]);
+                }
                 me
             };
             Ok(match r.as_slice() {
@@ -1119,7 +1174,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 ]),
                 [b"self", b"task"] => VNode::Dir(
                     pi.tids
-                        .iter()
+                        .keys()
                         .map(|t| (t.to_string().into_bytes(), 4))
                         .collect(),
                 ),

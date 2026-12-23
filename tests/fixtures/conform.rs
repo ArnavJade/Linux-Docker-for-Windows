@@ -1,0 +1,450 @@
+// Exact results of open, exec, clone, wait, futex, poll/select and faults that gVisor's
+// syscall tests look at. Prints "conform OK".
+use std::fs::File;
+use std::io::{Read, Seek, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+
+#[repr(C)]
+struct SigAction {
+    handler: usize,
+    mask: [u64; 16],
+    flags: i32,
+    restorer: usize,
+}
+
+unsafe extern "C" {
+    fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
+    fn _exit(c: i32) -> !;
+    fn __errno_location() -> *mut i32;
+    fn syscall(n: i64, ...) -> i64;
+    fn clone(f: extern "C" fn(usize) -> i32, stack: *mut u8, flags: i32, arg: usize, ...) -> i32;
+    fn sigaltstack(new: *const [usize; 3], old: *mut [usize; 3]) -> i32;
+}
+
+const EPERM: i32 = 1;
+const ENOENT: i32 = 2;
+const EBADF: i32 = 9;
+const ECHILD: i32 = 10;
+const EAGAIN: i32 = 11;
+const EACCES: i32 = 13;
+const ENOTDIR: i32 = 20;
+const EISDIR: i32 = 21;
+const EINVAL: i32 = 22;
+const ELOOP: i32 = 40;
+const ENOMEM: i32 = 12;
+const ENODEV: i32 = 19;
+const EFAULT: i32 = 14;
+const EOVERFLOW: i32 = 75;
+const CWD: usize = -100isize as usize;
+
+/// A raw system call: its result, or the errno.
+fn sc(n: i64, a: &[usize]) -> Result<i64, i32> {
+    let g = |i: usize| a.get(i).copied().unwrap_or(0);
+    // SAFETY: every caller passes what the call expects, or what it must refuse.
+    let r = unsafe { syscall(n, g(0), g(1), g(2), g(3), g(4), g(5)) };
+    // SAFETY: musl's thread-local errno.
+    if r == -1 { Err(unsafe { *__errno_location() }) } else { Ok(r) }
+}
+
+fn open(path: &str, flags: usize) -> Result<File, i32> {
+    let p = format!("{path}\0");
+    // SAFETY: a new descriptor that nothing else owns.
+    sc(257, &[CWD, p.as_ptr() as usize, flags, 0o644]).map(|f| unsafe { File::from_raw_fd(f as i32) })
+}
+
+/// Runs `f` in a child; its wait status.
+fn child(f: impl FnOnce() -> i32) -> i32 {
+    // SAFETY: the child only runs `f` and exits.
+    let pid = unsafe { fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        let c = f();
+        // SAFETY: plain exit.
+        unsafe { _exit(c) }
+    }
+    let mut st = 0;
+    // SAFETY: valid pointer.
+    assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+    st
+}
+
+fn opens() {
+    const DIR: usize = 0o200000;
+    const NOFOLLOW: usize = 0o400000;
+    const TRUNC: usize = 0o1000;
+    const DIRECT: usize = 0o40000;
+    std::fs::create_dir_all("/tmp/c/d").unwrap();
+    std::fs::write("/tmp/c/f", b"twelve bytes").unwrap();
+    let _ = std::fs::remove_file("/tmp/c/l");
+    std::os::unix::fs::symlink("/tmp/c/d", "/tmp/c/l").unwrap();
+    for fl in [0o100, TRUNC, TRUNC | 0o100, 1, 2] {
+        assert_eq!(open("/tmp/c/d", fl).err(), Some(EISDIR), "{fl:o}");
+    }
+    assert_eq!(open("/tmp/c/l", DIR | NOFOLLOW).err(), Some(ENOTDIR));
+    assert_eq!(open("/tmp/c/l", NOFOLLOW).err(), Some(ELOOP));
+    let _ = DIRECT;
+    // access mode 3: neither read nor write
+    let mut f = open("/tmp/c/f", 3).unwrap();
+    assert_eq!(f.write(b"x").unwrap_err().raw_os_error(), Some(EBADF));
+    assert_eq!(f.read(&mut [0]).unwrap_err().raw_os_error(), Some(EBADF));
+    // F_GETFL shows O_LARGEFILE of an open(2); F_SETFL changes O_APPEND, O_DIRECT ...
+    let fd = f.as_raw_fd() as usize;
+    assert_eq!(sc(72, &[fd, 3]), Ok(0o100003));
+    assert_eq!(sc(72, &[fd, 4, 0o2000 | 0o4000 | 0o100]), Ok(0));
+    assert_eq!(sc(72, &[fd, 3]), Ok(0o106003));
+    // /proc/self/fd/N opens the file anew: own position, own mode, also when it is unlinked
+    let mut r = open("/tmp/c/f", 0).unwrap();
+    r.read_exact(&mut [0; 4]).unwrap();
+    let link = format!("/proc/self/fd/{}", r.as_raw_fd());
+    assert_eq!(open(&link, DIR).err(), Some(ENOTDIR));
+    std::fs::remove_file("/tmp/c/f").unwrap();
+    let mut w = open(&link, 2).unwrap();
+    w.write_all(b"TWE").unwrap();
+    let mut s = String::new();
+    r.read_to_string(&mut s).unwrap();
+    assert_eq!(s, "ve bytes");
+    r.rewind().unwrap();
+    s.clear();
+    r.read_to_string(&mut s).unwrap();
+    assert_eq!(s, "TWElve bytes");
+    // O_TRUNC works for a descriptor that can only read
+    drop(open(&link, TRUNC).unwrap());
+    assert_eq!(r.metadata().unwrap().len(), 0);
+}
+
+fn execs() {
+    let sh = |body: &str| {
+        std::fs::write("/tmp/c/s", body).unwrap();
+        std::process::Command::new("/bin/chmod").args(["755", "/tmp/c/s"]).status().unwrap();
+    };
+    sh("#!/bin/sh\necho $0 > /tmp/c/out\nexit 7\n");
+    let argv = [c"x".as_ptr(), std::ptr::null()];
+    let at = |fd: usize, path: &str, flags: usize| {
+        let p = format!("{path}\0");
+        let n = argv.as_ptr() as usize;
+        child(|| 100 + sc(322, &[fd, p.as_ptr() as usize, n, n + 8, flags]).unwrap_err()) >> 8
+    };
+    let _ = std::fs::remove_file("/tmp/c/sl");
+    std::os::unix::fs::symlink("/bin/busybox", "/tmp/c/sl").unwrap();
+    assert_eq!(at(CWD, "/bin/busybox", 1), 100 + EINVAL);
+    assert_eq!(at(CWD, "/tmp/c/sl", 0x100), 100 + ELOOP);
+    assert_eq!(at(CWD, "", 0), 100 + ENOENT);
+    let dir = open("/tmp/c", 0o200000).unwrap();
+    let d = dir.as_raw_fd() as usize;
+    assert_eq!(at(d, "sl", 0x100), 100 + ELOOP);
+    assert_eq!(at(d, "", 0x1000), 100 + EACCES);
+    // fexecve: a script gets /dev/fd/N as its name, so the descriptor must stay open
+    let s = open("/tmp/c/s", 0).unwrap();
+    let fd = s.as_raw_fd() as usize;
+    assert_eq!(at(fd, "", 0x1000), 7);
+    let out = std::fs::read_to_string("/tmp/c/out").unwrap();
+    assert_eq!(out, format!("/dev/fd/{fd}\n"));
+    assert_eq!(at(d, "s", 0), 7);
+    let out = std::fs::read_to_string("/tmp/c/out").unwrap();
+    assert_eq!(out, format!("/dev/fd/{d}/s\n"));
+    sc(72, &[fd, 2, 1]).unwrap();
+    assert_eq!(at(fd, "", 0x1000), 100 + ENOENT);
+    // bad segments are found after the old program is gone
+    let mut elf = vec![0u8; 256];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    // ET_EXEC, x86-64, version, phoff, ehsize, phentsize, phnum; PT_LOAD r-x, p_vaddr,
+    // p_filesz, and a p_memsz that is smaller
+    for (at, v) in [(16, 2u32 | 62 << 16), (20, 1), (32, 64), (52, 64 | 56 << 16), (56, 1),
+        (64, 1), (68, 5), (80, 0x40_0000), (96, 256), (104, 1)]
+    {
+        elf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let _ = std::fs::remove_file("/tmp/c/elf");
+    std::fs::write("/tmp/c/elf", &elf).unwrap();
+    std::process::Command::new("/bin/chmod").args(["755", "/tmp/c/elf"]).status().unwrap();
+    let p = c"/tmp/c/elf".as_ptr() as usize;
+    let st = child(|| 100 + sc(59, &[p, argv.as_ptr() as usize, 0]).unwrap_err());
+    assert_eq!(st & 0x7f, 11, "{st:x}");
+}
+
+extern "C" fn exit3(_: usize) -> i32 {
+    3
+}
+
+static USR1: AtomicI32 = AtomicI32::new(0);
+extern "C" fn on_usr1(_: i32) {
+    USR1.fetch_add(1, SeqCst);
+}
+
+fn clones() {
+    const WNOHANG: usize = 1;
+    const WCLONE: usize = 0x8000_0000;
+    const WALL: usize = 0x4000_0000;
+    const WNOTHREAD: usize = 0x2000_0000;
+    let mut stack = vec![0u8; 65536];
+    // SAFETY: the end of a live buffer, 16-byte aligned.
+    let top = unsafe { stack.as_mut_ptr().add(65536 - 64) };
+    let top = (top as usize & !15) as *mut u8;
+    let make = |flags: i32| {
+        // SAFETY: a new process with a stack of its own.
+        let r = unsafe { clone(exit3, top, flags, 0) };
+        // SAFETY: musl's thread-local errno.
+        if r < 0 { Err(unsafe { *__errno_location() }) } else { Ok(r as usize) }
+    };
+    let wait = |pid: usize, o: usize| {
+        let mut st = 0i32;
+        sc(61, &[pid, &mut st as *mut i32 as usize, o, 0]).map(|p| (p as usize, st))
+    };
+    // SAFETY: a handler that only counts.
+    unsafe {
+        let sa = SigAction { handler: on_usr1 as usize, mask: [0; 16], flags: 0x1000_0000, restorer: 0 };
+        assert_eq!(sigaction(10, &sa, null_mut()), 0);
+    }
+    // the exit signal, and who may wait for it
+    let c = make(10).unwrap();
+    assert_eq!(wait(c, 0), Err(ECHILD));
+    assert_eq!(wait(c, WCLONE), Ok((c, 3 << 8)));
+    assert_eq!(USR1.load(SeqCst), 1);
+    let c = make(0).unwrap();
+    assert_eq!(wait(c, WALL), Ok((c, 3 << 8)));
+    let c = make(17).unwrap();
+    assert_eq!(wait(c, WCLONE | WNOHANG), Err(ECHILD));
+    let other = std::thread::spawn(move || {
+        let mut st = 0i32;
+        sc(61, &[c, &mut st as *mut i32 as usize, WNOTHREAD, 0])
+    });
+    assert_eq!(other.join().unwrap(), Err(ECHILD));
+    // waitid without WEXITED: a zombie is nothing to wait for
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(sc(247, &[0, 0, 0, 2]), Err(ECHILD));
+    assert_eq!(wait(c, WNOTHREAD), Ok((c, 3 << 8)));
+    // flags that contradict each other
+    assert_eq!(make(0x800 | 17), Err(EINVAL)); // SIGHAND without VM
+    assert_eq!(make(0x10000 | 0x100), Err(EINVAL)); // THREAD without SIGHAND
+    assert_eq!(make(0x2_0000 | 17), Err(EPERM)); // NEWNS
+    assert_eq!(sc(56, &[17 | 0x80000, 0, 0, 0, 1 << 63]), Err(EPERM)); // SETTLS
+    // clone3: CLONE_CLEAR_SIGHAND; no exit signal with CLONE_PARENT
+    let mut args = [0u64; 11];
+    (args[0], args[4]) = (0x8000, 17);
+    assert_eq!(sc(435, &[args.as_ptr() as usize, 88]), Err(EINVAL));
+    args[0] = 1 << 32;
+    match sc(435, &[args.as_ptr() as usize, 88]) {
+        Ok(0) => {
+            let mut old = SigAction { handler: 9, mask: [0; 16], flags: 0, restorer: 0 };
+            // SAFETY: valid pointers, then exit.
+            unsafe {
+                sigaction(10, std::ptr::null(), &mut old);
+                _exit(old.handler as i32)
+            }
+        }
+        r => assert_eq!(wait(r.unwrap() as usize, 0).unwrap().1, 0),
+    }
+    // fork keeps the alternate stack
+    let alt = vec![0u8; 16384];
+    let ss = [alt.as_ptr() as usize, 0, alt.len()];
+    let mut back = [0usize; 3];
+    // SAFETY: valid pointers; the stack outlives its use.
+    unsafe {
+        assert_eq!(sigaltstack(&ss, null_mut()), 0);
+        let same = |b: &mut [usize; 3]| {
+            sigaltstack(std::ptr::null(), b);
+            (*b == ss) as i32
+        };
+        assert_eq!(child(|| same(&mut back)), 1 << 8);
+        sigaltstack(&[0, 2, 0], null_mut());
+    }
+    // personality is kept and inherited
+    assert_eq!(sc(135, &[0x0400_0000]), Ok(0));
+    assert_eq!(child(|| (sc(135, &[0xffff_ffff]) == Ok(0x0400_0000)) as i32), 1 << 8);
+    assert_eq!(sc(135, &[0]), Ok(0x0400_0000));
+    assert_eq!(sc(272, &[0]), Ok(0)); // unshare
+    assert_eq!(sc(272, &[1]), Err(EINVAL));
+}
+
+fn futexes() {
+    let f = |w: &AtomicU32, op: usize, a: &[usize]| {
+        let mut v = vec![w as *const AtomicU32 as usize, op];
+        v.extend(a);
+        sc(202, &v)
+    };
+    const PRIV: usize = 128;
+    static W: AtomicU32 = AtomicU32::new(0);
+    let sleeper = |op: usize, a: &'static [usize]| {
+        let t = std::thread::spawn(move || f(&W, op, a));
+        std::thread::sleep(Duration::from_millis(100));
+        t
+    };
+    // a private and a shared futex on one address are two; FUTEX_WAKE of 0 wakes one
+    let t = sleeper(PRIV, &[0]);
+    assert_eq!(f(&W, 1, &[9]), Ok(0));
+    assert_eq!(f(&W, 1 | PRIV, &[0]), Ok(1));
+    assert_eq!(t.join().unwrap(), Ok(0));
+    // requeue to the same address keeps every waiter
+    let (a, b) = (sleeper(PRIV, &[0]), sleeper(PRIV, &[0]));
+    assert_eq!(f(&W, 3 | PRIV, &[0, 1, &W as *const _ as usize]), Ok(1));
+    assert_eq!(f(&W, 1 | PRIV, &[9]), Ok(2));
+    assert_eq!((a.join().unwrap(), b.join().unwrap()), (Ok(0), Ok(0)));
+    // a private wake does not look at the word; FUTEX_WAKE_OP(ADD 1) does at the second
+    let null = |op: usize, a: &[usize]| sc(202, &[&[0, op][..], a].concat());
+    assert_eq!(null(1 | PRIV, &[1]), Ok(0));
+    assert_eq!(null(1, &[1]), Err(EFAULT));
+    let x = AtomicU32::new(1);
+    assert_eq!(null(5 | PRIV, &[0, 0, &x as *const _ as usize, 1 << 28 | 1 << 12]), Ok(0));
+    assert_eq!(x.load(SeqCst), 2);
+    // PI and ordinary waiters do not mix
+    let me = sc(186, &[]).unwrap() as u32;
+    static PI: AtomicU32 = AtomicU32::new(0);
+    assert_eq!(f(&PI, 6 | PRIV, &[]), Ok(0));
+    let t = std::thread::spawn(move || (f(&PI, 6 | PRIV, &[]), f(&PI, 7 | PRIV, &[])));
+    let end = Instant::now() + Duration::from_secs(5);
+    while PI.load(SeqCst) != me | 0x8000_0000 && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(f(&PI, 1 | PRIV, &[1]), Err(EINVAL));
+    assert_eq!(f(&PI, 3 | PRIV, &[0, 1, &PI as *const _ as usize]), Err(EINVAL));
+    assert_eq!(f(&PI, 7 | PRIV, &[]), Ok(0));
+    assert_eq!(t.join().unwrap(), (Ok(0), Ok(0)));
+    W.store(me, SeqCst);
+    let t = std::thread::spawn(move || f(&W, PRIV, &[me as usize]));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(std::thread::spawn(move || f(&W, 8 | PRIV, &[])).join().unwrap(), Err(EINVAL));
+    assert_eq!(f(&W, 7 | PRIV, &[]), Err(EINVAL));
+    assert_eq!(f(&W, 1 | PRIV, &[1]), Ok(1));
+    assert_eq!(t.join().unwrap(), Ok(0));
+    assert_eq!(f(&W, 7 | PRIV, &[]), Ok(0));
+}
+
+fn waits() {
+    let mut tv = [0usize, 10_000];
+    assert_eq!(sc(23, &[0, 0, 0, 0, tv.as_mut_ptr() as usize]), Ok(0));
+    assert_eq!(tv, [0, 0]); // select writes back what is left
+    assert_eq!(sc(23, &[usize::MAX, 0, 0, 0, tv.as_mut_ptr() as usize]), Err(EINVAL));
+    let mut lim = [0usize; 2];
+    sc(97, &[7, lim.as_mut_ptr() as usize]).unwrap();
+    if lim[0] < 1 << 21 {
+        let v = vec![-1i64 as u64 & 0xffff_ffff; lim[0] + 1];
+        assert_eq!(sc(7, &[v.as_ptr() as usize, lim[0] + 1, 1]), Err(EINVAL));
+        assert_eq!(sc(7, &[v.as_ptr() as usize, lim[0], 0]), Ok(0));
+    }
+    // a blocked write returns what went in when the last reader closes, the next one EPIPE
+    let mut p = [0i32; 2];
+    sc(22, &[p.as_mut_ptr() as usize]).unwrap();
+    let w = p[1] as usize;
+    let t = std::thread::spawn(move || {
+        let b = vec![1u8; 131072];
+        let go = || sc(1, &[w, b.as_ptr() as usize, b.len()]);
+        (go(), go())
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    sc(3, &[p[0] as usize]).unwrap();
+    assert_eq!(t.join().unwrap(), (Ok(65536), Err(32)));
+    sc(3, &[w]).unwrap();
+}
+
+fn maps() {
+    let map = |len: usize, prot: usize, flags: usize, fd: i32, off: usize| {
+        sc(9, &[0, len, prot, flags, fd as usize, off])
+    };
+    std::fs::write("/tmp/c/m", b"hello").unwrap();
+    let f = open("/tmp/c/m", 2).unwrap();
+    let fd = f.as_raw_fd();
+    for off in [0x7fff_ffff_ffff_f000, usize::MAX & !0xfff, usize::MAX & !0x1fff, 1 << 63] {
+        assert_eq!(map(4096, 1, 2, fd, off), Err(EOVERFLOW), "{off:x}");
+    }
+    assert_eq!(map(usize::MAX - 4094, 1, 0x22, -1, 0), Err(ENOMEM));
+    let null = open("/dev/null", 2).unwrap();
+    assert_eq!(map(4096, 1, 2, null.as_raw_fd(), 0), Err(ENODEV));
+    let path = open("/tmp/c/m", 0o10000000).unwrap();
+    assert_eq!(map(4096, 1, 2, path.as_raw_fd(), 0), Err(EBADF));
+    let p = map(8192, 3, 0x22, -1, 0).unwrap() as usize;
+    assert_eq!(sc(10, &[p, usize::MAX, 1]), Err(ENOMEM));
+    // a read into a buffer whose second page is not writable fills the first
+    sc(10, &[p + 4096, 4096, 0]).unwrap();
+    assert_eq!(sc(17, &[fd as usize, p + 4096 - 2, 5, 0]), Ok(2));
+    let iov = [p + 4096 - 2, 5];
+    assert_eq!(sc(295, &[fd as usize, iov.as_ptr() as usize, 1, 0]), Ok(2));
+    assert_eq!(sc(17, &[fd as usize, p + 4096, 5, 0]), Err(EFAULT));
+}
+
+
+
+extern "C" fn on_fault(sig: i32, info: *const i32, _: usize) {
+    // SAFETY: the kernel's siginfo; the process ends here.
+    unsafe {
+        let (code, addr) = (*info.add(2), *(info.add(4) as *const usize));
+        _exit(match (sig, code) {
+            (11, 1) if addr == 0x1000 => 1,
+            (11, 2) if addr != 0 => 2,
+            (11, 0x80) if addr == 0 => 3,
+            (8, 3) => 4,
+            (8, 1) => 5,
+            (4, 2) => 6,
+            (5, 0x80) => 7,
+            _ => 100 + sig,
+        })
+    }
+}
+
+fn faults() {
+    let run = |f: fn()| {
+        child(|| {
+            for s in [4, 5, 7, 8, 11] {
+                let sa = SigAction { handler: on_fault as usize, mask: [0; 16], flags: 4, restorer: 0 };
+                // SAFETY: a handler that ends the process.
+                unsafe { sigaction(s, &sa, null_mut()) };
+            }
+            f();
+            99
+        }) >> 8
+    };
+    use std::arch::asm;
+    // SAFETY: each of these ends in the handler of a child process.
+    unsafe {
+        assert_eq!(run(|| asm!("mov [{}], al", in(reg) 0x1000usize)), 1);
+        assert_eq!(run(|| asm!("mov [{}], al", in(reg) c"ro".as_ptr())), 2);
+        assert_eq!(run(|| asm!("mov [{}], al", in(reg) 1usize << 63)), 3);
+        assert_eq!(run(|| asm!("hlt")), 3);
+        assert_eq!(run(|| asm!("in al, dx", out("al") _, in("dx") 0x80u16)), 3);
+        assert_eq!(run(|| asm!("div {0:e}", in(reg) 0, inout("eax") 1 => _, inout("edx") 0 => _)), 5);
+        assert_eq!(run(|| asm!("ud2")), 6);
+        assert_eq!(run(|| asm!("int3")), 7);
+        assert_eq!(
+            run(|| {
+                let m: u32 = 0x1f80 & !(4 << 7);
+                asm!("ldmxcsr [{}]", "xorps xmm0, xmm0", "movss xmm1, [{}]", "divss xmm1, xmm0",
+                    in(reg) &m, in(reg) &1f32, out("xmm0") _, out("xmm1") _);
+            }),
+            4
+        );
+        assert_eq!(
+            run(|| {
+                let m: u16 = 0x37f & !4;
+                asm!("fldcw [{}]", "fld1", "fldz", "fdivp", "fwait", in(reg) &m,
+                    out("st(0)") _, out("st(1)") _, out("st(2)") _, out("st(3)") _,
+                    out("st(4)") _, out("st(5)") _, out("st(6)") _, out("st(7)") _);
+            }),
+            4
+        );
+    }
+}
+
+fn main() {
+    std::fs::create_dir_all("/tmp/c/d").unwrap();
+    let only = std::env::var("ONLY").unwrap_or_default();
+    for (name, f) in [
+        ("opens", opens as fn()),
+        ("execs", execs),
+        ("clones", clones),
+        ("futexes", futexes),
+        ("waits", waits),
+        ("maps", maps),
+        ("faults", faults),
+    ] {
+        if only.is_empty() || only == name {
+            f();
+            println!("{name}");
+        }
+    }
+    println!("conform OK");
+}

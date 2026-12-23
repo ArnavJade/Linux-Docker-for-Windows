@@ -31,6 +31,30 @@ pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
 pub const CLONE_PARENT: u64 = 0x8000;
+pub const CLONE_FS: u64 = 0x200;
+pub const CLONE_SIGHAND: u64 = 0x800;
+/// clone3 only: the child starts without signal handlers.
+pub const CLONE_CLEAR_SIGHAND: u64 = 1 << 32;
+/// CLONE_NEWNS, NEWCGROUP, NEWUTS, NEWIPC, NEWUSER, NEWPID, NEWNET.
+pub const NAMESPACES: u64 = 0x2_0000 | 0x7e00_0000;
+
+/// What clone and clone3 refuse whatever they make (Linux: copy_process).
+pub fn check_flags(p: &Process, flags: u64, tls: u64) -> R<()> {
+    let has = |f: u64| flags & f != 0;
+    if has(CLONE_THREAD) && !has(CLONE_SIGHAND)
+        || has(CLONE_SIGHAND) && !has(CLONE_VM)
+        || has(CLONE_FS) && has(0x2_0000 | 0x1000_0000) // NEWNS, NEWUSER
+        || has(CLONE_THREAD) && has(0x1000_0000 | 0x2000_0000) // NEWUSER, NEWPID
+        || has(CLONE_PARENT) && p.pid == 1
+    {
+        return Err(EINVAL);
+    }
+    // new namespaces need CAP_SYS_ADMIN; a base address must be one of user space
+    if has(NAMESPACES) || has(CLONE_SETTLS) && tls >= 0x7fff_ffff_f000 {
+        return Err(EPERM);
+    }
+    Ok(())
+}
 const SA_NOCLDWAIT: u64 = 2;
 
 /// Windows exit code of a child process killed by Linux signal `sig`.
@@ -474,7 +498,7 @@ pub fn fork(
     pidfd: u64,
 ) -> R<u32> {
     crate::rlimit::check_nproc(p)?;
-    let (ch, w) = match take_spare() {
+    let (mut ch, w) = match take_spare() {
         // shortcut: what a range grew by since is taken when the child maps it, without a retry
         Some(sp) if covers(&sp.0.low, &p.mem.outside()) => sp,
         _ => new_child(p)
@@ -494,6 +518,8 @@ pub fn fork(
     }
     crate::timing("fork parent: child ready");
     let pid = ch.pid;
+    ch.exit_sig = (flags & 0xff) as u32;
+    ch.by = crate::current_tid();
     ch.pgid.store(crate::proctab::my_ids(p).0, Ordering::SeqCst);
     let ch = Arc::new(ch);
     // CLONE_PARENT: the child is our parent's, not ours.
@@ -657,6 +683,8 @@ fn start_child(p: &Process) -> Result<(Child, PipeW), String> {
         code: Default::default(),
         pgid: Default::default(),
         job_seen: Default::default(),
+        exit_sig: crate::signal::SIGCHLD,
+        by: 0,
     };
     drop(r);
     let mut o = W(PipeW(w));
@@ -727,15 +755,26 @@ fn write_snapshot<T: Write>(
     o.bytes(&crate::rlimit::save())?;
     o.bytes(&crate::seccomp::save())?;
     o.u64(p.attrs.dumpable.load(Ordering::SeqCst) as u64)?;
+    o.u64(p.attrs.persona.load(Ordering::SeqCst) as u64)?;
     o.bytes(&p.environ.lock().unwrap())?;
     {
         let s = p.sig.lock().unwrap();
         for a in &s.actions {
+            // SIG_IGN stays
+            let clear = flags & CLONE_CLEAR_SIGHAND != 0 && a.handler > 1;
             for v in [a.handler, a.flags, a.restorer, a.mask] {
-                o.u64(v)?;
+                o.u64(if clear { 0 } else { v })?;
             }
         }
         o.u64(crate::signal::mask())?;
+        // with CLONE_VM (and not vfork) the child would share the alternate stack
+        let (sp, size, fl) = match flags & (CLONE_VM | CLONE_VFORK) {
+            CLONE_VM => crate::signal::NO_ALTSTACK,
+            _ => crate::signal::ALTSTACK.get(),
+        };
+        for v in [sp, size, fl as u64] {
+            o.u64(v)?;
+        }
     }
     // files (shared open file descriptions are sent once)
     let fds: Vec<(i32, FdEntry)> = {
@@ -996,7 +1035,13 @@ pub fn child_main(
     mount: impl FnOnce(&[String]) -> Result<Overlay, String>,
 ) -> Result<Exit, String> {
     crate::timing("fork child: main");
-    let e = |e: std::io::Error| format!("fork snapshot: {e}");
+    // EOF in the header or right after it = a spare whose parent ended: nothing to say
+    let e = |e: std::io::Error| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            std::process::exit(0);
+        }
+        format!("fork snapshot: {e}")
+    };
     let mut i = Rd(BufReader::with_capacity(
         1 << 20,
         PipeR(Handle(handle as _)),
@@ -1027,10 +1072,8 @@ pub fn child_main(
     crate::timing("fork child: snapshot header read");
     let ov = mount(&args)?;
     crate::timing("fork child: container mounted");
-    // EOF here = a spare whose parent ended without forking again: nothing to say
-    let Ok(strace) = i.u64().map(|v| v != 0) else {
-        std::process::exit(0);
-    };
+    let strace = i.u64().map_err(e)? != 0;
+    let e = |e: std::io::Error| format!("fork snapshot: {e}");
     let hostname = String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned();
     let mut p = Process::new(ov, &hostname, strace)?;
     p.mount_args = args;
@@ -1080,6 +1123,9 @@ pub fn child_main(
     p.attrs
         .dumpable
         .store(i.u64().map_err(e)? != 0, Ordering::SeqCst);
+    p.attrs
+        .persona
+        .store(i.u64().map_err(e)? as u32, Ordering::SeqCst);
     *p.environ.lock().unwrap() = i.bytes().map_err(e)?;
     {
         let mut s = p.sig.lock().unwrap();
@@ -1092,6 +1138,9 @@ pub fn child_main(
             };
         }
         crate::signal::init_thread(i.u64().map_err(e)?);
+        let [sp, size, fl] = [i.u64(), i.u64(), i.u64()];
+        let alt = (sp.map_err(e)?, size.map_err(e)?, fl.map_err(e)? as i32);
+        crate::signal::ALTSTACK.set(alt);
     }
     // files
     let n = i.u64().map_err(e)?;
@@ -1324,9 +1373,20 @@ pub struct Child {
     pgid: std::sync::atomic::AtomicU32,
     /// Last job-control event (proctab `job`) reported by wait.
     job_seen: std::sync::atomic::AtomicU32,
+    /// The signal its end sends us (clone's exit signal), and the thread that made it.
+    exit_sig: u32,
+    by: u32,
 }
 
 impl Child {
+    /// wait's __WCLONE, __WALL and __WNOTHREAD: a child whose end is not told by SIGCHLD
+    /// (until it calls execve) is only for a wait that asks for it.
+    fn eligible(&self, opts: u64) -> bool {
+        let clone = self.exit_sig != crate::signal::SIGCHLD
+            && crate::proctab::get(self.pid).is_none_or(|i| i.state & crate::proctab::EXECED == 0);
+        (opts & WALL != 0 || clone == (opts & WCLONE != 0))
+            && (opts & WNOTHREAD == 0 || self.by == crate::current_tid())
+    }
     fn dead(&self) -> bool {
         use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
         // SAFETY: live process handle owned by this entry.
@@ -1358,6 +1418,10 @@ impl Children {
     }
 }
 
+pub const WNOTHREAD: u64 = 0x2000_0000;
+pub const WALL: u64 = 0x4000_0000;
+pub const WCLONE: u64 = 0x8000_0000;
+
 /// Which children a wait4/waitid call is about.
 #[derive(Clone, Copy)]
 pub enum Sel {
@@ -1372,6 +1436,7 @@ pub enum Sel {
 /// return EINTR when a signal is pending (bash `trap ... TERM; wait $child`).
 /// `jobs`: WUNTRACED/WSTOPPED (2) and WCONTINUED (8) also report a stopped
 /// (status sig << 8 | 0x7f) or continued (0xffff) child once per event.
+/// `jobs` also carries the __W* options (`Child::eligible`).
 pub fn wait(
     p: &Arc<Process>,
     sel: Sel,
@@ -1401,7 +1466,9 @@ pub fn wait(
                     ch.pgid.load(Ordering::Relaxed) == g
                 }
             };
-            any |= hit;
+            let hit = hit && ch.eligible(jobs);
+            // a zombie is nothing to wait for without WEXITED
+            any |= hit && (exited || ch.code.get().is_none());
             if hit
                 && exited
                 && let Some(&code) = ch.code.get()
@@ -1411,7 +1478,7 @@ pub fn wait(
             }
             ending |= hit && exited && ch.dead();
             if hit
-                && jobs != 0
+                && jobs & 0xa != 0
                 && ch.code.get().is_none()
                 && let Some(i) = crate::proctab::get(ch.pid)
                 && i.job != ch.job_seen.load(Ordering::Relaxed)
@@ -1499,7 +1566,7 @@ fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
     }
     let reap = {
         let a = p.sig.lock().unwrap().actions[crate::signal::SIGCHLD as usize];
-        a.handler == 1 || a.flags & SA_NOCLDWAIT != 0
+        ch.exit_sig == crate::signal::SIGCHLD && (a.handler == 1 || a.flags & SA_NOCLDWAIT != 0)
     };
     crate::futex_shared::died(&p.hostname);
     crate::sysvipc::gone(p, ch.pid);
@@ -1517,12 +1584,14 @@ fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
     // else it lands late and interrupts the parent's next blocking call.
     // Always generated: `raise` drops it when ignored and unblocked, but a blocked
     // SIGCHLD must reach sigtimedwait/signalfd (tini, s6).
-    p.raise(crate::signal::SigInfo {
-        code: si_code,
-        status,
-        uid,
-        ..crate::signal::SigInfo::user(crate::signal::SIGCHLD, ch.pid)
-    });
+    if ch.exit_sig != 0 {
+        p.raise(crate::signal::SigInfo {
+            code: si_code,
+            status,
+            uid,
+            ..crate::signal::SigInfo::user(ch.exit_sig, ch.pid)
+        });
+    }
     let _g = p.children.m.lock().unwrap();
     p.children.wake();
 }
@@ -1552,6 +1621,8 @@ pub fn adopt(p: &Arc<Process>) -> bool {
             code: Default::default(),
             pgid: i.pgid.into(),
             job_seen: i.job.into(),
+            exit_sig: crate::signal::SIGCHLD,
+            by: 0,
         });
         p.children.m.lock().unwrap().insert(i.pid, ch.clone());
         if gone {

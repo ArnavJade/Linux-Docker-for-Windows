@@ -60,8 +60,22 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
     }
     let anon = flags & MAP_ANONYMOUS != 0;
     let f = (!anon).then(|| p.fd(a[4])).transpose()?;
+    if f.as_ref().is_some_and(|f| f.is_path()) {
+        return Err(EBADF);
+    }
     if len == 0 {
         return Err(EINVAL);
+    }
+    if len > page_down(u64::MAX) {
+        return Err(ENOMEM);
+    }
+    // no file has pages behind the largest offset
+    if !anon
+        && off
+            .checked_add(page_up(len))
+            .is_none_or(|e| e > i64::MAX as u64)
+    {
+        return Err(EOVERFLOW);
     }
     let shared = match flags & 0xf {
         MAP_PRIVATE => false,
@@ -134,7 +148,10 @@ fn map_file(
     }
     if matches!(
         f.kind,
-        FileKind::Dir { .. } | FileKind::Stdio(_) | FileKind::Pipe(_)
+        FileKind::Dir { .. }
+            | FileKind::Stdio(_)
+            | FileKind::Pipe(_)
+            | FileKind::Dev(Dev::Null | Dev::Full | Dev::Random | Dev::Tty)
     ) {
         return Err(ENODEV);
     }
@@ -204,6 +221,9 @@ fn rewrite_exec(
 pub fn mprotect(p: &Process, addr: u64, len: u64, prot: u32) -> R<Flow> {
     if addr & 0xfff != 0 {
         return Err(EINVAL);
+    }
+    if len > page_down(u64::MAX) || addr.checked_add(page_up(len)).is_none() {
+        return Err(ENOMEM);
     }
     let len = page_up(len);
     if prot & PROT_EXEC != 0 {

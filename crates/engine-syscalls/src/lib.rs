@@ -413,6 +413,10 @@ impl Process {
         let vsize = self.mem.vmas().iter().map(|(s, v)| v.end - s).sum();
         let (pgid, sid) = crate::proctab::my_ids(self);
         let row = crate::proctab::get(self.pid).unwrap_or_default();
+        let state = |s: bool| if s { proctab::SLEEPING } else { 0 };
+        let tids: std::collections::BTreeMap<_, _> = (self.gthreads.lock().unwrap().iter())
+            .map(|(&t, e)| (t, state(e.sig.asleep.load(Ordering::SeqCst))))
+            .collect();
         let c = self.cred.lock().unwrap();
         let me = crate::proctab::Info {
             pid: self.pid,
@@ -426,8 +430,8 @@ impl Process {
             start_ns: row.start_ns,
             comm: self.comm.lock().unwrap().clone(),
             cmdline: Vec::new(),
-            job: 0,   // a stopped process cannot read its own /proc
-            state: 0, // and one that reads is running
+            job: 0, // a stopped process cannot read its own /proc
+            state: tids.get(&self.pid).copied().unwrap_or(0),
             cred: Some(c.clone()),
             ..row
         };
@@ -440,7 +444,7 @@ impl Process {
             environ: self.environ.lock().unwrap().clone(),
             hostname: self.hostname.clone(),
             fd_paths,
-            tids: self.gthreads.lock().unwrap().keys().copied().collect(),
+            tids,
             mem: self.mem.clone(),
             cwd: join(&self.cwd.lock().unwrap()),
             mounts,
@@ -527,10 +531,36 @@ impl Process {
             .resolve_as(&root, &base, path, follow, &info, &search, resolve)
     }
 
-    /// An executable's bytes, canonical path and inode (for set-id bits).
-    fn read_whole(&self, path: &[u8]) -> R<(Vec<u8>, Vec<u8>, engine_vfs::inode::Inode)> {
-        match self.lookup(engine_abi::flags::AT_FDCWD, path, true)? {
+    /// An executable's bytes, canonical path and inode (for set-id bits). `flags`: as
+    /// execveat's.
+    fn read_whole(
+        &self,
+        dirfd: i32,
+        path: &[u8],
+        flags: u32,
+    ) -> R<(Vec<u8>, Vec<u8>, engine_vfs::inode::Inode)> {
+        use engine_abi::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+        let of_fd = |fd: i32| match self.fd_node(fd as u64) {
+            Ok((comps, node)) => Ok(Target::Ov { comps, node }),
+            Err(EPERM) => Err(EACCES), // not a regular file
+            Err(e) => Err(e),
+        };
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let target = match path {
+            b"" if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD => of_fd(dirfd)?,
+            _ => match self.lookup(dirfd, path, follow)? {
+                Target::Virt {
+                    node: vfs::VNode::FdLink(fd, _),
+                    ..
+                } if follow => of_fd(fd)?,
+                t => t,
+            },
+        };
+        match target {
             Target::Ov { comps, node } => {
+                if node.inode.is_symlink() {
+                    return Err(ELOOP);
+                }
                 if !node.inode.is_reg() {
                     return Err(EACCES);
                 }
@@ -547,23 +577,45 @@ impl Process {
         }
     }
 
+    pub fn exec(&self, path: &[u8], argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> R<Box<ThreadCtx>> {
+        self.execveat(engine_abi::flags::AT_FDCWD, path, argv, envp, 0)
+    }
+
     /// execve: replaces the process image. Errors before the point of no return
     /// leave the old image intact.
-    pub fn exec(
+    pub fn execveat(
         &self,
+        dirfd: i32,
         path: &[u8],
         mut argv: Vec<Vec<u8>>,
         envp: Vec<Vec<u8>>,
+        flags: u32,
     ) -> R<Box<ThreadCtx>> {
-        let mut path = path.to_vec();
+        use engine_abi::flags::AT_FDCWD;
+        // what the program (and the interpreter of a script) gets as its name
+        let named = match path {
+            _ if dirfd == AT_FDCWD || path.starts_with(b"/") => path.to_vec(),
+            b"" => format!("/dev/fd/{dirfd}").into_bytes(),
+            _ => [format!("/dev/fd/{dirfd}/").as_bytes(), path].concat(),
+        };
+        let mut from = (dirfd, path.to_vec(), flags);
+        let mut path = named;
         let mut data;
         let mut canon;
         let mut ino;
         let mut depth = 0;
         loop {
-            (data, canon, ino) = self.read_whole(&path)?;
+            (data, canon, ino) = self.read_whole(from.0, &from.1, from.2)?;
             if !data.starts_with(b"#!") {
                 break;
+            }
+            // the interpreter could not open a descriptor that exec closes
+            let closing = |t: &FdTable| {
+                let e = t.fds.get(from.0 as usize);
+                e.is_some_and(|e| e.as_ref().is_some_and(|e| e.cloexec))
+            };
+            if path != from.1 && closing(&self.fds.lock().unwrap()) {
+                return Err(ENOENT);
             }
             depth += 1;
             if depth > 4 {
@@ -588,13 +640,14 @@ impl Process {
             na.extend(argv.into_iter().skip(1));
             argv = na;
             path = interp.to_vec();
+            from = (AT_FDCWD, path.clone(), 0);
         }
         if !data.starts_with(b"\x7fELF") {
             return Err(ENOEXEC);
         }
         let interp_data = match elf::check(&data)? {
             Some(ip) => {
-                let d = self.read_whole(&ip)?.0;
+                let d = self.read_whole(AT_FDCWD, &ip, 0)?.0;
                 elf::check(&d).map_err(|_| ELIBBAD)?;
                 Some(d)
             }
@@ -840,7 +893,7 @@ impl Process {
         self.robust_exit();
         let ct = CLEAR_TID.get();
         if ct != 0 && guest::write_val(&self.mem, ct, &0u32).is_ok() {
-            self.futex.wake(ct, 1, !0);
+            let _ = self.futex.wake(ct, 1, !0);
         }
         self.threads.fetch_sub(1, Ordering::SeqCst);
     }
@@ -991,12 +1044,27 @@ impl Process {
                         Some(false) => (7, 2), // SIGBUS, BUS_ADRERR
                         None => signal::fault_signal(code, access),
                     };
+                    let (si_code, si_addr) = match code {
+                        // #GP: no address is known (Windows says -1 for a non-canonical one)
+                        0xC000_0096 => (signal::SI_KERNEL, 0),
+                        0xC000_0005 if addr == !0 => (signal::SI_KERNEL, 0),
+                        0xC000_0005 if past_eof.is_none() && self.mem.vma_at(addr).is_some() => {
+                            (2, addr) // SEGV_ACCERR
+                        }
+                        // STATUS_FLOAT_MULTIPLE_*: an SSE exception, named by MXCSR
+                        0xC000_02B4 | 0xC000_02B5 => {
+                            let x = &ctx.xsave[24..28];
+                            let v = u32::from_le_bytes([x[0], x[1], x[2], x[3]]);
+                            (signal::fpe_code(v & !(v >> 7)), addr)
+                        }
+                        _ => (si_code, addr),
+                    };
                     let info = signal::SigInfo {
                         signo: sig as i32,
                         code: si_code,
                         pid: 0,
                         status: 0,
-                        addr,
+                        addr: si_addr,
                         value: 0,
                         uid: 0,
                     };

@@ -54,7 +54,7 @@ struct Slot {
 pub const EXITED: u32 = 1;
 pub const SUBREAPER: u32 = 2;
 /// The main thread sleeps in a blocking call.
-const SLEEPING: u32 = 4;
+pub(crate) const SLEEPING: u32 = 4;
 /// Reparented: the new parent has not taken it yet (`take_orphans`).
 const ORPHAN: u32 = 8;
 /// Has done execve (setpgid by the parent is then EACCES).
@@ -381,8 +381,10 @@ pub fn set_state(bit: u32, on: bool) {
     }
 }
 
-/// Around every blocking wait: /proc shows S while the main thread is in one.
+/// Around every blocking wait: /proc shows S for the thread, and for the process while its
+/// main thread is in one.
 pub fn sleeping(on: bool) {
+    crate::signal::thread_sig().asleep.store(on, SeqCst);
     if my_slot().is_some_and(|s| s.pid.load(SeqCst) == crate::current_tid()) {
         set_state(SLEEPING, on);
     }

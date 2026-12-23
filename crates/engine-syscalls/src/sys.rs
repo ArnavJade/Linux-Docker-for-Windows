@@ -68,19 +68,14 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
     }
     match r {
         Ok(f) => f,
-        // Writing to a broken pipe raises SIGPIPE; its default action terminates.
         // Writing to a broken pipe/socket raises SIGPIPE (not with MSG_NOSIGNAL).
         Err(EPIPE)
             if matches!(nr, 1 | 18 | 20 | 296 | 328 | 40 | 275 | 276 | 278)
                 || (nr == 44 || nr == 307) && a[3] & 0x4000 == 0
                 || nr == 46 && a[2] & 0x4000 == 0 =>
         {
-            if p.sig.lock().unwrap().actions[13].handler == 0 {
-                Flow::Killed(13)
-            } else {
-                crate::signal::raise_thread(13);
-                Flow::Ret((-(EPIPE as i64)) as u64)
-            }
+            crate::signal::raise_thread(13);
+            Flow::Ret((-(EPIPE as i64)) as u64)
         }
         Err(e) => Flow::Ret((-(e as i64)) as u64),
     }
@@ -255,7 +250,7 @@ impl Process {
     }
 
     /// The overlay object of an fd (as it is now), for fchmod/fchown/futimens.
-    fn fd_node(&self, fd: u64) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
+    pub(crate) fn fd_node(&self, fd: u64) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
         match &self.fd(fd)?.kind {
             FileKind::Host { comps, node, .. }
             | FileKind::Empty { comps, node }
@@ -386,6 +381,8 @@ impl Process {
         if flags & O_TMPFILE == O_TMPFILE {
             return Err(EOPNOTSUPP);
         }
+        // a 64-bit kernel sets O_LARGEFILE on every open(2), and F_GETFL shows it
+        let flags = flags | if flags & O_PATH == 0 { O_LARGEFILE } else { 0 };
         let creat = flags & O_CREAT != 0;
         let excl = creat && flags & O_EXCL != 0;
         let follow = flags & O_NOFOLLOW == 0 && !excl;
@@ -393,6 +390,9 @@ impl Process {
             Target::Ov { comps, node } => {
                 if excl {
                     return Err(EEXIST);
+                }
+                if node.inode.is_symlink() && flags & O_DIRECTORY != 0 {
+                    return Err(ENOTDIR);
                 }
                 if node.inode.is_symlink() && flags & O_PATH == 0 {
                     return Err(ELOOP);
@@ -426,17 +426,25 @@ impl Process {
                 ..
             } => {
                 let f = self.fd(fd as u64)?;
-                // /proc/self/fd/N of an O_PATH descriptor is opened anew, with these flags
+                if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
+                    return Err(ELOOP);
+                }
+                if flags & O_DIRECTORY != 0 && !matches!(f.kind, FileKind::Dir { .. }) {
+                    return Err(ENOTDIR);
+                }
+                // the file behind /proc/self/fd/N is opened anew, with these flags
                 if f.seals.is_some() && flags & O_PATH == 0 {
                     crate::memfd::reopen(self, &f, flags)?
-                } else if f.is_path() && flags & O_PATH == 0 {
-                    let (comps, node) = self.fd_node(fd as u64)?;
+                } else if flags & O_PATH == 0
+                    && let Ok((comps, node)) = self.fd_node(fd as u64)
+                {
                     if node.inode.is_symlink() {
                         return Err(ELOOP);
                     }
                     self.may(&node.inode, crate::perm::open_mask(flags))?;
-                    self.vfs.open_node(comps, node, flags)?
+                    memory::open_node(self, comps, node, flags)?
                 } else {
+                    // shortcut: a pipe, terminal or device keeps its description and flags
                     f
                 }
             }
@@ -778,7 +786,7 @@ impl Process {
             }
             F_GETFL => ok(f.flags.load(Ordering::Relaxed) & !O_CLOEXEC),
             F_SETFL => {
-                let set = O_APPEND | O_NONBLOCK | crate::sigsend::O_ASYNC;
+                let set = O_APPEND | O_NONBLOCK | O_DIRECT | O_NOATIME | crate::sigsend::O_ASYNC;
                 let keep = f.flags.load(Ordering::Relaxed) & !set;
                 f.flags.store(keep | (arg as u32 & set), Ordering::Relaxed);
                 ok(0)
@@ -956,6 +964,23 @@ fn edges(p: &Process, nr: u64, a: &[u64; 6], r: &R<Flow>) {
         }
         _ => {}
     }
+}
+
+/// select, pselect6 and ppoll leave the time that is left where they found the timeout.
+fn leave_rest(p: &Process, since: std::time::Instant, at: u64, micros: bool) {
+    if at == 0 {
+        return;
+    }
+    let Ok([s, part]) = read_val::<[i64; 2]>(&p.mem, at) else {
+        return;
+    };
+    let unit = if micros { 1000 } else { 1 };
+    let all = Duration::from_secs(s.max(0) as u64).saturating_add(Duration::from_nanos(
+        (part.max(0) as u64).saturating_mul(unit),
+    ));
+    let left = all.saturating_sub(since.elapsed());
+    let part = left.subsec_nanos() as u64 / unit;
+    let _ = write_val(&p.mem, at, &[left.as_secs(), part]); // read-only memory is fine
 }
 
 /// Calls `check` (number of ready fds) until it is not zero or `timeout` (None = forever)
@@ -1152,6 +1177,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         7 | 271 => {
+            let since = std::time::Instant::now();
             let old = if nr == 271 { swap_mask(p, a[3])? } else { None };
             let r = (|| -> R<Flow> {
                 let timeout = if nr == 7 {
@@ -1161,10 +1187,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 } else {
                     None
                 };
-                if a[1] > 1 << 20 {
-                    return Err(EINVAL); // nfds above RLIMIT_NOFILE's hard limit
+                if a[1] as u32 as u64 > crate::rlimit::get(7)?.rlim_cur {
+                    return Err(EINVAL);
                 }
-                let nfds = a[1];
+                let nfds = a[1] as u32 as u64;
                 let (mut fds, mut asked) = (Vec::new(), Vec::new());
                 for i in 0..nfds {
                     let pfd: [i16; 4] = read_val(m, a[0] + i * 8)?;
@@ -1187,6 +1213,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 })?;
                 ok(n)
             })();
+            if nr == 271 && !matches!(r, Err(EINVAL)) {
+                leave_rest(p, since, a[2], false);
+            }
             restore_mask(old, &r);
             r
         }
@@ -1352,6 +1381,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         23 | 270 => {
+            let since = std::time::Instant::now();
             let ss = if nr == 270 && a[5] != 0 {
                 read_val::<[u64; 2]>(m, a[5])?[0]
             } else {
@@ -1359,7 +1389,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             let old = swap_mask(p, ss)?;
             let r = (|| -> R<Flow> {
-                let nfds = (a[0] as usize).min(1024);
+                if (a[0] as i32) < 0 {
+                    return Err(EINVAL);
+                }
+                let nfds = (a[0] as u32 as usize).min(1024);
                 let words = nfds.div_ceil(64);
                 let timeout = match (a[4], nr) {
                     (0, _) => None,
@@ -1445,6 +1478,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 }
                 ok(n)
             })();
+            if !matches!(r, Err(EINVAL)) {
+                leave_rest(p, since, a[4], nr == 23);
+            }
             restore_mask(old, &r);
             r
         }
@@ -1629,6 +1665,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 }
                 return ok(clone_thread(p, ctx, a)?);
             }
+            crate::fork::check_flags(p, a[0], a[4])?;
             // CLONE_PIDFD: the pidfd goes to *parent_tid, which CLONE_PARENT_SETTID excludes.
             let (ptid, pidfd) = if a[0] & CLONE_PIDFD != 0 {
                 if a[0] & crate::fork::CLONE_PARENT_SETTID != 0 {
@@ -1642,11 +1679,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 p, ctx, a[0], a[1], ptid, a[3], a[4], pidfd,
             )?)
         }
-        57 => ok(crate::fork::fork(p, ctx, 0, 0, 0, 0, 0, 0)?),
+        57 => ok(crate::fork::fork(p, ctx, 17, 0, 0, 0, 0, 0)?),
         58 => ok(crate::fork::fork(
             p,
             ctx,
-            crate::fork::CLONE_VFORK,
+            crate::fork::CLONE_VFORK | 17,
             0,
             0,
             0,
@@ -1689,28 +1726,24 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         59 | 322 => {
-            let (dirfd, pathp, argv, envp) = if nr == 59 {
-                (AT_FDCWD as u64, a[0], a[1], a[2])
+            let (dirfd, pathp, argv, envp, flags) = if nr == 59 {
+                (AT_FDCWD, a[0], a[1], a[2], 0)
             } else {
-                (a[0], a[1], a[2], a[3])
+                (a[0] as i32, a[1], a[2], a[3], a[4] as u32)
             };
-            let mut path = p.path_arg(pathp)?;
-            if path.first() != Some(&b'/') && dirfd as i32 != AT_FDCWD {
-                let base = match &p.fd(dirfd)?.kind {
-                    FileKind::Dir { comps, .. } => join(comps),
-                    _ => return Err(ENOTDIR),
-                };
-                path = [base, b"/".to_vec(), path].concat();
+            if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
+                return Err(EINVAL);
             }
+            let path = p.path_arg(pathp)?;
             let argv = guest::str_array(m, argv)?;
             let envp = guest::str_array(m, envp)?;
-            Ok(Flow::Exec(p.exec(&path, argv, envp)?))
+            Ok(Flow::Exec(p.execveat(dirfd, &path, argv, envp, flags)?))
         }
         60 => Ok(Flow::ThreadExit((a[0] & 0xff) as i32)),
         231 => Ok(Flow::Exit((a[0] & 0xff) as i32)),
         61 => {
             // WNOHANG|WUNTRACED|WCONTINUED|__WNOTHREAD|__WALL|__WCLONE
-            if a[2] & !0xe000_000b != 0 {
+            if a[2] as u32 & !0xe000_000b != 0 {
                 return Err(EINVAL);
             }
             use crate::fork::Sel;
@@ -1721,7 +1754,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 n if n < 0 => Sel::Pgrp(n.unsigned_abs()),
                 n => Sel::Pid(n as u32),
             };
-            let (pid, status) = crate::fork::wait(p, sel, a[2] & 1 != 0, false, true, a[2] & 0xa)?;
+            // the __W* options are the sign bit and its neighbours of an int
+            let opts = a[2] as u32 as u64 & !1;
+            let (pid, status) = crate::fork::wait(p, sel, a[2] & 1 != 0, false, true, opts)?;
             if a[1] != 0 && pid != 0 {
                 write_val(m, a[1], &status)?;
             }
@@ -1738,7 +1773,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         247 => {
             // waitid(idtype, id, infop, options); options: WNOHANG|WSTOPPED|WEXITED|
             // WCONTINUED|WNOWAIT|__W*; at least one of WEXITED|WSTOPPED|WCONTINUED.
-            let o = a[3];
+            let o = a[3] as u32 as u64;
             if o & !0xe100_000f != 0 || o & 0xe == 0 {
                 return Err(EINVAL);
             }
@@ -1763,7 +1798,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 o & 1 != 0 || pidfd_nb,
                 o & 0x100_0000 != 0,
                 o & 4 != 0,
-                o & 0xa,
+                o & 0xe000_000a,
             )?;
             if cpid == 0 && pidfd_nb && o & 1 == 0 {
                 return Err(EAGAIN);
@@ -1784,6 +1819,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     si[24..28].copy_from_slice(&st.to_le_bytes());
                 }
                 write(m, a[2], &si)?;
+            }
+            if a[4] != 0 && cpid != 0 {
+                write_val(m, a[4], &crate::rusage::last_reaped())?;
             }
             ok(0)
         }
@@ -2167,7 +2205,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             // same source as /proc/meminfo and /proc/uptime
             let (total, _, free, swap, swap_free) = crate::vfs::host_mem();
             let si = Sysinfo {
-                uptime: crate::timer::mono().as_secs() as i64,
+                // a started second counts, as in the kernel
+                uptime: crate::timer::mono().as_secs_f64().ceil() as i64,
                 totalram: total,
                 freeram: free,
                 totalswap: swap,
@@ -2323,7 +2362,16 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             crate::signal::sigaltstack(p, a[0], a[1], ctx.regs.rsp)?;
             ok(0)
         }
-        135 => ok(0), // personality
+        // personality: kept and handed on. shortcut: no bit of it changes anything
+        135 => {
+            let new = a[0] as u32;
+            let old = &p.attrs.persona;
+            ok(if new == !0 {
+                old.load(SeqCst)
+            } else {
+                old.swap(new, SeqCst)
+            })
+        }
         137 | 138 => {
             const TMPFS: i64 = 0x0102_1994;
             let of_path = |path: &[u8]| match path {
@@ -2376,7 +2424,24 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         140..=148 | 203 | 204 | 251 | 252 | 314 | 315 => ok(crate::sched::call(p, nr, a)?),
         // mount/umount2/pivot_root/unshare/setns need CAP_SYS_ADMIN: Docker's
         // default profile answers EPERM (callers such as unshare(1) expect that).
-        155 | 165 | 166 | 272 | 308 => Err(EPERM),
+        155 | 165 | 166 | 308 => Err(EPERM),
+        272 => {
+            use crate::fork::*;
+            const ALONE: u64 = CLONE_THREAD | CLONE_SIGHAND | CLONE_VM;
+            const APART: u64 = CLONE_FS | 0x400 | 0x40000; // FILES, SYSVSEM
+            if a[0] & !(ALONE | APART | NAMESPACES) != 0 {
+                return Err(EINVAL);
+            }
+            let threads = p.threads.load(SeqCst) > 1;
+            if a[0] & ALONE != 0 && threads {
+                return Err(EINVAL);
+            }
+            // shortcut: a thread cannot leave the file table or directory of the others
+            if a[0] & NAMESPACES != 0 || a[0] & APART != 0 && threads {
+                return Err(EPERM);
+            }
+            ok(0)
+        }
         157 => match a[0] {
             // PR_SET_NAME names the calling thread; the process comm (ps, pidof,
             // /proc/<pid>/comm) is the main thread's (B-G18).
@@ -2869,9 +2934,7 @@ fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
     use crate::fork::*;
     const CLONE_CHILD_CLEARTID: u64 = 0x200000;
     let (flags, newsp, ptid, ctid, tls) = (a[0], a[1], a[2], a[3], a[4]);
-    if flags & CLONE_VM == 0 {
-        return Err(EINVAL);
-    }
+    check_flags(p, flags, tls)?;
     crate::rlimit::check_nproc(p)?;
     let tid = p.next_tid.fetch_add(1, Ordering::Relaxed);
     let mut c = ThreadCtx::new();
@@ -2897,6 +2960,10 @@ fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
         0
     };
     p.spawn_thread(c, tid, clear)?;
+    // shortcut: looks every millisecond, as fork's CLONE_VFORK
+    while flags & CLONE_VFORK != 0 && p.gthreads.lock().unwrap().contains_key(&tid) && !p.zapped() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     Ok(tid)
 }
 
@@ -2921,26 +2988,29 @@ fn clone3(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<Flow> {
     let f = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
     let (flags, pidfd, ctid, ptid, exit_sig, stack, stack_size, tls) =
         (f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7));
-    // shortcut: set_tid, CLONE_INTO_CGROUP (1<<33) and CLONE_CLEAR_SIGHAND (1<<32) are
-    // EINVAL, until a workload needs them (glibc and musl use none).
-    if flags >> 32 != 0 || f(8) != 0 || f(9) != 0 || f(10) != 0 {
+    // shortcut: set_tid and CLONE_INTO_CGROUP (1<<33) are EINVAL, until a workload needs
+    // them (glibc and musl use none).
+    if flags >> 33 != 0 || f(8) != 0 || f(9) != 0 || f(10) != 0 {
         return Err(EINVAL);
     }
     // exit_signal is a separate field here; it must be a signal and absent for threads.
     if flags & 0xff != 0 || exit_sig > 64 {
         return Err(EINVAL);
     }
-    if (stack == 0) != (stack_size == 0) {
+    if (stack == 0) != (stack_size == 0)
+        || exit_sig != 0 && flags & (crate::fork::CLONE_THREAD | crate::fork::CLONE_PARENT) != 0
+        || flags & crate::fork::CLONE_CLEAR_SIGHAND != 0 && flags & crate::fork::CLONE_SIGHAND != 0
+    {
         return Err(EINVAL);
     }
+    crate::fork::check_flags(p, flags, tls)?;
     let newsp = stack.wrapping_add(stack_size);
     if flags & crate::fork::CLONE_THREAD != 0 {
-        if exit_sig != 0 || flags & CLONE_PIDFD != 0 {
+        if flags & CLONE_PIDFD != 0 {
             return Err(EINVAL);
         }
         return ok(clone_thread(p, ctx, [flags, newsp, ptid, ctid, tls, 0])?);
     }
-    // shortcut: the child's exit signal is always SIGCHLD, until a non-SIGCHLD parent notice is needed.
     ok(crate::fork::fork(
         p,
         ctx,
@@ -2980,7 +3050,9 @@ pub fn robust_exit(p: &Process, tid: u32, head: u64) {
             let new = v & FUTEX_WAITERS | FUTEX_OWNER_DIED;
             match word.compare_exchange(v, new, SeqCst, SeqCst) {
                 Ok(_) if v & FUTEX_WAITERS != 0 => {
-                    return futex(p, [addr, 1, 1, 0, 0, 0]).map(|_| ());
+                    p.futex.owner_died(addr);
+                    let _ = futex(p, [addr, 1, 1, 0, 0, 0]); // and in other processes
+                    return Ok(());
                 }
                 Ok(_) => return Ok(()),
                 Err(now) => v = now,
@@ -2988,7 +3060,8 @@ pub fn robust_exit(p: &Process, tid: u32, head: u64) {
         }
         // it had released the lock but not woken anybody yet
         if pending && entry & 1 == 0 && v == 0 {
-            futex(p, [addr, 1, 1, 0, 0, 0])?;
+            p.futex.owner_died(addr);
+            let _ = futex(p, [addr, 1, 1, 0, 0, 0]);
         }
         Ok(())
     };
@@ -3013,12 +3086,20 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
     use crate::futex::Cross;
     use std::sync::atomic::AtomicU32;
     let (addr, op, val) = (a[0], a[1] as u32, a[2] as u32);
+    let private = op & 128 != 0;
     if addr & 3 != 0 {
         return Err(EINVAL);
     }
-    slice_mut(&p.mem, addr, 4)?;
-    // SAFETY: the 4-byte aligned word is mapped writable (checked above); guest threads
-    // access it atomically as well.
+    // Waits read the word, the PI calls write it; a private wake only takes its address.
+    match op & 0x7f {
+        0 | 4 | 9 | 11 | 12 => slice(&p.mem, addr, 4).map(drop)?,
+        1 | 3 | 5 | 10 if !private => slice(&p.mem, addr, 4).map(drop)?,
+        6 | 7 | 8 | 13 => slice_mut(&p.mem, addr, 4).map(drop)?,
+        _ => {}
+    }
+    let queue = |addr: u64| crate::futex::key(addr, private);
+    // SAFETY: the 4-byte aligned word is mapped for what the call does with it (checked
+    // above; not used by a private wake); guest threads access it atomically as well.
     let word = unsafe { AtomicU32::from_ptr(addr as *mut u32) };
     let realtime = op & 256 != 0;
     // Absolute timeout at a[3] on CLOCK_REALTIME or CLOCK_MONOTONIC.
@@ -3036,7 +3117,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
     };
     // Shared mapping without FUTEX_PRIVATE_FLAG: waiters and wakers in other processes.
     let shared = |addr: u64| -> Option<Cross> {
-        let offset = p.mem.shared_offset(addr).filter(|_| op & 128 == 0)?;
+        let offset = p.mem.shared_offset(addr).filter(|_| !private)?;
         let table = crate::futex_shared::table(&p.hostname);
         Some(Cross { table, offset })
     };
@@ -3062,7 +3143,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
                 abs_deadline(realtime)?
             };
             p.futex.wait(
-                addr,
+                queue(addr),
                 word,
                 val,
                 deadline,
@@ -3074,22 +3155,28 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         }
         1 | 10 => {
             let bitset = if op & 0x7f == 10 { a[5] as u32 } else { !0 };
-            let n = p.futex.wake(addr, val, bitset);
-            ok(Cross::wake_more(shared(addr), n, val))
+            if bitset == 0 {
+                return Err(EINVAL);
+            }
+            let n = p.futex.wake(queue(addr), val, bitset)?;
+            ok(Cross::wake_more(shared(addr), n, val.max(1)))
         }
         3 | 4 => {
             word2()?;
-            let cmp = (op & 0x7f == 4).then_some(a[5] as u32);
-            let n = p.futex.requeue(addr, word, cmp, val, a[4], a[3] as u32)?;
+            let cmp = (op & 0x7f == 4).then_some((word, a[5] as u32));
+            let n2 = a[3] as u32;
+            if val > i32::MAX as u32 || n2 > i32::MAX as u32 {
+                return Err(EINVAL);
+            }
+            let n = (p.futex).requeue(queue(addr), cmp, val, queue(a[4]), n2)?;
             // waiters in other processes are woken instead of moved
-            let all = val.saturating_add(a[3] as u32);
+            let all = val.saturating_add(n2);
             ok(Cross::wake_more(shared(addr), n, all))
         }
         5 => {
             let n2 = a[3] as u32;
-            let n = p
-                .futex
-                .wake_op(addr, val, a[4], word2()?, n2, a[5] as u32)?;
+            let (q, q2) = (queue(addr), queue(a[4]));
+            let n = (p.futex).wake_op(q, val, q2, word2()?, n2, a[5] as u32)?;
             let n = Cross::wake_more(shared(addr), n, val.saturating_add(n2));
             ok(Cross::wake_more(shared(a[4]), n, val.saturating_add(n2)))
         }
@@ -3098,7 +3185,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
             let deadline = abs_deadline(op & 0x7f == 6 || realtime)?;
             let cross = shared(addr);
             p.futex.lock_pi(
-                addr,
+                queue(addr),
                 word,
                 deadline,
                 op & 0x7f == 8,
@@ -3109,7 +3196,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
             ok(0)
         }
         7 => {
-            p.futex.unlock_pi(addr, word)?;
+            p.futex.unlock_pi(queue(addr), word)?;
             Cross::wake_more(shared(addr), 0, 1);
             ok(0)
         }
@@ -3123,9 +3210,9 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
             let cross = shared(a[4]);
             let intr = || p.signal_pending();
             p.futex
-                .wait(addr, word, val, deadline, !0, &intr, shared(addr))?;
+                .wait(queue(addr), word, val, deadline, !0, &intr, shared(addr))?;
             p.futex.lock_pi(
-                a[4],
+                queue(a[4]),
                 w2,
                 deadline,
                 false,
@@ -3143,7 +3230,8 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
             }
             word2()?;
             let n = 1u32.saturating_add(a[3] as u32);
-            ok(p.futex.requeue(addr, word, Some(a[5] as u32), n, a[4], 0)?)
+            let cmp = Some((word, a[5] as u32));
+            ok(p.futex.requeue(queue(addr), cmp, n, queue(a[4]), 0)?)
         }
         _ => Err(ENOSYS),
     }

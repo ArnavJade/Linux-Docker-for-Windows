@@ -139,7 +139,8 @@ global_asm!(
     "movdqu xmm6, [rsp]", "movdqu xmm7, [rsp+16]", "movdqu xmm8, [rsp+32]", "movdqu xmm9, [rsp+48]",
     "movdqu xmm10, [rsp+64]", "movdqu xmm11, [rsp+80]", "movdqu xmm12, [rsp+96]", "movdqu xmm13, [rsp+112]",
     "movdqu xmm14, [rsp+128]", "movdqu xmm15, [rsp+144]",
-    "ldmxcsr [rsp+160]", "fldcw [rsp+164]",
+    // fnclex: fldcw would report an x87 exception that the guest left pending
+    "ldmxcsr [rsp+160]", "fnclex", "fldcw [rsp+164]",
     "add rsp, 168",
     "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx",
     "ret",
