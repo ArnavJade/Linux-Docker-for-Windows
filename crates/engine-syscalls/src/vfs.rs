@@ -1522,6 +1522,8 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 ("memory.high", 8),
                 ("memory.current", 8),
                 ("memory.peak", 8),
+                ("memory.events", 8),
+                ("memory.events.local", 8),
                 ("memory.swap.max", 8),
                 ("pids.max", 8),
                 ("pids.current", 8),
@@ -1543,6 +1545,9 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             }
             [b"fs", b"cgroup", b"memory.max"] => {
                 VNode::File(format!("{}\n", crate::cgroup::memory_max()).into_bytes())
+            }
+            [b"fs", b"cgroup", b"memory.events" | b"memory.events.local"] => {
+                VNode::File(crate::cgroup::memory_events().into_bytes())
             }
             [b"fs", b"cgroup", b"pids.max"] => {
                 VNode::File(format!("{}\n", crate::cgroup::pids_max()).into_bytes())

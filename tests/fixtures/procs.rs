@@ -633,6 +633,9 @@ fn main() {
     vfork_memory();
     exit_with_threads();
     who_may_signal();
+    // nobody was killed for lack of memory
+    let ev = std::fs::read_to_string("/sys/fs/cgroup/memory.events").unwrap();
+    assert!(ev.contains("\noom_kill 0\n"), "{ev}");
     id_checks();
     other_processes();
     others_fds();

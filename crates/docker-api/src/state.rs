@@ -25,6 +25,8 @@ pub struct St {
     pub restarting: bool,
     /// `docker stop` was used since the last start (no restart policy then).
     pub manual_stop: bool,
+    /// A process of the current or last run was killed for lack of memory.
+    pub oom_killed: bool,
     pub pid: u32,
     pub code: i64,
     pub started: String,
@@ -55,6 +57,7 @@ impl St {
             paused: false,
             restarting: false,
             manual_stop: false,
+            oom_killed: false,
             pid: 0,
             code: 0,
             started: ZERO_TIME.into(),
@@ -177,7 +180,7 @@ impl Container {
         let v = json!({"id": self.id, "name": self.name(), "image": self.image, "image_id": self.image_id,
             "created": self.created, "cfg": self.cfg,
             "state": {"status": st.status, "code": st.code, "started": st.started, "finished": st.finished, "runs": st.runs,
-                "restarts": st.restarts, "manual_stop": st.manual_stop, "nets": st.nets, "policy": st.policy}});
+                "restarts": st.restarts, "manual_stop": st.manual_stop, "oom_killed": st.oom_killed, "nets": st.nets, "policy": st.policy}});
         let _ = fs::write(self.dir.join("config.json"), v.to_string());
     }
 
@@ -353,6 +356,9 @@ impl Container {
         let cfg = &self.cfg;
         // of the previous run; `exec` waits for the new one
         let _ = fs::remove_file(d.store.container_dir(self.cid()).join("run.json"));
+        let oom = d.store.container_dir(self.cid());
+        let oom = oom.join(engine_syscalls::cgroup::OOM_FILE);
+        let _ = fs::remove_file(&oom);
         let mut cmd = Command::new(&d.exe);
         cmd.args(self.run_args(d, self.tty())?);
         let net = d.join_networks(self, &mut st.nets, &used, &all)?;
@@ -377,6 +383,7 @@ impl Container {
         st.paused = false;
         st.restarting = false;
         st.manual_stop = false;
+        st.oom_killed = false;
         let hc = crate::exec::health_argv(cfg).is_some();
         st.health = if hc {
             json!({"Status": "starting", "FailingStreak": 0, "Log": []})
@@ -423,6 +430,20 @@ impl Container {
         .collect();
         let (c, d2) = (self.clone(), d.clone());
         std::thread::spawn(move || {
+            // the engine counts processes it kills for lack of memory
+            let mut kills = 0;
+            loop {
+                let ended = ended_within(&child, 500);
+                let n = fs::metadata(&oom).map_or(0, |m| m.len());
+                if n > kills {
+                    kills = n;
+                    lock(&c.st).oom_killed = true;
+                    d2.cevent(&c, "oom", json!({}));
+                }
+                if ended {
+                    break;
+                }
+            }
             let code = child
                 .wait()
                 .ok()
@@ -556,6 +577,14 @@ impl Container {
     }
 }
 
+fn ended_within(child: &std::process::Child, ms: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: the process handle of a child we own.
+    unsafe { WaitForSingleObject(child.as_raw_handle(), ms) != WAIT_TIMEOUT }
+}
+
 /// Ends the `winlinux run` process; its kill-on-close job takes the guest processes along.
 fn terminate(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -659,6 +688,7 @@ impl Daemon {
             st.runs = sv["runs"].as_u64().unwrap_or(0) + died as u64;
             st.restarts = sv["restarts"].as_u64().unwrap_or(0);
             st.manual_stop = sv["manual_stop"].as_bool().unwrap_or(false);
+            st.oom_killed = sv["oom_killed"].as_bool().unwrap_or(false);
             if sv["nets"].is_object() {
                 st.nets = sv["nets"].clone();
             }

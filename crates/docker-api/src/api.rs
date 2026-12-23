@@ -649,7 +649,7 @@ fn inspect(d: &Daemon, c: &Container) -> Value {
         .map(|e| e.id.clone())
         .collect();
     let mut state = json!({"Status": st.state_name(), "Running": st.status == "running", "Paused": st.paused,
-        "Restarting": st.restarting, "OOMKilled": false, "Dead": false, "Pid": st.pid, "ExitCode": st.code, "Error": "",
+        "Restarting": st.restarting, "OOMKilled": st.oom_killed, "Dead": false, "Pid": st.pid, "ExitCode": st.code, "Error": "",
         "StartedAt": st.started, "FinishedAt": st.finished});
     if !st.health.is_null() {
         state["Health"] = st.health.clone();

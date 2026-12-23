@@ -2092,3 +2092,38 @@ fn pause_freezes_the_container() {
     let rm = d.req("DELETE", &format!("/containers/{id}?force=1"), None);
     assert_eq!(rm.0, 204);
 }
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn oom_killed_is_reported() {
+    let d = Daemon::start();
+    // dd needs 500 MB for its buffer; the shell lives on and reads the counters
+    let script = "dd if=/dev/zero of=/dev/null bs=500M count=1; echo $?;
+                  grep -E '^oom' /sys/fs/cgroup/memory.events";
+    let since = unix_now();
+    let id = d.create(json!({"Image": IMG, "Cmd": ["sh", "-c", script],
+        "HostConfig": {"Memory": 134217728}}));
+    let run = |id: &str| {
+        assert_eq!(
+            d.req("POST", &format!("/containers/{id}/start"), None).0,
+            204
+        );
+        d.json("POST", &format!("/containers/{id}/wait"), None).1;
+        d.json("GET", &format!("/containers/{id}/json"), None).1
+    };
+    let c = run(&id);
+    assert_eq!(c["State"]["OOMKilled"].as_bool(), Some(true), "{c}");
+    assert_eq!(c["State"]["ExitCode"].as_i64(), Some(0), "{c}");
+    let (_, _, logs) = d.req("GET", &format!("/containers/{id}/logs?stdout=1"), None);
+    assert_eq!(demux(&logs).0, "137\noom 1\noom_kill 1\noom_group_kill 0\n");
+    let until = unix_now() + 1;
+    let filter = "filters=%7B%22event%22%3A%5B%22oom%22%5D%7D";
+    let (_, _, events) = d.req(
+        "GET",
+        &format!("/events?since={since}&until={until}&{filter}"),
+        None,
+    );
+    assert!(String::from_utf8_lossy(&events).contains(&id));
+    let c = run(&d.create(json!({"Image": IMG, "Cmd": ["true"]})));
+    assert_eq!(c["State"]["OOMKilled"].as_bool(), Some(false), "{c}");
+}

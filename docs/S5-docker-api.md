@@ -93,6 +93,9 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - tmpfs (`--tmpfs`, `Mounts` type tmpfs): the same kind of filesystem in `containers/<cid>/tmpfs/<n>`, made
   anew at every start.
 - HostConfig.Memory / NanoCpus (or CpuQuota/CpuPeriod) / PidsLimit -> `--memory/--cpus/--pids-limit`.
+  A process killed for lack of memory adds a byte to `containers/<cid>/oom` (`cgroup::OOM_FILE`): that is
+  `memory.events`' `oom_kill`, and the daemon looks every 500 ms and at the end: `State.OOMKilled`, event `oom`.
+  A Windows allocation that fails in the engine itself (not the guest's memory) is not counted.
 - HostConfig.CapAdd / CapDrop / Privileged -> the same flags; SecurityOpt `seccomp=unconfined` -> `--security-opt`.
 - Build (`build.rs`, `dockerfile.rs`): `docker build`, `docker compose build` and buildx with its docker driver work without
   settings. `buildkit.rs` speaks BuildKit's protocol (gRPC over `POST /grpc` and `POST /session`, D140) and lets the

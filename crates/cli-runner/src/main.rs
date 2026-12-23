@@ -758,6 +758,7 @@ fn run_container(
         Some(n) => engine_vfs::quota::set(&dir, false, n).map_err(|e| e.to_string())?,
         None => engine_vfs::quota::clear(&dir),
     }
+    let _ = std::fs::remove_file(dir.join(engine_syscalls::cgroup::OOM_FILE)); // of the previous run
     let ov = mount_container(store, &rec, &id).map_err(|e| format!("mount {image}: {e}"))?;
     let net = nw.join(store, &given["net"])?;
     let host = nw.hostname.clone().unwrap_or_else(|| id.clone());

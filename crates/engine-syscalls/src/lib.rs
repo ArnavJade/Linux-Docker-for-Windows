@@ -371,6 +371,7 @@ impl Process {
             fds.insert(OpenFile::new(FileKind::Stdio(s), flags), false)
                 .unwrap();
         }
+        cgroup::set_oom_file(ov.store.container_dir(hostname).join(cgroup::OOM_FILE));
         Ok(Process {
             mem: Arc::new(GuestMemory::new()?),
             cpu: Box::new(NativeRewriterBackend),
@@ -1233,6 +1234,7 @@ impl Process {
             }
             if engine_cpu::mem::STARVED.load(Ordering::Relaxed) {
                 eprintln!("winlinux: out of memory, process {} killed", self.pid);
+                cgroup::count_oom();
                 return ThreadEnd::Group(Exit::Signal(signal::SIGKILL as i32));
             }
             self.trace_step(ctx);
