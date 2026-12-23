@@ -495,7 +495,7 @@ pub fn fallocate(p: &Process, a: [u64; 6]) -> R<Flow> {
         }
     }
     if mode & FALLOC_KEEP_SIZE == 0 && end > size {
-        crate::sys::truncate(&f, end)?;
+        crate::sys::truncate(p, &f, end)?;
     }
     ret(0)
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine-abi", "crates/engine-vfs", "crates/engine-cpu", "crates/engine-syscalls", "crates/cli-runner", "crates/docker-api"]
+members = ["crates/engine-abi", "crates/engine-vfs", "crates/engine-cpu", "crates/engine-syscalls", "crates/cli-runner", "crates/docker-api", "crates/containerd-shim"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,36 @@
+[package]
+name = "containerd-shim"
+description = "containerd integration: runtime shim (io.containerd.winlinux.v1) and proxy snapshotter/differ driving winlinux.exe."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "containerd_winlinux"
+
+[[bin]]
+name = "containerd-shim-winlinux-v1"
+path = "src/bin/shim.rs"
+
+[[bin]]
+name = "winlinux-snapshotter"
+path = "src/bin/snapshotter.rs"
+
+[dependencies]
+engine-vfs.workspace = true
+engine-syscalls.workspace = true
+serde_json = "1"
+sha2 = "0.11"
+bytes = "1"
+http = "1"
+h2 = "0.4"
+# newer ones use a windows-link with raw-dylib, which does not build here (HANDOFF.md §3)
+tokio = { version = "=1.54.1", features = ["rt", "net", "io-util", "sync"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[dev-dependencies]
+flate2 = "1.1"
+tar = "0.4.47"
+
+[lints]
+workspace = true

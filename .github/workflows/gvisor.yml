@@ -1,0 +1,119 @@
+# gVisor's syscall tests: built once (cached), run in Docker on Linux as the reference (cached), then
+# the cases that pass there in winlinux, split over several runners. Fails when a case of
+# tests/conformance/gvisor.txt no longer passes. Results: annotations, see scripts/gvisor.sh.
+name: gvisor
+on:
+  push:
+    branches: ["wip/gvisor"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: gvisor-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/gvisor.sh selftest
+      - uses: actions/cache/restore@v4
+        id: bin
+        with:
+          path: bin/
+          key: gvisor-bin-${{ hashFiles('tests/conformance/gvisor.Dockerfile') }}
+      - name: Build the tests
+        if: steps.bin.outputs.cache-hit != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          ok=1
+          docker build --progress=plain -t gvisor - < tests/conformance/gvisor.Dockerfile > build.log 2>&1 || ok=0
+          text=$({ grep -E 'bazel exit|ERROR|error:|test binaries' build.log | cut -c1-200 | head -25; [ $ok = 1 ] || tail -c 1500 build.log; } |
+            tail -c 3800 | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')
+          [ $ok = 1 ] || { echo "::error title=build of the tests::$text"; df -h /; exit 1; }
+          echo "::notice title=build of the tests::$text"
+          mkdir -p bin && docker save gvisor -o bin/gvisor.tar && docker builder prune -af >/dev/null
+      - uses: actions/cache/save@v4
+        if: steps.bin.outputs.cache-hit != 'true'
+        with:
+          path: bin/
+          key: gvisor-bin-${{ hashFiles('tests/conformance/gvisor.Dockerfile') }}
+      - uses: actions/cache/restore@v4
+        id: ref
+        with:
+          path: ref/
+          key: gvisor-ref-${{ hashFiles('tests/conformance/gvisor.Dockerfile', 'scripts/gvisor.sh') }}
+      - name: Reference run
+        if: steps.ref.outputs.cache-hit != 'true'
+        run: |
+          [ "${{ steps.bin.outputs.cache-hit }}" != true ] || docker load -i bin/gvisor.tar
+          RUNNER=docker J=4 bash scripts/gvisor.sh run ref gvisor
+      - uses: actions/cache/save@v4
+        if: steps.ref.outputs.cache-hit != 'true'
+        with:
+          path: ref/
+          key: gvisor-ref-${{ hashFiles('tests/conformance/gvisor.Dockerfile', 'scripts/gvisor.sh') }}
+      - run: LABEL=linux bash scripts/gvisor.sh report ref
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reference
+          path: |
+            bin/gvisor.tar
+            ref/results.tsv
+          retention-days: 7
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          set -o pipefail
+          { rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target x86_64-unknown-linux-musl &&
+            cargo build --release -p cli-runner -p docker-api; } 2>&1 | tee build.log ||
+            { echo "::error title=build::$(tail -c 3000 build.log | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winlinux
+          path: |
+            target/release/winlinux.exe
+            target/release/winlinux-dockerd.exe
+          retention-days: 7
+  windows:
+    needs: [linux, build]
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: winlinux
+          path: target/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: reference
+      - name: Load the image
+        run: |
+          target/release/winlinux-dockerd.exe --host tcp://127.0.0.1:2375 > dockerd.log 2>&1 &
+          curl -sf --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:2375/_ping
+          curl -sf -X POST --data-binary @bin/gvisor.tar http://127.0.0.1:2375/images/load || { cat dockerd.log; exit 1; }
+      - name: Run
+        run: J=3 SHARD=${{ matrix.shard }}/10 DEADLINE=5400 EXPECT=tests/conformance/gvisor.txt bash scripts/gvisor.sh run out gvisor:latest ref/results.tsv
+      - name: Report
+        run: LABEL=${{ matrix.shard }} PACK=1 bash scripts/gvisor.sh report out tests/conformance/gvisor.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: winlinux-results-${{ matrix.shard }}
+          path: out/
