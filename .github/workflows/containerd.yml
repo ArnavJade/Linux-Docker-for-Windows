@@ -1,0 +1,43 @@
+# `ctr run` with an unmodified containerd on Windows: our shim, snapshotter and differ
+# (docs/S5-containerd.md). The oldest containerd we support and the newest one.
+name: containerd
+on:
+  push:
+    branches: [main, s12, wip/containerd]
+    paths: ["crates/**", "Cargo.lock", "scripts/containerd-test.sh", ".github/workflows/containerd.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: containerd-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ctr:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 2.0.7
+            sha256: 67dce9c6f37b9ee50feaef996a68003789cf08f5dca387aa60252b4ff641d56f
+          - version: 2.4.3
+            sha256: 5bfd01a0f19604b6d8e06cdeeed5bb9add98eb72c3dc1a13533d0f35ce673966
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          set -o pipefail
+          { rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target x86_64-unknown-linux-musl &&
+            cargo build --release -p cli-runner -p containerd-shim; } 2>&1 | tee build.log ||
+            { echo "::error title=build::$(tail -c 3000 build.log | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
+      - name: containerd
+        run: |
+          curl -sSfL --retry 5 -o containerd.tar.gz https://github.com/containerd/containerd/releases/download/v${{ matrix.version }}/containerd-${{ matrix.version }}-windows-amd64.tar.gz
+          echo "${{ matrix.sha256 }}  containerd.tar.gz" | sha256sum -c
+          mkdir -p containerd && tar -xzf containerd.tar.gz -C containerd
+      - name: Test
+        run: bash scripts/containerd-test.sh containerd/bin target/release

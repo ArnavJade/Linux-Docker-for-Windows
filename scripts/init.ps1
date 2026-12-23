@@ -297,6 +297,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     # cargo does not rebuild target/debug/winlinux.exe for this package's tests: use the gate's build
     $env:WINLINUX_EXE = $wl
     Invoke-Step 's5-dockerd-tests' { cargo test -p docker-api -- --ignored --test-threads=2 }
+    Invoke-Step 's5-containerd-tests' { cargo test -p containerd-shim -- --ignored }
     $dd = Join-Path $root 'target/release/winlinux-dockerd.exe'
     $dp = Start-Process -FilePath $dd -ArgumentList '--host', 'tcp://127.0.0.1:23750', '--pipe', 'wl_gate', '--state-dir', '.harness/tmp/dockerd-gate' -PassThru -WindowStyle Hidden
     try {
