@@ -1,7 +1,7 @@
 //! ELF64 loader + initial System V stack / auxv (design doc §2.1).
 use crate::backend::CpuBackend;
 use crate::mem::{At, FileId, GuestMemory, PAGE, page_down, page_up};
-use crate::section::Object;
+use crate::section::{Bytes, Object};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use goblin::elf::{Elf, header, program_header as ph};
@@ -290,6 +290,71 @@ pub fn load_elf(
         phnum: elf.header.e_phnum as u64,
         interp: elf.interpreter.map(str::to_string),
     })
+}
+
+/// Maps [offset, offset + len) of the library `image` as `load_elf` does with a program's
+/// code, for writing still. None: it cannot be shown, copy it.
+pub fn map_library(
+    mem: &GuestMemory,
+    cpu: &dyn CpuBackend,
+    at: At,
+    len: u64,
+    name: &str,
+    image: (&Arc<Object>, &[u8; 32]),
+    offset: u64,
+) -> Option<u64> {
+    let data = Bytes::of(image.0)?;
+    let b = data.get(offset as usize..)?;
+    let b = &b[..b.len().min(page_up(len) as usize)];
+    let read = |at: u64, out: &mut [u8]| {
+        let from = data.get(at as usize..).and_then(|d| d.get(..out.len()));
+        from.map(|d| out.copy_from_slice(d)).is_some()
+    };
+    let parts = code_ranges(&read, offset, b.len() as u64)?;
+    // the stubs have to be near, so the place must be known first
+    let start = match at {
+        At::Fixed(a) => a,
+        _ => mem.map_at(at, len, PROT_NONE, name).ok()?,
+    };
+    let done = || {
+        let mut patches = Vec::new();
+        for (lo, hi) in parts.into_iter().filter(|_| !is_arm64(&data)) {
+            let code = &b[lo as usize..hi as usize];
+            let from = crate::plan::part(image.1, offset + lo, hi - lo);
+            let none = HashSet::new();
+            patches.push(crate::rewrite::prepare(mem, code, start + lo, &none, Some(from)).ok()?);
+        }
+        let mut touched: Vec<u64> = patches.iter().flat_map(|p| p.pages()).collect();
+        touched.sort_unstable();
+        let shown = untouched(start, start + page_down(b.len() as u64), &touched);
+        let rel: Vec<_> = shown.iter().map(|(a, b)| (a - start, b - start)).collect();
+        mem.map_image(At::Fixed(start), len, name, image.0, offset, &rel)
+            .ok()?;
+        if !mem.check(start, len, PROT_WRITE) {
+            return None; // commits all of a large one, too
+        }
+        let mut cur = 0;
+        for &(a, next) in rel.iter().chain([&(b.len() as u64, 0)]) {
+            let part = &b[cur as usize..a as usize];
+            // SAFETY: the part in front of `a` lies inside the RW pages mapped just above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(part.as_ptr(), (start + cur) as *mut u8, part.len())
+            };
+            cur = next;
+        }
+        for p in patches {
+            p.apply();
+        }
+        // SAFETY: flushing our own process's instruction cache for a range we wrote.
+        unsafe { FlushInstructionCache(GetCurrentProcess(), start as _, b.len()) };
+        cpu.on_code_invalidate(start, len);
+        Some(start)
+    };
+    let r = done();
+    if r.is_none() && !matches!(at, At::Fixed(_)) {
+        let _ = mem.unmap(start, page_up(len));
+    }
+    r
 }
 
 /// Code (SHF_EXECINSTR) parts of a file mapping [off, off+len), as offsets into the

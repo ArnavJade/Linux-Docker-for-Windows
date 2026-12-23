@@ -433,7 +433,33 @@ fn huge() {
     assert_eq!(munmap(a, pages), 0);
 }
 
+/// A private mapping that is longer than its file.
+fn behind_the_file() {
+    use std::os::unix::fs::FileExt;
+    let f = file("mapping-short", 0);
+    let fd = f.as_raw_fd();
+    f.write_all_at(&[7; PG as usize + 100], 0).unwrap();
+    let a = mmap(0, 6, RW, PRIVATE, fd, 0);
+    assert_eq!([PG + 99, PG + 100, 2 * PG - 1].map(|o| get(a + o)), [7, 0, 0]);
+    put(a + PG + 200, 1);
+    assert_eq!(child(|| drop(get(a + 2 * PG))), SIGBUS);
+    assert_eq!(child(|| put(a + 5 * PG, 1)), SIGBUS);
+    assert_eq!(sys(17, [fd as i64, a + 2 * PG, 8, 0, 0, 0]), -EFAULT);
+    assert_eq!(mprotect(a + 2 * PG, 1, R), 0);
+    assert_eq!(child(|| drop(get(a + 2 * PG))), SIGBUS);
+    // the file grows
+    f.write_all_at(&[8; 2 * PG as usize], 2 * PG as u64).unwrap();
+    assert_eq!([2 * PG, 4 * PG - 1, PG + 200].map(|o| get(a + o)), [8, 8, 1]);
+    put(a + 3 * PG, 9);
+    assert_eq!(child(|| drop(get(a + 4 * PG))), SIGBUS);
+    // a length that ends inside a page: the rest of the page is there too
+    let b = sys(9, [0, 10, R, PRIVATE, fd as i64, 0]);
+    assert_eq!(get(b + 4000), 7);
+    assert_eq!((munmap(a, 6), munmap(b, 1)), (0, 0));
+}
+
 fn main() {
+    behind_the_file();
     hints();
     huge();
     shared_at_any_page();

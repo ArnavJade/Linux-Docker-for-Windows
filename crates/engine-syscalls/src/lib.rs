@@ -1387,6 +1387,7 @@ impl Process {
                     }
                     let (sig, si_code) = match past_eof {
                         Some(true) => continue,
+                        Some(false) if memory::has_grown(self, addr) => continue,
                         Some(false) => (7, 2), // SIGBUS, BUS_ADRERR
                         None => signal::fault_signal(code, access),
                     };

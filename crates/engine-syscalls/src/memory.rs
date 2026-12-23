@@ -204,20 +204,23 @@ fn map_file(
     // whole pages of a large file of the image are shown, until they are written to
     let whole = page_down(f.size().saturating_sub(off).min(len));
     let image = match &f.kind {
-        FileKind::Host { node, .. } if whole >= LARGE && prot & (PROT_WRITE | PROT_EXEC) == 0 => p
-            .vfs
-            .ov
-            .image_file(node)
-            .ok()
-            .flatten()
-            .and_then(|(f, _)| Object::image(&f)),
+        FileKind::Host { node, .. } if whole >= LARGE && prot & PROT_WRITE == 0 => {
+            let file = p.vfs.ov.image_file(node).ok().flatten();
+            file.and_then(|(f, hash)| Some((Object::image(&f)?, hash)))
+        }
         _ => None,
     };
-    let shown = image.and_then(|o| {
+    let code = prot & PROT_EXEC != 0;
+    let shown = image.and_then(|(o, hash)| {
+        if code {
+            return engine_cpu::elf::map_library(&p.mem, p.cpu(), at, len, &name, (&o, &hash), off);
+        }
         let shown = [(0, whole)];
         p.mem.map_image(at, len, &name, &o, off, &shown).ok()
     });
-    let done = shown.map_or(0, |_| whole);
+    // the rest of the last page has the file's bytes too
+    let len = page_up(len);
+    let done = shown.map_or(0, |_| if code { len } else { whole });
     let start = match shown {
         Some(a) => a,
         None => p.mem.map_at(at, len, PROT_READ | PROT_WRITE, &name)?,
@@ -231,16 +234,41 @@ fn map_file(
         of_file(start);
     }
     load(p, f, off + done, start + done, len - done)?;
-    if prot & PROT_EXEC != 0 {
-        rewrite_exec(p, start, page_up(len), Some((f, off))).map_err(|e| {
+    if code && shown.is_none() {
+        rewrite_exec(p, start, len, Some((f, off))).map_err(|e| {
             eprintln!("winlinux: rewrite of {name} failed: {e}");
             ENOMEM
         })?;
     }
     if prot != PROT_READ | PROT_WRITE {
-        p.mem.protect(start, page_up(len), prot)?;
+        p.mem.protect(start, len, prot)?;
+    }
+    let have = page_up(f.size().saturating_sub(off));
+    if have < len && matches!(f.kind, FileKind::Host { .. }) {
+        p.mem.beyond(start + have, start + len, true)?;
     }
     Ok(start)
+}
+
+/// The guest touched the page of `addr` behind the end of a mapped file: is it there by now?
+/// Only a private mapping needs that; a shared one shows it by itself.
+/// shortcut: not for code, nor in a fork child, which does not know the file.
+pub fn has_grown(p: &Process, addr: u64) -> bool {
+    let grown = || {
+        let (start, v) = p.mem.vma_at(addr)?;
+        let b = v.backing.filter(|_| v.prot & PROT_EXEC == 0)?;
+        let f = b.file.downcast::<OpenFile>().ok()?;
+        let end = v
+            .end
+            .min(start + page_up(f.size().saturating_sub(b.offset)));
+        if addr >= end {
+            return None;
+        }
+        p.mem.beyond(start, end, false).ok()?;
+        load(p, &f, b.offset, start, end - start).ok()?;
+        p.mem.protect(start, end - start, v.prot).ok()
+    };
+    grown().is_some()
 }
 
 /// Rewrites newly executable code; of a file mapping only its SHF_EXECINSTR

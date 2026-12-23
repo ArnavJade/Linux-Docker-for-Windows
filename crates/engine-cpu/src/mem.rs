@@ -54,6 +54,9 @@ pub const WIPEONFORK: u32 = 4;
 pub const DONTFORK: u32 = 8;
 /// MADV_GUARD_INSTALL: not accessible, whatever `prot` says.
 pub const GUARD: u32 = 16;
+/// With GUARD: pages of a private file mapping behind the last one of its file, SIGBUS.
+/// shortcut: /proc/PID/maps shows them as a mapping of their own.
+pub const BEYOND: u32 = 64;
 /// MAP_GROWSDOWN
 pub const GROWSDOWN: u32 = 32;
 /// Linux's stack_guard_gap, kept free below a mapping that grows down.
@@ -878,6 +881,9 @@ impl GuestMemory {
         let mut m = self.inner.lock().unwrap();
         let (_, v) = m.vmas.range(..=addr).next_back()?;
         if !v.shared {
+            if v.end > addr && v.flags & BEYOND != 0 && v.prot & need != 0 {
+                return Some(false);
+            }
             let may = v.end > addr && v.page_prot() & need != 0;
             if may && m.touch(addr, addr + 1).is_err() {
                 return None;
@@ -1276,6 +1282,21 @@ impl GuestMemory {
         if let Some(v) = self.inner.lock().unwrap().vmas.get_mut(&start) {
             v.backing = Some(backing);
         }
+    }
+
+    /// [lo, hi) of a private file mapping is `BEYOND` its file, or (`!on`) no longer: it is
+    /// then empty memory for writing.
+    pub fn beyond(&self, lo: u64, hi: u64, on: bool) -> Result<(), i32> {
+        let mut m = self.inner.lock().unwrap();
+        m.carve(lo, hi);
+        let v = m.vmas.get_mut(&lo).ok_or(ENOMEM)?;
+        if on {
+            v.flags |= GUARD | BEYOND;
+            return m.decommit(lo, hi);
+        }
+        v.flags &= !(GUARD | BEYOND);
+        v.prot = PROT_READ | PROT_WRITE;
+        m.commit(lo, hi, PROT_READ | PROT_WRITE)
     }
 
     /// True if every byte of [addr, addr+len) is inside some VMA (any protection).

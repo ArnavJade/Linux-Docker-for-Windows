@@ -264,6 +264,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     # Stage 3 exit gate: initdb, postmaster, SQL over TCP + AF_UNIX, clean SIGTERM shutdown.
     Invoke-Expect 's3-postgres' '^42-500500-down$' { & $wl run postgres:16-alpine sh -c 'su postgres -c ''initdb -D /tmp/pg'' >/dev/null 2>&1; su postgres -c ''postgres -D /tmp/pg -c listen_addresses=127.0.0.1 -p 15432'' >>/tmp/pg.log 2>&1 & sleep 6; a=$(psql -U postgres -h 127.0.0.1 -p 15432 -tAc ''select 40+2''); b=$(psql -U postgres -h /var/run/postgresql -p 15432 -tAc ''create table t(a int); insert into t select generate_series(1,1000); select sum(a) from t'' | tail -1); kill -TERM $(head -1 /tmp/pg/postmaster.pid); sleep 4; grep -q ''system is shut down'' /tmp/pg.log && ! pgrep postgres >/dev/null && echo $a-$b-down' }
     Invoke-Step 'pull-node' { & $wl pull node:22-alpine }
+    Invoke-Step 'pull-rust' { & $wl pull rust:1-alpine }
     # /dev is a writable tmpfs-like dir with the synthetic device nodes overlaid
     Invoke-Expect 's3-dev-writable' '^ok-6-0$' { & $wl run alpine:3.20 sh -c 'touch /dev/foo && mkdir /dev/d && ln -s /proc/self/fd /dev/fd2 && mkfifo /dev/p && test -p /dev/p && ls /dev/fd2/ >/dev/null && ! touch /dev/null/x 2>/dev/null && ! ln -s x /dev/null 2>/dev/null && rm /dev/foo && mv /dev/p /dev/q && echo x > /dev/null && n=$(ls /dev | grep -cx -e null -e foo -e d -e fd2 -e q -e shm -e pts) && echo ok-$n-$(wc -c < /dev/null | tr -d '' '')' }
     Invoke-Expect 's3-dev-syslog' '^1$' { & $wl run alpine:3.20 sh -c 'syslogd -n -O /tmp/messages >/dev/null 2>&1 & sleep 1; logger hello-dev-log; sleep 1; grep -c hello-dev-log /tmp/messages' }
@@ -272,6 +273,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     # netlink (S3-02): getifaddrs via RTM_GETLINK/GETADDR dumps
     # a large program is shown from the image file: mapped, written to, forked, debugged (D151)
     Invoke-Expect 's3-bigfile-fixture' '^bigfile OK$' { & $wl run -v "$PWD/target/fixtures:/fx" --entrypoint /fx/bigfile node:22-alpine /usr/local/bin/node }
+    Invoke-Expect 's3-big-library' '^sum 385$' { & $wl run -v "$PWD/tests/fixtures:/t:ro" --entrypoint sh rust:1-alpine /t/biglib.sh }
     Invoke-Expect 's3-node-ifaces' '^lo 127\.0\.0\.1$' { & $wl run node:22-alpine node -e 'const o=require(`os`).networkInterfaces();console.log(`lo`,o.lo[0].address)' }
     # stdin redirected from a file is a pipe for the guest: watched with epoll, read without waiting
     Invoke-Expect 's3-node-stdin-file' '^from a file$' { cmd /c "`"$wl`" run -i node:22-alpine node - < tests\fixtures\stdin.js" }
