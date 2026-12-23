@@ -128,6 +128,8 @@ pub struct OpenFile {
     pub seals: Option<crate::memfd::Seals>,
     /// Identity for OFD/flock locks (locks.rs).
     pub lock: crate::locks::Desc,
+    /// F_SETLEASE: 0 none, 1 read, 2 write.
+    pub lease: std::sync::atomic::AtomicU8,
     /// atime was looked at by a read, the set-id bits by a write.
     atime_done: std::sync::atomic::AtomicBool,
     privs_done: std::sync::atomic::AtomicBool,
@@ -182,6 +184,7 @@ impl OpenFile {
             lock: Default::default(),
             atime_done: Default::default(),
             privs_done: Default::default(),
+            lease: Default::default(),
         })
     }
     pub fn edges(&self) -> [u32; 2] {

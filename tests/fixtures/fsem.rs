@@ -550,6 +550,40 @@ fn paths() {
     close(fd);
 }
 
+fn leases() {
+    let get = |fd: i64| sys!(72, fd, 1025i64);
+    let set = |fd: i64, kind: i64| sys!(72, fd, 1024i64, kind);
+    // on /tmp overlayfs may refuse a write lease: tmpfs only
+    let dir = if fstatat("/dev/shm", 0).is_ok() { "/dev/shm" } else { "/tmp" };
+    let f = format!("{dir}/fsem-lease");
+    make(&f, b"x");
+    let a = open(&f, O_RDONLY);
+    check!(get(a), 2); // F_UNLCK
+    check!(set(a, 2), EAGAIN); // nothing to give up
+    check!(set(a, 7), EINVAL);
+    check!(set(a, 0), 0);
+    check!(get(a), 0);
+    check!(set(a, 2), 0);
+    check!(get(a), 2);
+    check!(set(a, 1), 0);
+    check!(get(a), 1);
+    check!(set(a, 0), 0); // downgrade
+    check!(set(a, 2), 0);
+    let b = open(&f, O_RDONLY);
+    check!(set(a, 1), EAGAIN);
+    check!(set(a, 0), 0);
+    check!(set(a, 2), 0);
+    close(b);
+    let w = open(&f, O_RDWR);
+    check!(set(a, 0), EAGAIN);
+    check!(set(w, 0), EAGAIN);
+    close(w);
+    close(a);
+    let dirfd = open("/tmp", O_RDONLY);
+    check!(set(dirfd, 0), EINVAL);
+    close(dirfd);
+}
+
 fn main() {
     sys!(95, 0o022i64);
     tmpfile("/tmp");
@@ -563,6 +597,7 @@ fn main() {
     setid();
     stats();
     paths();
+    leases();
     let n = FAILED.load(Ordering::Relaxed);
     if n > 0 {
         println!("fsem: {n} differences");

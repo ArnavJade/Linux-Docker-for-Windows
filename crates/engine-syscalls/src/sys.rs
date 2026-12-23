@@ -864,6 +864,11 @@ impl Process {
         }
         let mut t = self.fds.lock().unwrap();
         match cmd {
+            1024 => {
+                let open = t.fds.iter().flatten().map(|e| &e.file);
+                crate::locks::set_lease(self, &f, arg, open).and(ok(0))
+            }
+            1025 => ok([2, 0, 1][f.lease.load(Ordering::SeqCst) as usize]),
             F_DUPFD | F_DUPFD_CLOEXEC => ok(t.insert_from(
                 arg as usize,
                 FdEntry {
