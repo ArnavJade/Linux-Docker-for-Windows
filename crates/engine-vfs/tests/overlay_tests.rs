@@ -645,9 +645,14 @@ fn timestamps_follow_changes() {
     std::fs::write(o.data_path(&n).unwrap(), b"more").unwrap();
     let t1 = times("/d/f");
     assert!(
-        t1[1] > t0[1] && t1[2] >= t1[1] && t1[0] >= t1[1],
-        "{t0:?} {t1:?}"
+        t1[1] > t0[1] && t1[2] >= t1[1] && t1[0] == t0[0],
+        "a write moves no atime: {t0:?} {t1:?}"
     );
+    o.accessed(&found(&o, "/d/f").unwrap());
+    let read = times("/d/f");
+    assert!(read[0] > t1[0] && read[2] == t1[2], "{t1:?} {read:?}");
+    o.accessed(&found(&o, "/d/f").unwrap());
+    assert_eq!(times("/d/f")[0], read[0], "relatime");
     std::thread::sleep(std::time::Duration::from_millis(20));
     o.set_meta(&comps("d/f"), |i| i.mode = S_IFREG | 0o600)
         .unwrap();
@@ -1034,4 +1039,27 @@ fn unlinked_open_file_stays_until_its_last_close() {
     drop(held);
     assert!(o.release(&n));
     assert!(!data.exists() && o.refresh(&comps("d/f"), &n).is_none());
+}
+
+/// C6: a layer's hard link to a file of a layer under it names that file.
+#[test]
+fn hard_link_to_a_lower_layer() {
+    let s = tmp_store();
+    let o = mount(
+        &s,
+        &[
+            tar_bytes(&[E::Dir("d"), E::File("d/a", b"old")]),
+            tar_bytes(&[E::Hard("d/b", "./d/a"), E::Hard("c", "d/none")]),
+            tar_bytes(&[E::File("d/a", b"new")]),
+        ],
+    );
+    let b = found(&o, "/d/b").unwrap();
+    assert_eq!(o.read_data(&b).unwrap(), b"old");
+    assert!(found(&o, "/c").is_none());
+    assert_eq!(o.readdir(&o.root().unwrap()).unwrap().len(), 1);
+    let up = o.copy_up(&comps("d/b")).unwrap();
+    assert_eq!(
+        (up.st_ino(), o.read_data(&up).unwrap()),
+        (b.st_ino(), b"old".to_vec())
+    );
 }

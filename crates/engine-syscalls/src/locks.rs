@@ -395,6 +395,8 @@ pub fn key(f: &OpenFile) -> Option<u64> {
     match &f.kind {
         FileKind::Host { node, .. } | FileKind::Empty { node, .. } => Some(node.st_ino()),
         FileKind::Dir { node: Some(n), .. } => Some(n.st_ino()),
+        // both ends of a pipe are one file (a bit no st_ino of ours has)
+        FileKind::Pipe(h) => h.id().map(|i| i | 1 << 62),
         _ => None,
     }
 }

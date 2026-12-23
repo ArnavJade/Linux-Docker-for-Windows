@@ -287,6 +287,12 @@ impl Overlay {
                 Some((WHITEOUT, _)) => return Ok(None),
                 Some((c, i)) => (c, i.ok_or(EIO)?),
             };
+            // a layer's hard link to a file under it (`extract_tar`)
+            if inode.is_reg()
+                && let Data::Inline(target) = &inode.data
+            {
+                return self.below(l, target);
+            }
             let mut dirs = Vec::new();
             if inode.is_dir() {
                 dirs.push((l, child));
@@ -317,6 +323,19 @@ impl Overlay {
             }));
         }
         Ok(None)
+    }
+
+    /// The object at `path` as the layers under `layer` show it.
+    fn below(&self, layer: usize, path: &[u8]) -> Res<Option<Node>> {
+        let mut at = self.root()?;
+        for c in split(path) {
+            at.dirs.retain(|&(l, _)| l > layer);
+            match self.lookup(&at, &c)? {
+                Some(n) => at = n,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(at))
     }
 
     /// Merged, name-sorted directory listing (excluding "." and "..").
@@ -677,7 +696,7 @@ impl Overlay {
 
     /// Size and [atime, mtime, ctime] for stat. Upper data files take size and mtime
     /// from the host file (NTFS updates them on every write, from any process); ctime
-    /// is the later of that and the record's; reads store no atime.
+    /// is the later of that and the record's; atime is the record's (`accessed`).
     pub fn size_times(&self, n: &Node) -> (u64, [(i64, u32); 3]) {
         if n.layer == HOST {
             return hostfs::size_times(n);
@@ -695,13 +714,40 @@ impl Overlay {
                 c = c.max(m);
             }
         }
-        // written since the record was saved (NTFS keeps 100 ns): atime follows, else it
-        // is what utimensat stored, older than mtime or not
-        let mut a = (i.atime, i.atime_nsec);
-        if (m.0, m.1 / 100) != (i.mtime, i.mtime_nsec / 100) {
-            a = a.max(m);
+        (size, [(i.atime, i.atime_nsec), m, c])
+    }
+
+    /// `n` was read or listed: atime moves as with relatime (after a change, or once a
+    /// day). Lower and host files keep theirs: a read must not copy up.
+    pub fn accessed(&self, n: &Node) {
+        if n.layer == HOST {
+            return;
         }
-        (size, [a, m, c])
+        if let Some((_, v)) = self.vol_node(n) {
+            if !v.ro {
+                v.ov.accessed(&untag(n));
+            }
+            return;
+        }
+        if n.layer != 0 {
+            return;
+        }
+        let Ok(Some(inode)) = self.layers[0].inode(n.ino) else {
+            return;
+        };
+        let (_, [a, m, c]) = self.size_times(&Node { inode, ..n.clone() });
+        let t = now();
+        if a > m && a > c && t.0 - a.0 < 86400 {
+            return;
+        }
+        // not `set_upper`: reading changes no ctime
+        let _ = self.layers[0].write(|w| {
+            if let Some(mut i) = w.inode(n.ino)? {
+                (i.atime, i.atime_nsec) = t;
+                w.put_inode(n.ino, &i)?;
+            }
+            Ok(())
+        });
     }
 
     /// Ensures the object at `comps` lives in the upper layer with its own data file
@@ -910,8 +956,7 @@ impl Overlay {
                     }
                     let ino = w.alloc_ino()?;
                     if inode.is_reg() {
-                        std::fs::File::create(self.upper_file(ino))?;
-                        inode.data = Data::Upper;
+                        self.new_data_file(ino, &mut inode)?;
                     }
                     w.put_inode(ino, &inode)?;
                     w.set_dirent(up.ino, name, ino)?;
@@ -929,6 +974,52 @@ impl Overlay {
                 })
                 .map_err(ioe)
         })
+    }
+
+    /// An empty data file. The new record takes its times from it: NTFS stamps later
+    /// writes with a coarse clock, which may be behind `now()`.
+    fn new_data_file(&self, ino: u64, i: &mut Inode) -> io::Result<()> {
+        let f = std::fs::File::create(self.upper_file(ino))?;
+        let t = unix_time(f.metadata()?.modified()?);
+        (i.mtime, i.mtime_nsec) = t;
+        (i.atime, i.atime_nsec) = t;
+        (i.ctime, i.ctime_nsec) = t;
+        i.data = Data::Upper;
+        Ok(())
+    }
+
+    /// O_TMPFILE: a regular file of directory `dir` without a name. `release` frees it
+    /// at the last close, unless `link_open` named it first (`linkable`: not O_EXCL).
+    pub fn create_unnamed(&self, dir: &[Vec<u8>], mut inode: Inode, linkable: bool) -> Res<Node> {
+        if let Some((m, _)) = self.mount_of(dir) {
+            return Err(if m.ro { EROFS } else { EOPNOTSUPP });
+        }
+        if let Some((k, v, rest)) = self.vol_of(dir) {
+            return if v.ro {
+                Err(EROFS)
+            } else {
+                Ok(Vol::tag(k, v.ov.create_unnamed(rest, inode, linkable)?))
+            };
+        }
+        let parent = self.walk(dir)?.inode;
+        if parent.mode & 0o2000 != 0 {
+            inode.gid = parent.gid;
+        }
+        inode.nlink = 0;
+        inode.opaque = linkable; // unused by files otherwise
+        self.layers[0]
+            .write(|w| {
+                let ino = w.alloc_ino()?;
+                self.new_data_file(ino, &mut inode)?;
+                w.put_inode(ino, &inode)?;
+                Ok(Node {
+                    layer: 0,
+                    ino,
+                    inode: inode.clone(),
+                    dirs: vec![],
+                })
+            })
+            .map_err(ioe)
     }
 
     /// Removes `name` from `parent` (unlink / rmdir semantics checked by `dir`).
@@ -1224,27 +1315,66 @@ impl Overlay {
                 return Err(EEXIST);
             }
             let t = self.copy_up_meta(target)?;
-            let dup = self.copy_up_meta(dp)?;
-            let in_lower = self.lower_has(&dup, dn)?;
-            self.layers[0]
-                .write(|w| {
-                    match w.lookup(dup.ino, dn)? {
-                        Some(WHITEOUT) => {}
-                        Some(_) => return fail(EEXIST),
-                        None if in_lower => return fail(EEXIST),
-                        None => {}
-                    }
-                    let Some(mut i) = w.inode(t.ino)? else {
-                        return fail(RETRY); // target unlinked meanwhile
-                    };
-                    touch(w, dup.ino, true)?;
-                    i.nlink += 1;
-                    (i.ctime, i.ctime_nsec) = now();
-                    w.put_inode(t.ino, &i)?;
-                    w.set_dirent(dup.ino, dn, t.ino)
-                })
-                .map_err(ioe)
+            self.link_ino(t.ino, dp, dn, RETRY)
         })
+    }
+
+    /// linkat of an open file (AT_EMPTY_PATH, /proc/self/fd/N). An upper one is found by
+    /// its inode: it may have been renamed, or have no name at all (O_TMPFILE).
+    pub fn link_open(&self, n: &Node, comps: &[Vec<u8>], dp: &[Vec<u8>], dn: &[u8]) -> Res<()> {
+        if let Some((k, v)) = self.vol_node(n) {
+            let rest = comps.get(v.at.len()..).unwrap_or(&[]);
+            return match self.vol_target(dp, dn)? {
+                Some((kd, _, dp)) if kd == k => v.ov.link_open(&untag(n), rest, dp, dn),
+                _ => Err(EXDEV),
+            };
+        }
+        if n.layer != 0 {
+            return self.link(comps, dp, dn);
+        }
+        if self.host_target(dp, dn)?.is_some() || self.vol_target(dp, dn)?.is_some() {
+            return Err(EXDEV);
+        }
+        self.optimistic(|| {
+            if self.lookup(&self.walk(dp)?, dn)?.is_some() {
+                return Err(EEXIST);
+            }
+            self.link_ino(n.ino, dp, dn, ENOENT)
+        })
+    }
+
+    /// Gives upper inode `ino` the name `dn` in `dp`; `gone` if it was removed meanwhile.
+    fn link_ino(&self, ino: u64, dp: &[Vec<u8>], dn: &[u8], gone: i32) -> Res<()> {
+        let dup = self.copy_up_meta(dp)?;
+        let in_lower = self.lower_has(&dup, dn)?;
+        self.layers[0]
+            .write(|w| {
+                match w.lookup(dup.ino, dn)? {
+                    Some(WHITEOUT) => {}
+                    Some(_) => return fail(EEXIST),
+                    None if in_lower => return fail(EEXIST),
+                    None => {}
+                }
+                let Some(mut i) = w.inode(ino)? else {
+                    return fail(gone);
+                };
+                if i.is_dir() {
+                    return fail(EPERM);
+                }
+                // a file that lost its last name gets no new one
+                if i.nlink == 0 {
+                    if !i.opaque {
+                        return fail(ENOENT);
+                    }
+                    i.opaque = false;
+                }
+                touch(w, dup.ino, true)?;
+                i.nlink += 1;
+                (i.ctime, i.ctime_nsec) = now();
+                w.put_inode(ino, &i)?;
+                w.set_dirent(dup.ino, dn, ino)
+            })
+            .map_err(ioe)
     }
 
     /// chmod/chown/utimens: metadata-only copy-up, then a read-modify-write of the

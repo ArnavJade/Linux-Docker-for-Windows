@@ -195,14 +195,13 @@ impl Process {
 
     /// link(2) source with fs.protected_hardlinks=1 (Docker hosts): owner,
     /// CAP_FOWNER, or a regular non-set-id file the caller can read and write.
-    pub fn may_link(&self, src: &[Vec<u8>]) -> R<()> {
-        let i = self.vfs.ov.walk(src)?.inode;
+    pub fn may_link(&self, i: &Inode) -> R<()> {
         let c = self.creds();
-        if c.owns(&i) || c.cap(CAP_FOWNER) {
+        if c.owns(i) || c.cap(CAP_FOWNER) {
             return Ok(());
         }
         let setid = i.mode & S_ISUID != 0 || i.mode & (S_ISGID | 0o010) == S_ISGID | 0o010;
-        if i.is_reg() && !setid && c.may(&i, MAY_READ | MAY_WRITE).is_ok() {
+        if i.is_reg() && !setid && c.may(i, MAY_READ | MAY_WRITE).is_ok() {
             return Ok(());
         }
         Err(EPERM)

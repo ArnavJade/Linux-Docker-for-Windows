@@ -140,6 +140,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-seccomp-fixture' '^seccomp OK$' { & $wl run --host-elf target/fixtures/seccomp alpine:3.20 }
     Invoke-Expect 's3-splice-fixture' '^splice OK$' { & $wl run --host-elf target/fixtures/splice alpine:3.20 }
     Invoke-Expect 's3-fileops-fixture' '^fileops OK$' { & $wl run --host-elf target/fixtures/fileops alpine:3.20 }
+    Invoke-Expect 's3-fsem-fixture' '^fsem OK$' { & $wl run --host-elf target/fixtures/fsem alpine:3.20 }
     Invoke-Expect 's3-memfd-fixture' '^memfd OK$' { & $wl run --host-elf target/fixtures/memfd alpine:3.20 }
     # MariaDB 11: entrypoint init (temp server), InnoDB redo log via MAP_SHARED_VALIDATE mmap, gosu
     Invoke-Step 'pull-mariadb' { & $wl pull mariadb:11 }

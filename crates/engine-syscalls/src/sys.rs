@@ -137,7 +137,7 @@ impl Process {
             FileKind::Host { node, comps, .. } => {
                 let mut s = self.live_stat(comps, node);
                 s.st_size = f.size() as i64;
-                s.st_blocks = (f.size() as i64 + 511) / 512;
+                s.st_blocks = crate::vfs::blocks(f.size());
                 s
             }
             FileKind::Empty { node, comps } => self.live_stat(comps, node),
@@ -306,7 +306,8 @@ impl Process {
     /// (parent, name) of a path whose last component must be in the overlay.
     fn parent_of(&self, dirfd: u64, pathp: u64) -> R<(Vec<Vec<u8>>, Vec<u8>, bool)> {
         let path = self.path_arg(pathp)?;
-        match self.lookup(dirfd as i32, &path, false)? {
+        let found = self.lookup(dirfd as i32, &path, false);
+        match found.map_err(|e| self.sys_is_ro(dirfd, &path, e))? {
             Target::Ov { mut comps, .. } => {
                 let name = comps.pop().ok_or(EBUSY)?;
                 Ok((comps, name, true))
@@ -336,6 +337,31 @@ impl Process {
         }
         self.parent_of(dirfd, pathp)
             .map_err(|e| if e == EPERM { EEXIST } else { e })
+    }
+
+    /// `new_parent_of` for what is not a directory: "name/" names none.
+    fn new_name_of(&self, dirfd: u64, pathp: u64) -> R<(Vec<Vec<u8>>, Vec<u8>, bool)> {
+        let found = self.new_parent_of(dirfd, pathp)?;
+        if !found.2 && self.path_arg(pathp)?.ends_with(b"/") {
+            return Err(ENOENT);
+        }
+        Ok(found)
+    }
+
+    /// /sys is mounted read-only: a name that is not there cannot be made.
+    fn sys_is_ro(&self, dirfd: u64, path: &[u8], e: i32) -> i32 {
+        let dir = path.rsplitn(2, |&b| b == b'/').nth(1).unwrap_or(b"");
+        if e == ENOENT
+            && path.starts_with(b"/sys/")
+            && matches!(
+                self.lookup(dirfd as i32, dir, true),
+                Ok(Target::Virt { .. })
+            )
+        {
+            EROFS
+        } else {
+            e
+        }
     }
 
     /// openat2(dirfd, path, struct open_how {flags, mode, resolve}, size).
@@ -382,15 +408,21 @@ impl Process {
             0 => flags,
             _ => flags & (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC),
         };
-        if flags & O_TMPFILE == O_TMPFILE {
-            return Err(EOPNOTSUPP);
+        // __O_TMPFILE, the bit of O_TMPFILE that is not O_DIRECTORY
+        if flags & (O_TMPFILE & !O_DIRECTORY) != 0 {
+            return crate::files::tmpfile(self, dirfd, &path, flags, mode);
         }
         // a 64-bit kernel sets O_LARGEFILE on every open(2), and F_GETFL shows it
         let flags = flags | if flags & O_PATH == 0 { O_LARGEFILE } else { 0 };
         let creat = flags & O_CREAT != 0;
         let excl = creat && flags & O_EXCL != 0;
         let follow = flags & O_NOFOLLOW == 0 && !excl;
-        let file = match self.lookup_resolve(dirfd as i32, &path, follow, resolve)? {
+        let found = self.lookup_resolve(dirfd as i32, &path, follow, resolve);
+        let found = found.map_err(|e| match creat {
+            true => self.sys_is_ro(dirfd, &path, e),
+            false => e,
+        });
+        let file = match found? {
             Target::Ov { comps, node } => {
                 if excl {
                     return Err(EEXIST);
@@ -505,9 +537,15 @@ impl Process {
         } = &f.kind
         {
             crate::inotify::event_at(crate::inotify::IN_ACCESS, comps, n.st_ino(), true);
+            self.vfs.ov.accessed(n);
         }
-        slice_mut(&self.mem, buf, count as usize)?; // EFAULT probe
-        let mut out = vec![0u8; (count as usize).min(1 << 20)];
+        let count = count as u32 as usize; // unsigned int
+        if count > i32::MAX as usize {
+            return Err(EINVAL);
+        }
+        // records go in as far as the buffer is there
+        let room = crate::guest::usable(&self.mem, buf, count, PROT_WRITE).unwrap_or(0);
+        let mut out = vec![0u8; count.min(1 << 20)];
         let mut pos = f.pos.lock().unwrap();
         let mut w = 0usize;
         while (*pos as usize) < ents.len() {
@@ -517,6 +555,12 @@ impl Process {
             if w + reclen > out.len() {
                 if w == 0 {
                     return Err(EINVAL);
+                }
+                break;
+            }
+            if w + reclen > room {
+                if w == 0 {
+                    return Err(EFAULT);
                 }
                 break;
             }
@@ -562,10 +606,8 @@ impl Process {
                 *f.pos.lock().unwrap() = off as u64;
                 return ok(off);
             }
-            // the memory of a process has no end
-            FileKind::Mem { path, .. }
-                if whence > SEEK_CUR && crate::procself::mem_of(path).is_some() =>
-            {
+            // the memory of a process has no end, a file of /proc no size
+            FileKind::Mem { path, .. } if whence > SEEK_CUR && path.starts_with(b"/proc/") => {
                 return Err(EINVAL);
             }
             _ => {}
@@ -915,7 +957,11 @@ impl Process {
             false => self.lookup(dirfd as i32, &path, false)?,
         };
         let t = match found {
-            Target::Ov { node, .. } => self.vfs.ov.read_link(&node)?,
+            Target::Ov { node, .. } => {
+                let t = self.vfs.ov.read_link(&node)?;
+                self.vfs.ov.accessed(&node);
+                t
+            }
             Target::OvMissing { .. } => return Err(ENOENT),
             Target::Virt {
                 node: VNode::Symlink(t) | VNode::FdLink(_, t),
@@ -1958,6 +2004,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         73 => {
             // flock(fd, LOCK_SH 1 | LOCK_EX 2 | LOCK_UN 8, LOCK_NB 4)
             let f = p.fd(a[0])?;
+            if f.is_path() {
+                return Err(EBADF);
+            }
             let wr = match a[1] & !4 {
                 1 => Some(false),
                 2 => Some(true),
@@ -2093,7 +2142,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             } else {
                 (a[0], a[1], a[2] as u32)
             };
-            let (parent, name, exists) = p.new_parent_of(d, pp)?;
+            let (parent, name, exists) = p.new_name_of(d, pp)?;
             if exists {
                 return Err(EEXIST);
             }
@@ -2171,16 +2220,16 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 return Err(EINVAL);
             }
             // a source in /proc or /dev is on another filesystem
-            let (src, _) = p
+            let (src, node) = p
                 .ov_node(od, op, fl & AT_SYMLINK_FOLLOW != 0, fl & AT_EMPTY_PATH != 0)
                 .map_err(|e| if e == EPERM { EXDEV } else { e })?;
-            let (dp, dn, exists) = p.new_parent_of(nd, np)?;
+            let (dp, dn, exists) = p.new_name_of(nd, np)?;
             if exists {
                 return Err(EEXIST);
             }
             p.may_dir(&dp)?;
-            p.may_link(&src)?;
-            p.vfs.ov.link(&src, &dp, &dn)?;
+            p.may_link(&node.inode)?;
+            p.vfs.ov.link_open(&node, &src, &dp, &dn)?;
             // Linux: the link count of the file, then the new name
             crate::inotify::changed_self(crate::inotify::IN_ATTRIB, &src);
             crate::inotify::created(&dp, &dn, false);
@@ -2196,7 +2245,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if target.is_empty() {
                 return Err(ENOENT);
             }
-            let (parent, name, exists) = p.new_parent_of(d, np)?;
+            let (parent, name, exists) = p.new_name_of(d, np)?;
             if exists {
                 return Err(EEXIST);
             }
@@ -2260,6 +2309,17 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     a[2] as u32,
                 ),
                 93 if p.fd(a[0])?.is_path() => return Err(EBADF),
+                // shortcut: a pipe, socket or stdio stream stores no owner
+                93 if matches!(
+                    p.fd(a[0])?.kind,
+                    FileKind::Pipe(_)
+                        | FileKind::Socket(_)
+                        | FileKind::Unix(_)
+                        | FileKind::Stdio(_)
+                ) =>
+                {
+                    return ok(0);
+                }
                 93 => (p.fd_node(a[0])?, a[1] as u32, a[2] as u32),
                 _ => {
                     let fl = a[4] as u32;
@@ -2285,6 +2345,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 }
                 if gid != u32::MAX {
                     i.gid = gid;
+                }
+                if !i.is_dir() {
+                    i.xattrs.retain(|(k, _)| k != crate::files::CAPABILITY);
                 }
             })?;
             crate::inotify::attrib(&comps);
@@ -2886,6 +2949,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     }))
                 }
             };
+            // both omitted: nothing is looked at, not even the name
+            if nr == 280 && times.is_some_and(|t| t.iter().all(|t| t.tv_nsec == UTIME_OMIT)) {
+                return ok(0);
+            }
             // a null path means the file behind `d`
             if pp == 0 {
                 if d as i32 == AT_FDCWD {
@@ -3453,7 +3520,10 @@ pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
             if let Some(q) = quota {
                 q.resize(f.size(), len)?;
             }
+            crate::files::drop_privs(p, comps, node)?;
             memory::set_len(p, file, len)?;
+            // also when the size stays
+            let _ = file.set_modified(std::time::SystemTime::now());
             crate::inotify::event_at(crate::inotify::IN_MODIFY, comps, node.st_ino(), false);
             ok(0)
         }
@@ -3480,6 +3550,11 @@ pub(crate) fn xattr_node(
     match p.lookup(AT_FDCWD, &path, variant == 0)? {
         Target::Ov { comps, node } => Ok((comps, node)),
         Target::OvMissing { .. } => Err(ENOENT),
+        // the magic link of an O_PATH descriptor, or of any file
+        Target::Virt {
+            node: VNode::FdLink(fd, _),
+            ..
+        } if variant == 0 => p.fd_node(fd as u64).map_err(|_| EOPNOTSUPP),
         Target::Virt { .. } => Err(EOPNOTSUPP),
     }
 }
