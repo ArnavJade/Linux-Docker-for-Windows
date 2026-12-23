@@ -118,6 +118,8 @@ pub struct OpenFile {
     edges: [AtomicU32; 2],
     /// Threads waiting for a change that only this process makes.
     pub waiters: Arc<crate::waiter::Waiters>,
+    /// Inode of the directory the file was opened in, once inotify asked (io_event).
+    parent_key: std::sync::OnceLock<u64>,
     /// Our own shutdown(SHUT_RD) of this socket.
     pub rd_shut: std::sync::atomic::AtomicBool,
     /// Seals of a memfd (memfd.rs).
@@ -167,6 +169,7 @@ impl OpenFile {
             pos: crate::fpos::Pos::new(0),
             edges: Default::default(),
             waiters: Default::default(),
+            parent_key: Default::default(),
             rd_shut: Default::default(),
             seals: crate::memfd::Seals::of(&kind),
             kind,
@@ -218,12 +221,8 @@ impl OpenFile {
                     .seek_read(buf, at)
                     .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
                 if n > 0 {
-                    crate::inotify::event_at(
-                        crate::inotify::IN_ACCESS,
-                        comps,
-                        node.st_ino(),
-                        false,
-                    );
+                    let mask = crate::inotify::IN_ACCESS;
+                    crate::inotify::io_event(mask, comps, node.st_ino(), &self.parent_key);
                 }
                 n
             }
@@ -390,11 +389,11 @@ impl OpenFile {
                     *pos = at + n as u64;
                 }
                 if n > 0 {
-                    crate::inotify::event_at(
+                    crate::inotify::io_event(
                         crate::inotify::IN_MODIFY,
                         comps,
                         node.st_ino(),
-                        false,
+                        &self.parent_key,
                     );
                 }
                 return Ok(n);
