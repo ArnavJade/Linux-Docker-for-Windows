@@ -173,8 +173,12 @@ impl Sock {
             unsafe { ws::connect(self.s(), d.to.as_ptr() as _, d.to.len() as i32) };
         }
         let r = look(self.s());
-        let st = if r & (ws::POLLERR | ws::POLLHUP) != 0 {
-            let e = self.win_get(0xffff, 0x1007).unwrap_or(WSAECONNREFUSED);
+        let e = match r & (ws::POLLERR | ws::POLLHUP) {
+            0 => 0,
+            _ => self.win_get(0xffff, 0x1007).unwrap_or(WSAECONNREFUSED),
+        };
+        // HUP without an error: connected, and the peer has closed already
+        let st = if e != 0 {
             // Windows refuses when the listener's queue is full, Linux leaves the SYN
             // unanswered and the client sends it again
             if e == WSAECONNREFUSED
@@ -187,10 +191,9 @@ impl Sock {
                 d.pause = (d.pause * 2).min(Duration::from_secs(1));
                 return DIALING;
             }
-            let e = if e == 0 { ECONNRESET } else { dial_error(e) };
-            self.conn.err.store(e, SeqCst);
+            self.conn.err.store(dial_error(e), SeqCst);
             REFUSED
-        } else if r & ws::POLLWRNORM != 0 {
+        } else if r & (ws::POLLWRNORM | ws::POLLHUP) != 0 {
             ANSWERED
         } else {
             return DIALING;
