@@ -887,6 +887,8 @@ impl Process {
                 crate::locks::set_lease(self, &f, arg, open).and(ok(0))
             }
             1025 => ok([2, 0, 1][f.lease.load(Ordering::SeqCst) as usize]),
+            // F_NOTIFY
+            1026 => crate::inotify::dnotify(self, &f, fd as i32, arg as u32).and(ok(0)),
             F_DUPFD | F_DUPFD_CLOEXEC => ok(t.insert_from(
                 arg as usize,
                 FdEntry {
