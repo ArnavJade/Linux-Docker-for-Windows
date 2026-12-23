@@ -2353,4 +2353,5 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
 * **F112** Open. In the gVisor round one `winlinux run` of thousands ended at once with "The process cannot access the file because it is being used by another process.
   (os error 32)" (51 lost cases, 196 in all: one binary). Not reproduced here: 240 starts six at once, 48 starts four at once on new stores. The error had no context;
   the start path now names the step. Look for "winlinux:" in the next gVisor results.
+* End of session 13: `main` fast-forwarded to `s12` at the user's request (90 commits); only `s12-rewriter` (= `worktree-agent-a45671c82132dfac9`) stays out.
 * `scripts/ci-results.sh` takes the check suite: LTP and gVisor runs of one commit have jobs of the same name and overwrote each other's files.

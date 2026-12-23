@@ -172,11 +172,14 @@ only the section REMAINING.md names, and check the code before you believe an "o
 
 ## 9. Next steps
 
-1. `git switch s12`, `git log --oneline -8`, `git status`. `.archify/` and `.harness/sweep/` are untracked on purpose. Read §11: which
+1. `git switch main` (all work is merged there since the end of session 13), `git log --oneline -8`, `git status`. `.archify/` and `.harness/sweep/` are untracked on purpose. Read §11: which
    branches are merged, which work was still running. Run the quick gate.
-2. Read the CI results of the newest commits (§10, table). Fix what they show first.
+2. Read the CI results of the newest commit of `origin/main` (§10): fixtures, LTP, containerd. Not yet confirmed on real Linux: the
+   `inotify` order (F111; the test stops at its first difference, so look for a new one). Fix what they show first, then the list
+   "Passed in gVisor round 1, not in round 2" and the start error F112 (§11).
 3. Merge what §11 lists as finished. After each merge: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 5`, then
-   push `s12` for an LTP round (allowed by the user; `main` was not touched and is changed only when the user says so).
+   ask the user to push for an LTP round (our session cannot, §10). The user had `main` updated at the end of session 13; change it again only
+   when the user says so: work on a branch from `main`.
 4. Pin tests that passed in two rounds: LTP in `tests/conformance/ltp.txt`, gVisor in `tests/conformance/gvisor.txt`.
 5. Then the largest groups of failures (§11, "Work left by group") and §7.
 
@@ -257,7 +260,8 @@ notes of then at the end of the archive.
 
 | Branch | State |
 |---|---|
-| `s12` | see `git log`; what is on GitHub: `git log origin/s12` (the user pushes, §10) |
+| `main` | everything of sessions 12 and 13 (fast-forward of `s12`); the user pushes it |
+| `s12` | same as `main`; what is on GitHub: `git log origin/s12` (the user pushes, §10) |
 | `s13-lead` (on GitHub as `wip/s13-lead`, up to `96015aa`) | session 13: exec checks (D134), rewriter fixes (D135), mqueue + AIO, SysV shm (D133), sockets, processes, `/proc` of others, files, pipes, memfd seals, epoll, inotify, xattrs, sandbox without the logon SID (D137), docker export/import/push/diff and build syntax, faster fork (D139), agents' round 3, BuildKit protocol (D140) |
 | `worktree-agent-adf8a99298be716f7` (agent A), `worktree-agent-afbd9b397c5759ee4` (agent B) | all three rounds merged; nothing running |
 | `s12-rewriter` | **do not merge**: a `0F 05` it does not reach stays unpatched and would enter the NT kernel |
