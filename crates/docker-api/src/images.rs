@@ -19,7 +19,7 @@ pub fn find_image(d: &Daemon, key: &str) -> Option<Value> {
     if let Ok(r) = engine_vfs::load_image(&d.store, key) {
         return Some(r);
     }
-    // an arm64 image that was built here is tagged without the suffix
+    // an id
     if let Some(plain) = key.strip_suffix("#arm64") {
         return find_image(d, plain).filter(|r| r["config"]["architecture"] == "arm64");
     }

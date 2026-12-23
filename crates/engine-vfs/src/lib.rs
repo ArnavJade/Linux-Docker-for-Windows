@@ -28,8 +28,18 @@ use std::io;
 pub fn load_image(store: &Store, image: &str) -> io::Result<Value> {
     let name = registry::ImageRef::parse(image).name();
     let p = store.image_record_path(&name);
-    let b = patient(|| std::fs::read(&p))
-        .map_err(|e| io::Error::new(e.kind(), format!("image {name} not pulled ({e})")))?;
+    let b = match (patient(|| std::fs::read(&p)), name.strip_suffix("#arm64")) {
+        // an arm64 image that was built here is tagged without the suffix
+        (Err(_), Some(plain)) => {
+            let rec = load_image(store, plain)?;
+            return match rec["config"]["architecture"] == "arm64" {
+                true => Ok(rec),
+                false => Err(io::Error::other(format!("image {plain} is not for arm64"))),
+            };
+        }
+        (b, _) => b,
+    };
+    let b = b.map_err(|e| io::Error::new(e.kind(), format!("image {name} not pulled ({e})")))?;
     serde_json::from_slice(&b).map_err(io::Error::other)
 }
 
