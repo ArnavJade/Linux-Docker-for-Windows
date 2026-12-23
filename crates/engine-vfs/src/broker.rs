@@ -5,6 +5,7 @@
 //! Requests come from code that may be hostile. A message is a list of byte strings,
 //! answered by an errno and a list. Handles travel as values: the supervisor reads them
 //! out of, or puts them into, the process at the other end of the pipe.
+use crate::faults;
 use crate::hostfs::{self, HostMount};
 use crate::overlay::Res;
 use crate::sandbox::{self, Launcher, Owned, wide};
@@ -251,7 +252,15 @@ fn connection(mut f: File, b: &Broker) -> io::Result<()> {
     }
     loop {
         let (_, m, _share) = recv(&mut f)?;
-        match m.first().map_or(Err(EINVAL), |_| answer(b, &client, &m)) {
+        let r = match m.first().map(|m| &m[..]) {
+            None => Err(EINVAL),
+            Some(b"faults") => (m.get(1).and_then(|e| faults::Entry::from_bytes(e)))
+                .ok_or(EINVAL)
+                .and_then(|e| faults::watch(pid, e))
+                .map(|()| vec![]),
+            Some(_) => answer(b, &client, &m),
+        };
+        match r {
             Ok(r) => send(&mut f, 0, &r)?,
             Err(e) => send(&mut f, e, &[[]; 0])?,
         }

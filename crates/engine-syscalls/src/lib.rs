@@ -802,6 +802,27 @@ impl Process {
             None => None,
         };
         self.mem.set_brk_base(brk_base_after(&self.mem, main.hi));
+        // shortcut: only Go is known to have stacks so small that a fault on one damages the
+        // next. Without the sandbox there is nobody to ask.
+        static WATCHED: AtomicBool = AtomicBool::new(false);
+        if engine_vfs::sandbox::active()
+            && elf::is_go(&data)
+            && !WATCHED.swap(true, Ordering::SeqCst)
+        {
+            let [slot, in_guest, host_rsp, fault, code, moved] = engine_cpu::cpu::fault_entry();
+            let e = engine_vfs::faults::Entry {
+                slot,
+                in_guest,
+                host_rsp,
+                fault,
+                code,
+                moved,
+            };
+            if let Err(e) = e.ask() {
+                eprintln!("winlinux: faults of this Go program can damage its stacks: errno {e}");
+            }
+            timing("exec: faults watched");
+        }
         timing("exec: interpreter loaded + rewritten");
         let rsp = build_stack(&self.mem, &argv, &envp, &path, &main, interp.as_ref())?;
         {

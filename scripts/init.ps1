@@ -130,6 +130,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }
     # zombies and S state in /proc, subreaper/orphans, CLONE_PARENT, kill permissions
     Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --host-elf target/fixtures/procs alpine:3.20 }
+    # faults and signals on small stacks (Go) write nothing below the stack pointer
+    Invoke-Expect 's3-gostack-fixture' '^gostack OK$' { & $wl run --host-elf target/fixtures/gostack alpine:3.20 }
     # core-dump bit, SIGSEGV for an unwritable frame, queued signals and argument checks
     Invoke-Expect 's3-sigerrs-fixture' '^sigerrs OK$' { & $wl run --host-elf target/fixtures/sigerrs alpine:3.20 }
     # job control: SIGSTOP/SIGCONT, wait4 WUNTRACED/WCONTINUED, SIGTERM held while stopped
