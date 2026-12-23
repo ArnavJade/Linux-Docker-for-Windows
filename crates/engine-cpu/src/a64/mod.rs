@@ -1,10 +1,12 @@
-//! linux/arm64 guests: an AArch64 (A64, little endian, EL0) interpreter. Guest and host
-//! share one address space. Blocks of instructions are decoded once per thread and thrown
-//! away when code changes (`invalidate`: IC IVAU, munmap, new executable memory).
+//! linux/arm64 guests: an AArch64 (A64, little endian, EL0) interpreter, and for the blocks
+//! that run often a compiler to x86-64 (jit.rs). Guest and host share one address space.
+//! Blocks of instructions are decoded once per thread and thrown away, with their code, when
+//! code changes (`invalidate`: IC IVAU, munmap, new executable memory).
 mod crypto;
 pub mod decode;
 mod exec;
 mod fp;
+mod jit;
 mod mem;
 mod simd;
 #[cfg(test)]
@@ -46,6 +48,8 @@ pub struct Regs {
     pub orig_x0: u64,
     /// The `rt_sigreturn` trampoline for handlers without SA_RESTORER.
     pub vdso: u64,
+    /// Compiled code leaves the address and kind of a fault here.
+    jit_fault: [u64; 2],
 }
 
 impl Default for Regs {
@@ -61,6 +65,7 @@ impl Default for Regs {
             excl: None,
             orig_x0: 0,
             vdso: 0,
+            jit_fault: [0; 2],
         }
     }
 }
@@ -290,19 +295,29 @@ struct Cache {
     changes: u64,
     fast: Vec<(u64, u32)>,
     map: HashMap<u64, u32, BuildHasherDefault<PcHash>>,
-    blocks: Vec<Box<[Insn]>>,
+    blocks: Vec<Block>,
     /// Pages found executable, in DECODED since then.
     pages: HashSet<u64>,
+    jit: Option<jit::Jit>,
+}
+
+struct Block {
+    insns: Box<[Insn]>,
+    /// Interpreted runs, counted up to `jit::HOT`.
+    runs: u32,
+    /// Its compiled code, or 0.
+    code: u64,
 }
 
 impl Cache {
-    fn new() -> Cache {
+    fn new(compile: bool) -> Cache {
         Cache {
             changes: 0,
             fast: vec![(!0, 0); FAST],
             map: HashMap::default(),
             blocks: Vec::new(),
             pages: HashSet::new(),
+            jit: compile.then(jit::Jit::new).flatten(),
         }
     }
 
@@ -311,6 +326,9 @@ impl Cache {
         self.map.clear();
         self.blocks.clear();
         self.pages.clear();
+        if let Some(jit) = &mut self.jit {
+            jit.clear();
+        }
     }
 
     /// May code be run at `addr`? Its page is registered before it is read.
@@ -391,7 +409,11 @@ impl Cache {
             }
         }
         let i = self.blocks.len() as u32;
-        self.blocks.push(block.into());
+        self.blocks.push(Block {
+            insns: block.into(),
+            runs: 0,
+            code: 0,
+        });
         self.map.insert(pc, i);
         Ok(i)
     }
@@ -413,7 +435,8 @@ fn executable(addr: u64) -> bool {
 }
 
 thread_local! {
-    static CACHE: RefCell<Cache> = RefCell::new(Cache::new());
+    static CACHE: RefCell<Cache> =
+        RefCell::new(Cache::new(std::env::var_os("WINLINUX_NO_JIT").is_none()));
 }
 
 fn faulted(f: mem::Fault, pc: u64) -> CpuStopReason {
@@ -442,9 +465,38 @@ fn blocks(s: &mut State, cache: &mut Cache) -> CpuStopReason {
             Ok(i) => i,
             Err(f) => return faulted(f, at),
         };
-        if let Some(stop) = one_block(r, &cache.blocks[i as usize], at) {
+        let block = &mut cache.blocks[i as usize];
+        if let Some(jit) = &mut cache.jit {
+            if block.code == 0 && block.runs < jit::HOT {
+                block.runs += 1;
+            } else if block.code == 0 {
+                match jit.compile(&block.insns, at) {
+                    Some(code) => block.code = code,
+                    None => {
+                        cache.clear(); // the buffer is full: start over
+                        continue;
+                    }
+                }
+            }
+            if block.code != 0 {
+                match jit.run(r, &s.kick, cache.changes, at, block.code) {
+                    Some(stop) => return stop,
+                    None => continue,
+                }
+            }
+        }
+        if let Some(stop) = one_block(r, &block.insns, at) {
             return stop;
         }
+    }
+}
+
+fn report(f: &mem::Fault, at: u64) {
+    if f.code == exec::ILLEGAL {
+        eprintln!(
+            "winlinux: unimplemented arm64 instruction {:#010x} at {at:#x}",
+            mem::load32(at).unwrap_or(0)
+        );
     }
 }
 
@@ -475,12 +527,7 @@ fn one_block(r: &mut Regs, block: &[Insn], mut at: u64) -> Option<CpuStopReason>
             }
             Err(f) => {
                 r.pc = at;
-                if f.code == exec::ILLEGAL {
-                    eprintln!(
-                        "winlinux: unimplemented arm64 instruction {:#010x} at {at:#x}",
-                        mem::load32(at).unwrap_or(0)
-                    );
-                }
+                report(&f, at);
                 return Some(faulted(f, at));
             }
         }

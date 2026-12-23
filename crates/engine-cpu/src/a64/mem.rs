@@ -7,6 +7,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
 
 /// `nop dword ptr [rax + rax + 0x0A4AA664]`
 const MARK: [u8; 8] = [0x0F, 0x1F, 0x84, 0x00, 0x64, 0xA6, 0x4A, 0x0A];
+/// The one of compiled code (jit.rs), another SIB byte: its displacement is the distance from
+/// the end of the NOP to the code that takes over, with R8 and R9 set as above.
+pub(super) const JIT_MARK: [u8; 4] = [0x0F, 0x1F, 0x84, 0x05];
 
 /// A guest access that faulted: the address and what was done (0 read, 1 write, 8 fetch).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,18 +39,23 @@ pub(crate) fn fixup(rec: &EXCEPTION_RECORD, c: &mut CONTEXT) -> bool {
     for len in 2..=10u64 {
         // SAFETY: Rip is a host instruction that just ran; more of this image's code follows.
         let next = unsafe { std::ptr::read_unaligned((c.Rip + len) as *const [u8; 8]) };
-        if next == MARK {
-            c.R8 = addr;
-            c.R9 = (code as u64) << 32 | (access + 1);
-            c.Rip += len + 8;
-            return true;
-        }
+        let over = if next == MARK {
+            0
+        } else if next[..4] == JIT_MARK {
+            i32::from_le_bytes(next[4..].try_into().unwrap()) as i64
+        } else {
+            continue;
+        };
+        c.R8 = addr;
+        c.R9 = (code as u64) << 32 | (access + 1);
+        c.Rip = (c.Rip + len + 8).wrapping_add_signed(over);
+        return true;
     }
     false
 }
 
 #[inline(always)]
-fn fault(addr: u64, kind: u64) -> Fault {
+pub(super) fn fault(addr: u64, kind: u64) -> Fault {
     Fault {
         code: (kind >> 32) as u32,
         addr,
