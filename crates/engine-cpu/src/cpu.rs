@@ -37,7 +37,9 @@ pub struct ThreadCtx {
     pub fault_code: u64,
     pub fault_addr: u64,
     pub fault_access: u64,
-    _pad: [u64; 6],
+    /// Single step: 1 = stop after the next instruction, 2 = that one is running.
+    step: u64,
+    _pad: [u64; 5],
     pub xsave: [u8; XSAVE_SIZE],
 }
 const _: () = assert!(offset_of!(ThreadCtx, xsave) % 64 == 0);
@@ -60,11 +62,22 @@ impl ThreadCtx {
         self.xsave[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
     }
 
+    /// The next `run` ends after one instruction (a system call counts as one).
+    pub fn set_step(&mut self, on: bool) {
+        self.step = on as u64;
+        if on {
+            // r11 differs from it, so `winlinux_enter_guest` takes its general path
+            self.regs.rflags |= TRAP_FLAG;
+        }
+    }
+
     /// Guest MXCSR from the saved XSAVE area.
     pub fn mxcsr(&self) -> u32 {
         u32::from_le_bytes(self.xsave[24..28].try_into().unwrap())
     }
 }
+
+const TRAP_FLAG: u64 = 0x100;
 
 macro_rules! r {
     ($f:ident) => {
@@ -658,13 +671,34 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         c.Rip = winlinux_syscall_entry as *const () as u64;
         return CONTINUE_EXECUTION;
     }
-    // 3. Genuine guest fault: capture state and leave guest execution.
+    // 3. Single step: one instruction of the guest may be many here.
+    if code == EXCEPTION_SINGLE_STEP && ctx.step != 0 {
+        c.EFlags &= !TRAP_FLAG as u32;
+        let enter = winlinux_enter_guest as *const () as u64;
+        let entry = winlinux_syscall_entry as *const () as u64;
+        if is_host_code(c.Rip) {
+            if (enter..entry).contains(&c.Rip) {
+                c.EFlags |= TRAP_FLAG as u32;
+            } // else it is a system call
+            return CONTINUE_EXECUTION;
+        }
+        if in_stub(c.Rip) || c.Rip & !0xfff == gl.entry_stub & !0xfff || ctx.step == 1 {
+            // (the first trap comes before the instruction, from the jump to it)
+            ctx.step = 2;
+            c.EFlags |= TRAP_FLAG as u32;
+            return CONTINUE_EXECUTION;
+        }
+    }
+    // 4. Genuine guest fault: capture state and leave guest execution.
     let r = &mut ctx.regs;
     (r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp) =
         (c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp);
     (r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15) =
         (c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15);
     (r.rip, r.rflags) = (c.Rip, c.EFlags as u64);
+    if code == EXCEPTION_BREAKPOINT {
+        r.rip += 1; // Linux says where to go on, Windows where the int3 is
+    }
     ctx.stop = STOP_FAULT;
     ctx.fault_code = code as u32 as u64;
     ctx.fault_access = rec.ExceptionInformation[0] as u64;

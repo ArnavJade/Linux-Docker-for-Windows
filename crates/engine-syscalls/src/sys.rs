@@ -708,6 +708,16 @@ impl Process {
                 write_val(&self.mem, arg, &(left.min(i32::MAX as u64) as i32))?;
                 ok(0)
             }
+            // SIOCGSTAMP, SIOCGSTAMPNS
+            0x8906 | 0x8907 if matches!(&f.kind, FileKind::Socket(s) if s.ty == 2) => {
+                let FileKind::Socket(s) = &f.kind else {
+                    return Err(ENOTTY);
+                };
+                let ns = s.dgram.stamp()?;
+                let frac = ns % 1_000_000_000 / if req == 0x8906 { 1000 } else { 1 };
+                write_val(&self.mem, arg, &[ns / 1_000_000_000, frac])?;
+                ok(0)
+            }
             // TIOCOUTQ (SIOCOUTQ)
             0x5411 if matches!(f.kind, FileKind::Unix(_)) => {
                 let FileKind::Unix(u) = &f.kind else {
@@ -1825,6 +1835,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         60 => Ok(Flow::ThreadExit((a[0] & 0xff) as i32)),
         231 => Ok(Flow::Exit((a[0] & 0xff) as i32)),
+        101 => crate::ptrace::call(p, a),
         61 => {
             // WNOHANG|WUNTRACED|WCONTINUED|__WNOTHREAD|__WALL|__WCLONE
             if a[2] as u32 & !0xe000_000b != 0 {
@@ -1892,6 +1903,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 if cpid != 0 {
                     let (code, st) = if status == 0xffff {
                         (6i32, 18) // CLD_CONTINUED by SIGCONT
+                    } else if status & 0xff == 0x7f && crate::ptrace::is_tracee(cpid) {
+                        (4, status >> 8) // CLD_TRAPPED
                     } else if status & 0xff == 0x7f {
                         (5, (status >> 8) & 0xff) // CLD_STOPPED
                     } else {
@@ -3131,7 +3144,7 @@ fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
     let (flags, newsp, ptid, ctid, tls) = (a[0], a[1], a[2], a[3], a[4]);
     check_flags(p, flags, tls)?;
     crate::rlimit::check_nproc(p)?;
-    let tid = p.next_tid.fetch_add(1, Ordering::Relaxed);
+    let tid = crate::proctab::new_tid();
     let mut c = ThreadCtx::new();
     c.regs = ctx.regs.clone();
     c.regs.rax = 0;
@@ -3154,7 +3167,7 @@ fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
     } else {
         0
     };
-    p.spawn_thread(c, tid, clear)?;
+    p.spawn_thread(c, tid, clear, crate::ptrace::child_of(flags))?;
     // shortcut: looks every millisecond, as fork's CLONE_VFORK
     while flags & CLONE_VFORK != 0 && p.gthreads.lock().unwrap().contains_key(&tid) && !p.zapped() {
         std::thread::sleep(Duration::from_millis(1));

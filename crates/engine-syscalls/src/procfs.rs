@@ -696,7 +696,7 @@ fn reg_mhz() -> u32 {
 }
 
 /// XCR0 (which register states the OS saves); 0 without OSXSAVE.
-fn xcr0(osxsave: bool) -> u64 {
+pub(crate) fn xcr0(osxsave: bool) -> u64 {
     if !osxsave {
         return 0;
     }

@@ -29,7 +29,18 @@ struct Mailbox {
     queue_fired: AtomicU32,
     /// We have new children to take (`fork::adopt`).
     adopt: AtomicU32,
+    /// ptrace: threads that something is asked of or said about, `PT_*` | tid; 0 = free.
+    trace: [AtomicU32; 64],
+    /// Questions about our /proc files (procask.rs); 0 = free.
+    ask: [AtomicU64; 16],
 }
+/// The thread is traced by the owner of this mailbox.
+const PT_TRACED: u32 = 1 << 30;
+/// The owner's thread is traced from now on.
+const PT_ATTACH: u32 = 2 << 30;
+/// PTRACE_INTERRUPT for the owner's thread.
+const PT_INTERRUPT: u32 = 3 << 30;
+static OWN: std::sync::OnceLock<&'static Mailbox> = std::sync::OnceLock::new();
 const _: () = assert!(size_of::<Mailbox>() <= 4096);
 
 fn wide(s: String) -> Vec<u16> {
@@ -72,6 +83,7 @@ pub fn listen(p: &Arc<Process>) {
             }
             (&*(v.Value as *const Mailbox), e as usize)
         };
+        _ = OWN.set(mb);
         // Weak: an Arc here would keep the Process (and its sockets) from being
         // dropped at exit; Windows then resets unclosed sockets (peer sees RST).
         let weak = Arc::downgrade(p);
@@ -85,6 +97,23 @@ pub fn listen(p: &Arc<Process>) {
                 }
                 if mb.adopt.swap(0, Ordering::SeqCst) != 0 {
                     crate::fork::adopt(&p);
+                }
+                crate::ptrace::adopt(&p);
+                for a in &mb.ask {
+                    match a.swap(0, Ordering::SeqCst) {
+                        0 => {}
+                        id => crate::procask::answer(&p, id),
+                    }
+                }
+                for t in &mb.trace {
+                    let v = t.load(Ordering::SeqCst);
+                    let tid = v & !PT_INTERRUPT;
+                    match v & PT_INTERRUPT {
+                        PT_ATTACH => crate::ptrace::attached(&p, tid),
+                        PT_INTERRUPT => crate::ptrace::interrupted(&p, tid),
+                        _ => continue,
+                    }
+                    t.store(0, Ordering::SeqCst);
                 }
                 let mut bits = mb.pending.swap(0, Ordering::SeqCst);
                 while bits != 0 {
@@ -163,7 +192,11 @@ fn receive(p: &Arc<Process>, info: SigInfo) {
     std::thread::sleep(Duration::from_millis(200));
     let still = p.sig_pending.load(Ordering::SeqCst) & signal::bit(sig) != 0;
     // A stopped process keeps the signal pending until SIGCONT (Linux).
-    if still && !p.stopped() && p.sig.lock().unwrap().actions[sig as usize].handler == 0 {
+    if still
+        && !p.stopped()
+        && !crate::ptrace::any()
+        && p.sig.lock().unwrap().actions[sig as usize].handler == 0
+    {
         p.exit_now(Exit::Signal(sig as i32));
     }
 }
@@ -275,6 +308,63 @@ fn ring_pid(host: &[u8], pid: u32, f: impl FnOnce(&Mailbox)) -> R<()> {
 /// Tells `pid` that one of its SIGEV_THREAD registrations has fired.
 pub fn queue_fired(host: &[u8], pid: u32) -> R<()> {
     ring_pid(host, pid, |mb| mb.queue_fired.store(1, Ordering::SeqCst))
+}
+
+fn trace_note(host: &[u8], pid: u32, v: u32) -> R<()> {
+    ring_pid(host, pid, |mb| {
+        let put = |t: &AtomicU32| {
+            t.compare_exchange(0, v, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        };
+        // full: its listener empties it in a moment
+        for _ in 0..1000 {
+            if mb.trace.iter().any(put) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    })
+}
+
+/// Tells process `tracer` that it traces thread `tid`.
+pub fn traced(host: &[u8], tracer: u32, tid: u32) {
+    _ = trace_note(host, tracer, PT_TRACED | tid);
+}
+
+/// The threads of `traced` that were not taken yet.
+pub fn take_traced() -> Vec<u32> {
+    let Some(mb) = OWN.get() else { return vec![] };
+    let take = |t: &AtomicU32| {
+        let v = t.load(Ordering::SeqCst);
+        if v & PT_INTERRUPT != PT_TRACED {
+            return None;
+        }
+        t.store(0, Ordering::SeqCst);
+        Some(v & !PT_INTERRUPT)
+    };
+    mb.trace.iter().filter_map(take).collect()
+}
+
+/// Tells process `pid` that its thread `tid` is traced.
+pub fn attach(host: &[u8], pid: u32, tid: u32) -> R<()> {
+    trace_note(host, pid, PT_ATTACH | tid)
+}
+
+/// Puts question `id` to process `pid`.
+pub fn ask(host: &[u8], pid: u32, id: u64) -> R<()> {
+    let mut put = false;
+    ring_pid(host, pid, |mb| {
+        put = mb.ask.iter().any(|a| {
+            a.compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        });
+    })?;
+    if put { Ok(()) } else { Err(ENOENT) }
+}
+
+/// PTRACE_INTERRUPT for thread `tid` of process `pid`.
+pub fn interrupt(host: &[u8], pid: u32, tid: u32) -> R<()> {
+    trace_note(host, pid, PT_INTERRUPT | tid)
 }
 
 /// Tells `pid` that processes were reparented to it.
