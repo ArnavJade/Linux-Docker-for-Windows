@@ -92,4 +92,5 @@ fn main() {
     timed("memory", || memory(black_box(12)));
     timed("calls", || fib(black_box(30)));
     timed("indirect", || indirect(black_box(10_000_000)));
+    println!("a64bench OK");
 }
