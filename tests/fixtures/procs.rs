@@ -445,6 +445,67 @@ fn other_processes() {
     assert_eq!(wait(child), (child, 0));
 }
 
+/// The files behind another process's /proc/<pid>/fd: opened anew, or taken with pidfd_getfd.
+fn others_fds() {
+    use std::io::{Read, Seek};
+    use std::os::fd::AsRawFd;
+    std::fs::write("/tmp/theirs", "0123456789").unwrap();
+    let (ready, go, through) = (pipes(), pipes(), pipes());
+    let child = spawn(|| {
+        let mut f = std::fs::File::open("/tmp/theirs").unwrap();
+        std::fs::remove_file("/tmp/theirs").unwrap();
+        f.read_exact(&mut [0; 4]).unwrap();
+        send(ready[1], f.as_raw_fd());
+        recv(go[0]);
+        // pidfd_getfd shared our description: the position moved
+        assert_eq!(f.stream_position().unwrap(), 6);
+        0
+    });
+    let fd = recv(ready[0]);
+    // anew: from the start, though the file has no name any more
+    let at = format!("/proc/{child}/fd/{fd}");
+    assert_eq!(std::fs::read(&at).unwrap_or_else(|e| panic!("{at}: {e}")), b"0123456789");
+    let at = format!("/proc/{child}/fd/{}", through[1]);
+    std::fs::write(&at, 7i32.to_le_bytes()).unwrap_or_else(|e| panic!("{at}: {e}"));
+    assert_eq!(recv(through[0]), 7, "written into the child's pipe");
+    // SAFETY: pidfd_open, pidfd_getfd and a read of two bytes.
+    unsafe {
+        let pidfd = syscall(434, child, 0);
+        let got = syscall(438, pidfd, fd, 0);
+        assert!(got >= 0, "pidfd_getfd: {}", errno());
+        let mut b = [0u8; 2];
+        assert_eq!(read(got as i32, b.as_mut_ptr(), 2), 2);
+        assert_eq!(&b, b"45");
+        assert_eq!((syscall(438, pidfd, 999, 0), errno()), (-1, 9), "EBADF");
+        close(got as i32);
+        close(pidfd as i32);
+    }
+    send(go[1], 0);
+    assert_eq!(wait(child), (child, 0));
+
+    // another user's: not for root without CAP_SYS_PTRACE either
+    let child = spawn(|| {
+        // SAFETY: setresuid to an unprivileged id, then waits to be killed.
+        unsafe {
+            assert_eq!(syscall(117, 1000, 1000, 1000), 0);
+            send(ready[1], 0);
+            pause();
+        }
+        0
+    });
+    recv(ready[0]);
+    let r = std::fs::File::open(format!("/proc/{child}/fd/0")).map(drop);
+    assert_eq!(r.err().and_then(|e| e.raw_os_error()), Some(EACCES));
+    // SAFETY: plain syscalls.
+    unsafe {
+        let pidfd = syscall(434, child, 0);
+        assert_eq!((syscall(438, pidfd, 0, 0), errno()), (-1, EPERM));
+        close(pidfd as i32);
+        kill(child, SIGKILL);
+    }
+    wait(child);
+}
+
 /// The pid field of a stat file.
 fn pid_field(path: &str) -> i32 {
     let s = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"));
@@ -574,6 +635,7 @@ fn main() {
     who_may_signal();
     id_checks();
     other_processes();
+    others_fds();
     ids_and_scheduling();
     setpgid_after_exec();
     println!("procs OK");

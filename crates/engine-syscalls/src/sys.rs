@@ -213,7 +213,7 @@ impl Process {
             Target::Virt {
                 node: VNode::FdLink(fd, _),
                 ..
-            } if follow => Ok(self.fstat_file(&*self.fd(fd as u64)?)),
+            } if follow => Ok(self.fstat_file(&*self.link_file(fd)?)),
             Target::Virt { path, node } => Ok(virt_stat(&path, &node)),
         }
     }
@@ -258,7 +258,22 @@ impl Process {
 
     /// The overlay object of an fd (as it is now), for fchmod/fchown/futimens.
     pub(crate) fn fd_node(&self, fd: u64) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
-        let f = self.fd(fd)?;
+        self.file_node(&*self.fd(fd)?)
+    }
+
+    /// The file behind a /proc/<pid>/fd link; another process's takes ptrace access.
+    pub(crate) fn link_file(&self, (pid, fd): crate::vfs::FdRef) -> R<Arc<OpenFile>> {
+        if pid == 0 {
+            return self.fd(fd as u64);
+        }
+        let i = crate::proctab::get(pid).ok_or(ENOENT)?;
+        if !crate::procself::may_access(self, &i) {
+            return Err(EACCES);
+        }
+        crate::procask::file(self, pid, fd as u64)
+    }
+
+    pub(crate) fn file_node(&self, f: &OpenFile) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
         if let Some((comps, node)) = f.fifo.get() {
             let live = self.vfs.ov.refresh(comps, node);
             return Ok((comps.clone(), live.unwrap_or_else(|| node.clone())));
@@ -306,7 +321,7 @@ impl Process {
             Target::Virt {
                 node: VNode::FdLink(fd, _),
                 ..
-            } if follow => self.fd_node(fd as u64),
+            } if follow => self.file_node(&*self.link_file(fd)?),
             Target::Virt { .. } => Err(EPERM),
         }
     }
@@ -485,7 +500,7 @@ impl Process {
                 node: VNode::FdLink(fd, _),
                 ..
             } => {
-                let f = self.fd(fd as u64)?;
+                let f = self.link_file(fd)?;
                 if flags & O_NOFOLLOW != 0 && flags & O_PATH == 0 {
                     return Err(ELOOP);
                 }
@@ -503,7 +518,7 @@ impl Process {
                 if f.seals.is_some() && flags & O_PATH == 0 {
                     crate::memfd::reopen(self, &f, flags)?
                 } else if flags & O_PATH == 0
-                    && let Ok((comps, node)) = self.fd_node(fd as u64)
+                    && let Ok((comps, node)) = self.file_node(&f)
                 {
                     if node.inode.is_symlink() {
                         return Err(ELOOP);
@@ -1902,9 +1917,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         424 => ok(crate::sigsend::pidfd_send_signal(
             p, a[0], a[1], a[2], a[3],
         )?),
-        // shortcut: pidfd_getfd (needs a handle-level fd transfer between processes), until asked for.
-        // pidfd_getfd. shortcut: only from ourselves; from another process it needs
-        // that process to hand the file over, as SCM_RIGHTS does
+        // pidfd_getfd: the same open file description, as SCM_RIGHTS passes it
         438 => {
             let f = p.fd(a[0])?;
             let FileKind::PidFd(q) = &f.kind else {
@@ -1916,10 +1929,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if q.exited() {
                 return Err(ESRCH);
             }
-            if q.pid != p.pid {
-                return Err(EPERM);
-            }
-            let file = p.fd(a[1])?;
+            let other = if q.pid == p.pid { 0 } else { q.pid };
+            let file = p.link_file((other, a[1] as i32)).map_err(|e| match e {
+                EACCES => EPERM,
+                e => e,
+            })?;
             ok(p.fds.lock().unwrap().insert(file, true)?)
         }
         22 | 293 => {
@@ -3711,7 +3725,7 @@ pub(crate) fn xattr_node(
         Target::Virt {
             node: VNode::FdLink(fd, _),
             ..
-        } if variant == 0 => p.fd_node(fd as u64).map_err(|_| EOPNOTSUPP),
+        } if variant == 0 => p.file_node(&*p.link_file(fd)?).map_err(|_| EOPNOTSUPP),
         Target::Virt { .. } => Err(EOPNOTSUPP),
     }
 }

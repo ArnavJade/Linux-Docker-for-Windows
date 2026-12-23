@@ -32,6 +32,9 @@ pub enum Stdio {
     Err,
 }
 
+/// The descriptor behind a /proc/<pid>/fd link: (pid, or 0 for our own; fd).
+pub type FdRef = (u32, i32);
+
 /// A virtual (synthesized) filesystem object.
 #[derive(Clone, Debug)]
 pub enum VNode {
@@ -40,7 +43,7 @@ pub enum VNode {
     Symlink(Vec<u8>),
     Dev(Dev),
     /// /proc/self/fd/N: reads as a symlink to `path`, opens as the fd's open file.
-    FdLink(i32, Vec<u8>),
+    FdLink(FdRef, Vec<u8>),
     /// /dev/ptmx (opens a new pty master) and /dev/pts/N, N >= 1 (pty.rs).
     Ptmx,
     Pts(u32),
@@ -1450,7 +1453,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"fd", n] => {
                     let fd = fd_name(n).ok_or(ENOENT)?;
                     VNode::FdLink(
-                        fd,
+                        (0, fd),
                         pi.fd_paths
                             .iter()
                             .find(|(f, _)| *f == fd)

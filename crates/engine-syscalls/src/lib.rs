@@ -695,19 +695,21 @@ impl Process {
         flags: u32,
     ) -> R<(Vec<u8>, Vec<u8>, engine_vfs::inode::Inode)> {
         use engine_abi::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
-        let of_fd = |fd: i32| match self.fd_node(fd as u64) {
+        let of_node = |n| match n {
             Ok((comps, node)) => Ok(Target::Ov { comps, node }),
             Err(EPERM) => Err(EACCES), // not a regular file
             Err(e) => Err(e),
         };
         let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
         let target = match path {
-            b"" if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD => of_fd(dirfd)?,
+            b"" if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD => {
+                of_node(self.fd_node(dirfd as u64))?
+            }
             _ => match self.lookup(dirfd, path, follow)? {
                 Target::Virt {
                     node: vfs::VNode::FdLink(fd, _),
                     ..
-                } if follow => of_fd(fd)?,
+                } if follow => of_node(self.file_node(&*self.link_file(fd)?))?,
                 t => t,
             },
         };
