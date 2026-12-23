@@ -21,7 +21,6 @@ pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;
 pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_SYS_CHROOT: u32 = 18;
-pub const CAP_SYS_ADMIN: u32 = 21;
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
 pub const S_ISVTX: u32 = 0o1000;

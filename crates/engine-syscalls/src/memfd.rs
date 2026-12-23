@@ -8,6 +8,7 @@ use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::{O_CREAT, O_EXCL, O_RDWR, O_TRUNC};
 use engine_cpu::section::file_id;
+use engine_vfs::named::CreateFileMappingW;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::*;
