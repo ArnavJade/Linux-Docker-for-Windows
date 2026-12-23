@@ -1062,4 +1062,17 @@ fn hard_link_to_a_lower_layer() {
         (up.st_ino(), o.read_data(&up).unwrap()),
         (b.st_ino(), b"old".to_vec())
     );
+    // saved or pushed again, it is still a link
+    let db = s.tmp_path("linked");
+    let layer = tar_bytes(&[E::Hard("d/b", "d/a")]);
+    engine_vfs::layer::extract_tar(&s, &layer[..], &db).unwrap();
+    let mut out = Vec::new();
+    let l = engine_vfs::layer::Layer::open_ro(&db).unwrap();
+    engine_vfs::pack::export_layer(&s, &l, &mut out).unwrap();
+    let mut ar = tar::Archive::new(&out[..]);
+    let e = ar.entries().unwrap().map(Result::unwrap);
+    let link = e
+        .into_iter()
+        .find(|e| e.header().entry_type().is_hard_link());
+    assert_eq!(link.unwrap().link_name_bytes().unwrap().as_ref(), b"d/a");
 }

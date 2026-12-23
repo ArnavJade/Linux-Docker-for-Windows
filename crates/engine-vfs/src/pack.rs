@@ -138,6 +138,8 @@ fn leaf(store: &Store, b: &mut tar::Builder<impl Write>, path: &[u8], n: &Inode)
             let mut f = File::open(store.blob_path(h))?;
             entry(b, path, n, E::Regular, b"", &mut f)
         }
+        // a link to a file of a lower layer (`extract_tar`)
+        (S_IFREG, Data::Inline(t)) => entry(b, path, n, E::Link, t, none),
         (S_IFREG, _) => {
             let n = Inode {
                 size: 0,
