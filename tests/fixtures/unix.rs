@@ -86,12 +86,25 @@ fn recv_fd(sock: i32, buf: &mut [u8]) -> (usize, i32) {
 fn poll_while_receiving() {
     let l = UnixListener::bind("/tmp/race.sock").unwrap();
     let done = std::sync::atomic::AtomicBool::new(false);
+    // A hang is a round that never ends; how long 2000 rounds take depends on the load.
+    static ROUND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(20));
-        eprintln!("poll_while_receiving hangs");
-        std::process::exit(1);
+        let mut last = u32::MAX;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            let now = ROUND.load(std::sync::atomic::Ordering::SeqCst);
+            if now == 2000 {
+                return;
+            }
+            if now == last {
+                eprintln!("poll_while_receiving hangs in round {now}");
+                std::process::exit(1);
+            }
+            last = now;
+        }
     });
     for i in 0..2000u32 {
+        ROUND.store(i, std::sync::atomic::Ordering::SeqCst);
         let (mut c, mut a) = (UnixStream::connect("/tmp/race.sock").unwrap(), l.accept().unwrap().0);
         c.set_nonblocking(true).unwrap();
         let fd = c.as_raw_fd();
@@ -118,6 +131,7 @@ fn poll_while_receiving() {
             done.store(true, std::sync::atomic::Ordering::SeqCst);
         });
     }
+    ROUND.store(2000, std::sync::atomic::Ordering::SeqCst);
     std::fs::remove_file("/tmp/race.sock").unwrap();
 }
 
