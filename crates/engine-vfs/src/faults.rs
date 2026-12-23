@@ -209,6 +209,11 @@ fn redirect(p: &Owned, tid: usize, r: &EXCEPTION_RECORD, e: &Entry) -> Option<()
             let moved = f.context.Rip == e.moved && r.ExceptionCode != STATUS_SINGLE_STEP;
             return moved.then_some(());
         }
+        // the thread is still behind the int3; a handler gets the int3's address, as Windows
+        // gives it without a debugger
+        if r.ExceptionCode == STATUS_BREAKPOINT {
+            f.context.Rip = r.ExceptionAddress as u64;
+        }
         let at = ctx.wrapping_add(e.fault);
         let from = (&raw const f).cast();
         if WriteProcessMemory(p.0, at as _, from, size_of::<Fault>(), null_mut()) == 0 {

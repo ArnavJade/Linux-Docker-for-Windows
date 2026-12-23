@@ -3,7 +3,7 @@
 // program" for winlinux, which looks after the faults of those only. Prints "gostack OK".
 use std::arch::asm;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 
 #[repr(C)]
 struct SigAction {
@@ -33,6 +33,12 @@ const ROUNDS: u32 = 3000;
 static FAULTS: AtomicU32 = AtomicU32::new(0);
 static KICKS: AtomicU32 = AtomicU32::new(0);
 static DONE: AtomicBool = AtomicBool::new(false);
+static TRAPPED: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn on_trap(_: i32, _: *mut c_void, uc: *mut c_void) {
+    // SAFETY: a ucontext, RIP as below.
+    TRAPPED.store(unsafe { *uc.cast::<u64>().add(5 + 16) }, SeqCst);
+}
 
 extern "C" fn on_segv(_: i32, _: *mut c_void, uc: *mut c_void) {
     FAULTS.fetch_add(1, SeqCst);
@@ -74,6 +80,15 @@ fn main() {
         }
         syscall(186) // gettid
     };
+    // int3: the handler is told the address behind it (this fault too goes the supervisor's way)
+    let behind: u64;
+    // SAFETY: the SIGTRAP handler returns to the next instruction.
+    unsafe {
+        let a = SigAction { handler: on_trap as *const () as usize, mask: [0; 16], flags: SA_SIGINFO_ONSTACK_RESTART, restorer: 0 };
+        assert_eq!(sigaction(5, &a, std::ptr::null_mut()), 0);
+        asm!("lea {b}, [rip + 2f]", "int3", "2:", b = out(reg) behind);
+    }
+    assert_eq!(TRAPPED.load(SeqCst), behind, "RIP of SIGTRAP");
     let kicker = std::thread::spawn(move || {
         while !DONE.load(SeqCst) {
             // SAFETY: tgkill of the main thread, which lives until we are joined.
