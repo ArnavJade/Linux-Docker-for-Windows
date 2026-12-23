@@ -2094,16 +2094,28 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             if p.dot_end(nd, np)? != 0 {
                 return Err(if fl == 1 { EEXIST } else { EBUSY });
             }
+            // both walks before either name is missed, as in Linux
             let (sp, sn, sexists) = p.parent_of(od, op)?;
-            if !sexists {
+            let (dp, dn, dexists) = p.parent_of(nd, np)?;
+            if !sexists || !dexists && fl == 2 {
                 return Err(ENOENT);
             }
+            if dexists && fl == 1 {
+                return Err(EEXIST);
+            }
+            // one name under the other is said before any permission is looked at
+            let under = |a: &[Vec<u8>], n: &Vec<u8>, b: &[Vec<u8>]| {
+                b.starts_with(a) && b.get(a.len()) == Some(n)
+            };
+            if under(&sp, &sn, &dp) {
+                return Err(EINVAL);
+            }
+            if under(&dp, &dn, &sp) {
+                return Err(if fl == 2 { EINVAL } else { ENOTEMPTY });
+            }
             p.may_delete(&sp, &sn)?;
-            let (dp, dn, dexists) = p.parent_of(nd, np)?;
             if dexists {
                 p.may_delete(&dp, &dn)?;
-            } else if fl == 2 {
-                return Err(ENOENT);
             } else {
                 p.may_dir(&dp)?;
             }

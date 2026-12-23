@@ -20,6 +20,9 @@ const EROFS: i64 = -30;
 const ENODATA: i64 = -61;
 const ENODEV: i64 = -19;
 const EFBIG: i64 = -27;
+const ENOTEMPTY: i64 = -39;
+const EACCES: i64 = -13;
+const FSETID: u32 = 1 << 4;
 
 const O_RDONLY: i64 = 0;
 const O_WRONLY: i64 = 1;
@@ -385,15 +388,14 @@ fn times(dir: &str) {
     check!(moved(sl, lstat(&l)), (true, false, false));
 }
 
-fn capability(drop_fsetid: bool) {
+fn capability(bits: u32, drop: bool) {
     let mut hdr = [0x20080522u32, 0];
     let mut data = [0u32; 6];
     assert_eq!(sys!(125, hdr.as_mut_ptr(), data.as_mut_ptr()), 0);
-    let bit = 1u32 << 4; // CAP_FSETID
-    data[0] = if drop_fsetid {
-        data[0] & !bit
+    data[0] = if drop {
+        data[0] & !bits
     } else {
-        data[0] | (data[1] & bit)
+        data[0] | (data[1] & bits)
     };
     assert_eq!(sys!(126, hdr.as_mut_ptr(), data.as_mut_ptr()), 0);
 }
@@ -412,7 +414,7 @@ fn setid() {
     chmod(0o6775);
     write();
     check!(perm(), 0o6775);
-    capability(true);
+    capability(FSETID, true);
     write();
     check!(perm(), 0o775);
     chmod(0o4755);
@@ -429,7 +431,7 @@ fn setid() {
     chmod(0o4755);
     close(open(f, O_WRONLY | O_TRUNC));
     check!(perm(), 0o755);
-    capability(false);
+    capability(FSETID, false);
     // chown takes them from anyone
     chmod(0o6755);
     check!(sys!(92, c(f).as_ptr(), 1000i64, 1000i64), 0);
@@ -550,6 +552,31 @@ fn paths() {
     close(fd);
 }
 
+/// renameat2: what is said before permissions, and both walks before a missing name.
+fn renames() {
+    let dir = "/tmp/fsem-mv";
+    let (sub, f) = (format!("{dir}/sub"), format!("{dir}/sub/f"));
+    check!(sys!(83, c(dir).as_ptr(), 0o755i64), 0);
+    check!(sys!(83, c(&sub).as_ptr(), 0o755i64), 0);
+    make(&f, b"x");
+    let rename = |a: &str, b: &str, fl: i64| {
+        sys!(316, AT_FDCWD, c(a).as_ptr(), AT_FDCWD, c(b).as_ptr(), fl)
+    };
+    let chmod = |m: i64| sys!(90, c(dir).as_ptr(), m);
+    let dac = 1 << 1 | 1 << 2; // CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH
+    chmod(0o555);
+    capability(dac, true);
+    check!(rename(&f, &sub, 2), EINVAL);
+    check!(rename(&sub, &f, 2), EINVAL);
+    check!(rename(&sub, &f, 0), EINVAL);
+    check!(rename(&sub, &f, 1), EEXIST);
+    check!(rename(&f, &sub, 0), ENOTEMPTY);
+    chmod(0);
+    check!(rename("/tmp/fsem-nothing", &format!("{dir}/x"), 0), EACCES);
+    capability(dac, false);
+    chmod(0o755);
+}
+
 fn leases() {
     let get = |fd: i64| sys!(72, fd, 1025i64);
     let set = |fd: i64, kind: i64| sys!(72, fd, 1024i64, kind);
@@ -597,6 +624,7 @@ fn main() {
     setid();
     stats();
     paths();
+    renames();
     leases();
     let n = FAILED.load(Ordering::Relaxed);
     if n > 0 {
