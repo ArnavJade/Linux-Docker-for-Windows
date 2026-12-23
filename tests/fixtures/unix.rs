@@ -22,6 +22,7 @@ struct MsgHdr {
 
 unsafe extern "C" {
     fn fork() -> i32;
+    fn syscall(nr: i64, ...) -> i64;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn _exit(code: i32) -> !;
     fn socketpair(d: i32, t: i32, p: i32, sv: *mut i32) -> i32;
@@ -949,6 +950,46 @@ fn packet_shutdowns() {
     close_fd(b);
 }
 
+/// A socket has a mode (bind() uses it), its own filesystem, and connect() needs to write it.
+fn modes() {
+    let path = "/tmp-mode.sock";
+    let mut sa = [0u8; 110];
+    sa[0] = 1;
+    sa[2..2 + path.len()].copy_from_slice(path.as_bytes());
+    let len = 2 + path.len() as u32 + 1;
+    // SAFETY: AF_UNIX sockets, a sockaddr_un of `len` bytes, a 120 byte struct statfs.
+    unsafe {
+        let l = socket(1, 1, 0);
+        let mut fs = [0i64; 15];
+        assert_eq!(syscall(138, l, fs.as_mut_ptr()), 0); // fstatfs
+        assert_eq!((fs[0], fs[1], fs[8]), (0x534F_434B, 4096, 255), "SOCKFS_MAGIC");
+        assert_eq!(syscall(91, l, 0o765), 0, "fchmod: {}", errno());
+        let old = syscall(95, 0o123); // umask
+        assert_eq!(bind(l, sa.as_ptr(), len), 0, "bind: {}", errno());
+        syscall(95, old);
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).unwrap();
+        assert_eq!(m.permissions().mode(), 0o140644);
+        assert!(m.atime() != 0 && m.atime() == m.mtime() && m.atime() == m.ctime());
+        assert_eq!(listen(l, 4), 0);
+        let pid = fork();
+        if pid == 0 {
+            // 0644: somebody else may not write it
+            let ok = syscall(106, 1000) == 0
+                && syscall(105, 1000) == 0
+                && connect(socket(1, 1, 0), sa.as_ptr(), len) == -1
+                && errno() == 13;
+            _exit(!ok as i32);
+        }
+        let mut st = -1;
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(st, 0, "connect without write permission is EACCES");
+        close_fd(l);
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
 /// listen(), credentials and what a listener's close does to those still waiting.
 fn listeners() {
     let name = b"\0winlinux-fixture-listen";
@@ -1096,6 +1137,7 @@ fn main() {
     peer_end();
     options_and_edges();
     packet_shutdowns();
+    modes();
     listeners();
     prefork();
     unreceived_fds();
