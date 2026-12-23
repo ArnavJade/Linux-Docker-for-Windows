@@ -532,6 +532,7 @@ pub struct ProcInfo {
     pub environ: Vec<u8>,
     pub hostname: Vec<u8>,
     pub fd_paths: Vec<(i32, Vec<u8>)>,
+    pub tids: Vec<u32>,
     pub mem: Arc<engine_cpu::GuestMemory>,
     pub cwd: Vec<u8>,
     pub mounts: Vec<engine_vfs::overlay::Mounted>,
@@ -983,33 +984,30 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     .ok()
                     .and_then(|s| s.parse::<u32>().ok())
             };
+            // /proc/<pid>/task/<tid> is that thread: here the process, under its number
+            let mut tid = None;
             let r: Vec<&[u8]> = match r.as_slice() {
                 [b"self" | b"thread-self", tail @ ..] => [&[&b"self"[..]][..], tail].concat(),
                 [n, tail @ ..] if pid_of(n) == Some(pi.me.pid) => {
                     [&[&b"self"[..]][..], tail].concat()
                 }
                 [n, tail @ ..] if pid_of(n).is_some() => {
-                    // another process of the container (proctab.rs)
-                    let i = crate::proctab::get(pid_of(n).unwrap()).ok_or(ENOENT)?;
-                    return Ok(match tail {
-                        [] => dir(&[
-                            ("stat", 8),
-                            ("status", 8),
-                            ("cmdline", 8),
-                            ("comm", 8),
-                            ("cgroup", 8),
-                            ("statm", 8),
-                        ]),
-                        [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
-                        [b"statm"] => VNode::File(crate::proctab::statm(&i, 0).into_bytes()),
-                        [b"status"] => VNode::File(crate::proctab::status(&i, 0, 0).into_bytes()),
-                        [b"cmdline"] => VNode::File(i.cmdline),
-                        [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
-                        [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
-                        _ => return Err(ENOENT),
-                    });
+                    return other_process(pid_of(n).unwrap(), tail, pi);
                 }
                 other => other.to_vec(),
+            };
+            let r = match r.as_slice() {
+                [b"self", b"task", t, tail @ ..] => {
+                    let t = pid_of(t).filter(|t| pi.tids.contains(t)).ok_or(ENOENT)?;
+                    tid = Some(t);
+                    [&[&b"self"[..]][..], tail].concat()
+                }
+                _ => r,
+            };
+            let me = || {
+                let mut me = pi.me.clone();
+                me.pid = tid.unwrap_or(me.pid);
+                me
             };
             Ok(match r.as_slice() {
                 [] => {
@@ -1056,7 +1054,14 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     ("environ", 8),
                     ("limits", 8),
                     ("statm", 8),
+                    ("task", 4),
                 ]),
+                [b"self", b"task"] => VNode::Dir(
+                    pi.tids
+                        .iter()
+                        .map(|t| (t.to_string().into_bytes(), 4))
+                        .collect(),
+                ),
                 [b"self", b"comm"] => VNode::File([&pi.me.comm[..], b"\n"].concat()),
                 [b"self", b"exe"] => VNode::Symlink(pi.exe.clone()),
                 [b"self", b"cwd"] => VNode::Symlink(pi.cwd.clone()),
@@ -1068,10 +1073,10 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"smaps"] => VNode::File(crate::memory::maps(&pi.mem, true).into_bytes()),
                 [b"self", b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
                 [b"self", b"stat"] => {
-                    VNode::File(crate::proctab::stat_line(&pi.me, pi.vsize).into_bytes())
+                    VNode::File(crate::proctab::stat_line(&me(), pi.vsize).into_bytes())
                 }
                 [b"self", b"status"] => VNode::File(
-                    crate::proctab::status(&pi.me, pi.vsize, pi.mem.locked().0).into_bytes(),
+                    crate::proctab::status(&me(), pi.vsize, pi.mem.locked().0).into_bytes(),
                 ),
                 [b"self", b"statm"] => {
                     VNode::File(crate::proctab::statm(&pi.me, pi.vsize).into_bytes())
@@ -1228,6 +1233,73 @@ fn mount_fields(m: &engine_vfs::overlay::Mounted) -> (String, String, &'static s
         Some(_) => (at, opts, "tmpfs", "tmpfs"),
         None => (at, opts, "ext4", "/dev/sda1"),
     }
+}
+
+/// /proc/<pid> of another process of the container (proctab.rs).
+/// shortcut: no fd/ and no maps (they would have to be asked for), only the main thread
+/// in task/, and the reader's mount table.
+fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
+    let i = crate::proctab::get(pid).ok_or(ENOENT)?;
+    let tail = match tail {
+        [b"task", t, rest @ ..] if *t == pid.to_string().as_bytes() => rest,
+        _ => tail,
+    };
+    // ptrace_may_access: root, or every id of the target is the caller's
+    let allowed = pi.me.uid == 0 || [i.uid, i.ruid, i.suid] == [pi.me.uid; 3] && i.gid == pi.me.gid;
+    let files = || {
+        if !allowed {
+            return Err(EACCES);
+        }
+        crate::proctab::files(pid).ok_or(ENOENT)
+    };
+    // a zombie has no memory and no directories any more
+    let link = |f: fn(crate::proctab::Files) -> Vec<u8>| {
+        let to = f(files()?);
+        if i.zombie() {
+            return Err(ENOENT);
+        }
+        Ok(VNode::Symlink(to))
+    };
+    Ok(match tail {
+        [] => dir(&[
+            ("exe", 10),
+            ("cwd", 10),
+            ("root", 10),
+            ("stat", 8),
+            ("status", 8),
+            ("cmdline", 8),
+            ("comm", 8),
+            ("cgroup", 8),
+            ("statm", 8),
+            ("environ", 8),
+            ("limits", 8),
+            ("mounts", 8),
+            ("mountinfo", 8),
+            ("task", 4),
+        ]),
+        [b"task"] => VNode::Dir(vec![(pid.to_string().into_bytes(), 4)]),
+        [b"exe"] => link(|f| f.exe)?,
+        [b"cwd"] => link(|f| f.cwd)?,
+        [b"root"] => link(|f| f.root)?,
+        [b"fd", ..] if !allowed => return Err(EACCES),
+        [b"environ"] => {
+            let env = files()?.environ;
+            VNode::File(if i.zombie() { Vec::new() } else { env })
+        }
+        [b"limits"] => {
+            let saved = crate::proctab::files(pid).ok_or(ENOENT)?.limits;
+            VNode::File(crate::rlimit::format_limits(&saved).into_bytes())
+        }
+        [b"mounts"] => VNode::File(mounts(&pi.mounts).into_bytes()),
+        [b"mountinfo"] => VNode::File(mountinfo(&pi.mounts).into_bytes()),
+        [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
+        [b"statm"] => VNode::File(crate::proctab::statm(&i, 0).into_bytes()),
+        [b"status"] => VNode::File(crate::proctab::status(&i, 0, 0).into_bytes()),
+        [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
+        [b"cmdline"] => VNode::File(i.cmdline),
+        [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
+        _ => return Err(ENOENT),
+    })
 }
 
 fn mounts(more: &[engine_vfs::overlay::Mounted]) -> String {
