@@ -11,6 +11,8 @@ use engine_vfs::Node;
 use engine_vfs::overlay::Comps;
 use std::fmt::Write;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use windows_sys::Win32::System::Threading::FlushProcessWriteBuffers;
 
 const MAP_SHARED_VALIDATE: u32 = 3;
 const MAP_32BIT: u32 = 0x40;
@@ -360,6 +362,38 @@ pub fn mlockall(p: &Process, flags: u64) -> R<Flow> {
         flags & ONFAULT != 0,
     );
     p.mem.lock_all(now, later, lock_limit(p)?, lazy)?;
+    ok()
+}
+
+/// mseal(addr, len, flags)
+pub fn mseal(p: &Process, addr: u64, len: u64, flags: u64) -> R<Flow> {
+    let end = addr.checked_add(page_up(len)).ok_or(EINVAL)?;
+    if flags != 0 || addr & 0xfff != 0 || len > 0 && page_up(len) == 0 {
+        return Err(EINVAL);
+    }
+    if len > 0 {
+        p.mem.seal(addr, end)?;
+    }
+    ok()
+}
+
+/// This process may use MEMBARRIER_CMD_PRIVATE_EXPEDITED.
+pub static BARRIER: AtomicBool = AtomicBool::new(false);
+
+/// membarrier(cmd, flags): Windows has the one for the threads of a process.
+/// musl calls it without asking first, so it must work or fail.
+pub fn membarrier(cmd: u64, flags: u64) -> R<Flow> {
+    const PRIVATE: u64 = 8;
+    const REGISTER_PRIVATE: u64 = 16;
+    match cmd as u32 as u64 {
+        _ if flags as u32 != 0 => return Err(EINVAL),
+        0 => return Ok(Flow::Ret(PRIVATE | REGISTER_PRIVATE)),
+        REGISTER_PRIVATE => BARRIER.store(true, SeqCst),
+        PRIVATE if !BARRIER.load(SeqCst) => return Err(EPERM),
+        // SAFETY: no arguments; makes all processors that run our threads do a barrier.
+        PRIVATE => unsafe { FlushProcessWriteBuffers() },
+        _ => return Err(EINVAL),
+    }
     ok()
 }
 

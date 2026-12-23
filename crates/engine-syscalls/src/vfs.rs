@@ -973,7 +973,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                         ]),
                         [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
                         [b"statm"] => VNode::File(crate::proctab::statm(&i, 0).into_bytes()),
-                        [b"status"] => VNode::File(crate::proctab::status(&i, 0).into_bytes()),
+                        [b"status"] => VNode::File(crate::proctab::status(&i, 0, 0).into_bytes()),
                         [b"cmdline"] => VNode::File(i.cmdline),
                         [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
                         [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
@@ -1040,9 +1040,9 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"stat"] => {
                     VNode::File(crate::proctab::stat_line(&pi.me, pi.vsize).into_bytes())
                 }
-                [b"self", b"status"] => {
-                    VNode::File(crate::proctab::status(&pi.me, pi.vsize).into_bytes())
-                }
+                [b"self", b"status"] => VNode::File(
+                    crate::proctab::status(&pi.me, pi.vsize, pi.mem.locked().0).into_bytes(),
+                ),
                 [b"self", b"statm"] => {
                     VNode::File(crate::proctab::statm(&pi.me, pi.vsize).into_bytes())
                 }

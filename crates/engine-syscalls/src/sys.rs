@@ -1279,6 +1279,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         28 => memory::madvise(p, a[0], a[1], a[2] as i32),
+        324 => memory::membarrier(a[0], a[1]),
+        462 => memory::mseal(p, a[0], a[1], a[2]),
         32 => {
             let f = p.fd(a[0])?;
             ok(p.fds.lock().unwrap().insert(f, false)?)
@@ -2148,7 +2150,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         122 => ok(p.cred.lock().unwrap().uid[1]), // setfsuid: returns old fsuid (= euid)
         123 => ok(p.cred.lock().unwrap().gid[1]),
-        141 | 203 | 324 => ok(0), // setpriority sched_setaffinity membarrier
+        141 | 203 => ok(0), // setpriority sched_setaffinity
         109 => {
             // setpgid(pid, pgid): self or a child, not a session leader.
             let pid = if a[0] == 0 { p.pid } else { a[0] as u32 };

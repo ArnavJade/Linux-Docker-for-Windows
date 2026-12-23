@@ -752,6 +752,7 @@ fn snapshot_memory<T: Write>(
     o.u64(bb)?;
     o.u64(bc)?;
     o.u64(arena)?;
+    o.u64(crate::memory::BARRIER.load(Ordering::SeqCst) as u64)?;
     // MAP_SHARED views: the child maps the same sections at the same bases.
     let mut objs: Vec<&Arc<Object>> = Vec::new();
     for (_, v) in &views {
@@ -1008,6 +1009,7 @@ pub fn child_main(
         ));
     }
     p.mem.set_brk_state(bb, bc);
+    crate::memory::BARRIER.store(i.u64().map_err(e)? != 0, Ordering::SeqCst);
     let n = i.u64().map_err(e)?;
     let mut objs = Vec::new();
     for _ in 0..n {

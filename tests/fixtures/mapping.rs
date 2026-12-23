@@ -260,6 +260,91 @@ fn mmap_errors() {
     assert_eq!(munmap(1 << 47, 1), -EINVAL);
 }
 
+fn advice() {
+    let a = anon(4, PRIVATE);
+    number(a, 4);
+    // what a child gets
+    assert_eq!((madvise(a, 1, 18), madvise(a + PG, 1, 10)), (0, 0)); // WIPEONFORK, DONTFORK
+    assert_eq!(child(|| assert_eq!(pages(a, 1), [0])), 0);
+    assert_eq!(child(|| assert_eq!(pages(a + 2 * PG, 2), [3, 4])), 0);
+    assert_eq!(child(|| drop(get(a + PG))), SIGSEGV);
+    assert_eq!((madvise(a, 1, 19), madvise(a + PG, 1, 11)), (0, 0));
+    assert_eq!(child(|| assert_eq!(pages(a, 4), [1, 2, 3, 4])), 0);
+    assert_eq!(madvise(anon(1, SHARED), 1, 18), -EINVAL);
+    // guard pages (Linux 6.13)
+    let g = madvise(a + PG, 1, 102);
+    if g != -EINVAL {
+        assert_eq!(g, 0);
+        assert_eq!(child(|| drop(get(a + PG))), SIGSEGV);
+        assert_eq!(madvise(a + PG, 1, 103), 0);
+        assert_eq!(pages(a, 4), [1, 0, 3, 4]);
+    }
+    // MREMAP_DONTUNMAP of a private file mapping (refused before Linux 5.13)
+    std::fs::write("/tmp/map-keep", [7u8; 9]).unwrap();
+    let f = File::open("/tmp/map-keep").unwrap();
+    let c = mmap(0, 1, R, PRIVATE, f.as_raw_fd(), 0);
+    let d = mremap(c, 1, 1, 5, 0);
+    assert!(d == -EINVAL || (get(c), get(d)) == (7, 7), "{d}");
+}
+
+fn locks() {
+    let lock = |nr, at: i64, n: i64, flags| sys(nr, [at, n * PG, flags, 0, 0, 0]);
+    let locked = || {
+        let s = text("/proc/self/status");
+        let l = s.lines().find(|l| l.starts_with("VmLck:")).unwrap();
+        l.split_whitespace().nth(1).unwrap().parse::<u64>().unwrap()
+    };
+    let a = anon(4, PRIVATE);
+    let core = |at, n: i64| {
+        let mut v = [9u8; 8];
+        let r = sys(27, [at, n * PG, v.as_mut_ptr() as i64, 0, 0, 0]);
+        (r, v[..n as usize].iter().map(|x| x & 1).collect::<Vec<_>>())
+    };
+    number(a, 2);
+    assert_eq!(core(a, 4), (0, vec![1, 1, 0, 0]));
+    assert_eq!(core(a + 1, 1).0, -EINVAL);
+    assert_eq!(sys(27, [a, PG, 8, 0, 0, 0]), -EFAULT);
+    assert_eq!(lock(149, a, 2, 0), 0);
+    assert_eq!(locked(), 8);
+    assert_eq!(madvise(a, 1, 4), -EINVAL);
+    assert_eq!(sys(26, [a, PG, 3, 0, 0, 0]), -EBUSY); // ASYNC | INVALIDATE
+    assert_eq!(child(|| assert_eq!(locked(), 0)), 0);
+    assert_eq!(lock(150, a, 1, 0), 0);
+    assert_eq!(locked(), 4);
+    assert_eq!(lock(325, a, 1, 2), -EINVAL);
+    assert_eq!(sys(151, [0; 6]), -EINVAL);
+    assert_eq!(sys(152, [0; 6]), 0);
+    assert_eq!(locked(), 0);
+    assert_eq!(munmap(a + 2 * PG, 1), 0);
+    assert_eq!(core(a, 4).0, -ENOMEM);
+    assert_eq!(lock(149, a, 4, 0), -ENOMEM);
+    assert_eq!(sys(152, [0; 6]), 0);
+}
+
+fn sealed() {
+    let a = anon(3, PRIVATE);
+    let seal = |at, n: i64, flags| sys(462, [at, n * PG, flags, 0, 0, 0]);
+    if seal(a, 0, 0) == -38 {
+        return; // before Linux 6.10
+    }
+    assert_eq!((seal(a + 1, 1, 0), seal(a, 1, 1)), (-EINVAL, -EINVAL));
+    assert_eq!(seal(a + PG, 1, 0), 0);
+    put(a + PG, 5);
+    assert_eq!(munmap(a, 3), -EPERM);
+    assert_eq!(mprotect(a + PG, 1, R), -EPERM);
+    assert_eq!(mremap(a + PG, 1, 1, 3, a), -EPERM);
+    assert_eq!(mmap(a, 2, R, PRIVATE | ANON | FIXED, -1, 0), -EPERM);
+    assert_eq!(get(a + PG), 5);
+    assert_eq!((munmap(a, 1), munmap(a + 2 * PG, 1)), (0, 0));
+}
+
+fn barrier() {
+    let call = |cmd, flags| sys(324, [cmd, flags, 0, 0, 0, 0]);
+    assert_eq!(call(0, 0) & 24, 24);
+    assert_eq!((call(0, 1), call(1 << 20, 0)), (-EINVAL, -EINVAL));
+    assert_eq!((call(8, 0), call(16, 0), call(8, 0)), (-EPERM, 0, 0));
+}
+
 fn protection_up_to_a_hole() {
     let a = anon(5, PRIVATE);
     assert_eq!(munmap(a + 3 * PG, 1), 0);
@@ -278,5 +363,9 @@ fn main() {
     executable();
     mmap_errors();
     protection_up_to_a_hole();
+    advice();
+    locks();
+    sealed();
+    barrier();
     println!("mapping OK");
 }
