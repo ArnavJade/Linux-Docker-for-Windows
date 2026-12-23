@@ -106,7 +106,8 @@ Baseline for progress: 10 `dpkg` calls in bash 0.67 s, 15 commands in sh 0.58 s.
 
 ## 5. Conformance runs (S6-03)
 
-**State:** LTP runs in CI. First result and the list of failures: `LTP-first-run.md`. gVisor: not started.
+**State:** LTP runs in CI; failures with their reasons: `LTP-failures.txt`. gVisor: workflow on branch `s12-gvisor`, no result
+read yet. How to read CI results: `HANDOFF.md` §10.
 
 Purpose: find wrong behaviour that images do not show. The CI already compares our fixtures with real
 Linux; the `linux-reference` artifact holds their strace logs.
@@ -126,6 +127,8 @@ Linux; the `linux-reference` artifact holds their strace logs.
 Exit: pinned lists for both, no regression, a step in `init.ps1 -Stage 6`.
 
 ## 6. containerd shim and snapshotter (S5-04)
+
+**Written in session 12** (branch `s12-containerd`), not proven with a real containerd: `HANDOFF.md` §11. Below: the old plan.
 
 - `containerd-shim-winlinux-v1.exe`: crate `containerd-shim` 0.12 (Task v3 over TTRPC on named pipes),
   with `containerd-shim-protos` 0.12, `ttrpc` 0.10.1, `oci-spec` 0.10.0. Needs containerd 2.0 or newer,

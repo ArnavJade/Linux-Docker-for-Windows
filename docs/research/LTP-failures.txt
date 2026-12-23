@@ -1,0 +1,1017 @@
+# LTP tests that pass on Linux but not in winlinux (commit a162507), with their own complaints.
+## abort01 FAIL
+abort01.c:58: TFAIL: abort() failed to dump core
+## accept01 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## accept02 FAIL
+accept02.c:71: TFAIL: Multicast group was copied!
+## accept03 FAIL
+accept03.c:46: TFAIL: accept() on O_PATH file expected EBADF: ENOTSOCK (88)
+## add_key01 SKIP
+../../../../include/lapi/keyctl.h:29: TCONF: syscall(248) __NR_add_key not supported on your arch
+## add_key02 SKIP
+../../../../include/lapi/keyctl.h:29: TCONF: syscall(248) __NR_add_key not supported on your arch
+## add_key03 SKIP
+../../../../include/lapi/keyctl.h:29: TCONF: syscall(248) __NR_add_key not supported on your arch
+## add_key04 SKIP
+../../../../include/lapi/keyctl.h:54: TCONF: syscall(250) __NR_keyctl not supported on your arch
+## adjtimex03 FAIL
+adjtimex03.c:55: TBROK: adjtimex(): Unexpeceted error, expecting EINVAL with mode 0x8000: ENOSYS (38)
+## arch_prctl01 FAIL
+arch_prctl01.c:56: TFAIL: arch_prctl_set(ARCH_SET_CPUID, index) expected ENODEV: EINVAL (22)
+arch_prctl01.c:66: TFAIL: get wrong cpuid status
+## bind01 FAIL
+bind01.c:60: TFAIL: invalid salen expected EINVAL: EFAULT (14)
+## cachestat02 SKIP
+../../../../include/lapi/mman.h:40: TCONF: syscall(451) __NR_cachestat not supported on your arch
+## chdir04 FAIL
+chdir04.c:27: TFAIL: chdir() expected ENAMETOOLONG: ENOENT (2)
+## chmod05 FAIL
+chmod05.c:61: TFAIL: testdir: Incorrect modes 043777, Expected 041777
+## clock_getres01 FAIL
+clock_getres01.c:77: TFAIL: clock_getres(-1, ...) failed: SUCCESS (0)
+## clock_nanosleep01 FAIL
+clock_nanosleep01.c:143: TCONF: The libc wrapper may dereference req or rem
+clock_nanosleep01.c:212: TFAIL: returned 0, expected -1, expected errno: EOPNOTSUPP (95): SUCCESS (0)
+## clock_nanosleep02 FAIL
+tst_timer_test.c:314: TFAIL: clock_nanosleep() slept for too long
+## clone05 FAIL
+clone05.c:46: TFAIL: child_exited retval 0 != 1: SUCCESS (0)
+## clone08 FAIL
+clone08.c:108: TFAIL: getppid != parent_ppid (1324 != 6820)
+clone08.c:136: TFAIL: ptid != getpid() (0 != 2812)
+## clone302 FAIL
+clone302.c:92: TFAIL: sighand-no-VM: clone3() passed unexpectedly
+clone302.c:92: TFAIL: fs-newns: clone3() passed unexpectedly
+## close_range02 FAIL
+close_range02.c:57: TFAIL: close_range(4, 3, 0) succeeded
+close_range02.c:60: TFAIL: close_range(3, ~0U, ~0U) succeeded
+## connect01 FAIL
+connect01    3  TFAIL  :  connect01.c:149: invalid salen ; returned -1 (expected -1), errno 14 (expected 22)
+connect01    5  TBROK  :  connect01.c:226: connect(3, 0.0.0.0:55104, 16) failed: errno=EADDRNOTAVAIL(99): Cannot assign requested address
+connect01    6  TBROK  :  connect01.c:226: Remaining cases broken
+## connect02 FAIL
+connect02.c:103: TBROK: connect(5, sock_ntop: unknown AF_xxx: 0, len: 16, 16) failed: EISCONN (106)
+## creat05 HANG
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## dirtyc0w FAIL
+(null)      1  TBROK  :  dirtyc0w_child.c:105: open(/proc/self/mem,2,0000) failed: errno=ENOENT(2): No such file or directory
+(null)      2  TBROK  :  dirtyc0w_child.c:105: Remaining cases broken
+tst_test.c:544: TBROK: Invalid child (10016) exit value 2
+## dup03 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## dup06 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## dup3_02 FAIL
+dup3_02.c:39: TFAIL: dup3(3, 3, 524288) expected EINVAL: EBADF (9)
+dup3_02.c:39: TFAIL: dup3(3, 3, 0) expected EINVAL: EBADF (9)
+dup3_02.c:39: TFAIL: dup3(3, 5, -1) expected EINVAL: EBADF (9)
+## epoll01 HANG
+epoll01     1  TFAIL  :  epoll-ltp.c:217: epoll_create with negative set size succeeded unexpectedly: errno=SUCCESS(0): Success
+winlinux: fork snapshot: failed to fill whole buffer
+## epoll_create02 FAIL
+epoll_create02.c:30: TFAIL: epoll_create(0) invalid retval 3: SUCCESS (0)
+epoll_create02.c:30: TFAIL: epoll_create(-1) invalid retval 4: SUCCESS (0)
+## epoll_ctl04 FAIL
+epoll_ctl04.c:61: TFAIL: epoll_ctl(..., EPOLL_CTL_ADD, ...) with number of nesting is 5 succeeded
+## epoll_ctl05 FAIL
+epoll_ctl05.c:61: TFAIL: epoll_ctl(..., EPOLL_CTL_ADD, ...) succeeded
+## epoll_pwait01 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## epoll_pwait03 FAIL
+tst_timer_test.c:314: TFAIL: do_epoll_pwait() slept for too long
+## epoll_wait01 FAIL
+epoll_wait01.c:42: TBROK: Short read(3,0x1ffffffb4960,65536) returned only 32768
+## epoll_wait02 FAIL
+tst_timer_test.c:314: TFAIL: epoll_wait() slept for too long
+## epoll_wait05 FAIL
+epoll_wait05.c:81: TFAIL: Wrong number of events reported 0
+## epoll_wait06 FAIL
+epoll_wait06.c:78: TFAIL: write() failed invalid retval 4096: SUCCESS (0)
+epoll_wait06.c:81: TFAIL: evt_receive.data.fd (4) != fds[0] (3)
+epoll_wait06.c:82: TFAIL: evt_receive.events & EPOLLIN (0) != EPOLLIN (1)
+epoll_wait06.c:89: TFAIL: SAFE_EPOLL_WAIT(epfd, &evt_receive, 1, 0) (1) != 0 (0)
+epoll_wait06.c:94: TFAIL: read() failed invalid retval 2048: SUCCESS (0)
+epoll_wait06.c:97: TFAIL: evt_receive.data.fd (3) != fds[1] (4)
+epoll_wait06.c:98: TFAIL: evt_receive.events & EPOLLOUT (0) != EPOLLOUT (4)
+## eventfd2_03 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## execve03 FAIL
+execve03.c:106: TFAIL: execve failed unexpectedly; expected File name too long: ENOENT (2)
+## execve06 FAIL
+execve06_child.c:15: TFAIL: argc is 0, expected 1
+## execveat01 FAIL
+execveat01.c:58: TFAIL: execveat() returns unexpected errno: ENOTDIR (20)
+## execveat02 FAIL
+execveat_errno.c:17: TFAIL: execveat() passes unexpectedly
+execveat02.c:59: TFAIL: execveat() fails unexpectedly, expected: ELOOP: ENOENT (2)
+## fallocate02 FAIL
+fallocate02    1  TFAIL  :  fallocate02.c:141: fallocate(test_file1:3, 1, 0, 1024) failed, expected errno:9: TEST_ERRNO=SUCCESS(0): Success
+fallocate02    2  TFAIL  :  fallocate02.c:141: fallocate(test_file2:4, 1, -1024, 1024) failed, expected errno:22: TEST_ERRNO=SUCCESS(0): Success
+fallocate02    3  TFAIL  :  fallocate02.c:141: fallocate(test_file2:4, 1, 1024, -1024) failed, expected errno:22: TEST_ERRNO=SUCCESS(0): Success
+fallocate02    4  TFAIL  :  fallocate02.c:141: fallocate(test_file2:4, 1, 12288, 0) failed, expected errno:22: TEST_ERRNO=SUCCESS(0): Success
+fallocate02    5  TFAIL  :  fallocate02.c:141: fallocate(test_file2:4, 1, 12288, -1024) failed, expected errno:22: TEST_ERRNO=SUCCESS(0): Success
+fallocate02    6  TFAIL  :  fallocate02.c:141: fallocate(test_file2:4, 1, -24576, 1024) failed, expected errno:22: TEST_ERRNO=SUCCESS(0): Success
+fallocate02    7  TFAIL  :  fallocate02.c:141: fallocate(test_file2:4, 1, 9223372036854774784, 1024) failed, expected errno:27: TEST_ERRNO=SUCCESS(0): Success
+## fchmod01 FAIL
+fchmod01.c:37: TFAIL: testfile: Incorrect modes 0644, Expected 0000
+fchmod01.c:37: TFAIL: testfile: Incorrect modes 0644, Expected 0007
+fchmod01.c:37: TFAIL: testfile: Incorrect modes 0644, Expected 0070
+fchmod01.c:37: TFAIL: testfile: Incorrect modes 0644, Expected 0700
+fchmod01.c:37: TFAIL: testfile: Incorrect modes 0644, Expected 0777
+fchmod01.c:37: TFAIL: testfile: Incorrect modes 0644, Expected 02777
+fchmod01.c:37: TFAIL: testfile: Incorrect modes 0644, Expected 04777
+## fchmod02 FAIL
+fchmod02.c:38: TFAIL: testfile: Incorrect modes 0100644, Expected 01777
+## fchmod03 FAIL
+fchmod03.c:36: TFAIL: testfile: Incorrect modes 0100644, Expected 0777
+## fchmod04 FAIL
+fchmod04.c:39: TFAIL: testdir: Incorrect modes 040755, Expected 01777
+## fchmod05 FAIL
+fchmod05.c:41: TFAIL: testdir: Incorrect modes 040755, Expected 043777
+## fchown05 FAIL
+fchown05.c:47: TFAIL: testfile: incorrect ownership set, expected 700 701
+fchown05.c:47: TFAIL: testfile: incorrect ownership set, expected 702 701
+fchown05.c:47: TFAIL: testfile: incorrect ownership set, expected 703 701
+fchown05.c:47: TFAIL: testfile: incorrect ownership set, expected 703 704
+fchown05.c:47: TFAIL: testfile: incorrect ownership set, expected 703 705
+## fcntl11 FAIL
+fcntl11     1  TFAIL  :  fcntl11.c:156: lock type is wrong should be F_RDLCK is F_WRLCK
+fcntl11     2  TFAIL  :  fcntl11.c:164: region starts in wrong place, should be 1 is 10
+fcntl11     3  TFAIL  :  fcntl11.c:156: lock type is wrong should be F_RDLCK is F_WRLCK
+fcntl11     4  TFAIL  :  fcntl11.c:164: region starts in wrong place, should be 5 is 10
+fcntl11     5  TFAIL  :  fcntl11.c:156: lock type is wrong should be F_RDLCK is F_WRLCK
+fcntl11     6  TFAIL  :  fcntl11.c:164: region starts in wrong place, should be 5 is 11
+fcntl11     7  TFAIL  :  fcntl11.c:168: region length is wrong, should be 6 is 4
+## fcntl11_64: as fcntl11
+## fcntl12 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## fcntl12_64: as fcntl12
+## fcntl14 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## fcntl14_64: as fcntl14
+## fcntl21 FAIL
+fcntl21     1  TFAIL  :  fcntl21.c:177: lock type is wrong should be F_WRLCK is F_RDLCK
+fcntl21     2  TFAIL  :  fcntl21.c:189: region starts in wrong place, should be1 is 10
+fcntl21     0  TINFO  :  Test block 3: FAILED
+fcntl21     3  TFAIL  :  fcntl21.c:177: lock type is wrong should be F_WRLCK is F_RDLCK
+fcntl21     4  TFAIL  :  fcntl21.c:189: region starts in wrong place, should be5 is 10
+fcntl21     0  TINFO  :  Test block 4: FAILED
+fcntl21     5  TFAIL  :  fcntl21.c:177: lock type is wrong should be F_WRLCK is F_RDLCK
+## fcntl21_64: as fcntl21
+## fcntl23 FAIL
+fcntl23     1  TFAIL  :  fcntl23.c:140: fcntl(tfile_6336, F_SETLEASE, F_RDLCK) Failed, errno=22 : Invalid argument
+## fcntl23_64: as fcntl23
+## fcntl24 FAIL
+fcntl24     1  TFAIL  :  fcntl24.c:150: fcntl(tfile_3384, F_SETLEASE, F_WRLCK) Failed, errno=22 : Invalid argument
+## fcntl24_64: as fcntl24
+## fcntl25 FAIL
+fcntl25     1  TFAIL  :  fcntl25.c:151: fcntl(tfile_3508, F_SETLEASE, F_WRLCK) Failed, errno=22 : Invalid argument
+## fcntl25_64: as fcntl25
+## fcntl26 FAIL
+fcntl26     1  TFAIL  :  fcntl26.c:151: fcntl(tfile_5900, F_SETLEASE, F_WRLCK) Failed, errno=22 : Invalid argument
+## fcntl26_64: as fcntl26
+## fcntl27 FAIL
+fcntl27.c:37: TFAIL: fcntl(fd, F_SETLEASE, F_RDLCK) expected EAGAIN/EWOULDBLOCK: EINVAL (22)
+## fcntl27_64: as fcntl27
+## fcntl30 FAIL
+fcntl30.c:27: TFAIL: Expect: new pipe size (65536) >= requested size (1048576)
+## fcntl30_64: as fcntl30
+## fcntl31 FAIL
+fcntl31     1  TFAIL  :  fcntl31.c:268: fcntl F_SETSIG set SIG: 10 failed: TEST_ERRNO=SUCCESS(0): Success
+## fcntl31_64: as fcntl31
+## fcntl32 FAIL
+fcntl32     1  TFAIL  :  fcntl32.c:115: fcntl(F_SETLEASE, F_WRLCK) failed unexpectedly, expected errno is EBUSY or EAGAIN: TEST_ERRNO=EINVAL(22): Invalid argument
+fcntl32     2  TFAIL  :  fcntl32.c:115: fcntl(F_SETLEASE, F_WRLCK) failed unexpectedly, expected errno is EBUSY or EAGAIN: TEST_ERRNO=EINVAL(22): Invalid argument
+fcntl32     3  TFAIL  :  fcntl32.c:115: fcntl(F_SETLEASE, F_WRLCK) failed unexpectedly, expected errno is EBUSY or EAGAIN: TEST_ERRNO=EINVAL(22): Invalid argument
+fcntl32     4  TFAIL  :  fcntl32.c:115: fcntl(F_SETLEASE, F_WRLCK) failed unexpectedly, expected errno is EBUSY or EAGAIN: TEST_ERRNO=EINVAL(22): Invalid argument
+fcntl32     5  TFAIL  :  fcntl32.c:115: fcntl(F_SETLEASE, F_WRLCK) failed unexpectedly, expected errno is EBUSY or EAGAIN: TEST_ERRNO=EINVAL(22): Invalid argument
+fcntl32     6  TFAIL  :  fcntl32.c:115: fcntl(F_SETLEASE, F_WRLCK) failed unexpectedly, expected errno is EBUSY or EAGAIN: TEST_ERRNO=EINVAL(22): Invalid argument
+fcntl32     7  TFAIL  :  fcntl32.c:115: fcntl(F_SETLEASE, F_WRLCK) failed unexpectedly, expected errno is EBUSY or EAGAIN: TEST_ERRNO=EINVAL(22): Invalid argument
+## fcntl32_64: as fcntl32
+## fcntl37 FAIL
+fcntl37.c:51: TFAIL: F_SETPIPE_SZ failed expected EINVAL got: EPERM (1)
+fcntl37.c:45: TFAIL: F_SETPIPE_SZ succeed and return 32768
+## fcntl37_64: as fcntl37
+## fcntl40 SKIP
+tst_test.c:1080: TCONF: The test requires kernel 6.12 or newer
+## fcntl40_64: as fcntl40
+## fdatasync02 FAIL
+fdatasync02    2  TFAIL  :  fdatasync02.c:135: Unexpected results for file descriptor to a special file ; returned 0 (expected -1), errno 0 (expected 22)
+## fgetxattr03 SKIP
+fgetxattr03.c:53: TCONF: no xattr support in fs, mounted without user_xattr option or invalid namespace/name format
+## file_attr04 SKIP
+../../../../include/lapi/fs.h:134: TCONF: syscall(469) __NR_file_setattr not supported on your arch
+../../../../include/lapi/fs.h:124: TCONF: syscall(468) __NR_file_getattr not supported on your arch
+## fork06 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## fork09 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## fork14 FAIL
+winlinux: fork snapshot: failed to fill whole buffer
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## fstat02 FAIL
+fstat02.c:33: TFAIL: stat_buf.st_nlink (1) != NLINK (2)
+## fstat02_64: as fstat02
+## fstatat01 FAIL
+fstatat01    5  TFAIL  :  fstatat01.c:103: fstatat failed: TEST_ERRNO=SUCCESS(0): Success
+## fsync03 FAIL
+fsync03.c:66: TFAIL: fsync() returned unexpected value 0
+## ftruncate03 FAIL
+ftruncate03.c:58: TFAIL: ftruncate() failed unexpectedly, got EINVAL, expected: EIO (5)
+## ftruncate03_64: as ftruncate03
+## futex_cmp_requeue01 FAIL
+futex_cmp_requeue01.c:69: TFAIL: process 5488 wasn't woken up: ETIMEDOUT (110)
+futex_cmp_requeue01.c:69: TFAIL: process 3992 wasn't woken up: ETIMEDOUT (110)
+futex_cmp_requeue01.c:69: TFAIL: process 9660 wasn't woken up: ETIMEDOUT (110)
+futex_cmp_requeue01.c:69: TFAIL: process 10076 wasn't woken up: ETIMEDOUT (110)
+futex_cmp_requeue01.c:69: TFAIL: process 2180 wasn't woken up: ETIMEDOUT (110)
+futex_cmp_requeue01.c:69: TFAIL: process 9212 wasn't woken up: ETIMEDOUT (110)
+futex_cmp_requeue01.c:69: TFAIL: process 7696 wasn't woken up: ETIMEDOUT (110)
+## futex_cmp_requeue02 FAIL
+futex_cmp_requeue02.c:53: TFAIL: futex_cmp_requeue() succeeded unexpectedly
+## futex_wait03 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## futex_wait05 FAIL
+tst_timer_test.c:314: TFAIL: futex_wait() slept for too long
+## futex_waitv01 SKIP
+futex2test.h:42: TCONF: syscall(449) __NR_futex_waitv not supported on your arch
+## futex_waitv02 SKIP
+futex2test.h:42: TCONF: syscall(449) __NR_futex_waitv not supported on your arch
+## futex_waitv03 SKIP
+futex2test.h:42: TCONF: syscall(449) __NR_futex_waitv not supported on your arch
+## futex_wake02 FAIL
+futex_utils.h:46: TBROK: opendir(/proc/2708/task/) failed: ENOENT (2)
+tst_test.c:478: TINFO: Child process reported TBROK killing the test
+## futex_wake03 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## get_robust_list01 SKIP
+get_robust_list01    1  TCONF  :  get_robust_list01.c:97: syscall(274) __NR_get_robust_list not supported on your arch
+get_robust_list01    2  TCONF  :  get_robust_list01.c:97: Remaining cases not appropriate for configuration
+## getcpu01 FAIL
+getcpu01.c:84: TINFO: Error opening: /sys/devices/system/node :No such file or directory
+getcpu01.c:126: TFAIL: getcpu() returned wrong value expected cpuid:3, returned value cpuid: 0
+## getpeername01 FAIL
+getpeername01.c:90: TFAIL: getpeername(sockfd, tc->sockaddr, tc->addrlen) succeeded
+## getpriority02 FAIL
+getpriority02.c:45: TFAIL: getpriority(-1, 0) succeeds unexpectedly, returned 0
+getpriority02.c:45: TFAIL: getpriority(0, -1) succeeds unexpectedly, returned 0
+getpriority02.c:45: TFAIL: getpriority(1, -1) succeeds unexpectedly, returned 0
+getpriority02.c:45: TFAIL: getpriority(2, -1) succeeds unexpectedly, returned 0
+## getrandom05 FAIL
+getrandom05.c:49: TFAIL: flag is invalid succeeded
+## getrusage04 FAIL
+getrusage04    1  TFAIL  :  getrusage04.c:126: utime increased > 5000us:
+## getsockname01 FAIL
+getsockname01.c:49: TFAIL: invalid socket buffer succeeded
+getsockname01.c:49: TFAIL: invalid aligned salen succeeded
+getsockname01.c:49: TFAIL: invalid socklen succeeded
+## getsockopt01 FAIL
+getsockopt01.c:70: TFAIL: invalid level succeeded
+getsockopt01.c:70: TFAIL: not supported option name (UDP) succeeded
+getsockopt01.c:70: TFAIL: invalid option name (IP) succeeded
+prctl03.c:45: TFAIL: prctl(PR_GET_CHILD_SUBREAPER) failed: EINVAL (22)
+prctl03.c:108: TFAIL: wait() failed to get orphaned process: ECHILD (10)
+prctl03.c:115: TFAIL: didn't receive SIGCHLD from orphaned process
+prctl03.c:88: TFAIL: PPID of orphaned process was not reparented
+## gettimeofday01 FAIL
+gettimeofday01.c:34: TFAIL: tst_syscall(__NR_gettimeofday, tc->tv, tc->tz) succeeded
+## getxattr01 SKIP
+getxattr01.c:72: TCONF: no xattr support in fs, mounted without user_xattr option or invalid namespace/name format
+## inotify01 FAIL
+inotify01.c:111: TFAIL: get event: wd=1 mask=10 (expected 1) cookie=0 len=0
+inotify01.c:111: TFAIL: get event: wd=1 mask=20 (expected 10) cookie=0 len=0
+inotify01.c:111: TFAIL: get event: wd=1 mask=02 (expected 20) cookie=0 len=0
+inotify01.c:111: TFAIL: get event: wd=1 mask=08 (expected 2) cookie=0 len=0
+inotify01.c:121: TFAIL: didn't get event: mask=08
+## inotify02 FAIL
+inotify02.c:95: TBROK: unlink(test_file2) failed: ENOENT (2)
+tst_tmpdir.c:339: TWARN: tst_rmdir: rmobj(/tmp/LTP_ino0QxYib) failed: unlinkat(/tmp/LTP_ino0QxYib) failed; errno=2: ENOENT
+## inotify04 FAIL
+inotify04.c:145: TFAIL: got event: wd=1 mask=40000400 (expected 400) cookie=0 len=0 name="" (expected "") 0
+## inotify05 FAIL
+inotify05.c:100: TFAIL: overflow event is not last
+## inotify09 HANG
+  | ../../../../include/tst_fuzzy_sync.h:295: TINFO: end_a - end_b    : { avg = -20955ns, avg_dev =   338ns, dev_ratio = 0.02 }
+  | ../../../../include/tst_fuzzy_sync.h:295: TINFO: spins            : { avg = 12747  , avg_dev =   237  , dev_ratio = 0.02 }
+  | Killed
+## inotify11 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## inotify12 FAIL
+inotify12.c:82: TFAIL: Could not parse inotify fdinfo
+inotify12.c:134: TFAIL: Got unexpected 2nd event
+## ioctl01 FAIL
+rt_sigaction03    1  TFAIL  :  rt_sigaction03.c:129: rt_sigaction call succeeded: result = 0 got error 22:but expected  22
+rt_sigaction03    2  TFAIL  :  rt_sigaction03.c:129: rt_sigaction call succeeded: result = 0 got error 22:but expected  22
+rt_sigaction03    3  TFAIL  :  rt_sigaction03.c:129: rt_sigaction call succeeded: result = 0 got error 22:but expected  22
+rt_sigaction03    4  TFAIL  :  rt_sigaction03.c:129: rt_sigaction call succeeded: result = 0 got error 22:but expected  22
+rt_sigaction03    5  TFAIL  :  rt_sigaction03.c:129: rt_sigaction call succeeded: result = 0 got error 22:but expected  22
+rt_sigaction03    6  TFAIL  :  rt_sigaction03.c:129: rt_sigaction call succeeded: result = 0 got error 22:but expected  22
+rt_sigaction03    7  TFAIL  :  rt_sigaction03.c:129: rt_sigaction call succeeded: result = 0 got error 22:but expected  22
+## ioctl07 FAIL
+ioctl07.c:27: TBROK: ioctl(3,((((2U) << (((0+8)+8)+14)) | ((('R')) << (0+8)) | (((0x00)) << 0) | ((((sizeof(int)))) << ((0+8)+8)))),...) failed: ENOTTY (25)
+## ioctl10 SKIP
+ioctl10.c:175: TCONF: This system does not provide support for ioctl(PROCMAP_QUERY)
+## ioctl_ns02 FAIL
+ioctl_ns02.c:26: TCONF: namespace not available
+ioctl_ns02.c:33: TBROK: open(/proc/self/ns/uts,0,0000) failed: ENOENT (2)
+## ioctl_ns03 FAIL
+ioctl_ns03.c:25: TCONF: namespace not available
+ioctl_ns03.c:32: TBROK: open(/proc/self/ns/uts,0,0000) failed: ENOENT (2)
+## ioctl_ns04 FAIL
+ioctl_ns04.c:25: TCONF: namespace not available
+ioctl_ns04.c:32: TBROK: open(/proc/self/ns/user,0,0000) failed: ENOENT (2)
+## ioctl_ns06 FAIL
+ioctl_ns06.c:34: TCONF: namespace not available
+ioctl_ns06.c:64: TBROK: open(/proc/self/ns/user,0,0000) failed: ENOENT (2)
+## ioctl_pidfd01 SKIP
+ioctl_pidfd01.c:47: TCONF: PIDFD_INFO_EXIT is not supported by ioctl()
+## ioprio_get01 SKIP
+ioprio.h:22: TCONF: syscall(252) __NR_ioprio_get not supported on your arch
+## ioprio_set01 SKIP
+ioprio.h:22: TCONF: syscall(252) __NR_ioprio_get not supported on your arch
+## ioprio_set02 SKIP
+ioprio.h:27: TCONF: syscall(251) __NR_ioprio_set not supported on your arch
+## ioprio_set03 SKIP
+ioprio.h:27: TCONF: syscall(251) __NR_ioprio_set not supported on your arch
+## kcmp01 SKIP
+../../../../include/lapi/kcmp.h:36: TCONF: syscall(312) __NR_kcmp not supported on your arch
+## kcmp02 SKIP
+../../../../include/lapi/kcmp.h:36: TCONF: syscall(312) __NR_kcmp not supported on your arch
+## kcmp03 SKIP
+../../../../include/lapi/kcmp.h:36: TCONF: syscall(312) __NR_kcmp not supported on your arch
+## keyctl01 SKIP
+../../../../include/lapi/keyctl.h:54: TCONF: syscall(250) __NR_keyctl not supported on your arch
+## keyctl03 SKIP
+../../../../include/lapi/keyctl.h:29: TCONF: syscall(248) __NR_add_key not supported on your arch
+## keyctl04 SKIP
+../../../../include/lapi/keyctl.h:54: TCONF: syscall(250) __NR_keyctl not supported on your arch
+## keyctl05 SKIP
+../../../../include/lapi/keyctl.h:54: TCONF: syscall(250) __NR_keyctl not supported on your arch
+## keyctl06 SKIP
+../../../../include/lapi/keyctl.h:29: TCONF: syscall(248) __NR_add_key not supported on your arch
+## keyctl08 SKIP
+../../../../include/lapi/keyctl.h:54: TCONF: syscall(250) __NR_keyctl not supported on your arch
+## kill05 FAIL
+kill05.c:65: TFAIL: kill succeeded unexpectedly
+## kill11 FAIL
+kill11.c:84: TFAIL: core dump bit not set for SIGQUIT
+kill11.c:84: TFAIL: core dump bit not set for SIGILL
+kill11.c:84: TFAIL: core dump bit not set for SIGTRAP
+kill11.c:84: TFAIL: core dump bit not set for SIGIOT/SIGABRT
+kill11.c:84: TFAIL: core dump bit not set for SIGBUS
+kill11.c:84: TFAIL: core dump bit not set for SIGFPE
+## link05 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## linkat01 FAIL
+linkat01   20  TFAIL  :  linkat01.c:276: linkat failed unexpectedly; expected 18 - Invalid cross-device link: TEST_ERRNO=EPERM(1): Operation not permitted
+linkat01   22  TFAIL  :  linkat01.c:274: linkat succeeded unexpectedly
+## listmount03 SKIP
+tst_test.c:1080: TCONF: The test requires kernel 6.8 or newer
+## listmount04 SKIP
+tst_test.c:1080: TCONF: The test requires kernel 6.11 or newer
+## lseek11 SKIP
+lseek11.c:138: TCONF: filesystem maybe use generic_file_llseek(), not support real SEEK_DATA/SEEK_HOLE
+## lsm_list_modules01 SKIP
+tst_test.c:1080: TCONF: The test requires kernel 6.8 or newer
+## lstat02 FAIL
+lstat02.c:74: TFAIL: lstat() failed unexpectedly; expected: EFAULT - got: ENOENT (2)
+## lstat02_64: as lstat02
+## madvise02 FAIL
+madvise02.c:178: TFAIL: madvise succeeded unexpectedly
+madvise02.c:163: TCONF: MADV_WILLNEED is not supported
+madvise02.c:172: TFAIL: MADV_WIPEONFORK shared_anon failed unexpectedly; expected - 22 : 513: ENOMEM (12)
+## madvise10 FAIL
+madvise10.c:81: TFAIL: In PID 5292, addr[1] = 0x01, expected[1] = 0x00
+madvise10.c:81: TFAIL: In PID 5012, addr[1] = 0x01, expected[1] = 0x00
+## madvise12 SKIP
+tst_test.c:1080: TCONF: The test requires kernel 6.13 or newer
+## membarrier01 FAIL
+tst_test.c:1721: TBROK: Test 0 haven't reported results!
+## memfd_create01 FAIL
+memfd_create01.c:26: TFAIL: fd 3 doesn't have expected seals (0 expected 10)
+## memfd_create02 FAIL
+memfd_create02.c:78: TFAIL: test 'invalid name fail 1'
+## memfd_create04 SKIP
+memfd_create04.c:88: TCONF: Huge page is not supported
+recvmsg01.c:305: TBROK: connect(3, 0.0.0.0:50568, 16) failed: EADDRNOTAVAIL (99)
+## mincore02 FAIL
+mincore02.c:47: TBROK: mmap((nil),16384,PROT_READ | PROT_WRITE | PROT_EXEC(7),1,3,0) failed: EACCES (13)
+## mincore03 FAIL
+mincore03.c:68: TFAIL: mincore reports resident pages as 3, but expected 0
+## mknod01 FAIL
+mknod01.c:37: TFAIL: mknod(PATH, 20777, 259) failed: EPERM (1)
+mknod01.c:40: TBROK: unlink(test_node) failed: ENOENT (2)
+## mlock05 FAIL
+mlock05.c:30: TBROK: fopen(/proc/self/smaps,r) failed: ENOENT (2)
+## mlock201 FAIL
+mlock201.c:117: TFAIL: VmLck showed wrong 0 pages, expected 1
+mlock201.c:117: TFAIL: VmLck showed wrong 0 pages, expected 8
+mlock201.c:117: TFAIL: VmLck showed wrong 0 pages, expected 3
+mlock201.c:117: TFAIL: VmLck showed wrong 0 pages, expected 2
+mlock201.c:117: TFAIL: VmLck showed wrong 0 pages, expected 5
+## mlock203 FAIL
+mlock203.c:48: TFAIL: mlock2(MLOCK_ONFAULT) locked 0 size, expected 4096
+## mmap03 FAIL
+mmap03.c:37: TBROK: mmap((nil),4096,PROT_EXEC(4),1,3,0) failed: EACCES (13)
+tst_test.c:478: TINFO: Child process reported TBROK killing the test
+## mmap04 FAIL
+mmap04.c:59: TBROK: mmap(0x300000011000,4096,PROT_NONE(0),50,-1,0) failed: ENOMEM (12)
+## mmap06 FAIL
+mmap06.c:57: TFAIL: mmap(NULL, tc->length, tc->prot, tc->flags, fd, 0) succeeded
+mmap06.c:57: TFAIL: mmap(NULL, tc->length, tc->prot, tc->flags, fd, 0) expected EINVAL: EACCES (13)
+## mmap08 FAIL
+mmap08.c:28: TFAIL: mmap(NULL, page_sz, PROT_WRITE, MAP_FILE | MAP_SHARED, fd, 0) expected EBADF: EINVAL (22)
+## mmap09 FAIL
+mmap09.c:41: TFAIL: ftruncate mmaped file to a smaller size failed: EIO (5)
+mmap09.c:41: TFAIL: ftruncate mmaped file to 0 size failed: EIO (5)
+## mmap12 FAIL
+mmap12.c:47: TFAIL: pen dev pagemap failed: ENOENT (2)
+## mmap14 FAIL
+mmap14.c:63: TFAIL: Expected 1024K locked, get 0K locked
+## mmap18 FAIL
+mmap18.c:163: TFAIL: Child: killed by SIGSEGV
+## mmap20 FAIL
+mmap20.c:46: TFAIL: mmap() is successful, but it should have failed: ENOENT (2)
+## mprotect01 FAIL
+mprotect01    3  TFAIL  :  mprotect01.c:104: call succeeded unexpectedly
+## mq_notify01 FAIL
+/src/testcases/kernel/syscalls/mq_notify/../utils/mq.h:51: TBROK: mq_open(/test_mqueue_7992,194,0700,(nil)) failed: ENOSYS (38)
+## mq_notify02 FAIL
+mq_notify02.c:28: TFAIL: mq_notify(0, &(test->sevp)) expected EINVAL: ENOSYS (38)
+## mq_notify03 FAIL
+mq_notify03.c:78: TBROK: mq_open(/ltp_mq_notify03,194,0600,0x1ffffffc5930) failed: ENOSYS (38)
+## mq_timedreceive01 FAIL
+/src/testcases/kernel/syscalls/mq_timedreceive/../utils/mq.h:51: TBROK: mq_open(/test_mqueue_6772,194,0700,(nil)) failed: ENOSYS (38)
+## mq_timedsend01 FAIL
+/src/testcases/kernel/syscalls/mq_timedsend/../utils/mq.h:51: TBROK: mq_open(/test_mqueue_8188,194,0700,(nil)) failed: ENOSYS (38)
+## mq_unlink01 FAIL
+mq_unlink01.c:85: TBROK: mq_open(/test_mqueue_1544,194,0700,(nil)) failed: ENOSYS (38)
+## mremap01 FAIL
+mremap01    1  TFAIL  :  mremap01.c:117: mremap failed: errno=ENOMEM(12): Cannot allocate memory
+mremap01    2  TBROK  :  mremap01.c:231: munmap failed: errno=EINVAL(22): Invalid argument
+mremap01    3  TBROK  :  tst_sig.c:232: unexpected signal SIGIOT/SIGABRT(6) received (pid = 8200).
+mremap01    4  TBROK  :  mremap01.c:231: munmap failed: errno=EINVAL(22): Invalid argument
+mremap01    5  TBROK  :  tst_sig.c:232: unexpected signal SIGIOT/SIGABRT(6) received (pid = 8200).
+mremap01    6  TBROK  :  mremap01.c:231: munmap failed: errno=EINVAL(22): Invalid argument
+mremap01    7  TBROK  :  tst_sig.c:232: unexpected signal SIGIOT/SIGABRT(6) received (pid = 8200).
+## mremap03 FAIL
+winlinux: fatal access violation 0xc0000005 at rip=0x7ffcba65dc9d (exe+0x65b03dc9d) rsp=0x7cfc1fafb8 info=[0x0, 0x1fffff6c5000]
+## mremap05 FAIL
+mremap05    4  TFAIL  :  mremap05.c:155: mremap #1 ret: 0xffffffffffffffff, expected: 0x1fffff6c4000
+mremap05    5  TFAIL  :  mremap05.c:155: mremap #2 ret: 0xffffffffffffffff, expected: 0x1fffff6c4000
+## mremap06 FAIL
+mremap06.c:75: TBROK: mremap() failed
+## mseal01 SKIP
+mseal01.c:40: TCONF: syscall(462) __NR_mseal not supported on your arch
+## mseal02 SKIP
+mseal02.c:47: TCONF: syscall(462) __NR_mseal not supported on your arch
+## msgctl06 SKIP
+msgctl06.c:154: TCONF: kernel doesn't support MSG_STAT_ANY
+## msgrcv05 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## msgrcv06 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## msgrcv07 FAIL
+msgrcv07.c:129: TFAIL: msgrcv(0, MSG_COPY) failed: EINVAL (22)
+## msgsnd05 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## msgsnd06 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## msync03 FAIL
+msync03     1  TFAIL  :  msync03.c:141: msync succeeded unexpectedly
+## munlockall01 FAIL
+munlockall01.c:30: TBROK: Locked memory after mlockall() should be > 0
+## name_to_handle_at03 FAIL
+name_to_handle_at03.c:64: TFAIL: test-file: name_to_handle_at() failed: ENOSYS (38)
+name_to_handle_at03.c:64: TFAIL: unexportable-file: name_to_handle_at() failed: ENOSYS (38)
+name_to_handle_at03.c:73: TFAIL: test-file-connectable: name_to_handle_at() should fail with errno EINVAL: ENOSYS (38)
+## nanosleep01 FAIL
+tst_timer_test.c:314: TFAIL: nanosleep() slept for too long
+## nftw01 FAIL
+nftw01     25  TFAIL  :  lib.c:125: nftw failed: errno should be 36 but is 2
+nftw01     26  TFAIL  :  tools.c:267: Test failed
+## nftw6401 FAIL
+nftw6401   25  TFAIL  :  lib64.c:125: nftw64 failed: errno should be 36 but is 2
+nftw6401   26  TFAIL  :  tools64.c:267: Test failed
+## nice02 FAIL
+nice02.c:42: TFAIL: Process priority 0, expected 19
+## nice03 FAIL
+nice03.c:46: TFAIL: Process priority 0, expected 2
+## nice04 FAIL
+nice04.c:24: TFAIL: nice(-10) succeded unexpectedly (returned 0)
+## open02 FAIL
+open02.c:47: TFAIL: open() unprivileged O_RDONLY | O_NOATIME succeeded
+## open04 HANG
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## open08 FAIL
+open08.c:50: TFAIL: O_RDWR expected ENAMETOOLONG: ENOENT (2)
+## open11 FAIL
+open11.c:300: TBROK: mknod() failed: EPERM (1)
+## open13 FAIL
+open13.c:76: TFAIL: read() on original FD succeeded
+open13.c:78: TFAIL: read() on duplicated FD succeeded
+open13.c:76: TFAIL: fchmod() on original FD succeeded
+open13.c:78: TFAIL: fchmod() on duplicated FD succeeded
+open13.c:76: TFAIL: fchown() on original FD succeeded
+open13.c:78: TFAIL: fchown() on duplicated FD succeeded
+open13.c:76: TFAIL: ioctl() on original FD expected EBADF: ENOTTY (25)
+## openat03 SKIP
+openat03    1  TCONF  :  openat03.c:56: O_TMPFILE not supported
+openat03    2  TCONF  :  openat03.c:56: Remaining cases not appropriate for configuration
+## openat201 SKIP
+../../../../include/lapi/openat2.h:53: TCONF: syscall(437) __NR_openat2 not supported on your arch
+## openat203 SKIP
+../../../../include/lapi/openat2.h:53: TCONF: syscall(437) __NR_openat2 not supported on your arch
+## pause01 FAIL
+## personality01 FAIL
+personality01.c:60: TFAIL: Expect: PER_LINUX_32BIT personality is set
+personality01.c:60: TFAIL: Expect: PER_SVR4 personality is set
+personality01.c:60: TFAIL: Expect: PER_SVR3 personality is set
+personality01.c:60: TFAIL: Expect: PER_SCOSVR3 personality is set
+personality01.c:60: TFAIL: Expect: PER_OSR5 personality is set
+personality01.c:60: TFAIL: Expect: PER_WYSEV386 personality is set
+personality01.c:60: TFAIL: Expect: PER_ISCR4 personality is set
+## pidfd_getfd01 FAIL
+pidfd_getfd01.c:37: TBROK: tst_checkpoint_wait(0, 10000) failed: ETIMEDOUT (110)
+tst_test.c:478: TINFO: Child process reported TBROK killing the test
+## pidfd_getfd02 FAIL
+pidfd_getfd02.c:96: TFAIL: pidfd_getfd(-1, 0, 0) with invalid pidfd expected EBADF: EPERM (1)
+pidfd_getfd02.c:96: TFAIL: pidfd_getfd(3, -1, 0) with invalid targetfd expected EBADF: EPERM (1)
+pidfd_getfd02.c:96: TFAIL: pidfd_getfd(3, 0, 1) with invalid flags expected EINVAL: EPERM (1)
+pidfd_getfd02.c:91: TFAIL: pidfd_getfd(4, 0, 0) with the process referred to by pidfd doesn't exist expected ESRCH: EPERM (1)
+## pidfd_send_signal01 FAIL
+pidfd_send_signal01.c:59: TFAIL: pidfd_send_signal() failed: EINVAL (22)
+## pidfd_send_signal02 FAIL
+pidfd_send_signal02.c:55: TFAIL: pidfd_send_signal() did not fail with EBADF but: EINVAL (22)
+pidfd_send_signal02.c:55: TFAIL: pidfd_send_signal() did not fail with EPERM but: EINVAL (22)
+## pipe06 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## pipe07 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## pipe12 FAIL
+pipe12.c:71: TFAIL: write expected 65536 bytes, got 0 bytes
+## pipe13 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## pipe15 FAIL
+pipe15.c:53: TBROK: Failed to open FILE '/proc/sys/fs/pipe-user-pages-soft' for reading: ENOENT (2)
+## pipe2_04 FAIL
+pipe2_04.c:82: TFAIL: Pipe size (65536) must be page size (4096)
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## pipeio_1 HANG
+  | pipeio      0  TINFO  :  Using /tmp/LTP_pipe5oJy5 as tmpdir (overlayfs filesystem)
+  | Killed
+## pipeio_2 HANG
+  | pipeio      0  TINFO  :  Using /tmp/LTP_pipRwl1JS as tmpdir (overlayfs filesystem)
+  | Killed
+## pipeio_4 FAIL
+pipeio_4    1  TFAIL  :  pipeio.c:600: FAIL data error on byte 96; rd# 341, sz= 4090, sys pipe,  empty_reads= 0, err= 1
+pipeio_4    2  TFAIL  :  pipeio.c:157: 1 data errors on pipe, read size = 4090, sys pipe, 
+pipeio_4    0  TWARN  :  pipeio.c:175: Timed out waiting for child processes to exit
+Couldn't lower the semaphore 1pipeio_4    1  TBROK  :  tst_sig.c:232: unexpected signal SIGPIPE(13) received (pid = 1048).
+pipeio_4    2  TBROK  :  tst_sig.c:232: Remaining cases broken
+pipeio_4    0  TWARN  :  tst_tmpdir.c:339: tst_rmdir: rmobj(/tmp/LTP_pipWpK8Bu) failed: unlinkat(/tmp/LTP_pipWpK8Bu) failed; errno=2: ENOENT
+pipeio_4    1  TBROK  :  tst_sig.c:232: unexpected signal SIGPIPE(13) received (pid = 924).
+## pipeio_5 HANG
+  | pipeio      0  TINFO  :  Using /tmp/LTP_pipej8Ovw as tmpdir (overlayfs filesystem)
+  | pipeio_5    0  TINFO  :  adjusting i/o size to 4096, and # of writes to 13
+  | Killed
+## pipeio_7 HANG
+  | pipeio      0  TINFO  :  Using /tmp/LTP_pipfXRiG4 as tmpdir (overlayfs filesystem)
+  | pipeio_7    0  TINFO  :  adjusting i/o size to 4096, and # of writes to 13
+  | Killed
+## poll02 FAIL
+tst_timer_test.c:314: TFAIL: poll() slept for too long
+## poll03 FAIL
+poll03.c:37: TFAIL: Expect: (pfd.revents & ~POLLHUP) == 0
+## posix_fadvise02 FAIL
+posix_fadvise02.c:38: TFAIL: call succeeded unexpectedly
+## posix_fadvise02_64: as posix_fadvise02
+## posix_fadvise03 FAIL
+posix_fadvise03.c:82: TFAIL: call succeeded unexpectedly
+## posix_fadvise03_64: as posix_fadvise03
+## posix_fadvise04 FAIL
+posix_fadvise04.c:38: TFAIL: call succeeded unexpectedly
+## posix_fadvise04_64: as posix_fadvise04
+## prctl02 FAIL
+prctl02.c:155: TFAIL: prctl() succeeded unexpectedly
+prctl02.c:165: TFAIL: prctl() failed unexpectedly, expected EFAULT: EACCES (13)
+prctl02.c:165: TFAIL: prctl() failed unexpectedly, expected EINVAL: SUCCESS (0)
+prctl02.c:133: TCONF: prctl() doesn't support this option, skip it
+## prctl03 FAIL
+rt_sigprocmask02    1  TFAIL  :  rt_sigprocmask02.c:110: Call to rt_sigprocmask() succeeded, but should failed: TEST_ERRNO=SUCCESS(0): Success
+## prctl05 FAIL
+prctl05.c:67: TBROK: Failed to open FILE '/proc/self/task/3652/comm' for reading: ENOENT (2)
+## prctl08 FAIL
+prctl08.c:117: TCONF: proc doesn't support timerslack_ns interface
+prctl08.c:69: TFAIL: Min prctl(PR_GET_TIMERSLACK) expected 1 got 50000
+prctl08.c:69: TFAIL: Middle prctl(PR_GET_TIMERSLACK) expected 70000 got 50000
+prctl08.c:69: TFAIL: Max prctl(PR_GET_TIMERSLACK) expected 2147483647 got 50000
+prctl08.c:92: TFAIL: Child process current_value is 50000, default value is 50000, the parent current value is 70000
+## prctl09 FAIL
+tst_timer_test.c:314: TFAIL: prctl() slept for too long
+## prctl10 FAIL
+prctl10.c:72: TFAIL: prctl(PR_SET_TSC, tc->read_stat) failed: EINVAL (22)
+prctl10.c:73: TFAIL: prctl(PR_GET_TSC, &tsc_val) failed: EINVAL (22)
+prctl10.c:78: TFAIL: current state is [not set](0), expect PR_TSC_ENABLE(1)
+prctl10.c:78: TFAIL: current state is [not set](0), expect PR_TSC_SIGSEGV(2)
+prctl10.c:95: TFAIL: Test PR_TSC_SIGSEGV failed
+## pread02 FAIL
+pread02.c:42: TFAIL: pread(3, 1024, 0) file descriptor is a PIPE or FIFO succeeded
+pread02.c:42: TFAIL: pread(5, 1024, -1) specified offset is negative expected EINVAL: EIO (5)
+## pread02_64: as pread02
+## preadv02 FAIL
+preadv02.c:81: TFAIL: preadv() failed unexpectedly, expected EINVAL: EFAULT (14)
+preadv02.c:81: TFAIL: preadv() failed unexpectedly, expected EINVAL: EIO (5)
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## preadv02_64: as preadv02
+## preadv202 FAIL
+preadv202.c:83: TFAIL: preadv2() failed unexpectedly, expected EINVAL: EFAULT (14)
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## preadv202_64: as preadv202
+## process_vm_readv01 SKIP
+process_vm01.c:72: TCONF: syscall(310) __NR_process_vm_readv not supported on your arch
+## process_vm_writev01 SKIP
+process_vm01.c:81: TCONF: syscall(311) __NR_process_vm_writev not supported on your arch
+## prot_hsymlinks FAIL
+userdel: hsym mail spool (/var/mail/hsym) not found
+userdel: hsym home directory (/home/hsym) not found
+prot_hsymlinks    1  TBROK  :  prot_hsymlinks.c:297: Failed to open FILE '/proc/sys/fs/protected_hardlinks' for reading: errno=ENOENT(2): No such file or directory
+prot_hsymlinks    2  TBROK  :  prot_hsymlinks.c:297: Remaining cases broken
+prot_hsymlinks    0  TWARN  :  tst_tmpdir.c:320: tst_rmdir: TESTDIR was NULL; no removal attempted
+## pselect01 FAIL
+tst_timer_test.c:314: TFAIL: pselect() slept for too long
+## pselect01_64: as pselect01
+## pselect02 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## pselect02_64: as pselect02
+## ptrace01 FAIL
+ptrace01.c:72: TWARN: ptrace() failed in child
+ptrace01.c:106: TFAIL: Test Failed
+ptrace01.c:111: TBROK: waitpid(9284,0x1ffffffc586c,0) failed: ECHILD (10)
+## ptrace02 FAIL
+ptrace02.c:47: TFAIL: ptrace() expected EPERM, but got: ENOSYS (38)
+## ptrace03 FAIL
+ptrace03.c:57: TFAIL: ptrace() failed unexpectedly, expected ESRCH: ENOSYS (38)
+ptrace03.c:47: TBROK: ptrace() failed: ENOSYS (38)
+tst_test.c:478: TINFO: Child process reported TBROK killing the test
+## ptrace05 FAIL
+ptrace05.c:28: TFAIL: ptrace(PTRACE_TRACEME, 0, NULL, NULL) failed: ENOSYS (38)
+ptrace05.c:58: TFAIL: Didn't stop as expected. Child killed by SIGHUP
+ptrace05.c:65: TBROK: ptrace() failed: ENOSYS (38)
+## ptrace06 FAIL
+ptrace06.c:180: TBROK: ptrace() failed: ENOSYS (38)
+tst_test.c:478: TINFO: Child process reported TBROK killing the test
+## ptrace07 FAIL
+ptrace07.c:122: TBROK: PTRACE_ATTACH failed: ENOSYS (38)
+## ptrace08 FAIL
+ptrace08.c:81: TBROK: ptrace() failed: ENOSYS (38)
+## ptrace09 FAIL
+ptrace09.c:30: TBROK: ptrace() failed: ENOSYS (38)
+tst_test.c:478: TINFO: Child process reported TBROK killing the test
+## ptrace10 FAIL
+ptrace10.c:47: TBROK: ptrace() failed: ENOSYS (38)
+## pwrite02 FAIL
+pwrite02.c:71: TFAIL: pwrite(4, 1024, 0) succeeded
+pwrite02.c:71: TFAIL: pwrite(5, 1024, -1) succeeded
+## pwrite02_64: as pwrite02
+## pwritev02 FAIL
+pwritev02.c:77: TFAIL: pwritev() failed unexpectedly, expected EINVAL: EFAULT (14)
+pwritev02.c:77: TFAIL: pwritev() failed unexpectedly, expected EINVAL: SUCCESS (0)
+pwritev02.c:77: TFAIL: pwritev() failed unexpectedly, expected ESPIPE: SUCCESS (0)
+## pwritev02_64: as pwritev02
+## pwritev202 FAIL
+pwritev202.c:83: TFAIL: pwritev2() failed unexpectedly, expected EINVAL: EFAULT (14)
+pwritev202.c:83: TFAIL: pwritev2() failed unexpectedly, expected ESPIPE: EBADF (9)
+## pwritev202_64: as pwritev202
+## readahead01 FAIL
+readahead01.c:34: TFAIL: readahead() with fd = -1 succeeded
+readahead01.c:41: TFAIL: readahead() with invalid fd succeeded
+readahead01.c:62: TFAIL: readahead() on O_PATH file succeeded
+readahead01.c:62: TFAIL: readahead() on directory succeeded
+readahead01.c:62: TFAIL: readahead() on /dev/zero succeeded
+readahead01.c:62: TFAIL: readahead() on pipe read end succeeded
+readahead01.c:62: TFAIL: readahead() on pipe write end succeeded
+## readlinkat01 FAIL
+readlinkat01.c:72: TBROK: open(readlink_symlink,2228224,0000) failed: ELOOP (40)
+## readv02 FAIL
+readv02.c:72: TFAIL: readv(3, 0x10000003c0c0, 1) expected EINVAL: EFAULT (14)
+## recv01 FAIL
+recv01      3  TBROK  :  recv01.c:181: connect failed: errno=EADDRNOTAVAIL(99): Cannot assign requested address
+recv01      4  TBROK  :  recv01.c:181: Remaining cases broken
+## recvfrom01 FAIL
+recvfrom01    3  TBROK  :  recvfrom01.c:205: connect failed: errno=EADDRNOTAVAIL(99): Cannot assign requested address
+recvfrom01    4  TBROK  :  recvfrom01.c:205: Remaining cases broken
+## recvmmsg01 FAIL
+recvmmsg01.c:86: TFAIL: recvmmsg() negative seconds in timeout succeeded
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## recvmsg01 FAIL
+## remap_file_pages01 FAIL
+remap_file_pages01    1  TFAIL  :  remap_file_pages01.c:174: remap_file_pages error for page=0x300000000000, remap_sz=8192, window_pages=14: errno=ENOSYS(38): Function not implemen
+remap_file_pages01    2  TFAIL  :  remap_file_pages01.c:174: remap_file_pages error for page=0x300000002000, remap_sz=8192, window_pages=12: errno=ENOSYS(38): Function not implemen
+remap_file_pages01    0  TWARN  :  tst_tmpdir.c:339: tst_rmdir: rmobj(/tmp/LTP_remkT1mYn) failed: unlinkat(/tmp/LTP_remkT1mYn) failed; errno=2: ENOENT
+remap_file_pages01    3  TFAIL  :  remap_file_pages01.c:174: remap_file_pages error for page=0x300000004000, remap_sz=8192, window_pages=10: errno=ENOSYS(38): Function not implemen
+remap_file_pages01    4  TFAIL  :  remap_file_pages01.c:174: remap_file_pages error for page=0x300000006000, remap_sz=8192, window_pages=8: errno=ENOSYS(38): Function not implement
+## remap_file_pages02 SKIP
+remap_file_pages02.c:79: TCONF: syscall(216) __NR_remap_file_pages not supported on your arch
+## removexattr01 SKIP
+removexattr01    1  TCONF  :  removexattr01.c:77: no xattr support in fs or mounted without user_xattr option
+removexattr01    2  TCONF  :  removexattr01.c:77: Remaining cases not appropriate for configuration
+## removexattr02 SKIP
+removexattr02    1  TCONF  :  removexattr02.c:89: No xattr support in fs or mount without user_xattr option
+removexattr02    2  TCONF  :  removexattr02.c:89: Remaining cases not appropriate for configuration
+## renameat201 FAIL
+renameat201    2  TFAIL  :  renameat201.c:149: renameat2() failed unexpectedly: TEST_ERRNO=EINVAL(22): Invalid argument
+renameat201    3  TFAIL  :  renameat201.c:159: renameat2() got unexpected return value: expected: 2 - ENOENT: TEST_ERRNO=EINVAL(22): Invalid argument
+## renameat202 FAIL
+renameat202    1  TFAIL  :  renameat202.c:128: renameat2() failed unexpectedly: TEST_ERRNO=EINVAL(22): Invalid argument
+## request_key01 SKIP
+../../../../include/lapi/keyctl.h:29: TCONF: syscall(248) __NR_add_key not supported on your arch
+## request_key02 SKIP
+../../../../include/lapi/keyctl.h:29: TCONF: syscall(248) __NR_add_key not supported on your arch
+## request_key03 SKIP
+../../../../include/lapi/keyctl.h:54: TCONF: syscall(250) __NR_keyctl not supported on your arch
+## request_key04 SKIP
+../../../../include/lapi/keyctl.h:54: TCONF: syscall(250) __NR_keyctl not supported on your arch
+## request_key05 SKIP
+request_key05.c:29: TCONF: syscall(249) __NR_request_key not supported on your arch
+## request_key06 SKIP
+../../../../include/lapi/keyctl.h:38: TCONF: syscall(249) __NR_request_key not supported on your arch
+## rt_sigaction03 FAIL
+## rt_sigprocmask02 FAIL
+## rt_sigqueueinfo01 SKIP
+rt_sigqueueinfo.h:14: TCONF: syscall(129) __NR_rt_sigqueueinfo not supported on your arch
+## rt_sigqueueinfo02 SKIP
+pipe2_04.c:50: TFAIL: Child process is not blocked
+## rt_tgsigqueueinfo01 SKIP
+rt_tgsigqueueinfo01.c:50: TCONF: syscall(297) __NR_rt_tgsigqueueinfo not supported on your arch
+## sched_get_priority_max02 FAIL
+sched_get_priority_max02.c:21: TFAIL: tst_syscall(__NR_sched_get_priority_max, SCHED_INVALID) succeeded
+## sched_get_priority_min02 FAIL
+sched_get_priority_min02.c:21: TFAIL: tst_syscall(__NR_sched_get_priority_min, SCHED_INVALID) succeeded
+## sched_getaffinity01 FAIL
+sched_getaffinity01.c:26: TFAIL: sched_getaffinity() returned 0, expected -1
+## sched_getattr02 FAIL
+sched_getattr02.c:43: TFAIL: sched_getattr(4194304, ..., 48, 0) expected ESRCH: ENOSYS (38)
+sched_getattr02.c:43: TFAIL: sched_getattr(0, ..., 48, 0) expected EINVAL: ENOSYS (38)
+sched_getattr02.c:43: TFAIL: sched_getattr(0, ..., 47, 0) expected EINVAL: ENOSYS (38)
+sched_getattr02.c:43: TFAIL: sched_getattr(0, ..., 48, 1000) expected EINVAL: ENOSYS (38)
+## sched_getparam01 FAIL
+sched_getparam01.c:47: TFAIL: sched_getparam(0) got wrong sched_priority 100, expected 0
+sched_getparam01.c:47: TFAIL: sched_getparam(2568) got wrong sched_priority 100, expected 0
+sched_getparam01.c:47: TFAIL: sched_getparam(6004) got wrong sched_priority 100, expected 0
+## sched_getparam03 FAIL
+sched_getparam03.c:42: TFAIL: sched_getparam() with non-existing pid succeeded
+sched_getparam03.c:42: TFAIL: sched_getparam() with invalid pid succeeded
+sched_getparam03.c:42: TFAIL: sched_getparam() with invalid address for param succeeded
+## sched_getscheduler02 FAIL
+sched_getscheduler02.c:30: TFAIL: sched_getscheduler(4194304) succeeded
+## sched_setaffinity01 FAIL
+sched_setaffinity01.c:73: TFAIL: sched_setaffinity() succeded unexpectedly
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## sched_setparam04 FAIL
+sched_setparam04.c:57: TFAIL: test with non-existing pid succeeded
+sched_setparam04.c:57: TFAIL: test invalid pid value succeeded
+sched_setparam04.c:57: TFAIL: test with invalid address for p expected EINVAL: EFAULT (14)
+## sched_setparam05 FAIL
+sched_setparam05.c:29: TFAIL: sched_setparam(9372, 0) succeeded
+sched_setparam05.c:29: TFAIL: sched_setparam(9572, 0) succeeded
+## sched_setscheduler01 FAIL
+sched_setscheduler01.c:67: TFAIL: sched_setscheduler(4194304, 0, 0x10000003db14) succeeded
+## select01 FAIL
+select01.c:51: TBROK: write(6,0x1ffffffc597f,1) failed: EIO (5)
+## select02 FAIL
+tst_timer_test.c:314: TFAIL: select() slept for too long
+sysfs05.c:33: TCONF: syscall(139) __NR_sysfs not supported on your arch
+## select03 FAIL
+select03.c:65: TFAIL: Negative nfds: select() passed unexpectedly with 1
+select03.c:89: TBROK: waitpid(0,0x1ffffffc5990,0) failed: ECHILD (10)
+tst_test.c:478: TINFO: Child process reported TBROK killing the test
+## semctl01 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## semctl09 SKIP
+semctl09.c:201: TCONF: kernel doesn't support SEM_STAT_ANY
+## semget02 FAIL
+semget02.c:53: TFAIL: semget(1630142474, 11, 384) expected EINVAL: EACCES (13)
+## semget05 FAIL
+semget05.c:38: TBROK: fopen(/proc/sysvipc/sem,r) failed: ENOENT (2)
+## semop03 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## send01 FAIL
+send01      3  TBROK  :  send01.c:309: connect(4, 0.0.0.0:57047, 16) failed: errno=EADDRNOTAVAIL(99): Cannot assign requested address
+send01      4  TBROK  :  send01.c:309: Remaining cases broken
+## send02 FAIL
+send02.c:103: TFAIL: recv() read 16 bytes, expected 0, step 1
+## sendfile03 FAIL
+sendfile03.c:51: TFAIL: sendfile(..) with out_fd=O_RDONLY succeeded
+## sendfile03_64: as sendfile03
+## sendfile04 FAIL
+sendfile04.c:60: TFAIL: sendfile(..) with pass_mapped_buffer, protection=1 succeeded
+sendfile04.c:60: TFAIL: sendfile(..) with pass_mapped_buffer, protection=5 succeeded
+## sendfile04_64: as sendfile04
+## sendfile05 FAIL
+sendfile05.c:39: TFAIL: sendfile(out, in, &offset, ..) with offset=-1 expected EINVAL: EIO (5)
+## sendfile05_64: as sendfile05
+## sendfile09 FAIL
+sendfile09.c:70: TFAIL: sendfile() failed to return expected value, expected: 1073741824, got: 1048576
+## sendfile09_64: as sendfile09
+## sendto01 FAIL
+sendto01    3  TBROK  :  sendto01.c:379: connect(4, 0.0.0.0:65020, 16) failed: errno=EADDRNOTAVAIL(99): Cannot assign requested address
+sendto01    4  TBROK  :  sendto01.c:379: Remaining cases broken
+## sendto02 SKIP
+sendto02.c:38: TCONF: sctp protocol was not supported
+## setfsgid01 FAIL
+setfsgid01.c:38: TFAIL: SETFSGID(-1) retval 0 != 65534: SUCCESS (0)
+setfsgid01.c:39: TFAIL: SETFSGID(gid) retval 0 != 65534: SUCCESS (0)
+## setfsgid02 FAIL
+setfsgid02.c:45: TFAIL: EUID 0: setfsgid() returned 0
+## setfsuid01 FAIL
+setfsuid01.c:36: TFAIL: SETFSUID(-1) retval 0 != 65534: SUCCESS (0)
+## setfsuid03 FAIL
+setfsuid03.c:38: TFAIL: setfsuid(fsuid) by non-root user: retval 65534 != 0: SUCCESS (0)
+## setfsuid04 FAIL
+setfsuid04    0  TINFO  :  Child process returned TFAIL
+## setns01 SKIP
+setns01.c:153: TCONF: no ns types/proc entries
+## setpgid03 FAIL
+setpgid03.c:56: TFAIL: setpgid(child_pid, getppid()) expected EACCES: EPERM (1)
+## setpriority02 FAIL
+setpriority02.c:65: TFAIL: setpriority(-1, 0, -2) succeeds unexpectedly returned 0
+setpriority02.c:65: TFAIL: setpriority(0, -1, -2) succeeds unexpectedly returned 0
+setpriority02.c:65: TFAIL: setpriority(1, -1, -2) succeeds unexpectedly returned 0
+setpriority02.c:65: TFAIL: setpriority(2, -1, -2) succeeds unexpectedly returned 0
+setpriority02.c:65: TFAIL: setpriority(0, 0, -2) as unprivileged user succeeds unexpectedly returned 0
+setpriority02.c:65: TFAIL: setpriority(1, 0, -2) as unprivileged user succeeds unexpectedly returned 0
+setpriority02.c:65: TFAIL: setpriority(0, 1, -2) as unprivileged user succeeds unexpectedly returned 0
+## setregid03 FAIL
+setregid03.c:75: TFAIL: setregid(-1, 2) failed unexpectedly: EPERM (1)
+setregid03.c:99: TFAIL: ERROR: After setregid(-1, secondary), real gid = 1; effective gid = 1
+setregid03.c:75: TFAIL: setregid(2, -1) failed unexpectedly: EPERM (1)
+setregid03.c:99: TFAIL: ERROR: After setregid(secondary, -1), real gid = 1; effective gid = 1
+setregid03.c:99: TFAIL: ERROR: After setregid(-1, -1), real gid = 1; effective gid = 1
+## setreuid02 FAIL
+setreuid02.c:74: TFAIL: Unexpected process UID after setreuid(-1, root)
+## setreuid05 FAIL
+setreuid05.c:96: TFAIL: Unexpected process UID after setreuid(-1, nobody)
+setreuid05.c:89: TFAIL: setreuid(-1, root) failed: EPERM (1)
+setreuid05.c:89: TFAIL: setreuid(main, -1) failed: EPERM (1)
+setreuid05.c:89: TFAIL: setreuid(-1, other) failed: EPERM (1)
+setreuid05.c:96: TFAIL: Unexpected process UID after setreuid(-1, root)
+setreuid05.c:86: TFAIL: setreuid(-1, nobody) succeeded
+setreuid05.c:89: TFAIL: setreuid(-1, main) failed: EPERM (1)
+## setsockopt01 FAIL
+setsockopt01.c:109: TPASS: setsockopt() returned the expected error: EBADF (9)
+setsockopt01.c:109: TPASS: setsockopt() returned the expected error: ENOTSOCK (88)
+setsockopt01.c:109: TPASS: setsockopt() returned the expected error: EFAULT (14)
+setsockopt01.c:109: TPASS: setsockopt() returned the expected error: EINVAL (22)
+setsockopt01.c:93: TFAIL: setsockopt() succeeded unexpectedly
+## setsockopt02 SKIP
+setsockopt02.c:55: TCONF: socket(17, 3, 768) failed: EAFNOSUPPORT (97)
+## settimeofday02 FAIL
+settimeofday02.c:33: TFAIL: settimeofday(&tc->tv, NULL) expected EINVAL: ENOSYS (38)
+settimeofday02.c:33: TFAIL: settimeofday(&tc->tv, NULL) expected EPERM: ENOSYS (38)
+## setxattr02 FAIL
+setxattr02.c:194: TBROK: mknod() failed: EPERM (1)
+## shmat01 FAIL
+shmat01.c:104: TFAIL: segment size was incorrect
+## shmat02 FAIL
+shmat02.c:47: TFAIL: shmat(*tc->shmid, *tc->shmaddr, 0) succeeded
+## shmctl01 FAIL
+shmctl01.c:252: TBROK: Failed to get shm_id to idx mapping
+## shmctl02 FAIL
+shmctl02.c:95: TFAIL: shmctl(258, 2, 0x10000003ea40) succeeded
+shmctl02.c:91: TCONF: EFAULT is skipped for libc variant
+shmctl02.c:95: TFAIL: shmctl(129, 2, 0x10000003ea40) succeeded
+shmctl02.c:95: TFAIL: shmctl(129, 0, (nil)) succeeded
+shmctl02.c:95: TFAIL: shmctl(129, 1, 0x10000003ea40) expected EPERM: EINVAL (22)
+shmctl02.c:95: TFAIL: shmctl(129, 11, 0x10000003ea40) expected EPERM: EINVAL (22)
+## shmctl03 FAIL
+shmctl03.c:33: TFAIL: /proc/sys/kernel/shmmax != 1099511627776 got 18446744073692774399
+shmctl03.c:35: TFAIL: /proc/sys/kernel/shmall != 1073741824 got 18446744073692774399
+## shmctl04 SKIP
+shmctl04.c:168: TCONF: kernel doesn't support SHM_STAT_ANY
+## shmctl05 SKIP
+shmctl05.c:47: TCONF: syscall(216) __NR_remap_file_pages not supported on your arch
+## shmctl07 FAIL
+shmctl07.c:37: TFAIL: SHM_LOCKED bit is off in shm_perm.mode
+## shmget03 FAIL
+shmget03.c:37: TBROK: fopen(/proc/sysvipc/shm,r) failed: ENOENT (2)
+## shmget04 FAIL
+shmget04.c:41: TFAIL: shmget(1630142474, 2048, 256) succeeded
+shmget04.c:41: TFAIL: shmget(1630142474, 2048, 128) succeeded
+shmget04.c:41: TFAIL: shmget(1630142474, 2048, 384) succeeded
+## shutdown01 FAIL
+shutdown01.c:50: TBROK: tst_checkpoint_wait(0, 10000) failed: ETIMEDOUT (110)
+tst_test.c:478: TINFO: Child process reported TBROK killing the test
+## shutdown02 FAIL
+shutdown02.c:38: TFAIL: shutdown(*tc->socket, tc->flags) expected EINVAL: ENOTCONN (107)
+## sigaction01 FAIL
+sigaction01    1  TFAIL  :  sigaction01.c:125: SA_RESETHAND should not cause SA_SIGINFO to be cleared, but it was.
+## sigaltstack02 FAIL
+sigaltstack02.c:42: TFAIL: Invalid Flag value succeeded
+## signal01 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## signal06 FAIL
+  | Hangup
+## socket01 FAIL
+socket01.c:67: TFAIL: expected EPROTONOSUPPORT(93): EACCES (13)
+## socketpair01 FAIL
+socketpair01.c:73: TFAIL: expected EINVAL(22): EAFNOSUPPORT (97)
+socketpair01.c:73: TFAIL: expected EPROTONOSUPPORT(93): EAFNOSUPPORT (97)
+socketpair01.c:73: TFAIL: expected EOPNOTSUPP(95): EAFNOSUPPORT (97)
+## sockioctl01 FAIL
+sockioctl01    3  TFAIL  :  sockioctl01.c:136: invalid option buffer ; returned -1 (expected -1), errno 25 (expected 14)
+## splice03 FAIL
+splice03.c:81: TFAIL: splice() returned 10 expected EINVAL
+## splice07 FAIL
+## splice08 SKIP
+tst_test.c:1080: TCONF: The test requires kernel 6.7 or newer
+## splice09 SKIP
+tst_test.c:1080: TCONF: The test requires kernel 6.7 or newer
+## statmount08 SKIP
+tst_test.c:1080: TCONF: The test requires kernel 6.8 or newer
+## statx01 FAIL
+statx01.c:208: TBROK: mknod() failed: EPERM (1)
+## statx03 FAIL
+statx03.c:75: TFAIL: statx() returned with 0
+statx03.c:84: TFAIL: statx() should fail with ENAMETOOLONG: ENOENT (2)
+## stime02 SKIP
+stime_var.h:22: TCONF: libc stime() is not implemented
+stime_var.h:28: TCONF: syscall(-1) __NR_stime not supported on your arch
+stime_var.h:35: TCONF: syscall(164) __NR_settimeofday not supported on your arch
+## sync_file_range01 FAIL
+sync_file_range01.c:77: TFAIL: sync_file_range(-1, 0, 1, 2) succeeded
+sync_file_range01.c:77: TFAIL: sync_file_range(4, 0, 1, 4) succeeded
+sync_file_range01.c:77: TFAIL: sync_file_range(3, -1, 1, 1) succeeded
+sync_file_range01.c:77: TFAIL: sync_file_range(3, 0, -1, 2) succeeded
+sync_file_range01.c:77: TFAIL: sync_file_range(3, 0, 1, 8) succeeded
+## sysfs01 SKIP
+sysfs01.c:20: TCONF: syscall(139) __NR_sysfs not supported on your arch
+## sysfs02 SKIP
+sysfs02.c:23: TCONF: syscall(139) __NR_sysfs not supported on your arch
+## sysfs03 SKIP
+sysfs03.c:19: TCONF: syscall(139) __NR_sysfs not supported on your arch
+## sysfs04 SKIP
+sysfs04.c:20: TCONF: syscall(139) __NR_sysfs not supported on your arch
+## sysfs05 SKIP
+## sysinfo01 FAIL
+sysinfo01.c:40: TFAIL: uptime: 321, expected between 322 and 324
+## tee02 FAIL
+tee02.c:57: TFAIL: tee() returned 10, expected -1, errno:22
+## tgkill02 FAIL
+tgkill02.c:57: TFAIL: tgkill() should have failed with EAGAIN: SUCCESS (0)
+## tgkill03 FAIL
+tgkill03.c:103: TFAIL: Invalid tgid should have failed with EINVAL: SUCCESS (0)
+tgkill03.c:103: TFAIL: Invalid tid should have failed with EINVAL: ESRCH (3)
+tgkill03.c:103: TFAIL: Defunct tgid should have failed with ESRCH: SUCCESS (0)
+## timer_gettime01 FAIL
+timer_gettime01.c:70: TFAIL: timer_gettime(-1) = 0: SUCCESS (0)
+## timer_settime03 FAIL
+timer_settime03.c:114: TFAIL: Timer overrun counter is wrong: 153200; expected 2147483647 or negative number
+## timerfd_settime01 FAIL
+timerfd_settime01.c:90: TFAIL: timerfd_settime() succeeded unexpectedly
+## timerfd_settime02 HANG
+  | ../../../../include/tst_fuzzy_sync.h:295: TINFO: end_a - end_b    : { avg = -2594ns, avg_dev =   229ns, dev_ratio = 0.09 }
+  | ../../../../include/tst_fuzzy_sync.h:295: TINFO: spins            : { avg =  2011  , avg_dev =   180  , dev_ratio = 0.09 }
+  | Killed
+## tkill02 FAIL
+tkill02.c:43: TFAIL: tst_syscall(__NR_tkill) expecting EINVAL succeeded
+## umask01 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## unlinkat01 FAIL
+unlinkat01.c:80: TFAIL: unlinkat() failed: ENOTDIR (20)
+## unshare02 FAIL
+unshare02.c:49: TFAIL: unshare(-1) expected EINVAL: EPERM (1)
+## ustat01 SKIP
+ustat01.c:26: TCONF: syscall(136) __NR_ustat not supported on your arch
+## ustat02 SKIP
+ustat02.c:40: TCONF: syscall(136) __NR_ustat not supported on your arch
+## vhangup01 SKIP
+vhangup01.c:32: TCONF: syscall(153) __NR_vhangup not supported on your arch
+## vmsplice01 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+getsockopt01.c:70: TFAIL: invalid option name (TCP) succeeded
+getsockopt01.c:70: TFAIL: invalid optlen succeeded
+## vmsplice02 FAIL
+vmsplice02.c:66: TFAIL: vmsplice() returned 128, expected -1, errno:9
+## vmsplice03 FAIL
+vmsplice03.c:41: TFAIL: Wrong data in user memory at 32769
+mseal01.c:40: TCONF: syscall(462) __NR_mseal not supported on your arch
+## vmsplice04 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+posix_fadvise04.c:38: TFAIL: call succeeded unexpectedly
+## wait401 FAIL
+tst_test.c:1944: TBROK: Test killed! (timeout?)
+## wait403 FAIL
+wait403.c:29: TFAIL: wait4 fails with ESRCH expected ESRCH: ECHILD (10)
+## waitid10 FAIL
+waitid10.c:40: TFAIL: infop->si_code (2) != CLD_DUMPED (3)
+## waitpid01 FAIL
+waitpid01.c:140: TFAIL: Child did not dump core when expected
+ioctl01.c:62: TFAIL: Termio address is invalid expected EFAULT: ENOTTY (25)
+ioctl01.c:62: TFAIL: Termio is NULL expected EFAULT: ENOTTY (25)
+## waitpid04 FAIL
+waitpid04.c:30: TFAIL: waipid(-2147483648, NULL, 0x0) expected ESRCH: ECHILD (10)
+## writev01 FAIL
+thread 'main' (5492) panicked at crates\engine-syscalls\src\sys.rs:425:24:
+tst_test.c:1936: TBROK: Child returned with 101

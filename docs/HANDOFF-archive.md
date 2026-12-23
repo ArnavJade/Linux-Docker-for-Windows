@@ -2138,3 +2138,26 @@ pulls from Docker Hub and mcr.microsoft.com. Not tried: a real private image, re
   reads the stacks of a hung process, so it is the first thing to try next time.
 * A `taskkill /F` from Git Bash does nothing: MSYS turns `/F` into a path. Output sent to /dev/null hid that, and
   the exe could not be rebuilt. Use PowerShell `Stop-Process -Id`.
+
+## Session 12 (2026-12-23), stopped by the user
+
+Nine agents in parallel, each in a worktree; none of their branches is merged. Their reports, word for word:
+`docs/research/session-12-reports.md`; summary and merge order: `HANDOFF.md` §11. Decisions get D numbers when they are merged.
+The lead changed the CI (LTP on 10 runners, reference cached, failure texts as annotations) and fixed F96.
+
+* **F96** `sigaltstack01` passed in one CI round and failed in the next on the same engine code: "alt. stack is not within the
+  alternate stk boundaries", then SIGABRT. The signal frame held the whole XSAVE area. With AMX that is about 11 KB, more
+  than the usual alternate stack of 8 KiB, so the frame overwrote the heap below it. Linux leaves AMX out unless a program asks
+  for it. Now `cpu::frame_xsave_size()` does the same, a frame that does not fit is refused, and AT_MINSIGSTKSZ tells the
+  real size (it said 2048). Read from the code: this machine has no AMX, so it was not reproduced; the CI titles name the CPU now.
+  First guess, wrong: a race in `kill` to oneself; the test waits for its handler. Second guess, wrong: caching CPUID in
+  `cpu::run` would make system calls faster; `dd bs=1` took 2.0 us per read and write before and after, so it was taken out.
+* **F97** `pipeio_4` failed in one round only: "data error on byte 96, sz= 4090". `pipe::write_any` cuts a write to the free space, so
+  blocks below PIPE_BUF of several writers mix; 65536 mod 4090 = 96. Fixed on `s12-pipes`, still in `s12` and `main`.
+* **F98** From reading, not reproduced and not fixed: `-v C:\file:/etc/hosts` overwrites the user's file on the host, because `put_file`
+  runs after the bind mounts (CLI and dockerd).
+* **F99** An executable file mapping costs 10 to 40 ms on this machine against 80 us for a plain one (virus scanner suspected).
+
+**Checks:** quick gate ALL GREEN on `fa307b8`; on `6f17dd9` clippy and the tests of engine-cpu and engine-syscalls. Fixtures on real
+Linux all pass at `a162507` and `3dd11cb`. LTP: 575 and 577 of 967. `sysinfo01` (uptime one second behind) and `umask01` (timeout)
+also changed between the rounds; causes not looked at. Not run: `-Stage 5`, the CI results of `6f17dd9`, `16f07ea`, `76282ba`.
