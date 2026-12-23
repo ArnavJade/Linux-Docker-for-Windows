@@ -161,7 +161,11 @@ impl Sock {
                 let v = part(0, 8)?;
                 let on = (i32::from_le_bytes(v[..4].try_into().unwrap()) != 0) as u16;
                 let secs = i32::from_le_bytes(v[4..].try_into().unwrap()).clamp(0, 65535) as u16;
-                self.win_set(0xffff, 0x80, &[on.to_le_bytes(), secs.to_le_bytes()].concat())?;
+                self.win_set(
+                    0xffff,
+                    0x80,
+                    &[on.to_le_bytes(), secs.to_le_bytes()].concat(),
+                )?;
                 self.keep(level, name, v);
                 return Ok(());
             }
@@ -278,11 +282,7 @@ impl Sock {
         let (level, name) = (level as u32, name as u32);
         if !self.knows(level, name) {
             let level_there = self.knows(level, 1) || self.knows(level, 2);
-            return Err(if level_there {
-                ENOPROTOOPT
-            } else {
-                EOPNOTSUPP
-            });
+            return Err(if level_there { ENOPROTOOPT } else { EOPNOTSUPP });
         }
         let stored = self.opts.lock().unwrap().get(&(level, name)).cloned();
         let connected = || self.name(true).is_ok();
@@ -411,7 +411,8 @@ impl Sock {
     /// host service: only a port that is free, or held by such a socket of ours, gets it.
     /// shortcut: Winsock does not balance the load between the sharing sockets.
     pub(crate) fn bind_shared(&self, addr: &[u8], bind: impl FnOnce() -> R<()>) -> R<()> {
-        let shares = self.flag(SOL_SOCKET, 15) != 0 || self.ty == 2 && self.flag(SOL_SOCKET, 2) != 0;
+        let shares =
+            self.flag(SOL_SOCKET, 15) != 0 || self.ty == 2 && self.flag(SOL_SOCKET, 2) != 0;
         if !shares || addr.len() < 8 {
             return bind();
         }
