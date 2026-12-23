@@ -84,12 +84,12 @@ struct Timer {
     overrun: u32,
 }
 
-/// The time on CPU clock `clock`: None for clocks that go with the wall, and once the
-/// thread has ended.
 fn is_cpu(clock: u32) -> bool {
     clock == 2 || (clock as i32) < 0
 }
 
+/// The time on CPU clock `clock`: None for clocks that go with the wall, and once the
+/// thread has ended.
 fn cpu_now(clock: u32) -> Option<Duration> {
     if !is_cpu(clock) {
         return None;
