@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 const RET_KILL_PROCESS: u32 = 0x8000_0000;
 const RET_KILL_THREAD: u32 = 0;
 const RET_TRAP: u32 = 0x0003_0000;
@@ -50,11 +51,12 @@ pub fn mode() -> u8 {
     MODE.load(Ordering::Relaxed)
 }
 
-pub fn check(nr: u64, ip: u64, args: &[u64; 6]) -> Verdict {
+/// `nr` is the number the program used (arm64 has its own), `x86` the same call's.
+pub fn check(arm: bool, nr: u64, x86: u64, ip: u64, args: &[u64; 6]) -> Verdict {
     match mode() {
         0 => return Verdict::Allow,
         1 => {
-            return if matches!(nr, 0 | 1 | 15 | 60) {
+            return if matches!(x86, 0 | 1 | 15 | 60) {
                 Verdict::Allow
             } else {
                 Verdict::Kill(9)
@@ -64,7 +66,8 @@ pub fn check(nr: u64, ip: u64, args: &[u64; 6]) -> Verdict {
     }
     let mut data = [0u8; 64];
     data[0..4].copy_from_slice(&(nr as u32).to_le_bytes());
-    data[4..8].copy_from_slice(&AUDIT_ARCH_X86_64.to_le_bytes());
+    let arch = if arm { AUDIT_ARCH_AARCH64 } else { AUDIT_ARCH_X86_64 };
+    data[4..8].copy_from_slice(&arch.to_le_bytes());
     data[8..16].copy_from_slice(&ip.to_le_bytes());
     for (k, a) in args.iter().enumerate() {
         data[16 + 8 * k..24 + 8 * k].copy_from_slice(&a.to_le_bytes());

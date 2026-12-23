@@ -43,6 +43,9 @@ pub struct ThreadCtx {
     pub xsave: [u8; XSAVE_SIZE],
     /// From the supervisor (engine-vfs, faults.rs): the record and context of a fault.
     fault: Fault,
+    /// Of an arm64 thread: it is interpreted, and only `regs.rsp` and `regs.rip` of the
+    /// above mirror it.
+    pub a64: Option<Box<crate::a64::State>>,
 }
 
 #[repr(C, align(16))]
@@ -72,6 +75,17 @@ impl ThreadCtx {
         // Legacy region: FCW (x87 control) = 0x37F at 0, MXCSR = 0x1F80 at 24.
         self.xsave[0..2].copy_from_slice(&0x37Fu16.to_le_bytes());
         self.xsave[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+    }
+
+    /// What the system call returns.
+    pub fn set_ret(&mut self, v: u64) {
+        match &mut self.a64 {
+            Some(a) => a.regs.x[0] = v,
+            None => {
+                self.regs.rax = v;
+                self.regs.r11 = self.regs.rflags; // as `syscall` leaves it
+            }
+        }
     }
 
     /// The next `run` ends after one instruction (a system call counts as one).
@@ -238,6 +252,7 @@ global_asm!(
     r13 = const r!(r13), r14 = const r!(r14), r15 = const r!(r15),
 );
 
+#[allow(improper_ctypes)] // the asm knows ThreadCtx by offsets
 unsafe extern "win64" {
     fn winlinux_enter_guest(ctx: *mut ThreadCtx);
     fn winlinux_syscall_entry();
@@ -619,6 +634,11 @@ pub enum Kick {
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
+/// Installs the exception handler (guest code of an arm64 thread needs nothing else).
+pub fn install_handler() {
+    let _ = g();
+}
+
 /// Async signal injection: stops `thread` (whose guest context is `ctx`) before its
 /// next guest instruction, making `run` return STOP_ASYNC. The thread is redirected
 /// (SetThreadContext) to `winlinux_async_entry` rather than trapped, because a
@@ -631,6 +651,10 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
     use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
     if ctx.is_null() {
         return Kick::InHost;
+    }
+    // SAFETY: per the contract; only atomics of it are touched.
+    if let Some(a) = unsafe { (*ctx).a64.as_deref() } {
+        return a.interrupt();
     }
     // SAFETY: per the contract; the thread is suspended between Suspend and Resume,
     // and GetThreadContext waits until the suspension has taken effect. While a
@@ -691,6 +715,10 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         && c0.Rip == winlinux_copy_insn as *const () as u64
     {
         c0.Rip = winlinux_copy_fixup as *const () as u64;
+        return CONTINUE_EXECUTION;
+    }
+    // 0a. A load or store of the arm64 interpreter faulted: it gets the address.
+    if crate::a64::active() && crate::a64::fixup(rec0, c0) {
         return CONTINUE_EXECUTION;
     }
     // SAFETY: TlsGetValue on our own slot; null for non-guest threads.

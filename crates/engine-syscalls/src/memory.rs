@@ -213,7 +213,7 @@ fn rewrite_exec(
         .and_then(|(f, off)| engine_cpu::elf::code_ranges(&|at, b| read(f, at, b), off, len))
         .unwrap_or_else(|| vec![(0, len)]);
     for (a, b) in parts {
-        p.cpu.on_exec_mapping(&p.mem, start + a, b - a)?;
+        p.cpu().on_exec_mapping(&p.mem, start + a, b - a)?;
     }
     Ok(())
 }
@@ -335,7 +335,7 @@ pub fn munmap(p: &Process, addr: u64, len: u64) -> R<Flow> {
         return Err(EINVAL); // so long that it wraps around
     }
     p.mem.unmap(addr, len)?;
-    p.cpu.on_code_invalidate(addr, len);
+    p.cpu().on_code_invalidate(addr, len);
     crate::sysvshm::sync(p);
     ok()
 }

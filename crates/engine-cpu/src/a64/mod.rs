@@ -1,0 +1,458 @@
+//! linux/arm64 guests: an AArch64 (A64, little endian, EL0) interpreter. Guest and host
+//! share one address space. Blocks of instructions are decoded once per thread and thrown
+//! away when code changes (`invalidate`: IC IVAU, munmap, new executable memory).
+pub mod decode;
+mod exec;
+mod fp;
+mod mem;
+mod simd;
+#[cfg(test)]
+mod tests;
+
+use crate::backend::{CpuBackend, CpuStopReason};
+use crate::cpu::{Kick, ThreadCtx};
+use crate::mem::GuestMemory;
+use decode::{Insn, Op, SP};
+use std::arch::asm;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use windows_sys::Win32::System::Memory::*;
+
+pub(crate) use mem::fixup;
+
+/// AT_HWCAP: FP, ASIMD, CRC32, LSE atomics and the ID registers. Nothing that is not here.
+pub const HWCAP: u64 = 1 | 1 << 1 | 1 << 7 | 1 << 8 | 1 << 11;
+
+/// The guest's registers.
+#[derive(Clone)]
+pub struct Regs {
+    /// x0..x30, SP, the zero register and the sink for writes to it (decode.rs).
+    pub x: [u64; 64],
+    pub v: [u128; 32],
+    pub pc: u64,
+    /// Bits 3..0.
+    pub nzcv: u32,
+    pub fpcr: u32,
+    pub fpsr: u32,
+    pub tpidr: u64,
+    /// The exclusive monitor: address, bytes, value loaded.
+    excl: Option<(u64, u32, u128)>,
+    /// x0 as the last SVC had it (a restarted call needs it back).
+    pub orig_x0: u64,
+    /// The `rt_sigreturn` trampoline for handlers without SA_RESTORER.
+    pub vdso: u64,
+}
+
+impl Default for Regs {
+    fn default() -> Self {
+        Regs {
+            x: [0; 64],
+            v: [0; 32],
+            pc: 0,
+            nzcv: 0,
+            fpcr: 0,
+            fpsr: 0,
+            tpidr: 0,
+            excl: None,
+            orig_x0: 0,
+            vdso: 0,
+        }
+    }
+}
+
+/// Words of `Regs::save`.
+pub const SAVED: usize = 32 + 7 + 64;
+
+impl Regs {
+    /// The registers a program starts with.
+    pub fn at(pc: u64, sp: u64, vdso: u64) -> Regs {
+        let mut r = Regs {
+            pc,
+            vdso,
+            ..Default::default()
+        };
+        r.set_sp(sp);
+        r
+    }
+
+    pub fn sp(&self) -> u64 {
+        self.x[SP as usize]
+    }
+
+    pub fn set_sp(&mut self, v: u64) {
+        self.x[SP as usize] = v;
+    }
+
+    /// A new thread or a forked child: the call returns 0 there, on its own stack (0 =
+    /// this one) and with its own TLS.
+    pub fn for_child(&self, stack: u64, tls: Option<u64>) -> Regs {
+        let mut r = self.clone();
+        r.x[0] = 0;
+        if stack != 0 {
+            r.set_sp(stack);
+        }
+        r.tpidr = tls.unwrap_or(r.tpidr);
+        r.excl = None;
+        r
+    }
+
+    /// For a fork snapshot.
+    pub fn save(&self) -> [u64; SAVED] {
+        let mut out = [0; SAVED];
+        out[..32].copy_from_slice(&self.x[..32]);
+        out[32..39].copy_from_slice(&[
+            self.pc,
+            self.nzcv as u64,
+            self.fpcr as u64,
+            self.fpsr as u64,
+            self.tpidr,
+            self.orig_x0,
+            self.vdso,
+        ]);
+        for (k, v) in self.v.iter().enumerate() {
+            out[39 + 2 * k] = *v as u64;
+            out[40 + 2 * k] = (*v >> 64) as u64;
+        }
+        out
+    }
+
+    pub fn restore(s: &[u64; SAVED]) -> Regs {
+        let mut r = Regs::default();
+        r.x[..32].copy_from_slice(&s[..32]);
+        r.pc = s[32];
+        (r.nzcv, r.fpcr, r.fpsr) = (s[33] as u32, s[34] as u32, s[35] as u32);
+        (r.tpidr, r.orig_x0, r.vdso) = (s[36], s[37], s[38]);
+        for k in 0..32 {
+            r.v[k] = s[39 + 2 * k] as u128 | (s[40 + 2 * k] as u128) << 64;
+        }
+        r
+    }
+
+    fn read_sys(&self, reg: u16) -> Option<u64> {
+        const fn id(op0: u16, op1: u16, crn: u16, crm: u16, op2: u16) -> u16 {
+            op0 << 14 | op1 << 11 | crn << 7 | crm << 3 | op2
+        }
+        const ISAR0: u16 = id(3, 0, 0, 6, 0);
+        const PFR0: u16 = id(3, 0, 0, 4, 0);
+        const ID_FIRST: u16 = id(3, 0, 0, 1, 0);
+        const ID_LAST: u16 = id(3, 0, 0, 7, 7);
+        Some(match reg {
+            NZCV => (self.nzcv as u64) << 28,
+            FPCR => self.fpcr as u64,
+            FPSR => (self.fpsr | fp::flags_of(mxcsr_get())) as u64,
+            TPIDR => self.tpidr,
+            r if r == id(3, 3, 13, 0, 3) => 0, // TPIDRRO_EL0
+            r if r == id(3, 3, 14, 0, 0) => 1_000_000_000, // CNTFRQ_EL0: nanoseconds
+            r if r == id(3, 3, 14, 0, 2) => monotonic_ns(), // CNTVCT_EL0
+            r if r == id(3, 3, 0, 0, 7) => 4,  // DCZID_EL0: 64-byte blocks
+            // CTR_EL0: 64-byte lines; IC IVAU is needed after writing code
+            r if r == id(3, 3, 0, 0, 1) => 0x8444_c004,
+            // the ID registers as Linux shows them to programs (HWCAP_CPUID)
+            r if r == id(3, 0, 0, 0, 0) => 0x410f_d034, // MIDR_EL1: a Cortex-A53
+            r if r == id(3, 0, 0, 0, 5) => 0x8000_0000, // MPIDR_EL1
+            r if r == id(3, 0, 0, 0, 6) => 0,
+            ISAR0 => 2 << 20 | 1 << 16, // atomics, CRC32
+            PFR0 => 0x11,               // EL0 and EL1 in AArch64, FP and AdvSIMD
+            ID_FIRST..=ID_LAST => 0,
+            _ => return None,
+        })
+    }
+
+    fn write_sys(&mut self, reg: u16, v: u64) -> bool {
+        match reg {
+            NZCV => self.nzcv = (v >> 28) as u32 & 15,
+            FPCR => {
+                self.fpsr |= fp::flags_of(mxcsr_get());
+                self.fpcr = v as u32 & 0x07c0_0000;
+                mxcsr_set(fp::mxcsr(self.fpcr));
+            }
+            FPSR => {
+                self.fpsr = v as u32 & (fp::QC | 0x9f);
+                mxcsr_set(fp::mxcsr(self.fpcr));
+            }
+            TPIDR => self.tpidr = v,
+            _ => return false,
+        }
+        true
+    }
+}
+
+// op0 3, op1 3: EL0 registers
+const NZCV: u16 = 0xda10;
+const FPCR: u16 = 0xda20;
+const FPSR: u16 = 0xda21;
+const TPIDR: u16 = 0xde82;
+
+fn monotonic_ns() -> u64 {
+    static FROM: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    FROM.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+fn mxcsr_get() -> u32 {
+    let mut v = 0u32;
+    // SAFETY: stores MXCSR into the local.
+    unsafe { asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack)) };
+    v
+}
+
+fn mxcsr_set(v: u32) {
+    // SAFETY: loads a value with all exceptions masked.
+    unsafe { asm!("ldmxcsr [{}]", in(reg) &v, options(nostack, readonly)) };
+}
+
+/// One guest thread: its registers and what other threads may touch.
+#[derive(Default)]
+pub struct State {
+    pub regs: Regs,
+    kick: AtomicBool,
+    running: AtomicBool,
+}
+
+impl State {
+    pub fn new(regs: Regs) -> Box<State> {
+        Box::new(State {
+            regs,
+            ..Default::default()
+        })
+    }
+
+    /// `cpu::interrupt` for a thread of ours: it stops before its next block.
+    pub(crate) fn interrupt(&self) -> Kick {
+        self.kick.store(true, Ordering::SeqCst);
+        if self.running.load(Ordering::SeqCst) {
+            Kick::Armed
+        } else {
+            Kick::InHost
+        }
+    }
+}
+
+/// Code has changed somewhere: every thread decodes anew.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+pub fn invalidate() {
+    CHANGES.fetch_add(1, Ordering::SeqCst);
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// This process runs an arm64 program (one Linux process per host process, and it can
+/// only exec programs of its own architecture).
+pub fn activate() {
+    ACTIVE.store(true, Ordering::SeqCst);
+}
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
+
+const FAST: usize = 4096;
+const BLOCK_MAX: usize = 64;
+
+struct Cache {
+    changes: u64,
+    fast: Vec<(u64, u32)>,
+    map: HashMap<u64, u32>,
+    blocks: Vec<Box<[Insn]>>,
+}
+
+impl Cache {
+    fn new() -> Cache {
+        Cache {
+            changes: 0,
+            fast: vec![(!0, 0); FAST],
+            map: HashMap::new(),
+            blocks: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.fast.fill((!0, 0));
+        self.map.clear();
+        self.blocks.clear();
+    }
+
+    #[inline]
+    fn find(&mut self, pc: u64) -> Result<u32, mem::Fault> {
+        let slot = (pc >> 2) as usize % FAST;
+        if self.fast[slot].0 == pc {
+            return Ok(self.fast[slot].1);
+        }
+        let i = match self.map.get(&pc) {
+            Some(&i) => i,
+            None => self.decode(pc)?,
+        };
+        self.fast[slot] = (pc, i);
+        Ok(i)
+    }
+
+    fn decode(&mut self, pc: u64) -> Result<u32, mem::Fault> {
+        let fetch_fault = |addr, code| mem::Fault {
+            code,
+            addr,
+            access: 8,
+        };
+        if pc & 3 != 0 {
+            return Err(fetch_fault(pc, exec::MISALIGNED));
+        }
+        let mut block = Vec::new();
+        let mut at = pc;
+        while block.len() < BLOCK_MAX {
+            // a block must not run on into memory that may not be executed
+            if (at == pc || at & 0xfff == 0) && !executable(at) {
+                if at == pc {
+                    return Err(fetch_fault(pc, 0xC000_0005));
+                }
+                break;
+            }
+            let word = match mem::load32(at) {
+                Ok(w) => w as u32,
+                Err(f) if at == pc => return Err(fetch_fault(pc, f.code)),
+                Err(_) => break,
+            };
+            let insn = decode::decode(word);
+            block.push(insn);
+            at += 4;
+            if matches!(
+                insn.op,
+                Op::B
+                    | Op::Bl
+                    | Op::Bcond
+                    | Op::Cbz
+                    | Op::Cbnz
+                    | Op::Tbz
+                    | Op::Tbnz
+                    | Op::Br
+                    | Op::Blr
+                    | Op::Svc
+                    | Op::Brk
+                    | Op::Undef
+                    | Op::EndBlock
+                    | Op::IcIvau
+            ) {
+                break;
+            }
+        }
+        let i = self.blocks.len() as u32;
+        self.blocks.push(block.into());
+        self.map.insert(pc, i);
+        Ok(i)
+    }
+}
+
+fn executable(addr: u64) -> bool {
+    // SAFETY: VirtualQuery reads the address map into a local.
+    unsafe {
+        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        VirtualQuery(addr as _, &mut m, size_of_val(&m)) != 0
+            && m.State == MEM_COMMIT
+            && m.Protect
+                & (PAGE_EXECUTE
+                    | PAGE_EXECUTE_READ
+                    | PAGE_EXECUTE_READWRITE
+                    | PAGE_EXECUTE_WRITECOPY)
+                != 0
+    }
+}
+
+thread_local! {
+    static CACHE: RefCell<Cache> = RefCell::new(Cache::new());
+}
+
+fn faulted(f: mem::Fault, pc: u64) -> CpuStopReason {
+    CpuStopReason::Fault {
+        code: f.code,
+        addr: f.addr,
+        access: f.access,
+        rip: pc,
+    }
+}
+
+fn blocks(s: &mut State, cache: &mut Cache) -> CpuStopReason {
+    loop {
+        if s.kick.load(Ordering::SeqCst) {
+            s.kick.store(false, Ordering::SeqCst);
+            return CpuStopReason::Interrupted;
+        }
+        let changes = CHANGES.load(Ordering::Acquire);
+        if changes != cache.changes {
+            cache.clear();
+            cache.changes = changes;
+        }
+        let r = &mut s.regs;
+        let mut at = r.pc;
+        let i = match cache.find(at) {
+            Ok(i) => i,
+            Err(f) => return faulted(f, at),
+        };
+        let mut jumped = false;
+        for insn in cache.blocks[i as usize].iter() {
+            match exec::exec(r, insn, at) {
+                Ok(exec::Step::Next) => at += 4,
+                Ok(exec::Step::Jump) => {
+                    jumped = true;
+                    break;
+                }
+                Ok(exec::Step::End) => {
+                    at += 4;
+                    break;
+                }
+                Ok(exec::Step::Svc) => {
+                    r.pc = at + 4;
+                    r.orig_x0 = r.x[0];
+                    let mut args = [0; 6];
+                    args.copy_from_slice(&r.x[..6]);
+                    return CpuStopReason::Syscall { nr: r.x[8], args };
+                }
+                Err(f) => {
+                    r.pc = at;
+                    if f.code == exec::ILLEGAL {
+                        eprintln!(
+                            "winlinux: unimplemented arm64 instruction {:#010x} at {at:#x}",
+                            mem::load32(at).unwrap_or(0)
+                        );
+                    }
+                    return faulted(f, at);
+                }
+            }
+        }
+        if !jumped {
+            r.pc = at;
+        }
+    }
+}
+
+/// Runs the thread until a system call, a fault or `interrupt`.
+pub fn run(s: &mut State) -> CpuStopReason {
+    crate::cpu::install_handler();
+    let host = mxcsr_get();
+    mxcsr_set(fp::mxcsr(s.regs.fpcr));
+    s.running.store(true, Ordering::SeqCst);
+    let stop = CACHE.with_borrow_mut(|cache| blocks(s, cache));
+    s.running.store(false, Ordering::SeqCst);
+    s.regs.fpsr |= fp::flags_of(mxcsr_get());
+    mxcsr_set(host);
+    stop
+}
+
+pub struct Arm64Backend;
+
+impl CpuBackend for Arm64Backend {
+    fn on_exec_mapping(&self, _mem: &GuestMemory, _addr: u64, _len: u64) -> Result<(), String> {
+        invalidate();
+        Ok(())
+    }
+
+    fn on_code_invalidate(&self, _addr: u64, _len: u64) {
+        invalidate();
+    }
+
+    fn run_thread(&self, ctx: &mut ThreadCtx) -> CpuStopReason {
+        let s = ctx.a64.as_mut().expect("an arm64 thread");
+        let stop = run(s);
+        // what the syscall layer reads of any thread
+        (ctx.regs.rsp, ctx.regs.rip) = (s.regs.sp(), s.regs.pc);
+        stop
+    }
+}

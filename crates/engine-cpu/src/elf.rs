@@ -25,7 +25,7 @@ pub fn check(data: &[u8]) -> Result<Option<Vec<u8>>, i32> {
     let h = &elf.header;
     let mut loads = (elf.program_headers.iter()).filter(|p| p.p_type == ph::PT_LOAD);
     if !elf.is_64
-        || h.e_machine != header::EM_X86_64
+        || !matches!(h.e_machine, header::EM_X86_64 | header::EM_AARCH64)
         || !matches!(h.e_type, header::ET_DYN | header::ET_EXEC)
         || loads.next().is_none()
     {
@@ -33,6 +33,11 @@ pub fn check(data: &[u8]) -> Result<Option<Vec<u8>>, i32> {
     }
     let path = elf.interpreter.and_then(|s| s.split('\0').next());
     Ok(path.map(|s| s.as_bytes().to_vec()))
+}
+
+/// For linux/arm64? (`check` accepts that and x86-64.)
+pub fn is_arm64(data: &[u8]) -> bool {
+    data.get(18..20) == Some(&header::EM_AARCH64.to_le_bytes())
 }
 
 /// Was it linked by Go's linker? It leaves a note of its own (the build id).
@@ -69,7 +74,7 @@ fn segments<'a>(elf: &'a Elf) -> Result<Vec<&'a goblin::elf::ProgramHeader>, i32
     Ok(loads)
 }
 
-/// Maps an ELF64 x86-64 image that `check` accepted. `main` = PIE main executable (placed bottom-up so the
+/// Maps an ELF64 image that `check` accepted. `main` = PIE main executable (placed bottom-up so the
 /// brk heap can follow it); other ET_DYN images (the interpreter) go top-down. What the file does not have
 /// reads as zeroes.
 pub fn load_elf(
@@ -150,7 +155,8 @@ pub fn load_elf(
         })
         .map(|h| (h.sh_addr, h.sh_addr + h.sh_size))
         .collect();
-    for p in loads.iter().filter(|p| p.p_flags & ph::PF_X != 0) {
+    let interpreted = elf.header.e_machine == header::EM_AARCH64; // nothing to rewrite
+    for p in (loads.iter()).filter(|p| p.p_flags & ph::PF_X != 0 && !interpreted) {
         let (lo, hi) = (p.p_vaddr, p.p_vaddr + p.p_filesz);
         let mut parts: Vec<(u64, u64)> = code
             .iter()
@@ -320,9 +326,17 @@ pub fn build_stack(
     };
     let envp_p = strs(envp);
     let argv_p = strs(argv);
-    let plat_p = push(b"x86_64");
+    let arm = crate::a64::active();
+    let plat_p = push(if arm { b"aarch64" } else { b"x86_64" });
     let rnd_p = push(&random16()[..]); // 17 bytes incl. trailing NUL; first 16 are AT_RANDOM
-    let hwcap = std::arch::x86_64::__cpuid(1).edx as u64;
+    let (hwcap, min_sigstack) = if arm {
+        (crate::a64::HWCAP, 5120)
+    } else {
+        (
+            std::arch::x86_64::__cpuid(1).edx as u64,
+            1024 + crate::cpu::frame_xsave_size() as u64,
+        )
+    };
     let auxv: Vec<(u64, u64)> = vec![
         (AT_HWCAP, hwcap),
         (AT_PAGESZ, PAGE),
@@ -342,7 +356,7 @@ pub fn build_stack(
         (AT_HWCAP2, 0),
         (AT_EXECFN, execfn_p),
         (AT_PLATFORM, plat_p),
-        (AT_MINSIGSTKSZ, 1024 + crate::cpu::frame_xsave_size() as u64),
+        (AT_MINSIGSTKSZ, min_sigstack),
         (AT_NULL, 0),
     ];
     let mut words: Vec<u64> = vec![argv.len() as u64];
