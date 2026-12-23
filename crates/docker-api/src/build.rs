@@ -7,9 +7,9 @@ use crate::images::{self, find_image, rec_id};
 use crate::state::*;
 use engine_vfs::creds::{Auth, host_of, unbase64};
 use engine_vfs::overlay::{Comps, split};
-use engine_vfs::pack::{self, Perm, Unpacked};
-use engine_vfs::registry::ImageRef;
-use engine_vfs::store::{hex, sha256_bytes};
+use engine_vfs::pack::{self, Cleanup, Perm, Unpacked};
+use engine_vfs::registry::{self, ImageRef};
+use engine_vfs::store::{copy_hashing, hex, sha256_bytes};
 use engine_vfs::{Node, Overlay, Resolved, Store};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, VecDeque};
@@ -95,14 +95,39 @@ impl Img {
 
     /// Exec form as it is, shell form wrapped in the shell.
     fn argv(&self, s: &str) -> Vec<String> {
-        json_args(s).unwrap_or_else(|| {
-            let mut sh = strs(&self.cfg["config"]["Shell"]);
-            if sh.is_empty() {
-                sh = ["/bin/sh", "-c"].map(String::from).to_vec();
-            }
-            sh.push(s.to_string());
-            sh
-        })
+        json_args(s).unwrap_or_else(|| self.shell(s.to_string()))
+    }
+
+    fn shell(&self, line: String) -> Vec<String> {
+        let mut sh = strs(&self.cfg["config"]["Shell"]);
+        if sh.is_empty() {
+            sh = ["/bin/sh", "-c"].map(String::from).to_vec();
+        }
+        sh.push(line);
+        sh
+    }
+
+    /// The command of a RUN.
+    fn command(&self, i: &Instr) -> Vec<String> {
+        // `RUN <<EOF` and nothing else: the text is the script
+        if let [d] = &i.docs[..]
+            && is_doc(&i.rest)
+            && !i.rest.trim_end().contains(char::is_whitespace)
+        {
+            let t = d.text();
+            // shortcut: with `#!` the interpreter reads the script from its stdin
+            return self.shell(
+                match t.strip_prefix("#!").and_then(|t| t.split_once('\n')) {
+                    Some((sh, _)) => format!("{} /dev/stdin <<'{1}'\n{t}{1}\n", sh.trim(), d.name),
+                    None => t,
+                },
+            );
+        }
+        if i.docs.is_empty() {
+            return self.argv(&i.rest);
+        }
+        let docs = i.docs.iter().map(|d| format!("{}{}\n", d.raw, d.name));
+        self.shell(format!("{}\n{}", i.rest, docs.collect::<String>()))
     }
 
     /// `path` below the working directory unless absolute.
@@ -313,12 +338,11 @@ fn real(ov: &Overlay, path: &str) -> Res<Comps> {
 }
 
 /// The sources `pattern` names in `ov`: (base name, node). Wildcards stay within a name.
-/// shortcut: `*` and `?` only; add `[a-z]` when a Dockerfile needs it.
 fn sources(ov: &Overlay, pattern: &str) -> Res<Vec<(Vec<u8>, Node)>> {
     let mut at: Vec<Comps> = vec![vec![]];
     for seg in clean(pattern) {
         let pat = String::from_utf8_lossy(&seg).into_owned();
-        if !pat.contains(['*', '?']) {
+        if !pat.contains(['*', '?', '[']) {
             at.iter_mut().for_each(|d| d.push(seg.clone()));
             continue;
         }
@@ -397,6 +421,20 @@ struct Copy {
     items: Vec<(Node, Comps)>,
     /// `ADD x.tar`: the file, its node, where to unpack it.
     archives: Vec<(PathBuf, Node, Comps)>,
+    /// Files from here-documents and URLs: their tree, and as in `items`.
+    made: Option<(Unpacked, Vec<(Node, Comps)>)>,
+}
+
+/// The mounts of a RUN (`--mount`).
+#[derive(Default)]
+struct Mounts {
+    /// type=bind: a layer below the container's own, so that it is not in the result.
+    /// shortcut: writes into it are kept, BuildKit discards them.
+    binds: Vec<Copy>,
+    /// type=cache: (volume, directory, owner and mode for a new one).
+    caches: Vec<(String, Comps, Perm)>,
+    /// type=tmpfs: path and options.
+    tmpfs: Map<String, Value>,
 }
 
 impl Copy {
@@ -407,6 +445,11 @@ impl Copy {
         nodes
             .chain(self.archives.iter().map(|(_, n, _)| n))
             .map(|n| pack::tree_hash(ov, n))
+            .chain(
+                self.made
+                    .iter()
+                    .flat_map(|(u, l)| l.iter().map(|(n, _)| pack::tree_hash(u.overlay(), n))),
+            )
             .collect()
     }
 
@@ -421,6 +464,9 @@ impl Copy {
             .iter()
             .map(|(n, to)| (ov, n.clone(), to.clone()))
             .collect();
+        if let Some((u, l)) = &self.made {
+            items.extend(l.iter().map(|(n, to)| (u.overlay(), n.clone(), to.clone())));
+        }
         for (u, to) in &tars {
             let root = u
                 .overlay()
@@ -501,7 +547,7 @@ impl Builder<'_> {
 
     /// Runs the Dockerfile `src`; returns the final image.
     fn run(&mut self, src: &str, target: &str, pull: bool, labels: &Value) -> Res<Value> {
-        let (instrs, esc) = parse(src);
+        let (instrs, esc) = parse(src)?;
         let mut globals: BTreeMap<String, String> = [
             ("TARGETPLATFORM", "linux/amd64"),
             ("BUILDPLATFORM", "linux/amd64"),
@@ -604,18 +650,20 @@ impl Builder<'_> {
     /// One instruction that makes an image; returns the cache key of the result.
     fn step(&mut self, img: &mut Img, i: &Instr, parent: &str) -> Res<String> {
         let store = self.d.store.clone();
-        let copies = matches!(i.kw.as_str(), "COPY" | "ADD");
-        if i.rest.starts_with("<<") || copies && i.rest.contains(" <<") {
-            return Err(format!("a here-document {NO_BUILDKIT}"));
-        }
         let mut next = img.clone();
         let is_meta = next.meta(i)?;
         let mut dep = format!("{parent}\0{}\0{:?}", i.text(), img.args);
         let mut copy = None;
+        let mut mounts = Mounts::default();
         let mut wd = String::new();
         match i.kw.as_str() {
             _ if is_meta => {}
-            "RUN" => {}
+            "RUN" => {
+                mounts = self.plan_mounts(img, i)?;
+                for b in &mounts.binds {
+                    dep += &b.hash(&self.ctx).map_err(text)?;
+                }
+            }
             "COPY" | "ADD" => {
                 let c = self.plan_copy(img, i)?;
                 dep += &c.hash(&self.ctx).map_err(text)?;
@@ -645,7 +693,7 @@ impl Builder<'_> {
                 let layer = if let Some(c) = &copy {
                     Some(c.layer(&store, &self.ctx).map_err(failed)?)
                 } else if i.kw == "RUN" {
-                    Some(self.run_step(img, i)?)
+                    Some(self.run_step(img, i, mounts)?)
                 } else if !wd.is_empty() {
                     let ov = img.open(&store)?;
                     let at = [real(&ov, &wd)?];
@@ -663,7 +711,7 @@ impl Builder<'_> {
             }
         };
         let by = match i.kw.as_str() {
-            "RUN" => img.argv(&i.rest).join(" "),
+            "RUN" => img.command(i).join(" "),
             _ => format!("/bin/sh -c #(nop) {}", i.text()),
         };
         let created = done["created"].as_str().unwrap_or("");
@@ -672,24 +720,97 @@ impl Builder<'_> {
         Ok(key)
     }
 
-    fn run_step(&mut self, img: &Img, i: &Instr) -> Res<String> {
+    fn plan_mounts(&mut self, img: &Img, i: &Instr) -> Res<Mounts> {
+        let store = self.d.store.clone();
+        let mut m = Mounts::default();
+        for (_, v) in i.flags.iter().filter(|(k, _)| k == "mount") {
+            let v = img.one(v)?;
+            let opts = v.split(',').map(|o| o.split_once('=').unwrap_or((o, "")));
+            let opts: Vec<_> = opts.collect();
+            let get = |names: &[&str]| {
+                let o = opts.iter().find(|(k, _)| names.contains(k));
+                o.map(|(_, v)| v.to_string())
+            };
+            let to = get(&["target", "dst", "destination"]);
+            let at = to.as_ref().map(|t| img.abs(t));
+            let need = || {
+                at.clone()
+                    .ok_or_else(|| format!("--mount={v} needs a target"))
+            };
+            match get(&["type"]).as_deref().unwrap_or("bind") {
+                "bind" => {
+                    let target = img.open(&store)?;
+                    let src = match get(&["from"]) {
+                        Some(f) => Some(self.stage(&f, img.esc)?.open(&store)?),
+                        None => None,
+                    };
+                    let from = src.as_ref().unwrap_or(self.ctx.overlay());
+                    let path = get(&["source", "src"]).unwrap_or("/".into());
+                    let node = found(from, &path)
+                        .ok_or_else(|| format!("--mount={v}: {path} does not exist"))?;
+                    let items = vec![(node, real(&target, &need()?)?)];
+                    let (perm, archives, made) = (Perm::default(), vec![], None);
+                    m.binds.push(Copy {
+                        src,
+                        target,
+                        perm,
+                        items,
+                        archives,
+                        made,
+                    });
+                }
+                "cache" => {
+                    let at = need()?;
+                    let id = get(&["id"]).unwrap_or_else(|| at.clone());
+                    let n = |k| get(&[k]).and_then(|n| n.parse().ok()).unwrap_or(0);
+                    let mode = get(&["mode"]).and_then(|m| u32::from_str_radix(&m, 8).ok());
+                    let (uid, gid) = (n("uid"), n("gid"));
+                    let vol = format!("buildcache-{}", &sha(&id)[..16]);
+                    m.caches.push((vol, clean(&at), Perm { uid, gid, mode }));
+                }
+                "tmpfs" => {
+                    let size = get(&["size"]).map(|s| format!("size={s}"));
+                    m.tmpfs.insert(need()?, json!(size.unwrap_or_default()));
+                }
+                // this API cannot pass them; BuildKit leaves out one that is not required too
+                "secret" | "ssh" if get(&["required"]).is_none_or(|r| r == "false" || r == "0") => {
+                }
+                _ => return Err(format!("RUN --mount={v} {NO_BUILDKIT}")),
+            }
+        }
+        Ok(m)
+    }
+
+    fn run_step(&mut self, img: &Img, i: &Instr, m: Mounts) -> Res<String> {
         let mut net = self.network.clone();
         for (k, v) in &i.flags {
             match k.as_str() {
                 "network" => net = v.clone(),
-                // such a mount only saves work; its files end up in the layer here
-                "mount" if v.contains("type=cache") || v.contains("type=tmpfs") => {}
+                "mount" => {}
                 _ => return Err(format!("RUN --{k}={v} {NO_BUILDKIT}")),
             }
         }
-        let rec = img.record();
+        let store = self.d.store.clone();
+        let mut below = img.clone();
+        for b in &m.binds {
+            below.layers.push(b.layer(&store, &self.ctx).map_err(text)?);
+        }
+        let mut binds = Vec::new();
+        for (vol, at, perm) in &m.caches {
+            let ov = below.open(&store)?;
+            let dir = real(&ov, &join(at))?;
+            let l = pack::copy_layer(&store, &ov, std::slice::from_ref(&dir), &[], *perm);
+            below.layers.push(l.map_err(text)?); // a new volume starts as a copy of it
+            binds.push(format!("{vol}:{}", join(&dir)));
+        }
+        let rec = below.record();
         let name = self.pin(&rec)?;
-        let argv = img.argv(&i.rest);
+        let argv = img.command(i);
         let args = img.args.iter().map(|(k, v)| format!("{k}={v}"));
         let c = &img.cfg["config"];
         let cfg = json!({"Image": name, "_ImageName": name, "Entrypoint": [], "Cmd": argv,
             "Env": args.chain(img.env()).collect::<Vec<_>>(), "WorkingDir": c["WorkingDir"],
-            "User": c["User"], "Labels": {}, "HostConfig": {"NetworkMode": net}});
+            "User": c["User"], "Labels": {}, "HostConfig": {"NetworkMode": net, "Binds": binds, "Tmpfs": m.tmpfs}});
         let c = self
             .d
             .create(None, &name, rec_id(&rec), cfg)
@@ -721,22 +842,25 @@ impl Builder<'_> {
         pack::commit_container(&self.d.store, c.cid()).map_err(text)
     }
 
+    /// What `--from` names: a stage by number or name, or an image.
+    fn stage(&mut self, name: &str, esc: char) -> Res<Img> {
+        let nth = name.parse::<usize>().ok().and_then(|n| self.stages.get(n));
+        match nth {
+            Some((_, i)) => Ok(i.clone()),
+            None => self.base(name, false, esc),
+        }
+    }
+
     fn plan_copy(&mut self, img: &Img, i: &Instr) -> Res<Copy> {
         let store = self.d.store.clone();
         let target = img.open(&store)?;
         let mut perm = Perm::default();
-        let mut src = None;
+        let (mut src, mut sum) = (None, None);
         for (k, v) in &i.flags {
             let v = img.one(v)?;
             match k.as_str() {
-                "from" => {
-                    let nth = v.parse::<usize>().ok().and_then(|n| self.stages.get(n));
-                    let of = match nth {
-                        Some((_, i)) => i.clone(),
-                        None => self.base(&v, false, img.esc)?,
-                    };
-                    src = Some(of.open(&store)?);
-                }
+                "from" => src = Some(self.stage(&v, img.esc)?.open(&store)?),
+                "checksum" if i.kw == "ADD" => sum = Some(v),
                 "chown" => (perm.uid, perm.gid) = chown(&target, &v)?,
                 "chmod" => {
                     let m = u32::from_str_radix(&v, 8).ok().filter(|m| *m <= 0o7777);
@@ -754,15 +878,51 @@ impl Builder<'_> {
             return Err(format!("{} requires at least two arguments", i.kw));
         };
         let from = src.as_ref().unwrap_or(self.ctx.overlay());
-        let mut hits = Vec::new();
+        let (mut hits, mut names, mut files) = (Vec::new(), Vec::new(), Vec::new());
+        let mut docs = i.docs.iter();
         for p in pats {
-            if p.contains("://") {
-                return Err(format!("{} from a URL is not supported: {p}", i.kw));
+            let web = i.kw == "ADD" && (p.starts_with("http://") || p.starts_with("https://"));
+            let doc = docs.as_slice().first().filter(|_| is_doc(p));
+            if doc.is_none() && !web {
+                hits.extend(sources(from, p)?);
+                continue;
             }
-            hits.extend(sources(from, p)?);
+            let tmp = store.tmp_path("add");
+            let _gone = Cleanup(tmp.clone());
+            let mut f = fs::File::create_new(&tmp).map_err(text)?;
+            if let Some(d) = doc {
+                docs.next();
+                let mut t = d.text();
+                if !d.quoted {
+                    t = vars(&t, img.esc, &|k| img.get(k))?;
+                }
+                f.write_all(t.as_bytes()).map_err(text)?;
+                names.push(d.name.clone());
+            } else {
+                // shortcut: loaded again by each build, also when the step is in the cache
+                registry::download(p, &mut f).map_err(|e| format!("ADD failed: {e}"))?;
+                let path = p.split(['?', '#']).next().unwrap_or(p);
+                let name = path
+                    .splitn(4, '/')
+                    .nth(3)
+                    .and_then(|p| p.rsplit('/').next());
+                names.push(name.unwrap_or("").to_string());
+            }
+            drop(f);
+            let mut f = fs::File::open(&tmp).map_err(text)?;
+            let hash = hex(&copy_hashing(&mut f, &mut io::sink()).map_err(text)?.0);
+            if let Some(s) = sum
+                .as_ref()
+                .filter(|s| web && **s != format!("sha256:{hash}"))
+            {
+                return Err(format!(
+                    "ADD failed: {p} has the digest sha256:{hash}, not {s}"
+                ));
+            }
+            files.push((if web { 0o600 } else { 0o644 }, tmp, _gone));
         }
         let slash = dest.ends_with('/') || dest.ends_with("/.") || dest == ".";
-        if hits.len() > 1 && !slash {
+        if hits.len() + files.len() > 1 && !slash {
             return Err(format!(
                 "When using {} with more than one source file, the destination must be a directory and end with a /",
                 i.kw
@@ -787,12 +947,34 @@ impl Builder<'_> {
             }
             items.push((n, to));
         }
+        let mut made = None;
+        if !files.is_empty() {
+            let open = |(mode, p, _): &(u32, PathBuf, Cleanup)| Ok((*mode, fs::File::open(p)?));
+            let open: io::Result<Vec<_>> = files.iter().map(open).collect();
+            let u = open
+                .and_then(|f| Unpacked::of_files(&store, f))
+                .map_err(text)?;
+            let mut list = Vec::new();
+            for (k, name) in names.into_iter().enumerate() {
+                let n = found(u.overlay(), &k.to_string()).ok_or("lost a file")?;
+                let mut to = at.clone();
+                if into && name.is_empty() {
+                    return Err("cannot determine filename from the URL".into());
+                }
+                if into {
+                    to.push(name.into_bytes());
+                }
+                list.push((n, to));
+            }
+            made = Some((u, list));
+        }
         Ok(Copy {
             src,
             target,
             perm,
             items,
             archives,
+            made,
         })
     }
 }
@@ -845,8 +1027,12 @@ pub fn build(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
         Some(p) => String::from_utf8_lossy(&fs::read(p)?).into_owned(),
         None => String::new(),
     };
-    if parse(&src).0.is_empty() {
-        return err(400, format!("the Dockerfile ({file}) cannot be empty"));
+    match parse(&src) {
+        Err(e) => return err(400, format!("dockerfile parse error: {e}")),
+        Ok((v, _)) if v.is_empty() => {
+            return err(400, format!("the Dockerfile ({file}) cannot be empty"));
+        }
+        Ok(_) => {}
     }
     stream_head(conn.as_mut(), 200, "application/json")?;
     let args = obj("buildargs");
@@ -925,6 +1111,62 @@ pub fn prune(d: &Daemon) -> io::Result<Resp> {
 }
 
 /// `docker commit`
+/// `--change` of commit and import.
+fn changes(img: &mut Img, req: &Req) -> Res<()> {
+    for change in req.all("changes").iter().flat_map(|c| c.lines()) {
+        if !img.meta(&Instr::new(change))? {
+            return Err(format!("invalid change: {change}"));
+        }
+    }
+    Ok(())
+}
+
+/// `docker import`: a file tree as an image with one layer.
+pub fn import(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
+    let q = |k: &str| req.query.get(k).map_or("", |s| s.as_str());
+    let from = q("fromSrc");
+    let mut img = Img::scratch('\\');
+    if let Err(e) = changes(&mut img, req) {
+        return err(400, e);
+    }
+    let web = from.starts_with("http://") || from.starts_with("https://");
+    let tmp = Cleanup(d.store.tmp_path("import"));
+    let layer = match &req.spool {
+        _ if web => fs::File::create_new(&tmp.0)
+            .and_then(|mut f| registry::download(from, &mut f))
+            .and_then(|()| pack::import_layer(&d.store, || fs::File::open(&tmp.0))),
+        Some(s) if from == "-" => pack::import_layer(&d.store, || s.open()),
+        _ => return err(400, format!("cannot import from \"{from}\"")),
+    };
+    let layer = match layer {
+        Ok(l) => l,
+        Err(e) => return err(500, format!("cannot import: {e}")),
+    };
+    img.finish("", &now(), Some(&layer));
+    if let Some(h) = img.cfg["history"][0].as_object_mut() {
+        let m = Some(q("message")).filter(|m| !m.is_empty());
+        let m = m.map_or(format!("Imported from {from}"), String::from);
+        h.insert("comment".into(), json!(m));
+    }
+    let rec = img.record();
+    let name = match (q("repo"), q("tag")) {
+        (r, t) if r.is_empty() || t.is_empty() => r.to_string(),
+        (r, t) => format!("{r}:{t}"),
+    };
+    if let Err(e) = tag_all(d, &rec, &[&name]) {
+        return err(500, e);
+    }
+    d.event(
+        "image",
+        "import",
+        rec_id(&rec),
+        json!({"name": rec_id(&rec)}),
+    );
+    stream_head(conn.as_mut(), 200, "application/json")?;
+    writeln!(conn, "{}", json!({"status": rec_id(&rec)}))?;
+    Ok(Done)
+}
+
 pub fn commit(d: &Daemon, req: &Req) -> io::Result<Resp> {
     let q = |k: &str| req.query.get(k).map_or("", |s| s.as_str());
     let Ok(c) = d.find(q("container")) else {
@@ -951,12 +1193,8 @@ pub fn commit(d: &Daemon, req: &Req) -> io::Result<Resp> {
             img.c().insert(k.into(), c.cfg[k].clone());
         }
     }
-    for change in req.all("changes").iter().flat_map(|c| c.lines()) {
-        match img.meta(&Instr::new(change)) {
-            Ok(true) => {}
-            Ok(false) => return err(400, format!("invalid change: {change}")),
-            Err(e) => return err(400, e),
-        }
+    if let Err(e) = changes(&mut img, req) {
+        return err(400, e);
     }
     let layer = pack::commit_container(&d.store, c.cid())?;
     if !q("author").is_empty() {

@@ -5,7 +5,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root 'target/fixtures'
 New-Item -ItemType Directory -Force $out | Out-Null
 $common = @('--target', 'x86_64-unknown-linux-musl', '-C', 'linker=rust-lld', '-C', 'linker-flavor=ld.lld',
-            '-C', 'target-feature=+crt-static', '-C', 'opt-level=2', '--edition', '2024')
+            '-C', 'target-feature=+crt-static', '-C', 'opt-level=2', '--edition', '2024', '--cap-lints', 'allow')
 foreach ($src in Get-ChildItem (Join-Path $root 'tests/fixtures/*.rs')) {
   $name = $src.BaseName
   foreach ($v in @(@{ suffix = ''; extra = @() }, @{ suffix = '_nopie'; extra = @('-C', 'relocation-model=static') })) {

@@ -17,6 +17,9 @@ pub const CAP_DAC_OVERRIDE: u32 = 1;
 pub const CAP_DAC_READ_SEARCH: u32 = 2;
 pub const CAP_FOWNER: u32 = 3;
 pub const CAP_FSETID: u32 = 4;
+pub const CAP_SETGID: u32 = 6;
+pub const CAP_SETUID: u32 = 7;
+pub const CAP_SYS_ADMIN: u32 = 21;
 pub const CAP_SYS_CHROOT: u32 = 18;
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -135,11 +138,10 @@ impl Process {
     }
 
     /// chmod and explicit utimes: the owner or CAP_FOWNER (EPERM).
-    pub fn may_own(&self, comps: &[Vec<u8>]) -> R<Inode> {
-        let i = self.vfs.ov.walk(comps)?.inode;
+    pub fn may_own(&self, i: &Inode) -> R<()> {
         let c = self.creds();
-        if c.owns(&i) || c.cap(CAP_FOWNER) {
-            Ok(i)
+        if c.owns(i) || c.cap(CAP_FOWNER) {
+            Ok(())
         } else {
             Err(EPERM)
         }
@@ -147,11 +149,11 @@ impl Process {
 
     /// chmod: new mode bits; S_ISGID is dropped when the caller is not in the
     /// file's group and lacks CAP_FSETID (as Linux does).
-    pub fn chmod_bits(&self, comps: &[Vec<u8>], mode: u32) -> R<u32> {
-        let i = self.may_own(comps)?;
+    pub fn chmod_bits(&self, i: &Inode, mode: u32) -> R<u32> {
+        self.may_own(i)?;
         let c = self.creds();
         let mut m = mode & 0o7777;
-        if i.mode & S_IFMT != S_IFDIR && !c.in_group(i.gid) && !c.cap(CAP_FSETID) {
+        if !c.in_group(i.gid) && !c.cap(CAP_FSETID) {
             m &= !S_ISGID;
         }
         Ok(m)
@@ -160,15 +162,12 @@ impl Process {
     /// chown: changing the owner needs CAP_CHOWN; the owner may change the group
     /// to one of its own groups. Returns the mode with set-id bits cleared (Linux
     /// clears them on any chown of a non-directory).
-    pub fn chown_check(&self, comps: &[Vec<u8>], uid: u32, gid: u32) -> R<Option<u32>> {
-        let i = self.vfs.ov.walk(comps)?.inode;
+    pub fn chown_check(&self, i: &Inode, uid: u32, gid: u32) -> R<Option<u32>> {
         let c = self.creds();
-        if uid != u32::MAX && !(c.owns(&i) && uid == i.uid) && !c.cap(CAP_CHOWN) {
+        if uid != u32::MAX && !(c.owns(i) && uid == i.uid) && !c.cap(CAP_CHOWN) {
             return Err(EPERM);
         }
-        if gid != u32::MAX
-            && !(c.owns(&i) && (gid == i.gid || c.in_group(gid)))
-            && !c.cap(CAP_CHOWN)
+        if gid != u32::MAX && !(c.owns(i) && (gid == i.gid || c.in_group(gid))) && !c.cap(CAP_CHOWN)
         {
             return Err(EPERM);
         }
@@ -184,13 +183,12 @@ impl Process {
     }
 
     /// utimensat with NULL / UTIME_NOW: owner, CAP_FOWNER or write access.
-    pub fn may_touch(&self, comps: &[Vec<u8>]) -> R<()> {
-        let i = self.vfs.ov.walk(comps)?.inode;
+    pub fn may_touch(&self, i: &Inode) -> R<()> {
         let c = self.creds();
-        if c.owns(&i) || c.cap(CAP_FOWNER) {
+        if c.owns(i) || c.cap(CAP_FOWNER) {
             return Ok(());
         }
-        c.may(&i, MAY_WRITE)
+        c.may(i, MAY_WRITE)
     }
 
     /// link(2) source with fs.protected_hardlinks=1 (Docker hosts): owner,

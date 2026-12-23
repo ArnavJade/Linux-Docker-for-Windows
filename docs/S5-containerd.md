@@ -91,5 +91,4 @@ In Git Bash put `MSYS_NO_PATHCONV=1` before it.
 - Not implemented: pause, resume, update, stats, `ctr snapshots diff`, `nerdctl commit`.
 - Ignored: capabilities, rlimits, seccomp and additional groups of the spec; the container gets what `winlinux run` gives.
 - A command that does not exist is exit code 127 with a message on stderr, not an error of `Start`.
-- `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf` are mounted read-only if the spec mounts them.
 - Kubernetes (CRI), nerdctl and containerd as a Windows service were not tried.

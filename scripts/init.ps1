@@ -113,6 +113,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-debian-pipeline' '^there$' { & $wl run debian:bookworm-slim bash -c 'echo hello-world | sed s/world/there/ | cut -d- -f2 | cat' }
     Invoke-Expect 's3-sigpipe' '^y$' { & $wl run alpine:3.20 sh -c 'yes | head -1' }
     Invoke-Expect 's3-net-fixture' '^net OK$' { & $wl run --host-elf target/fixtures/net alpine:3.20 }
+    Invoke-Expect 's3-sockets-fixture' '^sockets OK$' { & $wl run --host-elf target/fixtures/sockets alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
     # madvise/mprotect/mincore/mlock/msync semantics (D-G3..D-G11)
@@ -120,11 +121,16 @@ if ($Stage -ge 0) {
     # one [stack] line, no guard/MAP_STACK duplicates: musl Ruby reads the first (D94)
     Invoke-Expect 's3-maps-stack' '^1$' { & $wl run alpine:3.20 sh -c 'grep -c stack /proc/self/maps' }
     Invoke-Expect 's3-epoll-fixture' '^epoll OK$' { & $wl run --host-elf target/fixtures/epoll alpine:3.20 }
+    Invoke-Expect 's3-sleeps-fixture' '^sleeps OK$' { & $wl run --host-elf target/fixtures/sleeps alpine:3.20 }
     Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
     Invoke-Expect 's3-restart-fixture' '^restart OK$' { & $wl run --host-elf target/fixtures/restart alpine:3.20 }
     Invoke-Expect 's3-locks-fixture' '^locks OK$' { & $wl run --host-elf target/fixtures/locks alpine:3.20 }
     # wait/auto-reap/pgrp selectors, signal right after fork, init survives kill -9, FIN at exit
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }
+    # zombies and S state in /proc, subreaper/orphans, CLONE_PARENT, kill permissions
+    Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --host-elf target/fixtures/procs alpine:3.20 }
+    # core-dump bit, SIGSEGV for an unwritable frame, queued signals and argument checks
+    Invoke-Expect 's3-sigerrs-fixture' '^sigerrs OK$' { & $wl run --host-elf target/fixtures/sigerrs alpine:3.20 }
     # job control: SIGSTOP/SIGCONT, wait4 WUNTRACED/WCONTINUED, SIGTERM held while stopped
     Invoke-Expect 's3-jobctl-fixture' '^jobctl OK$' { & $wl run --host-elf target/fixtures/jobctl alpine:3.20 }
     # software ptys (E1): ldisc, ctty, ^C/SIGWINCH/SIGHUP, EIO
@@ -132,6 +138,8 @@ if ($Stage -ge 0) {
     # seccomp filters (D99): nnp/EACCES, ERRNO, TRAP siginfo, KILL_PROCESS, fork inheritance, strict
     Invoke-Expect 's3-seccomp-fixture' '^seccomp OK$' { & $wl run --host-elf target/fixtures/seccomp alpine:3.20 }
     Invoke-Expect 's3-splice-fixture' '^splice OK$' { & $wl run --host-elf target/fixtures/splice alpine:3.20 }
+    Invoke-Expect 's3-fileops-fixture' '^fileops OK$' { & $wl run --host-elf target/fixtures/fileops alpine:3.20 }
+    Invoke-Expect 's3-memfd-fixture' '^memfd OK$' { & $wl run --host-elf target/fixtures/memfd alpine:3.20 }
     # MariaDB 11: entrypoint init (temp server), InnoDB redo log via MAP_SHARED_VALIDATE mmap, gosu
     Invoke-Step 'pull-mariadb' { & $wl pull mariadb:11 }
     Invoke-Expect 's3-mariadb' '^2-a,b-0$' { & $wl run -e MARIADB_ROOT_PASSWORD=pw mariadb:11 bash -c 'docker-entrypoint.sh mariadbd > /tmp/db.log 2>&1 & for i in $(seq 1 150); do [ $(grep -c ready.for.connections /tmp/db.log) -ge 2 ] && break; sleep 1; done; r=$(mariadb -uroot -ppw -N -e ''create database t; create table t.x(a int primary key, b text) engine=InnoDB; insert into t.x values (1,0x61),(2,0x62); select concat(count(*),0x2d,group_concat(b)) from t.x''); echo $r-$(grep -ci .error. /tmp/db.log); mariadb-admin -uroot -ppw shutdown; wait' }
@@ -151,6 +159,10 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-mapping-fixture' '^mapping OK$' { & $wl run --host-elf target/fixtures/mapping alpine:3.20 }
     # SysV semaphores and message queues; shared memory outlives its creator (A15)
     Invoke-Expect 's3-sysvipc-fixture' '^sysvipc OK$' { & $wl run --host-elf target/fixtures/sysvipc alpine:3.20 }
+    # POSIX message queues (A15) and Linux AIO (A14)
+    Invoke-Expect 's3-mqueue-fixture' '^mqueue OK$' { & $wl run --host-elf target/fixtures/mqueue alpine:3.20 }
+    Invoke-Expect 's3-aio-fixture' '^aio OK$' { & $wl run --host-elf target/fixtures/aio alpine:3.20 }
+    Invoke-Expect 's3-pipes-fixture' '^pipes OK$' { & $wl run --host-elf target/fixtures/pipes alpine:3.20 }
     Invoke-Expect 's3-python-pidfd' '^True 1 1 7$' { & $wl run python:3.12-slim python3 -c 'import os,select,time; p=os.fork(); (time.sleep(0.3), os._exit(7)) if p==0 else None; fd=os.pidfd_open(p); q=select.poll(); q.register(fd,select.POLLIN); a=q.poll(0); b=q.poll(10000); r=os.waitid(os.P_PIDFD,fd,os.WEXITED); print(a==[], len(b), r.si_code, r.si_status)' }
     Invoke-Expect 's3-stop-term-cont' '^T-alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 5 & p=$!; sleep 0.3; kill -STOP $p; sleep 0.3; read x y s z < /proc/$p/stat; kill -TERM $p; sleep 0.3; kill -0 $p && a=alive; kill -CONT $p; wait $p; echo $s-$a-$?' }
     Invoke-Expect 's3-rlimits-fixture' '^rlimits OK$' { & $wl run --host-elf target/fixtures/rlimits alpine:3.20 }
@@ -260,6 +272,8 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     Invoke-Expect 's3-bind-fork-mmap' '^kid-XYZdef-3-exdev$' { & $wl run -v ('{0}:/data' -f $bm) python:3.12-slim python3 -c 'import multiprocessing as m,mmap,os; open(''/data/m.bin'',''wb'').write(b''abcdef''); p=m.Process(target=lambda: open(''/data/kid.txt'',''w'').write(''kid'')); p.start(); p.join(); f=open(''/data/m.bin'',''r+b''); mm=mmap.mmap(f.fileno(),0); mm[0:3]=b''XYZ''; mm.flush(); g=open(''/data/u.txt'',''w''); os.unlink(''/data/u.txt''); g.write(''abc''); g.flush(); print(open(''/data/kid.txt'').read()+''-''+mm[:6].decode()+''-''+str(os.fstat(g.fileno()).st_size)+''-''+(''exdev'' if ''ross'' in str(__import__(''subprocess'').run([''ln'',''/data/m.bin'',''/tmp/x''],capture_output=True).stderr) else ''no''))' }
     Invoke-Expect 's3-bind-host-check2' '^host-ok$' { if ((Get-Content (Join-Path $bm 'kid.txt')) -eq 'kid' -and (Get-Content (Join-Path $bm 'm.bin')) -eq 'XYZdef' -and -not (Test-Path (Join-Path $bm 'u.txt'))) { 'host-ok' } }
     # a --user container writes its volume (bind mounts report 0777 like Docker Desktop; C1 checks)
+    # a mounted /etc/hosts is the user's file: read, never written
+    Invoke-Expect 's3-bind-hosts' '^host-data host-data$' { [IO.File]::WriteAllText("$bm\hosts", 'host-data'); $o = & $wl run -v ("$bm\hosts:/etc/hosts") alpine:3.20 cat /etc/hosts; "$o $([IO.File]::ReadAllText("$bm\hosts"))" }
     Invoke-Expect 's3-bind-user' '^1000-hi-ok$' { & $wl run --user 1000 -v ('{0}:/data' -f $bm) alpine:3.20 sh -c 'echo hi > /data/uf && printf %s- $(id -u) $(cat /data/uf) && unlink /data/uf && echo ok' }
   }
   if ($Stage -ge 4) {

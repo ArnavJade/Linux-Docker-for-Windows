@@ -253,6 +253,7 @@ fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
                     status: t.overrun as i32,
                     addr: 0,
                     value: t.value,
+                    uid: 0,
                 });
             }
         }
@@ -269,7 +270,7 @@ fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
         }
         // Wake at the earliest deadline, when a timer is (re)armed, or to see the process end.
         let end = now + Duration::from_secs(1);
-        crate::waiter::sleep(&[], Some(next.map_or(end, |t| t.min(end))));
+        crate::waiter::sleep_or_look(&[], next, Some(end));
     }
 }
 

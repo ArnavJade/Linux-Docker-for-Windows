@@ -101,6 +101,8 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   before, the instruction, the build args and a hash of the copied files. `builder prune` empties it.
 - save/load/commit (`pack.rs`): `docker save` layout (manifest.json + blobs), plain, gzip or zstd on load. Layers are
   packed anew, so a saved image has another id than the registry's; loading it moves the name to that id.
+- push (`images::push`, `Client::push` in `registry.rs`): every layer the registry does not have yet, then config and manifest;
+  credentials from `X-Registry-Auth`. export/diff read the container's writable layer (`pack::export_container`, `pack::changes`).
 - Images are pinned: a container refers to its image by the record `<none>@<id>`, never by a tag, because every
   fork re-opens the image and a rebuild or pull may move the tag meanwhile. An image that loses its last tag
   stays as an untagged one; `image prune` deletes those no container uses.
@@ -122,13 +124,15 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   its host part. The gateway is always 172.B.0.1.
 - A port is free for a moment between the daemon's test bind and the container's proxy binding it.
 - pause = SIGSTOP/SIGCONT to every guest process except pid 1 (init ignores both).
-- No BuildKit: `RUN --mount` other than cache/tmpfs, here-documents, `ADD` of URLs, git or xz/bzip2 archives,
-  `COPY --exclude/--parents` are errors; `[a-z]` wildcards do not match. Cache and tmpfs mounts are ignored: their
-  files end up in the layer.
-- `docker load` needs docker's manifest.json (no plain OCI layouts). `export`/`import` are missing.
+- No BuildKit itself (`DOCKER_BUILDKIT=0`), but most of its Dockerfile syntax: here-documents, `ADD` of http(s) URLs with
+  `--checksum`, `RUN --mount` of type cache (a volume `buildcache-*`), bind and tmpfs. Limits: writes into a bind mount
+  end up in the layer (BuildKit drops them); a URL is loaded again by every build; a secret or ssh mount
+  that is not `required` is left out. Errors: required secrets, `RUN --security`, `ADD` of git or of xz/bzip2 archives,
+  `COPY --exclude/--parents`.
+- `docker load` needs docker's manifest.json (no plain OCI layouts). `docker import` reads plain, gzip and zstd tars.
 - Image id is the manifest digest for pulled images, the config digest (as in docker) for built ones. Blobs of deleted layers stay on disk.
   Untagging a tag a container was created from is refused (409), stricter than docker.
-- tmpfs is on disk; `size=` is a limit (ENOSPC). `ShmSize` is ignored. `StorageOpt: {size}` works,
+- tmpfs is on disk; `size=` is a limit (ENOSPC). `ShmSize` is ignored: /dev/shm has no limit. `StorageOpt: {size}` works,
   other storage options are ignored. `:nocopy` and volume `driver_opts` are ignored.
 - Volume contents are not readable as files on Windows; use `docker cp`.
 - `top` has fixed `ps -ef` columns (ps_args ignored); stats one-shot sleeps 250 ms between two samples.

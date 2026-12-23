@@ -7,6 +7,7 @@ pub mod gc;
 pub mod hostfs;
 pub mod inode;
 pub mod layer;
+pub mod named;
 pub mod overlay;
 pub mod pack;
 pub mod quota;

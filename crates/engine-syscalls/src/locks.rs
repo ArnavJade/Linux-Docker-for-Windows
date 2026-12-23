@@ -18,6 +18,7 @@
 use crate::R;
 use crate::vfs::{FileKind, OpenFile};
 use engine_abi::errno::*;
+use engine_vfs::named::{CreateEventW, CreateFileMappingW, CreateMutexW, OpenEventW};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -190,10 +191,12 @@ impl G {
         }
     }
 
-    /// First live lock of another owner that conflicts with the request; dead
-    /// owners' locks met on the way are freed (returns whether any were).
+    /// The live lock of another owner that conflicts with the request and starts first
+    /// (what F_GETLK reports); dead owners' locks met on the way are freed (returns
+    /// whether any were).
     fn conflict(&mut self, req: &Waiter) -> (Option<Lock>, bool) {
         let mut freed = false;
+        let mut first: Option<Lock> = None;
         for i in 0..NLOCK {
             let l = self.t.locks[i];
             if l.kind == FREE
@@ -210,9 +213,11 @@ impl G {
                 freed = true;
                 continue;
             }
-            return (Some(l), freed);
+            if first.is_none_or(|f| l.start < f.start) {
+                first = Some(l);
+            }
         }
-        (None, freed)
+        (first, freed)
     }
 
     /// Would `me` waiting on `blocker` close a cycle of POSIX waiters?
@@ -250,9 +255,25 @@ impl G {
     }
 
     /// Sets (or with `unlock` removes) the owner's lock on [start, end):
-    /// existing locks of the owner are split around the range first.
+    /// existing locks of the owner are split around the range first, and those of the
+    /// same type that overlap or touch it become one with it (fs/locks.c).
     fn apply(&mut self, req: &Waiter, pid: u32, unlock: bool) -> R<()> {
         let mut keep = Vec::new();
+        let (mut start, mut end) = (req.start, req.end);
+        if !unlock && req.kind != FLOCK {
+            for l in self.t.locks.iter_mut() {
+                if l.kind != FREE
+                    && l.key == req.key
+                    && l.owner == req.owner
+                    && l.wr == req.wr
+                    && l.start <= req.end
+                    && l.end >= req.start
+                {
+                    (start, end) = (start.min(l.start), end.max(l.end));
+                    l.kind = FREE;
+                }
+            }
+        }
         for l in self.t.locks.iter_mut() {
             if l.kind == FREE || l.key != req.key || l.owner != req.owner {
                 continue;
@@ -280,8 +301,8 @@ impl G {
             keep.push(Lock {
                 key: req.key,
                 owner: req.owner,
-                start: req.start,
-                end: req.end,
+                start,
+                end,
                 pid,
                 kind: req.kind,
                 wr: req.wr,
@@ -504,6 +525,10 @@ pub fn get(f: &OpenFile, ofd: bool, wr: bool, start: u64, end: u64) -> R<Option<
 
 /// close() of any fd of `f` in this process: drops our POSIX locks on the file.
 pub fn fd_closed(f: &OpenFile) {
+    // every close path comes here; a message queue drops its notification then
+    if let crate::vfs::FileKind::Mq(m) = &f.kind {
+        m.closed();
+    }
     let Some(key) = key(f) else { return };
     let held = POSIX_KEYS
         .lock()

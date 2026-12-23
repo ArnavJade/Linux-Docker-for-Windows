@@ -148,8 +148,30 @@ fn manual_event() -> Event {
     Event(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) })
 }
 
+/// How long a wait on something that several processes share goes on without a look: for
+/// processes that died without a parent of ours.
+pub const LOOK: Duration = Duration::from_millis(500);
+
 /// Limit of WaitForMultipleObjects.
 const MAX_HANDLES: usize = 64;
+
+/// A timer goes off on a tick of the system clock, up to half a millisecond late: it is set
+/// this much early and the rest is spun away.
+const SPIN: Duration = Duration::from_micros(700);
+
+/// Ticks of 0.5 ms instead of whatever the rest of the system asks for (up to 15.6 ms).
+fn fine_ticks() {
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSetTimerResolution(hundred_ns: u32, set: u8, current: *mut u32) -> i32;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut now = 0;
+        // SAFETY: plain call; the output is a local.
+        unsafe { NtSetTimerResolution(5000, 1, &mut now) };
+    });
+}
 
 /// Sets this thread's timer to go off at `t`.
 fn timer(t: Instant) -> HANDLE {
@@ -157,6 +179,7 @@ fn timer(t: Instant) -> HANDLE {
         let h = k
             .timer
             .get_or_insert_with(|| {
+                fine_ticks();
                 // SAFETY: plain creation; high resolution = not rounded up to 15.6 ms.
                 Event(unsafe {
                     CreateWaitableTimerExW(
@@ -179,21 +202,43 @@ fn timer(t: Instant) -> HANDLE {
 /// Sleeps until this thread's wake event is set, one of `hs` is signalled (its index is
 /// returned) or `until` has passed. May return early for no reason.
 pub fn sleep(hs: &[HANDLE], until: Option<Instant>) -> Option<usize> {
+    sleep_or_look(hs, until, None)
+}
+
+/// `sleep` that also ends at `look`: the time to look at something that nothing announces.
+/// `until` is a time the guest asked for and is kept to some microseconds, `look` is not.
+pub fn sleep_or_look(
+    hs: &[HANDLE],
+    until: Option<Instant>,
+    look: Option<Instant>,
+) -> Option<usize> {
     let me = thread_sig();
     let mut v = [std::ptr::null_mut(); MAX_HANDLES];
     let n = hs.len().min(v.len() - 2);
     v[0] = me.wake.ev.0;
     v[1..=n].copy_from_slice(&hs[..n]);
     let mut all = 1 + n;
-    if let Some(t) = until {
+    let early = until.map(|t| t.checked_sub(SPIN).unwrap_or(t));
+    let at = early.into_iter().chain(look).min();
+    if let Some(t) = at {
         v[all] = timer(t);
         all += 1;
     }
+    crate::proctab::sleeping(true);
     // SAFETY: `all` live handles.
     let r = unsafe { WaitForMultipleObjects(all as u32, v.as_ptr(), 0, INFINITE) };
+    crate::proctab::sleeping(false);
     match r as usize {
         i @ 1.. if i <= n => Some(i - 1),
-        i if i < all => None,
+        i if i < all => {
+            if i > n && at == early {
+                // the guest's own deadline. Not yield_now: under load it gives a whole slice away.
+                while until.is_some_and(|t| Instant::now() < t) {
+                    std::hint::spin_loop();
+                }
+            }
+            None
+        }
         _ => {
             // a handle that is not valid any more: the caller must look again, not spin
             std::thread::sleep(Duration::from_millis(1));
@@ -254,11 +299,15 @@ pub struct WaitSet {
     /// (base socket handle, AFD events)
     socks: Vec<[u64; 2]>,
     pipes: Vec<HANDLE>,
-    /// Handles to wait on directly, kept open by their files.
+    /// Handles to wait on directly, kept open by their owners.
     objs: Vec<HANDLE>,
-    keep: Vec<Arc<crate::vfs::OpenFile>>,
+    futexes: Vec<crate::futex_shared::Entry>,
+    keep: Vec<Arc<dyn std::any::Any + Send + Sync>>,
+    /// This thread's `futex_shared::death_event`.
+    death: Option<HANDLE>,
     epolls: Vec<Waiting>,
     until: Option<Instant>,
+    look: Option<Instant>,
 }
 
 impl WaitSet {
@@ -274,10 +323,18 @@ impl WaitSet {
     pub fn pipe(&mut self, h: HANDLE) {
         self.pipes.push(h);
     }
-    /// Wake up when `h`, a handle that `f` owns, is signalled.
-    pub fn object(&mut self, f: &Arc<crate::vfs::OpenFile>, h: HANDLE) {
-        self.keep.push(f.clone());
+    /// Wake up when `h`, a handle that `owner` keeps open, is signalled.
+    pub fn object(&mut self, owner: Arc<dyn std::any::Any + Send + Sync>, h: HANDLE) {
+        self.keep.push(owner);
         self.objs.push(h);
+    }
+    /// Wake up when another process wakes the futex key of `e`.
+    pub fn futex(&mut self, e: crate::futex_shared::Entry) {
+        self.objs.push(e.event());
+        self.futexes.push(e);
+    }
+    pub fn deaths(&mut self, h: HANDLE) {
+        self.death = Some(h);
     }
     /// Wake up when something changes in the epoll instance of `w`. Before looking at it.
     pub fn epoll(&mut self, w: &Arc<Wake>) {
@@ -290,7 +347,8 @@ impl WaitSet {
     }
     /// Look again after `d`: for state that nothing announces.
     pub fn within(&mut self, d: Duration) {
-        self.by(Instant::now() + d);
+        let t = Instant::now() + d;
+        self.look = Some(self.look.map_or(t, |u| u.min(t)));
     }
 
     /// Sleeps; true if a socket, pipe or object woke it.
@@ -307,20 +365,19 @@ impl WaitSet {
                 None => self.within(Duration::from_millis(5)),
             }
         }
-        let room = MAX_HANDLES - 2 - hs.len();
-        if self.objs.len() + self.pipes.len() > room {
-            // shortcut: a wait takes 62 pipes, the others are looked at every 10 ms; until
-            // a program polls that many pipes at once.
-            self.within(Duration::from_millis(10));
-        }
-        hs.extend(self.objs.iter().take(room));
+        hs.extend(self.death);
+        hs.extend(&self.objs);
         let mut reads = Vec::new();
-        for &h in self.pipes.iter().take(room - self.objs.len().min(room)) {
+        for &h in &self.pipes {
             let r = start_read(h);
             hs.push(r.ev.0);
             reads.push((h, r));
         }
-        let hit = sleep(&hs, self.until).is_some();
+        const ROOM: usize = MAX_HANDLES - 2;
+        let rest = (hs.len() > ROOM).then(|| Rest::new(&hs.split_off(ROOM - 1)));
+        hs.extend(rest.as_ref().map(|r| r.ev.0));
+        let hit = sleep_or_look(&hs, self.until, self.look).is_some();
+        drop(rest);
         if !req.is_empty() {
             finish_sockets(&mut io, hs[0]);
         }
@@ -328,6 +385,45 @@ impl WaitSet {
             finish_read(h, r);
         }
         hit
+    }
+}
+
+/// More objects than one wait takes: the thread pool waits for them and sets `ev`.
+struct Rest {
+    ev: Event,
+    waits: Vec<HANDLE>,
+}
+
+impl Rest {
+    fn new(hs: &[HANDLE]) -> Rest {
+        unsafe extern "system" fn hit(ev: *mut std::ffi::c_void, _: bool) {
+            // SAFETY: `drop` waits for this callback before it closes the event.
+            unsafe { SetEvent(ev) };
+        }
+        let ev = manual_event();
+        let mut waits = Vec::with_capacity(hs.len());
+        for &h in hs {
+            let mut w = std::ptr::null_mut();
+            let flags = WT_EXECUTEONLYONCE | WT_EXECUTEINWAITTHREAD;
+            // SAFETY: the objects stay open during the wait (`WaitSet::keep`).
+            let ok =
+                unsafe { RegisterWaitForSingleObject(&mut w, h, Some(hit), ev.0, INFINITE, flags) };
+            if ok == 0 {
+                ev.set(); // look again rather than miss it
+            } else {
+                waits.push(w);
+            }
+        }
+        Rest { ev, waits }
+    }
+}
+
+impl Drop for Rest {
+    fn drop(&mut self) {
+        for &w in &self.waits {
+            // SAFETY: ends our own registration, and waits for a callback that runs.
+            unsafe { UnregisterWaitEx(w, INVALID_HANDLE_VALUE) };
+        }
     }
 }
 
@@ -345,7 +441,7 @@ impl Pace {
         if self.spins > 3 && !self.napped {
             self.napped = true;
             let nap = t0 + Duration::from_millis(1 << (self.spins - 4).min(3));
-            sleep(&[], Some(deadline.map_or(nap, |d| d.min(nap))));
+            sleep_or_look(&[], deadline, Some(nap));
             return; // the nap may have used up a wake-up: look before waiting again
         }
         self.napped = false;
@@ -595,7 +691,7 @@ mod tests {
             drop(a);
         });
         let t0 = Instant::now();
-        assert!(set.wait(Some(t0 + 5000 * MS)));
+        set.wait(Some(t0 + 5000 * MS)); // false if the close came first (busy machine)
         assert!(t0.elapsed() < 1000 * MS);
         assert_eq!(c.read(&mut [0; 1]).unwrap(), 0); // the peer sees the end
         t.join().unwrap();

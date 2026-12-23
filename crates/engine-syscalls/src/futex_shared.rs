@@ -6,11 +6,13 @@
 //! wake-up, which futex users must expect.
 //! shortcut: many waiters on one word all wake up for one release, until a program with
 //! hundreds of processes on one lock shows it (then: identify the section in the key).
+use engine_vfs::named::{CreateEventW, CreateFileMappingW};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows_sys::Win32::System::Threading::SetEvent;
 
 const SLOTS: usize = 4096;
 const FREE: u64 = 0;
@@ -30,7 +32,9 @@ struct Slot {
 struct Shared {
     /// Slots from here on were never used.
     used: AtomicU32,
-    _pad: [u32; 3],
+    /// Processes that ended (see `died`).
+    deaths: AtomicU32,
+    _pad: [u32; 2],
     slots: [Slot; SLOTS],
 }
 
@@ -41,9 +45,43 @@ pub struct Table {
     events: Mutex<Vec<usize>>,
 }
 
+static T: OnceLock<Option<Table>> = OnceLock::new();
+
+/// Key of those who want to know when a process ends: one that is killed says goodbye to nobody.
+const DEATHS: u64 = 1 << 60;
+
+thread_local! {
+    static DEATH_WAIT: RefCell<Option<Entry>> = const { RefCell::new(None) };
+}
+
+/// How many processes of the container ended so far.
+pub fn deaths() -> u32 {
+    let t = T.get().and_then(|t| t.as_ref());
+    t.map_or(0, |t| t.sh.deaths.load(SeqCst))
+}
+
+/// An event that is set when a process ends from now on.
+pub fn death_event() -> Option<HANDLE> {
+    let t = T.get()?.as_ref()?;
+    DEATH_WAIT.with_borrow_mut(|w| {
+        if w.as_ref().is_none_or(|e| e.woken()) {
+            *w = None; // first give the slot back
+            *w = t.enter(DEATHS);
+        }
+        w.as_ref().map(|e| e.event())
+    })
+}
+
+/// A process of container `host` ended. Before anybody can reap it.
+pub fn died(host: &[u8]) {
+    if let Some(t) = table(host) {
+        t.sh.deaths.fetch_add(1, SeqCst);
+        t.wake(DEATHS);
+    }
+}
+
 /// The container's table; None if it cannot be made (then waiters poll).
 pub fn table(host: &[u8]) -> Option<&'static Table> {
-    static T: OnceLock<Option<Table>> = OnceLock::new();
     T.get_or_init(|| Table::open(&String::from_utf8_lossy(host)))
         .as_ref()
 }
@@ -146,6 +184,14 @@ impl Table {
         let used = (self.sh.used.load(SeqCst) as usize).min(SLOTS);
         let all = self.sh.slots[..used].iter();
         all.filter(|s| s.key.load(SeqCst) == offset + 4).count() as u64
+    }
+
+    /// Whether a living process waits for `offset`.
+    pub fn waited(&self, offset: u64) -> bool {
+        let used = (self.sh.used.load(SeqCst) as usize).min(SLOTS);
+        self.sh.slots[..used]
+            .iter()
+            .any(|s| s.key.load(SeqCst) == offset + 4 && crate::proctab::alive(s.pid.load(SeqCst)))
     }
 
     fn free_dead(&self) {

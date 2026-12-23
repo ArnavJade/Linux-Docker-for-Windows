@@ -1,308 +1,404 @@
 //! SysV shared memory (shmget/shmat/shmdt/shmctl), needed by postgres.
-//! Segment table: named section `Local\winlinux-sysvshm-<container>` of 128
-//! slots (slot 0 = header with the id generation counter). Each segment's pages:
-//! named pagefile section `Local\winlinux-sysv-<container>-<id>`; shmat maps a
-//! fresh handle to it with `GuestMemory::map_shared`, so fork shares it (D24).
-//! The container's init holds a handle to each segment until IPC_RMID.
-//! shortcuts: shm_nattch counts shmat/shmdt calls (not fork inheritance or exit);
-//! IPC_RMID frees the id at once (attached mappings stay valid); shmat ignores a
-//! requested address.
-use crate::guest::write_val;
+//! The segment table is part of the locked tables of sysvipc.rs. The pages of a segment are
+//! a named section `Local\winlinux-sysv-<container>-<id>`, which the container's init keeps
+//! open until the segment goes away: after IPC_RMID, when nobody has it attached any more.
+//! Who has it attached is in `Tables::rows`: written by shmat, shmdt, munmap and exec for
+//! the process itself, by fork for the child, and taken out by the parent of a process that
+//! ended (or by the next caller here, for processes without a parent of ours).
+//! shortcuts: nattch counts attachments, not VMAs (a partial munmap or mprotect does not
+//! raise it); SHM_HUGETLB is refused, as there are no huge pages.
+use crate::guest::{write, write_val};
+use crate::sysvipc::{G, Perm, asked, keep, lock, lock_host, now, unkeep};
 use crate::{Process, R};
 use engine_abi::errno::*;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
-use std::sync::{Mutex, OnceLock};
+use engine_cpu::mem::{At, PAGE, page_down, page_up};
+use engine_vfs::named::{CreateFileMappingW, OpenFileMappingW};
+use std::sync::Mutex;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;
 
-const SLOTS: usize = 128;
+/// SHMMNI
+pub(crate) const SEGS: usize = 4096;
+pub(crate) const ROWS: usize = 4096;
+/// SHMMAX and SHMALL
+pub(crate) const MAX: u64 = u64::MAX - (1 << 24);
+
 const IPC_CREAT: u64 = 0o1000;
 const IPC_EXCL: u64 = 0o2000;
+const SHM_HUGETLB: u64 = 0o4000;
 const SHM_RDONLY: u64 = 0o10000;
+const SHM_RND: u64 = 0o20000;
+const SHM_REMAP: u64 = 0o40000;
+const SHM_EXEC: u64 = 0o100000;
+/// Bits of `Perm::mode`: removed, but still attached; SHM_LOCK.
+const DEST: u32 = 0o1000;
+const SHM_LOCKED: u32 = 0o2000;
 
 #[repr(C)]
-struct Seg {
-    /// shmid, 0 = free slot (slot 0: id generation counter).
-    id: AtomicI32,
-    key: AtomicI32,
-    size: AtomicU64,
-    mode: AtomicU32,
-    uid: AtomicU32,
-    gid: AtomicU32,
-    cuid: AtomicU32,
-    cgid: AtomicU32,
-    cpid: AtomicU32,
-    lpid: AtomicU32,
-    nattch: AtomicU32,
-    atime: AtomicU64,
-    dtime: AtomicU64,
-    ctime: AtomicU64,
-    /// The handle in init that keeps it alive.
-    kept: AtomicU64,
+#[derive(Clone, Copy)]
+pub(crate) struct Seg {
+    pub(crate) p: Perm,
+    cpid: u32,
+    lpid: u32,
+    size: u64,
+    atime: u64,
+    dtime: u64,
+    ctime: u64,
+    /// The handle in init that keeps the section.
+    kept: u64,
 }
 
-struct Table {
-    segs: &'static [Seg],
-    host: String,
+/// Process `winpid` has segment `id` attached `n` times; `id` 0 = a free row.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Row {
+    winpid: u32,
+    id: i32,
+    n: u32,
 }
 
-static TABLE: OnceLock<Option<Table>> = OnceLock::new();
-/// This process's attachments: guest address -> (shmid, bytes).
-static ATTACHED: Mutex<Vec<(u64, i32, u64)>> = Mutex::new(Vec::new());
-/// The handles of segments that init itself made (for others see `sysvipc::keep`).
-static CREATED: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
+/// The segments that this process has attached, as `rows` has them.
+static MINE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain([0]).collect()
+fn section_name(host: &[u8], id: i32) -> Vec<u16> {
+    let host = String::from_utf8_lossy(host);
+    engine_vfs::sandbox::wide(format!("Local\\winlinux-sysv-{host}-{id}"))
 }
 
-fn table(p: &Process) -> R<&'static Table> {
-    TABLE
-        .get_or_init(|| {
-            let host = String::from_utf8_lossy(&p.hostname).into_owned();
-            let size = SLOTS * size_of::<Seg>();
-            let name = wide(&format!("Local\\winlinux-sysvshm-{host}"));
-            // SAFETY: pagefile section mapped for the process lifetime; all fields atomic.
-            unsafe {
-                let h = CreateFileMappingW(
-                    INVALID_HANDLE_VALUE,
-                    std::ptr::null(),
-                    PAGE_READWRITE,
-                    0,
-                    size as u32,
-                    name.as_ptr(),
-                );
-                let new = GetLastError() != ERROR_ALREADY_EXISTS;
-                if h.is_null() {
-                    return None;
-                }
-                if new {
-                    crate::sysvipc::keep(h);
-                }
-                let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, size);
-                if v.Value.is_null() {
-                    return None;
-                }
-                Some(Table {
-                    segs: std::slice::from_raw_parts(v.Value as *const Seg, SLOTS),
-                    host,
-                })
-            }
-        })
-        .as_ref()
-        .ok_or(ENOMEM)
-}
-
-fn now() -> u64 {
-    crate::vfs::now_secs() as u64
-}
-
-impl Table {
-    fn seg_name(&self, id: i32) -> Vec<u16> {
-        wide(&format!("Local\\winlinux-sysv-{}-{id}", self.host))
+impl G {
+    fn seg(&self, id: i32) -> R<usize> {
+        let i = id as usize % SEGS;
+        (id > 0 && self.t.segs[i].p.id == id)
+            .then_some(i)
+            .ok_or(EINVAL)
     }
 
-    fn by_id(&self, id: i32) -> R<&Seg> {
-        let idx = (id & 0x7f) as usize;
-        match self.segs.get(idx) {
-            Some(s) if idx != 0 && id > 0 && s.id.load(SeqCst) == id => Ok(s),
-            _ => Err(EINVAL),
+    fn nattch(&self, id: i32) -> u64 {
+        let of = self.t.rows.iter().filter(|r| r.id == id);
+        of.map(|r| r.n as u64).sum()
+    }
+
+    /// Process `winpid` (`pid` in the container) now has just `ids` attached.
+    pub(crate) fn attach(&mut self, winpid: u32, pid: u32, ids: &[i32]) {
+        let mut want: Vec<(i32, u32)> = Vec::new();
+        for &id in ids {
+            match want.iter_mut().find(|w| w.0 == id) {
+                Some(w) => w.1 += 1,
+                None => want.push((id, 1)),
+            }
+        }
+        let mut changed = Vec::new();
+        for r in self.t.rows.iter_mut() {
+            if r.id == 0 || r.winpid != winpid {
+                continue;
+            }
+            let n = match want.iter().position(|w| w.0 == r.id) {
+                Some(k) => want.swap_remove(k).1,
+                None => 0,
+            };
+            if n != r.n {
+                changed.push((r.id, n > r.n));
+                r.n = n;
+            }
+            if n == 0 {
+                r.id = 0;
+            }
+        }
+        for (id, n) in want {
+            // shortcut: with 4096 rows in use an attachment is not counted
+            if let Some(r) = self.t.rows.iter_mut().find(|r| r.id == 0) {
+                *r = Row { winpid, id, n };
+                changed.push((id, true));
+            }
+        }
+        for (id, more) in changed {
+            let Ok(i) = self.seg(id) else { continue };
+            let s = &mut self.t.segs[i];
+            s.lpid = pid;
+            *(if more { &mut s.atime } else { &mut s.dtime }) = now();
+            if !more && s.p.mode & DEST != 0 && self.nattch(id) == 0 {
+                self.destroy(i);
+            }
+        }
+    }
+
+    fn destroy(&mut self, i: usize) {
+        unkeep(self.t.segs[i].kept as usize);
+        self.t.segs[i].p.id = 0;
+    }
+
+    /// Forgets processes that ended without a parent that told us.
+    fn prune(&mut self) {
+        let mut pids: Vec<u32> = (self.t.rows.iter())
+            .filter(|r| r.id != 0)
+            .map(|r| r.winpid)
+            .collect();
+        pids.sort();
+        pids.dedup();
+        for w in pids {
+            if w != std::process::id() && !crate::proctab::alive(w) {
+                self.attach(w, w, &[]);
+            }
         }
     }
 }
 
+/// The tables with only live processes in them.
+fn table(p: &Process) -> R<G> {
+    let mut g = lock(p)?;
+    g.prune();
+    Ok(g)
+}
+
+/// After a call that may have unmapped a segment.
+pub(crate) fn sync(p: &Process) {
+    let mut mine = MINE.lock().unwrap();
+    if mine.is_empty() {
+        return;
+    }
+    let now = p.mem.attached(false);
+    if *mine != now
+        && let Ok(mut g) = lock(p)
+    {
+        g.attach(std::process::id(), p.pid, &now);
+        *mine = now;
+    }
+}
+
+/// fork: the child `winpid` has what we have.
+pub(crate) fn forked(p: &Process, winpid: u32) {
+    if MINE.lock().unwrap().is_empty() {
+        return;
+    }
+    if let Ok(mut g) = lock(p) {
+        g.attach(winpid, winpid, &p.mem.attached(true));
+    }
+}
+
+/// In that child, when its memory is there.
+pub(crate) fn inherited(p: &Process) {
+    *MINE.lock().unwrap() = p.mem.attached(false);
+}
+
 /// shmget(key, size, flags)
 pub fn shmget(p: &Process, key: i32, size: u64, flags: u64) -> R<u64> {
-    let t = table(p)?;
+    let c = p.cred.lock().unwrap().clone();
+    let mut g = table(p)?;
     if key != 0 {
-        if let Some(s) = t.segs[1..]
-            .iter()
-            .find(|s| s.id.load(SeqCst) != 0 && s.key.load(SeqCst) == key)
-        {
-            if flags & IPC_CREAT != 0 && flags & IPC_EXCL != 0 {
+        if let Some(s) = g.t.segs.iter().find(|s| s.p.id != 0 && s.p.key == key) {
+            if flags & (IPC_CREAT | IPC_EXCL) == IPC_CREAT | IPC_EXCL {
                 return Err(EEXIST);
             }
-            if size > s.size.load(SeqCst) {
+            if size > s.size {
                 return Err(EINVAL);
             }
-            return Ok(s.id.load(SeqCst) as u64);
+            s.p.may(&c, asked(flags))?;
+            return Ok(s.p.id as u64);
         }
         if flags & IPC_CREAT == 0 {
             return Err(ENOENT);
         }
     }
-    if size == 0 || size > 1 << 40 {
+    if size == 0 || size > MAX {
         return Err(EINVAL);
     }
-    let size = engine_cpu::mem::page_up(size);
-    for (idx, s) in t.segs.iter().enumerate().skip(1) {
-        if s.id.compare_exchange(0, -1, SeqCst, SeqCst).is_err() {
-            continue; // in use (or being claimed: -1)
-        }
-        let generation = t.segs[0].id.fetch_add(1, SeqCst) as u32 % 0xff_ffff + 1;
-        let id = ((generation << 7) | idx as u32) as i32;
-        // SAFETY: named pagefile section; the handle is kept in CREATED.
-        let h = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_EXECUTE_READWRITE,
-                (size >> 32) as u32,
-                size as u32,
-                t.seg_name(id).as_ptr(),
-            )
-        };
-        if h.is_null() {
-            s.id.store(0, SeqCst);
-            return Err(ENOMEM);
-        }
-        let kept = crate::sysvipc::keep(h);
-        s.kept.store(kept as u64, SeqCst);
-        if kept == 0 {
-            CREATED.lock().unwrap().push((id, h as usize));
-        } else {
-            // SAFETY: our own handle; init has one now.
-            unsafe { CloseHandle(h) };
-        }
-        let (uid, gid) = p.owner();
-        s.key.store(key, SeqCst);
-        s.size.store(size, SeqCst);
-        s.mode.store(flags as u32 & 0o777, SeqCst);
-        for (a, v) in [
-            (&s.uid, uid),
-            (&s.gid, gid),
-            (&s.cuid, uid),
-            (&s.cgid, gid),
-            (&s.cpid, p.pid),
-            (&s.lpid, 0),
-            (&s.nattch, 0),
-        ] {
-            a.store(v, SeqCst);
-        }
-        s.ctime.store(now(), SeqCst);
-        s.atime.store(0, SeqCst);
-        s.dtime.store(0, SeqCst);
-        s.id.store(id, SeqCst); // published last
-        return Ok(id as u64);
+    if flags & SHM_HUGETLB != 0 {
+        return Err(ENOMEM);
     }
-    Err(ENOSPC)
+    let i = g.t.segs.iter().position(|s| s.p.id == 0).ok_or(ENOSPC)?;
+    let id = g.new_id(i, SEGS);
+    let len = page_up(size);
+    // SAFETY: a named pagefile section; the handle goes to `keep`.
+    let h = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            engine_vfs::sandbox::private(),
+            PAGE_EXECUTE_READWRITE,
+            (len >> 32) as u32,
+            len as u32,
+            section_name(&p.hostname, id).as_ptr(),
+        )
+    };
+    if h.is_null() {
+        return Err(ENOMEM);
+    }
+    let mut kept = keep(h);
+    if kept == 0 {
+        kept = h as usize; // we are init
+    } else {
+        // SAFETY: our own handle; init has one now.
+        unsafe { CloseHandle(h) };
+    }
+    g.t.segs[i] = Seg {
+        p: Perm::new(id, key, flags, p),
+        cpid: p.pid,
+        lpid: 0,
+        size,
+        atime: 0,
+        dtime: 0,
+        ctime: now(),
+        kept: kept as u64,
+    };
+    Ok(id as u64)
 }
 
 /// shmat(id, addr, flags) -> guest address
-pub fn shmat(p: &Process, id: i32, _addr: u64, flags: u64) -> R<u64> {
-    let t = table(p)?;
-    let s = t.by_id(id)?;
-    let ro = flags & SHM_RDONLY != 0;
+pub fn shmat(p: &Process, id: i32, addr: u64, flags: u64) -> R<u64> {
+    let at = match page_down(addr) {
+        _ if !addr.is_multiple_of(PAGE) && flags & SHM_RND == 0 => return Err(EINVAL),
+        0 if flags & SHM_REMAP != 0 => return Err(EINVAL),
+        0 => At::Any,
+        a if flags & SHM_REMAP != 0 => At::Fixed(a),
+        a => At::NoReplace(a),
+    };
+    let (ro, exec) = (flags & SHM_RDONLY != 0, flags & SHM_EXEC != 0);
+    let c = p.cred.lock().unwrap().clone();
+    let mut mine = MINE.lock().unwrap();
+    let mut g = table(p)?;
+    let i = g.seg(id)?;
+    let s = g.t.segs[i];
+    s.p.may(&c, 4 | if ro { 0 } else { 2 } | exec as u32)?;
     let access = if ro {
-        FILE_MAP_READ
+        FILE_MAP_READ | FILE_MAP_EXECUTE
     } else {
         crate::shm::ACCESS_ALL
     };
     // SAFETY: opening the named section; the Object takes ownership of the handle.
-    let h = unsafe { OpenFileMappingW(access, 0, t.seg_name(id).as_ptr()) };
+    let h = unsafe { OpenFileMappingW(access, 0, section_name(&p.hostname, id).as_ptr()) };
     if h.is_null() {
-        return Err(EINVAL); // every handle was closed: the segment is gone
+        return Err(ENOMEM);
     }
-    let size = s.size.load(SeqCst);
+    let size = page_up(s.size);
     let obj = std::sync::Arc::new(engine_cpu::section::Object {
         handle: h as usize,
         ino: 0,
         size,
         write: !ro,
-        exec: !ro,
+        exec: true,
     });
-    let prot = if ro { 1 } else { 3 };
-    let name = format!("/SYSV{:08x} (deleted)", s.key.load(SeqCst) as u32);
+    let prot = 1 | if ro { 0 } else { 2 } | if exec { 4 } else { 0 };
+    let name = format!("/SYSV{:08x} (deleted)", s.p.key as u32);
     let at = p
         .mem
-        .map_shared(engine_cpu::mem::At::Any, size, prot, &obj, 0, &name)?;
-    ATTACHED.lock().unwrap().push((at, id, size));
-    s.nattch.fetch_add(1, SeqCst);
-    s.lpid.store(p.pid, SeqCst);
-    s.atime.store(now(), SeqCst);
+        .map_shared(at, size, prot, &obj, 0, &name)
+        .map_err(|e| if e == EEXIST { EINVAL } else { e })?;
+    p.mem.set_shm(at, id);
+    *mine = p.mem.attached(false);
+    g.attach(std::process::id(), p.pid, &mine);
     Ok(at)
 }
 
 /// shmdt(addr)
 pub fn shmdt(p: &Process, addr: u64) -> R<u64> {
-    let (id, size) = {
-        let mut a = ATTACHED.lock().unwrap();
-        let i = a.iter().position(|e| e.0 == addr).ok_or(EINVAL)?;
-        let (_, id, size) = a.remove(i);
-        (id, size)
-    };
-    p.mem.unmap(addr, size)?;
-    if let Ok(s) = table(p)?.by_id(id) {
-        let _ = s.nattch.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
-        s.lpid.store(p.pid, SeqCst);
-        s.dtime.store(now(), SeqCst);
-    }
+    p.mem.detach(addr)?.ok_or(EINVAL)?;
+    sync(p);
     Ok(0)
 }
 
 /// shmctl(id, cmd, buf)
 pub fn shmctl(p: &Process, id: i32, cmd: u64, buf: u64) -> R<u64> {
-    let t = table(p)?;
+    let c = p.cred.lock().unwrap().clone();
+    let mut g = table(p)?;
     let cmd = cmd & !0x100; // IPC_64
-    match cmd {
-        3 | 14 => {
-            // IPC_INFO / SHM_INFO: report generous limits; returns the highest index
-            if buf != 0 {
-                let info: [u64; 8] = [1 << 40, 1, 4096, 1 << 30, 1 << 30, 0, 0, 0];
-                write_val(&p.mem, buf, &info)?;
-            }
-            return Ok(SLOTS as u64 - 1);
+    if cmd == 3 || cmd == 14 {
+        let used = || g.t.segs.iter().filter(|s| s.p.id != 0);
+        if cmd == 3 {
+            // IPC_INFO: struct shminfo (shmmax, shmmin, shmmni, shmseg, shmall)
+            let n = SEGS as u64;
+            write_val(&p.mem, buf, &[MAX, 1, n, n, MAX, 0, 0, 0, 0])?;
+        } else {
+            // SHM_INFO: struct shm_info
+            let pages = used().map(|s| page_up(s.size) / PAGE).sum();
+            write_val(&p.mem, buf, &[used().count() as u64, pages, pages, 0, 0, 0])?;
         }
-        _ => {}
+        return Ok(g.t.segs.iter().rposition(|s| s.p.id != 0).unwrap_or(0) as u64);
     }
-    let s = t.by_id(id)?;
+    let i = match cmd {
+        13 | 15 => Some(id as usize)
+            .filter(|&i| i < SEGS && g.t.segs[i].p.id != 0)
+            .ok_or(EINVAL)?,
+        _ => g.seg(id)?,
+    };
+    let s = g.t.segs[i];
     match cmd {
         0 => {
-            // IPC_RMID: the key and id disappear now; attachments stay mapped.
-            s.key.store(0, SeqCst);
-            crate::sysvipc::unkeep(s.kept.swap(0, SeqCst) as usize);
-            s.id.store(0, SeqCst);
-            let mut c = CREATED.lock().unwrap();
-            if let Some(i) = c.iter().position(|e| e.0 == id) {
-                // SAFETY: our creator handle for this segment.
-                unsafe { CloseHandle(c.remove(i).1 as _) };
+            // IPC_RMID
+            s.p.owned(&c)?;
+            if g.nattch(id) == 0 {
+                g.destroy(i);
+            } else {
+                g.t.segs[i].p.key = 0;
+                g.t.segs[i].p.mode |= DEST;
             }
-            Ok(0)
-        }
-        2 | 13 => {
-            // IPC_STAT / SHM_STAT: struct shmid64_ds (112 bytes)
-            let mut d = [0u8; 112];
-            let mut put = |off: usize, v: &[u8]| d[off..off + v.len()].copy_from_slice(v);
-            put(0, &s.key.load(SeqCst).to_le_bytes());
-            put(4, &s.uid.load(SeqCst).to_le_bytes());
-            put(8, &s.gid.load(SeqCst).to_le_bytes());
-            put(12, &s.cuid.load(SeqCst).to_le_bytes());
-            put(16, &s.cgid.load(SeqCst).to_le_bytes());
-            put(20, &(s.mode.load(SeqCst) as u16).to_le_bytes());
-            put(24, &((id >> 7) as u16).to_le_bytes()); // seq
-            put(48, &s.size.load(SeqCst).to_le_bytes());
-            put(56, &s.atime.load(SeqCst).to_le_bytes());
-            put(64, &s.dtime.load(SeqCst).to_le_bytes());
-            put(72, &s.ctime.load(SeqCst).to_le_bytes());
-            put(80, &s.cpid.load(SeqCst).to_le_bytes());
-            put(84, &s.lpid.load(SeqCst).to_le_bytes());
-            put(88, &(s.nattch.load(SeqCst) as u64).to_le_bytes());
-            crate::guest::write(&p.mem, buf, &d)?;
-            Ok(if cmd == 13 { id as u64 } else { 0 })
         }
         1 => {
-            // IPC_SET: uid, gid, mode from the caller's ipc64_perm
-            let d: [u8; 24] = crate::guest::read_val(&p.mem, buf)?;
-            s.uid
-                .store(u32::from_le_bytes(d[4..8].try_into().unwrap()), SeqCst);
-            s.gid
-                .store(u32::from_le_bytes(d[8..12].try_into().unwrap()), SeqCst);
-            s.mode
-                .store(u16::from_le_bytes([d[20], d[21]]) as u32 & 0o777, SeqCst);
-            s.ctime.store(now(), SeqCst);
-            Ok(0)
+            // IPC_SET
+            s.p.owned(&c)?;
+            g.t.segs[i].p.set(p, buf)?;
+            g.t.segs[i].ctime = now();
         }
-        11 | 12 => Ok(0), // SHM_LOCK / SHM_UNLOCK
-        _ => Err(EINVAL),
+        2 | 13 | 15 => {
+            // IPC_STAT, SHM_STAT, SHM_STAT_ANY: struct shmid64_ds
+            if cmd != 15 {
+                s.p.may(&c, 4)?;
+            }
+            let mut d = [0u8; 112];
+            s.p.put(&mut d);
+            let pids = s.cpid as u64 | (s.lpid as u64) << 32;
+            let v = [s.size, s.atime, s.dtime, s.ctime, pids, g.nattch(s.p.id)];
+            for (d, v) in d[48..].chunks_mut(8).zip(v) {
+                d.copy_from_slice(&v.to_le_bytes());
+            }
+            write(&p.mem, buf, &d)?;
+            return Ok(if cmd == 2 { 0 } else { s.p.id as u64 });
+        }
+        11 | 12 => {
+            // SHM_LOCK, SHM_UNLOCK: only noted
+            const CAP_IPC_LOCK: u32 = 14;
+            if !c.cap(CAP_IPC_LOCK) {
+                let own = c.uid[1] == s.p.uid || c.uid[1] == s.p.cuid;
+                if !own || cmd == 11 && crate::memory::lock_limit(p)? == 0 {
+                    return Err(EPERM);
+                }
+            }
+            let m = &mut g.t.segs[i].p.mode;
+            *m = *m & !SHM_LOCKED | if cmd == 11 { SHM_LOCKED } else { 0 };
+        }
+        _ => return Err(EINVAL),
     }
+    Ok(0)
+}
+
+/// /proc/sysvipc/shm
+pub(crate) fn proc_shm(host: &[u8]) -> String {
+    let mut o = String::from(
+        "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  \
+         cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
+    );
+    let Ok(mut g) = lock_host(host) else { return o };
+    g.prune();
+    for s in g.t.segs.iter().filter(|s| s.p.id != 0) {
+        let q = &s.p;
+        o += &format!(
+            "{:10} {:10}  {:4o} {:21} {:5} {:5}  {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10} \
+             {:21} {:21}\n",
+            q.key,
+            q.id,
+            q.mode,
+            s.size,
+            s.cpid,
+            s.lpid,
+            g.nattch(q.id),
+            q.uid,
+            q.gid,
+            q.cuid,
+            q.cgid,
+            s.atime,
+            s.dtime,
+            s.ctime,
+            page_up(s.size),
+            0
+        );
+    }
+    o
 }

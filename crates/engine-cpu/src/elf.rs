@@ -18,7 +18,31 @@ pub struct LoadedElf {
     pub interp: Option<String>,
 }
 
-/// Maps an ELF64 x86-64 image. `main` = PIE main executable (placed bottom-up so the
+/// ENOEXEC for what `load_elf` cannot load, while execve can still fail: also segments that
+/// would lead it out of the file or out of their own memory. Returns the interpreter's path.
+pub fn check(data: &[u8]) -> Result<Option<Vec<u8>>, i32> {
+    let elf = Elf::parse(data).map_err(|_| ENOEXEC)?;
+    let (h, size) = (&elf.header, data.len() as u64);
+    let mut loads = (elf.program_headers.iter())
+        .filter(|p| p.p_type == ph::PT_LOAD)
+        .peekable();
+    if !elf.is_64
+        || h.e_machine != header::EM_X86_64
+        || !matches!(h.e_type, header::ET_DYN | header::ET_EXEC)
+        || loads.peek().is_none()
+        || loads.any(|p| {
+            p.p_filesz > p.p_memsz
+                || p.p_offset.checked_add(p.p_filesz).is_none_or(|e| e > size)
+                || (p.p_vaddr.checked_add(p.p_memsz)).is_none_or(|e| e >= 1 << 47)
+        })
+    {
+        return Err(ENOEXEC);
+    }
+    let path = elf.interpreter.and_then(|s| s.split('\0').next());
+    Ok(path.map(|s| s.as_bytes().to_vec()))
+}
+
+/// Maps an ELF64 x86-64 image that `check` accepted. `main` = PIE main executable (placed bottom-up so the
 /// brk heap can follow it); other ET_DYN images (the interpreter) go top-down.
 pub fn load_elf(
     mem: &GuestMemory,
@@ -27,19 +51,13 @@ pub fn load_elf(
     main: bool,
 ) -> Result<LoadedElf, i32> {
     let elf = Elf::parse(data).map_err(|_| ENOEXEC)?;
-    if !elf.is_64 || elf.header.e_machine != header::EM_X86_64 {
-        return Err(ENOEXEC);
-    }
-    let is_dyn = match elf.header.e_type {
-        header::ET_DYN => true,
-        header::ET_EXEC => false,
-        _ => return Err(ENOEXEC),
-    };
-    let loads: Vec<_> = elf
+    let is_dyn = elf.header.e_type == header::ET_DYN;
+    let mut loads: Vec<_> = elf
         .program_headers
         .iter()
         .filter(|p| p.p_type == ph::PT_LOAD)
         .collect();
+    loads.sort_by_key(|p| p.p_vaddr);
     let min = page_down(loads.iter().map(|p| p.p_vaddr).min().ok_or(ENOEXEC)?);
     let max = page_up(
         loads
@@ -398,5 +416,36 @@ mod code_ranges_tests {
         );
         assert_eq!(super::code_ranges(&read, 0, 0x1000), Some(vec![]));
         assert_eq!(super::code_ranges(&|_, _| false, 0, 0x1000), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn check_refuses_segments_outside() {
+        // ELF header and one PT_LOAD: (offset, vaddr, filesz, memsz)
+        let elf = |off: u64, at: u64, file: u64, mem: u64| {
+            let mut d = vec![0u8; 256];
+            d[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            for (i, v) in [(16, 3u16), (18, 62), (52, 64), (54, 56), (56, 1), (58, 64)] {
+                d[i..i + 2].copy_from_slice(&v.to_le_bytes());
+            }
+            (d[20], d[32], d[64], d[68]) = (1, 64, 1, 5); // version, phoff, PT_LOAD, r-x
+            for (i, v) in [(72, off), (80, at), (96, file), (104, mem)] {
+                d[i..i + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            check(&d)
+        };
+        assert_eq!(elf(0, 0x1000, 256, 256), Ok(None));
+        for (off, at, file, mem) in [
+            (0, 0x1000, 256, 255),
+            (1, 0x1000, 256, 256),
+            (u64::MAX, 0x1000, 256, 256),
+            (0, u64::MAX - 9, 256, 256),
+            (0, 0x1000, 256, 1 << 47),
+        ] {
+            assert_eq!(elf(off, at, file, mem), Err(ENOEXEC));
+        }
     }
 }

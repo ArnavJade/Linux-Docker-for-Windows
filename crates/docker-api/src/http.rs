@@ -281,7 +281,8 @@ pub fn read_req(conn: &mut dyn Duplex, buf: &mut Vec<u8>) -> io::Result<Option<R
     let query = pairs.iter().cloned().collect();
     let mut body = Vec::new();
     let mut spool = None;
-    if method == "POST" && (path.ends_with("/images/load") || path.ends_with("/build")) {
+    let big = ["/images/load", "/images/create", "/build"];
+    if method == "POST" && big.iter().any(|p| path.ends_with(p)) {
         spool = Some(Spool::create()?);
     }
     let mut take = |b: &[u8]| match &mut spool {

@@ -27,7 +27,11 @@ unsafe extern "C" {
     fn usleep(us: u32) -> i32;
     fn _exit(c: i32) -> !;
     fn __errno_location() -> *mut i32;
+    fn utimensat(dir: i32, path: *const i8, times: *const [i64; 2], flags: i32) -> i32;
+    fn truncate(path: *const i8, len: i64) -> i32;
 }
+
+const UTIME_OMIT: i64 = (1 << 30) - 2;
 
 const IN_MODIFY: u32 = 0x2;
 const IN_ATTRIB: u32 = 0x4;
@@ -113,7 +117,111 @@ fn fork_run(f: impl FnOnce()) {
     assert_eq!(st, 0);
 }
 
+/// IN_ACCESS, the events of an object about itself, their order around a removal,
+/// IN_EXCL_UNLINK, utimensat, truncate, link and execve.
+fn more() {
+    use std::io::Read;
+    const ACCESS: u32 = 0x1;
+    const OPEN: u32 = 0x20;
+    const NOWRITE: u32 = 0x10;
+    const MOVE_SELF: u32 = 0x800;
+    const EXCL_UNLINK: u32 = 0x0400_0000;
+    const MASK_CREATE: u32 = 0x1000_0000;
+    const MASK_ADD: u32 = 0x2000_0000;
+    fs::create_dir("/tmp/more").unwrap();
+    fs::write("/tmp/more/f", "data").unwrap();
+    // SAFETY: plain call.
+    let fd = unsafe { inotify_init1(IN_NONBLOCK) };
+    assert_eq!((watch(fd, "/tmp/more", MASK_ADD | MASK_CREATE | ACCESS), errno()), (-1, EINVAL));
+    let d = watch(fd, "/tmp/more", 0xfff);
+    let f = watch(fd, "/tmp/more/f", 0xfff);
+
+    let mut b = String::new();
+    let mut file = fs::File::open("/tmp/more/f").unwrap();
+    assert_eq!(file.read(&mut []).unwrap(), 0); // nothing read, no event
+    file.read_to_string(&mut b).unwrap();
+    drop(file);
+    let both = |mask| [ev(d, mask, "f"), ev(f, mask, "")];
+    expect(drain(fd), [both(OPEN), both(ACCESS), both(NOWRITE)].concat());
+
+    let _ = fs::read_dir("/tmp/more").unwrap().count();
+    let got = drain(fd);
+    assert!(got.contains(&ev(d, ACCESS | IN_ISDIR, "")), "{got:?}");
+
+    let c = CString::new("/tmp/more/f").unwrap();
+    for (times, mask) in [
+        ([[1i64, 0], [0, UTIME_OMIT]], ACCESS),
+        ([[0, UTIME_OMIT], [2, 0]], IN_MODIFY),
+        ([[3, 0], [4, 0]], IN_ATTRIB),
+    ] {
+        // SAFETY: a path and two timespecs.
+        assert_eq!(unsafe { utimensat(-100, c.as_ptr(), times.as_ptr(), 0) }, 0);
+        expect(drain(fd), both(mask).to_vec());
+    }
+    let m = fs::metadata("/tmp/more/f").unwrap();
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!((m.atime(), m.mtime()), (3, 4));
+    // SAFETY: a path.
+    assert_eq!(unsafe { truncate(c.as_ptr(), 1) }, 0);
+    expect(drain(fd), both(IN_MODIFY).to_vec());
+    fs::hard_link("/tmp/more/f", "/tmp/more/g").unwrap();
+    expect(drain(fd), vec![ev(f, IN_ATTRIB, ""), ev(d, IN_CREATE, "g")]);
+    fs::remove_file("/tmp/more/g").unwrap();
+    expect(drain(fd), vec![ev(f, IN_ATTRIB, ""), ev(d, IN_DELETE, "g")]);
+    // the last name: the link count, the name, then the file itself
+    fs::remove_file("/tmp/more/f").unwrap();
+    expect(
+        drain(fd),
+        vec![
+            ev(f, IN_ATTRIB, ""),
+            ev(d, IN_DELETE, "f"),
+            ev(f, IN_DELETE_SELF, ""),
+            ev(f, IN_IGNORED, ""),
+        ],
+    );
+    // a directory says goodbye before its parent hears of it; no IN_ISDIR about itself
+    fs::create_dir("/tmp/more/sub").unwrap();
+    drain(fd);
+    let s = watch(fd, "/tmp/more/sub", IN_DELETE_SELF | MOVE_SELF);
+    fs::rename("/tmp/more/sub", "/tmp/more/sub2").unwrap();
+    let got = drain(fd);
+    assert_eq!(got.last(), Some(&ev(s, MOVE_SELF, "")), "{got:?}");
+    fs::remove_dir("/tmp/more/sub2").unwrap();
+    expect(
+        drain(fd),
+        vec![
+            ev(s, IN_DELETE_SELF, ""),
+            ev(s, IN_IGNORED, ""),
+            ev(d, IN_DELETE | IN_ISDIR, "sub2"),
+        ],
+    );
+    // IN_EXCL_UNLINK: nothing about a name that is gone
+    assert_eq!(watch(fd, "/tmp/more", IN_MODIFY | EXCL_UNLINK), d);
+    let mut open = fs::File::create("/tmp/more/u").unwrap();
+    fs::remove_file("/tmp/more/u").unwrap();
+    open.write_all(b"x").unwrap();
+    expect(drain(fd), vec![]);
+
+    // execve opens, reads and closes the program
+    fs::copy("/proc/self/exe", "/tmp/more/prog").unwrap();
+    drain(fd);
+    let p = watch(fd, "/tmp/more/prog", OPEN | ACCESS | NOWRITE);
+    fork_run(|| {
+        let e = std::os::unix::process::CommandExt::exec(
+            std::process::Command::new("/tmp/more/prog").arg("exit"),
+        );
+        panic!("exec: {e}");
+    });
+    let got = drain(fd);
+    assert_eq!(got[..2], [ev(p, OPEN, ""), ev(p, ACCESS, "")], "{got:?}");
+    assert!(got.contains(&ev(p, NOWRITE, "")), "{got:?}");
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("exit") {
+        return;
+    }
+    more();
     fs::create_dir_all("/tmp/w").unwrap();
     // SAFETY: plain syscall.
     let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };

@@ -221,7 +221,7 @@ impl Overlay {
     }
 
     /// The host mount containing `comps` (at or below its mount point) and the rest below it.
-    fn mount_of<'a>(&self, comps: &'a [Vec<u8>]) -> Option<(&HostMount, &'a [Vec<u8>])> {
+    pub fn mount_of<'a>(&self, comps: &'a [Vec<u8>]) -> Option<(&HostMount, &'a [Vec<u8>])> {
         let m = self
             .mounts
             .iter()
@@ -411,6 +411,9 @@ impl Overlay {
                 search(&dir.inode)?;
             }
             let last = queue.is_empty();
+            if c.len() > 255 {
+                return Err(ENAMETOOLONG);
+            }
             // Mount points need not exist in the overlay (virtual entries under a real dir).
             comps.push(c.clone());
             if is_mount(&comps) {
@@ -545,6 +548,17 @@ impl Overlay {
         }
     }
 
+    /// What names `n` in every container that sees it: the directory of its volume (None =
+    /// it is this container's own) and its number there.
+    pub fn identity(&self, n: &Node) -> (Option<&std::path::Path>, u64) {
+        let upper = self.vol_node(n).map(|(_, v)| &v.ov.layers[0]);
+        let shared = upper.filter(|l| !l.quota.as_ref().is_some_and(|q| q.tmpfs));
+        match shared.and_then(|l| l.upper_dir.as_ref()?.parent()) {
+            Some(dir) => (Some(dir), untag(n).st_ino()),
+            None => (None, n.st_ino()),
+        }
+    }
+
     /// The size limit of the layer that `n`'s bytes are in.
     pub fn quota(&self, n: &Node) -> Option<&Arc<Quota>> {
         if n.layer == HOST {
@@ -631,8 +645,7 @@ impl Overlay {
 
     /// Size and [atime, mtime, ctime] for stat. Upper data files take size and mtime
     /// from the host file (NTFS updates them on every write, from any process); ctime
-    /// is the later of that and the record's; atime never precedes mtime (noatime-like:
-    /// only utimensat stores an atime).
+    /// is the later of that and the record's; reads store no atime.
     pub fn size_times(&self, n: &Node) -> (u64, [(i64, u32); 3]) {
         if n.layer == HOST {
             return hostfs::size_times(n);
@@ -650,7 +663,13 @@ impl Overlay {
                 c = c.max(m);
             }
         }
-        (size, [(i.atime, i.atime_nsec).max(m), m, c])
+        // written since the record was saved (NTFS keeps 100 ns): atime follows, else it
+        // is what utimensat stored, older than mtime or not
+        let mut a = (i.atime, i.atime_nsec);
+        if (m.0, m.1 / 100) != (i.mtime, i.mtime_nsec / 100) {
+            a = a.max(m);
+        }
+        (size, [a, m, c])
     }
 
     /// Ensures the object at `comps` lives in the upper layer with its own data file
@@ -1047,6 +1066,67 @@ impl Overlay {
         })
     }
 
+    /// renameat2(RENAME_EXCHANGE): two existing names swap what they point to.
+    pub fn exchange(&self, ap: &[Vec<u8>], an: &[u8], bp: &[Vec<u8>], bn: &[u8]) -> Res<()> {
+        let (a, b) = (self.host_target(ap, an)?, self.host_target(bp, bn)?);
+        if a.is_some() || b.is_some() {
+            return Err(EINVAL); // NTFS has no atomic swap
+        }
+        match (self.vol_target(ap, an)?, self.vol_target(bp, bn)?) {
+            (Some((ka, v, ap)), Some((kb, _, bp))) if ka == kb => {
+                return v.ov.exchange(ap, an, bp, bn);
+            }
+            (None, None) => {}
+            _ => return Err(EXDEV),
+        }
+        self.optimistic(|| {
+            let (apn, bpn) = (self.walk(ap)?, self.walk(bp)?);
+            let a = self.lookup(&apn, an)?.ok_or(ENOENT)?;
+            let b = self.lookup(&bpn, bn)?.ok_or(ENOENT)?;
+            let under = |dir: &[Vec<u8>], p: &[Vec<u8>], n: &[u8]| {
+                dir.starts_with(&[p, &[n.to_vec()]].concat())
+            };
+            for x in [&a, &b] {
+                if x.inode.is_dir() && x.dirs.iter().any(|&(l, _)| l != 0) {
+                    return Err(EXDEV);
+                }
+            }
+            if ap == bp && an == bn {
+                return Ok(());
+            }
+            if under(bp, ap, an) || under(ap, bp, bn) {
+                return Err(EINVAL);
+            }
+            let aup = self.ensure_upper(ap, apn)?;
+            let au = self.up_child(&aup, an)?;
+            let bup = self.ensure_upper(bp, bpn)?;
+            let bu = self.up_child(&bup, bn)?;
+            // a directory moving onto a name of a lower layer must not merge with it
+            let hide_a = au.inode.is_dir() && self.lower_has(&bup, bn)?;
+            let hide_b = bu.inode.is_dir() && self.lower_has(&aup, an)?;
+            self.layers[0]
+                .write(|w| {
+                    unchanged(w, aup.ino, an, Some(&au))?;
+                    unchanged(w, bup.ino, bn, Some(&bu))?;
+                    for (hide, ino) in [(hide_a, au.ino), (hide_b, bu.ino)] {
+                        if hide && let Some(mut i) = w.inode(ino)? {
+                            i.opaque = true;
+                            w.put_inode(ino, &i)?;
+                        }
+                    }
+                    w.set_dirent(aup.ino, an, bu.ino)?;
+                    w.set_dirent(bup.ino, bn, au.ino)?;
+                    touch(w, aup.ino, true)?;
+                    if bup.ino != aup.ino {
+                        touch(w, bup.ino, true)?;
+                    }
+                    touch(w, au.ino, false)?;
+                    touch(w, bu.ino, false)
+                })
+                .map_err(ioe)
+        })
+    }
+
     /// Hard link: `target` (non-dir) gets a new name `dn` in `dp`.
     pub fn link(&self, target: &[Vec<u8>], dp: &[Vec<u8>], dn: &[u8]) -> Res<()> {
         let (tp, tn) = target.split_at(target.len().saturating_sub(1));
@@ -1117,13 +1197,65 @@ impl Overlay {
             };
         }
         let n = self.copy_up_meta(comps)?;
-        let i = self.layers[0]
+        let i = self.set_upper(n.ino, f)?;
+        Ok(Node { inode: i, ..n })
+    }
+
+    /// `set_meta` for an open object (found at `comps`): an upper one by inode number,
+    /// so that it survives a rename.
+    pub fn set_meta_node(
+        &self,
+        comps: &[Vec<u8>],
+        n: &Node,
+        f: impl FnOnce(&mut Inode),
+    ) -> Res<()> {
+        if n.layer != HOST {
+            if let Some((_, v)) = self.vol_node(n) {
+                let rest = comps.get(v.at.len()..).unwrap_or(&[]);
+                return if v.ro {
+                    Err(EROFS)
+                } else {
+                    v.ov.set_meta_node(rest, &untag(n), f)
+                };
+            }
+            if n.layer == 0 {
+                return self.set_upper(n.ino, f).map(drop);
+            }
+        }
+        self.set_meta(comps, f).map(drop)
+    }
+
+    /// The object `n` (found at `comps`) as it is now: by inode number for upper objects,
+    /// else by path. None: it was unlinked.
+    pub fn refresh(&self, comps: &[Vec<u8>], n: &Node) -> Option<Node> {
+        if n.layer != HOST {
+            if let Some((k, v)) = self.vol_node(n) {
+                let rest = comps.get(v.at.len()..).unwrap_or(&[]);
+                return v.ov.refresh(rest, &untag(n)).map(|n| Vol::tag(k, n));
+            }
+            if n.layer == 0 {
+                return match self.layers[0].inode(n.ino) {
+                    Ok(Some(inode)) => Some(Node { inode, ..n.clone() }),
+                    Ok(None) => None,
+                    Err(_) => Some(n.clone()),
+                };
+            }
+        }
+        match self.walk(comps) {
+            Ok(w) => (n.layer == HOST || w.st_ino() == n.st_ino()).then_some(w),
+            Err(ENOENT) => None,
+            Err(_) => Some(n.clone()),
+        }
+    }
+
+    fn set_upper(&self, ino: u64, f: impl FnOnce(&mut Inode)) -> Res<Inode> {
+        self.layers[0]
             .write(|w| {
-                let Some(mut i) = w.inode(n.ino)? else {
+                let Some(mut i) = w.inode(ino)? else {
                     return fail(ENOENT);
                 };
                 // An upper data file's mtime lives on the host file (see `size_times`).
-                let host = (i.data == Data::Upper).then(|| self.upper_file(n.ino));
+                let host = (i.data == Data::Upper).then(|| self.upper_file(ino));
                 if let Some(p) = &host
                     && let Ok(t) = std::fs::metadata(p).and_then(|m| m.modified())
                 {
@@ -1138,11 +1270,10 @@ impl Overlay {
                     let f = std::fs::File::options().write(true).open(p)?;
                     f.set_modified(sys_time(i.mtime, i.mtime_nsec))?;
                 }
-                w.put_inode(n.ino, &i)?;
+                w.put_inode(ino, &i)?;
                 Ok(i)
             })
-            .map_err(ioe)?;
-        Ok(Node { inode: i, ..n })
+            .map_err(ioe)
     }
 }
 

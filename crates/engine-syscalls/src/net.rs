@@ -13,6 +13,7 @@ use crate::waiter::*;
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
+use engine_vfs::named::CreateMutexW;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinSock as ws;
@@ -25,6 +26,11 @@ const MSG_DONTWAIT: u32 = 0x40;
 const MSG_TRUNC: u32 = 0x20;
 const MSG_PEEK: u32 = 2;
 const MSG_WAITALL: u32 = 0x100;
+const MSG_OOB: u32 = 1;
+const MSG_ERRQUEUE: u32 = 0x2000;
+const MSG_MORE: u32 = 0x8000;
+/// What MSG_MORE and TCP_CORK hold back at most.
+const CORK_MAX: usize = 1 << 16;
 const WSAEACCES: i32 = 10013;
 const WSAEWOULDBLOCK: i32 = 10035;
 const WSAEALREADY: i32 = 10037;
@@ -81,8 +87,16 @@ pub struct Sock {
     /// Linux SOCK_STREAM(1) / SOCK_DGRAM(2) / SOCK_RAW(3)
     pub ty: u32,
     pub family: u16,
-    rcvtimeo_ms: AtomicU64,
-    sndtimeo_ms: AtomicU64,
+    pub(crate) rcvtimeo_ms: AtomicU64,
+    pub(crate) sndtimeo_ms: AtomicU64,
+    /// Options as set (sockopt.rs).
+    pub(crate) opts: std::sync::Mutex<crate::sockopt::Opts>,
+    pub(crate) corked: std::sync::atomic::AtomicBool,
+    /// Data held back by MSG_MORE / TCP_CORK, and its destination.
+    held: std::sync::Mutex<(Vec<u8>, Option<Vec<u8>>)>,
+    holds: std::sync::atomic::AtomicBool,
+    /// Keeps the port of this socket open to others that share it (SO_REUSEPORT).
+    pub(crate) share: std::sync::Mutex<Option<crate::bridge::Claim>>,
     /// Named mutex serializing accept() on this listening address across the
     /// container's processes (created on first accept), see `accept_lock`.
     acc: std::sync::OnceLock<usize>,
@@ -95,6 +109,10 @@ pub struct Sock {
 
 impl Drop for Sock {
     fn drop(&mut self) {
+        if *self.holds.get_mut() {
+            let (data, to) = std::mem::take(self.held.get_mut().unwrap());
+            let _ = self.send_now(&data, 0, true, to.as_deref());
+        }
         if let Some(&m) = self.acc.get()
             && m != 0
         {
@@ -117,7 +135,7 @@ fn init() {
     });
 }
 
-fn last() -> i32 {
+pub(crate) fn last() -> i32 {
     // SAFETY: no preconditions.
     unsafe { ws::WSAGetLastError() }
 }
@@ -168,6 +186,7 @@ fn to_win(mut a: Vec<u8>) -> R<Vec<u8>> {
         return Err(EINVAL);
     }
     match u16::from_le_bytes([a[0], a[1]]) as u64 {
+        AF_INET if a.len() < 16 => return Err(EINVAL),
         AF_INET => a.truncate(16),
         AF_INET6 => {
             if a.len() < 24 {
@@ -189,12 +208,28 @@ fn from_win(mut a: Vec<u8>) -> Vec<u8> {
     a
 }
 
+/// Linux takes a connect or send to 0.0.0.0 or `::` as one to this host; Winsock refuses it.
+fn here(mut a: Vec<u8>) -> Vec<u8> {
+    match u16::from_le_bytes([a[0], a[1]]) {
+        2 if a[4..8] == [0; 4] => a[4..8].copy_from_slice(&[127, 0, 0, 1]),
+        WIN_AF_INET6 if a[8..24] == [0; 16] => a[23] = 1,
+        WIN_AF_INET6 if a[8..18] == [0; 10] && a[18..24] == [0xff, 0xff, 0, 0, 0, 0] => {
+            a[20..24].copy_from_slice(&[127, 0, 0, 1])
+        }
+        _ => {}
+    }
+    a
+}
+
 /// Writes a sockaddr to the guest (truncated to *lenp like Linux) and stores the real length.
 fn put_addr(p: &Process, addr: u64, lenp: u64, a: &[u8]) -> R<()> {
     if addr == 0 || lenp == 0 {
         return Ok(());
     }
-    let cap: u32 = read_val(&p.mem, lenp)?;
+    let cap: i32 = read_val(&p.mem, lenp)?;
+    if cap < 0 {
+        return Err(EINVAL);
+    }
     let n = (cap as usize).min(a.len());
     write(&p.mem, addr, &a[..n])?;
     write_val(&p.mem, lenp, &(a.len() as u32))
@@ -209,8 +244,13 @@ impl Sock {
             _ => return Err(EAFNOSUPPORT),
         };
         let base = ty & 0xf;
-        if !matches!(base, 1..=3) {
+        if ty & !(0xf | O_CLOEXEC | O_NONBLOCK) != 0 {
             return Err(EINVAL);
+        }
+        match (base, proto) {
+            (1, 0 | 6) | (2, 0 | 1 | 17 | 58) | (3, 1..) => {}
+            (1..=3, _) => return Err(EPROTONOSUPPORT),
+            _ => return Err(ESOCKTNOSUPPORT),
         }
         // SAFETY: plain Winsock call.
         let s = unsafe {
@@ -277,6 +317,11 @@ impl Sock {
             ty,
             family,
             rcvtimeo_ms: AtomicU64::new(0),
+            opts: Default::default(),
+            corked: Default::default(),
+            held: Default::default(),
+            holds: Default::default(),
+            share: Default::default(),
             acc: std::sync::OnceLock::new(),
             bound: Default::default(),
             port: Default::default(),
@@ -310,8 +355,14 @@ impl Sock {
         ev
     }
 
+    pub(crate) fn is_v6(&self) -> bool {
+        self.family == WIN_AF_INET6 || self.family as u64 == AF_INET6
+    }
+
     /// Adds what announces `want` to `set`.
     pub fn arm(&self, want: u32, set: &mut WaitSet) {
+        // whoever waits for an answer must have sent the question
+        let _ = self.flush();
         let ev = self.driver_events(want);
         if ev != 0 {
             set.socket(self.base(), ev);
@@ -377,7 +428,13 @@ impl Sock {
         nonblock: bool,
         from: Option<&mut Vec<u8>>,
     ) -> R<usize> {
-        let nb = nonblock || flags & MSG_DONTWAIT != 0;
+        let oob = flags & MSG_OOB != 0 && self.ty == 1;
+        // nothing is ever queued there
+        if flags & MSG_ERRQUEUE != 0 {
+            return Err(EAGAIN);
+        }
+        self.flush()?;
+        let nb = nonblock || flags & MSG_DONTWAIT != 0 || oob;
         if flags & MSG_WAITALL != 0 && !nb && self.ty == 1 && flags & 2 == 0 {
             // Winsock rejects MSG_WAITALL on our (host-nonblocking) sockets: loop
             // until the buffer is full, EOF, or an error/signal after partial data.
@@ -396,7 +453,7 @@ impl Sock {
         let len = buf.len().min(i32::MAX as usize) as i32;
         let mut addr = [0u8; 128];
         let mut alen = 128i32;
-        let n = self.block(
+        let got = self.block(
             nb,
             EPOLLIN,
             self.rcvtimeo_ms.load(Ordering::Relaxed),
@@ -419,7 +476,12 @@ impl Sock {
                     (n, _) => Ok(n as usize),
                 }
             },
-        )?;
+        );
+        // Linux never waits for urgent data
+        let n = match got {
+            Err(EAGAIN) if oob => return Err(EINVAL),
+            r => r?,
+        };
         if let Some(f) = from {
             *f = from_win(crate::bridge::peer(
                 addr[..(alen.max(0) as usize).min(128)].to_vec(),
@@ -430,10 +492,57 @@ impl Sock {
     }
 
     pub fn send(&self, buf: &[u8], flags: u32, nonblock: bool, to: Option<&[u8]>) -> R<usize> {
+        if flags & MSG_OOB != 0 && self.ty != 1 {
+            return Err(EOPNOTSUPP);
+        }
+        let more = flags & MSG_MORE != 0 || self.corked.load(Ordering::Relaxed);
+        if !more && !self.holds.load(Ordering::Relaxed) {
+            return self.send_now(buf, flags, nonblock, to);
+        }
+        let mut held = self.held.lock().unwrap();
+        // shortcut: no 200 ms limit as in Linux; recv, poll and close flush instead
+        if more && held.0.len() + buf.len() < CORK_MAX {
+            held.0.extend_from_slice(buf);
+            if let Some(to) = to {
+                held.1 = Some(to.to_vec());
+            }
+            self.holds.store(true, Ordering::Relaxed);
+            return Ok(buf.len());
+        }
+        let (mut all, kept) = std::mem::take(&mut *held);
+        self.holds.store(false, Ordering::Relaxed);
+        all.extend_from_slice(buf);
+        self.send_all(&all, flags, to.or(kept.as_deref()))?;
+        Ok(buf.len())
+    }
+
+    /// Sends what MSG_MORE or a cork holds back.
+    pub(crate) fn flush(&self) -> R<()> {
+        if !self.holds.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let mut held = self.held.lock().unwrap();
+        let (data, to) = std::mem::take(&mut *held);
+        self.holds.store(false, Ordering::Relaxed);
+        self.send_all(&data, 0, to.as_deref())
+    }
+
+    /// shortcut: held data waits for room even on a non-blocking socket.
+    fn send_all(&self, mut data: &[u8], flags: u32, to: Option<&[u8]>) -> R<()> {
+        loop {
+            let n = self.send_now(data, flags & !MSG_DONTWAIT, false, to)?;
+            data = &data[n..];
+            if data.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+
+    fn send_now(&self, buf: &[u8], flags: u32, nonblock: bool, to: Option<&[u8]>) -> R<usize> {
         let nb = nonblock || flags & MSG_DONTWAIT != 0;
-        let wflags = (flags & 1) as i32; // MSG_OOB; MSG_NOSIGNAL is implicit on Windows
+        let wflags = (flags & MSG_OOB) as i32; // MSG_NOSIGNAL is implicit on Windows
         let len = buf.len().min(i32::MAX as usize) as i32;
-        self.block(
+        let sent = self.block(
             nb,
             EPOLLOUT,
             self.sndtimeo_ms.load(Ordering::Relaxed),
@@ -445,7 +554,11 @@ impl Sock {
                     n => Ok(n as usize),
                 }
             },
-        )
+        );
+        match sent {
+            Err(ENOTCONN) if self.ty == 1 => Err(EPIPE), // never connected: Linux's word
+            r => r,
+        }
     }
 
     /// Bytes ready to read (FIONREAD).
@@ -457,7 +570,7 @@ impl Sock {
     }
 
     /// getsockname / getpeername in guest terms.
-    fn name(&self, peer: bool) -> R<Vec<u8>> {
+    pub(crate) fn name(&self, peer: bool) -> R<Vec<u8>> {
         let raw = self.raw_name(peer)?;
         let Some(n) = crate::bridge::net() else {
             return Ok(from_win(raw));
@@ -583,7 +696,6 @@ impl Sock {
     /// same local address take this named mutex and only call accept() when a
     /// zero-timeout poll says a connection is pending. 0 = no lock (name failed).
     fn accept_lock(&self) -> usize {
-        use windows_sys::Win32::System::Threading::CreateMutexW;
         *self.acc.get_or_init(|| {
             let Ok(a) = self.raw_name(false) else {
                 return 0;
@@ -632,117 +744,6 @@ impl Sock {
         };
         (s != ws::INVALID_SOCKET).then(|| Sock::wrap(s, ty, family))
     }
-
-    fn setopt(&self, level: u64, name: u64, val: &[u8]) -> R<()> {
-        let int = || -> R<i32> {
-            Ok(i32::from_le_bytes(
-                val.get(..4).ok_or(EINVAL)?.try_into().unwrap(),
-            ))
-        };
-        let (wl, wn) = match (level, name) {
-            (1, 20) | (1, 21) => {
-                // SO_RCVTIMEO / SO_SNDTIMEO: struct timeval
-                if val.len() < 16 {
-                    return Err(EINVAL);
-                }
-                let sec = i64::from_le_bytes(val[..8].try_into().unwrap()).max(0) as u64;
-                let usec = i64::from_le_bytes(val[8..16].try_into().unwrap()).max(0) as u64;
-                let t = if name == 20 {
-                    &self.rcvtimeo_ms
-                } else {
-                    &self.sndtimeo_ms
-                };
-                t.store(sec * 1000 + usec.div_ceil(1000), Ordering::Relaxed);
-                return Ok(());
-            }
-            (1, 13) => {
-                // SO_LINGER: Linux {int onoff; int linger} -> Windows {u16; u16}
-                if val.len() < 8 {
-                    return Err(EINVAL);
-                }
-                let on = int()? as u16;
-                let secs = i32::from_le_bytes(val[4..8].try_into().unwrap()).clamp(0, 65535) as u16;
-                let l = [on.to_le_bytes(), secs.to_le_bytes()].concat();
-                // SAFETY: valid socket, 4-byte LINGER.
-                unsafe { ws::setsockopt(self.s, 0xffff, ws::SO_LINGER, l.as_ptr(), 4) };
-                return Ok(());
-            }
-            (1, 1) => (0xffff, 1),      // SO_DEBUG
-            (1, 5) => (0xffff, 0x10),   // SO_DONTROUTE
-            (1, 6) => (0xffff, 0x20),   // SO_BROADCAST
-            (1, 7) => (0xffff, 0x1001), // SO_SNDBUF
-            (1, 8) => (0xffff, 0x1002), // SO_RCVBUF
-            (1, 9) => (0xffff, 8),      // SO_KEEPALIVE
-            (1, 10) => (0xffff, 0x100), // SO_OOBINLINE
-            (0, 1) => (0, 3),           // IP_TOS
-            (0, 2) => (0, 4),           // IP_TTL
-            (6, 1) => (6, 1),           // TCP_NODELAY
-            (6, 4) => (6, 3),           // TCP_KEEPIDLE -> TCP_KEEPALIVE
-            (6, 5) => (6, 17),          // TCP_KEEPINTVL
-            (6, 6) => (6, 16),          // TCP_KEEPCNT
-            (41, 26) => (41, 27),       // IPV6_V6ONLY
-            // shortcut: other options (SO_REUSEADDR/REUSEPORT, multicast, TCP_CORK,
-            // IP_RECVERR, ...) are accepted and ignored; map them when a program needs them.
-            _ => return Ok(()),
-        };
-        let v = int()?;
-        // SAFETY: valid socket, 4-byte int option.
-        if unsafe { ws::setsockopt(self.s, wl, wn, &v as *const i32 as _, 4) } != 0 {
-            return Err(map_err(last()));
-        }
-        Ok(())
-    }
-
-    fn getopt(&self, level: u64, name: u64) -> R<Vec<u8>> {
-        let win = |l: i32, n: i32| -> R<i32> {
-            let mut v = 0i32;
-            let mut len = 4i32;
-            // SAFETY: valid socket, 4-byte buffer.
-            if unsafe { ws::getsockopt(self.s, l, n, &mut v as *mut i32 as _, &mut len) } != 0 {
-                return Err(map_err(last()));
-            }
-            Ok(v)
-        };
-        let v = match (level, name) {
-            (1, 3) => self.ty as i32, // SO_TYPE
-            (1, 4) => win(0xffff, 0x1007).map(|e| if e == 0 { 0 } else { map_err(e) })?, // SO_ERROR
-            (1, 38) => {
-                if self.ty == 2 {
-                    17
-                } else {
-                    6
-                }
-            } // SO_PROTOCOL
-            (1, 39) => {
-                if self.family == WIN_AF_INET6 {
-                    AF_INET6 as i32
-                } else {
-                    AF_INET as i32
-                }
-            } // SO_DOMAIN
-            (1, 30) => win(0xffff, 2)?, // SO_ACCEPTCONN
-            (1, 7) => win(0xffff, 0x1001)?,
-            (1, 8) => win(0xffff, 0x1002)?,
-            (1, 9) => win(0xffff, 8)?,
-            (1, 20) | (1, 21) => {
-                let ms = if name == 20 {
-                    &self.rcvtimeo_ms
-                } else {
-                    &self.sndtimeo_ms
-                }
-                .load(Ordering::Relaxed);
-                return Ok([
-                    ((ms / 1000) as i64).to_le_bytes(),
-                    (((ms % 1000) * 1000) as i64).to_le_bytes(),
-                ]
-                .concat());
-            }
-            (6, 1) => win(6, 1)?,
-            (41, 26) => win(41, 27)?,
-            _ => 0,
-        };
-        Ok(v.to_le_bytes().to_vec())
-    }
 }
 
 /// Windows-format sockaddr is 127.0.0.0/8, ::1 or v4-mapped 127.x.
@@ -760,7 +761,8 @@ fn is_loopback(a: &[u8]) -> bool {
 
 /// A destination sockaddr from guest memory, in Windows terms.
 fn read_dest(p: &Process, s: &Sock, a: u64, len: u64) -> R<Vec<u8>> {
-    crate::bridge::dest(read_addr(p, a, len)?, s.ty != 1)
+    let addr = here(read_addr(p, a, len)?);
+    crate::bridge::dest(addr, s.ty != 1)
 }
 
 fn read_addr(p: &Process, a: u64, len: u64) -> R<Vec<u8>> {
@@ -816,7 +818,8 @@ fn scatter(p: &Process, iov: u64, cnt: u64, mut data: &[u8]) -> R<()> {
 pub(crate) fn iov_total(p: &Process, iov: u64, cnt: u64) -> R<usize> {
     let mut t = 0u64;
     for i in 0..cnt.min(1024) {
-        t += read_val::<u64>(&p.mem, iov + i * 16 + 8)?;
+        let len: u64 = read_val(&p.mem, iov.wrapping_add(i * 16 + 8))?;
+        t = t.saturating_add(len);
     }
     Ok(t.min(1 << 26) as usize)
 }
@@ -842,10 +845,10 @@ fn sendmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
                 None
             };
             let (ctl, ctllen): (u64, u64) = (read_val(m, msg + 32)?, read_val(m, msg + 40)?);
-            let files = if ctl != 0 && ctllen != 0 {
-                crate::unix::cmsg_fds(p, &copy(m, ctl, ctllen.min(1 << 16) as usize)?)?
+            let (files, creds) = if ctl != 0 && ctllen != 0 {
+                crate::unix::cmsg_parse(p, &copy(m, ctl, ctllen.min(1 << 16) as usize)?)?
             } else {
-                Vec::new()
+                Default::default()
             };
             let blob = if files.is_empty() {
                 Vec::new()
@@ -853,7 +856,7 @@ fn sendmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
                 crate::unix::give_fds(&files)
             };
             let nb = f.nonblock() || flags & MSG_DONTWAIT != 0;
-            u.send(Some(p), &data, &blob, to.as_deref(), nb)
+            u.send_as(Some(p), creds, &data, &blob, to.as_deref(), nb)
         }
         _ => Err(ENOTSOCK),
     }
@@ -866,6 +869,12 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
         read_val(m, msg + 16)?,
         read_val(m, msg + 24)?,
     );
+    if name != 0 && read_val::<i32>(m, msg + 8)? < 0 {
+        return Err(EINVAL);
+    }
+    if cnt > 1024 {
+        return Err(EMSGSIZE);
+    }
     let mut buf = vec![0u8; iov_total(p, iov, cnt)?];
     let mut from = Vec::new();
     let n = match &f.kind {
@@ -906,15 +915,18 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
 /// Socket syscalls: 41-55, accept4 288, recvmmsg 299, sendmmsg 307.
 pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
     let m = &p.mem;
-    if matches!(nr, 42..=55 | 288) {
+    if matches!(nr, 42..=52 | 54 | 55 | 288) {
         let f = p.fd(a[0])?;
+        if f.flags.load(Ordering::Relaxed) & O_PATH != 0 {
+            return Err(EBADF);
+        }
         if let FileKind::Unix(u) = &f.kind
-            && !matches!(nr, 46 | 47 | 53)
+            && !matches!(nr, 46 | 47)
         {
             return unix_call(p, nr, a, &f, u);
         }
         if let FileKind::Netlink(n) = &f.kind {
-            return netlink_call(p, nr, a, n);
+            return netlink_call(p, nr, a, &f, n);
         }
     }
     match nr {
@@ -991,6 +1003,15 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let f = p.fd(a[0])?;
             let s = sock_of(&f)?;
             let flags = if nr == 288 { a[3] as u32 } else { 0 };
+            if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+                return Err(EINVAL);
+            }
+            if s.ty != 1 {
+                return Err(EOPNOTSUPP);
+            }
+            if s.win_get(0xffff, 2)? == 0 {
+                return Err(EINVAL); // not listening
+            }
             let mut addr = [0u8; 128];
             let mut alen = 128i32;
             let lock = s.accept_lock();
@@ -1017,6 +1038,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 }
             })?;
             let ns = Sock::wrap(ns, s.ty, s.family);
+            ns.inherit(s);
             let from = crate::bridge::peer(addr[..alen as usize].to_vec(), false);
             put_addr(p, a[1], a[2], &from_win(from))?;
             let nf = OpenFile::new(FileKind::Socket(ns), O_RDWR | (flags & O_NONBLOCK));
@@ -1055,6 +1077,12 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         307 | 299 => {
             // sendmmsg / recvmmsg: struct mmsghdr = msghdr (56) + msg_len (u32) + pad
             let f = p.fd(a[0])?;
+            if nr == 299 && a[4] != 0 {
+                let t: [i64; 2] = read_val(m, a[4])?;
+                if t[0] < 0 || !(0..1_000_000_000).contains(&t[1]) {
+                    return Err(EINVAL);
+                }
+            }
             let mut done = 0u64;
             for i in 0..a[2].min(1024) {
                 let h = a[1] + i * 64;
@@ -1078,6 +1106,12 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let f = p.fd(a[0])?;
             match &f.kind {
                 FileKind::Socket(s) => {
+                    if a[1] as u32 > 2 {
+                        return Err(EINVAL);
+                    }
+                    if a[1] != 0 {
+                        s.flush()?;
+                    }
                     // SAFETY: valid socket; SHUT_RD/WR/RDWR == SD_RECEIVE/SEND/BOTH.
                     if unsafe { ws::shutdown(s.s, a[1] as i32) } != 0 {
                         return Err(map_err(last()));
@@ -1107,7 +1141,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 addr[23] = 1;
             }
             let loopback = ip_of(&asked).is_some_and(|i| i.is_loopback());
-            s.bind_port(addr, loopback)?;
+            s.bind_shared(&addr.clone(), || s.bind_port(addr, loopback))?;
             *s.bound.lock().unwrap() = Some(from_win(asked));
             ok(0)
         }
@@ -1132,6 +1166,9 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 FileKind::Socket(s) => s.name(nr == 52)?,
                 _ => return Err(ENOTSOCK),
             };
+            if a[1] == 0 || a[2] == 0 {
+                return Err(EFAULT);
+            }
             put_addr(p, a[1], a[2], &name)?;
             ok(0)
         }
@@ -1140,6 +1177,9 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let f = p.fd(a[0])?;
             match &f.kind {
                 FileKind::Socket(s) => {
+                    if (a[4] as i32) < 0 {
+                        return Err(EINVAL);
+                    }
                     s.setopt(a[1], a[2], &copy(m, a[3], (a[4] as usize).min(256))?)?;
                     ok(0)
                 }
@@ -1148,11 +1188,12 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         }
         55 => {
             let f = p.fd(a[0])?;
-            let v = match &f.kind {
-                FileKind::Socket(s) => s.getopt(a[1], a[2])?,
-                _ => return Err(ENOTSOCK),
-            };
-            let cap: u32 = read_val(m, a[4])?;
+            let s = sock_of(&f)?;
+            let cap: i32 = read_val(m, a[4])?;
+            if cap < 0 {
+                return Err(EINVAL);
+            }
+            let v = s.getopt(a[1], a[2])?;
             let n = (cap as usize).min(v.len());
             write(m, a[3], &v[..n])?;
             write_val(m, a[4], &(n as u32))?;
@@ -1163,8 +1204,20 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
 }
 
 /// Socket calls on an AF_NETLINK socket (netlink.rs).
-fn netlink_call(p: &Process, nr: u64, a: [u64; 6], n: &crate::netlink::Netlink) -> R<Flow> {
+fn netlink_call(
+    p: &Process,
+    nr: u64,
+    a: [u64; 6],
+    f: &OpenFile,
+    n: &crate::netlink::Netlink,
+) -> R<Flow> {
     let m = &p.mem;
+    // recvfrom and recvmsg wait for a datagram unless told not to
+    const MSG_DONTWAIT: u64 = 0x40;
+    let flags = if nr == 45 { a[3] } else { a[2] };
+    if matches!(nr, 45 | 47) && flags & MSG_DONTWAIT == 0 && !f.nonblock() {
+        n.wait(&f.waiters)?;
+    }
     let kernel = crate::netlink::Netlink::sockaddr(0);
     match nr {
         44 => ok(n.send(&copy(m, a[1], (a[2] as usize).min(1 << 20))?)?), // sendto (to the kernel)
@@ -1229,12 +1282,15 @@ fn netlink_call(p: &Process, nr: u64, a: [u64; 6], n: &crate::netlink::Netlink) 
 fn socketpair(p: &Process, a: [u64; 6]) -> R<Flow> {
     let ty = a[1] as u32;
     if a[0] != AF_UNIX {
-        return Err(EAFNOSUPPORT);
+        Sock::new(a[0], ty, a[2] as i32)?;
+        return Err(EOPNOTSUPP); // only AF_UNIX has pairs
     }
-    if !matches!(ty & 0xf, 1 | 2 | 5) {
+    if !matches!(ty & 0xf, 1 | 2 | 3 | 5) || ty & !(0xf | O_CLOEXEC | O_NONBLOCK) != 0 {
         return Err(EINVAL);
     }
-    let (ua, ub) = crate::unix::Unix::pair(ty & 0xf, crate::unix::cred_of(p))?;
+    write_val(&p.mem, a[3], &[0i32; 2])?; // EFAULT before there is anything to leak
+    let base = if ty & 0xf == 3 { 2 } else { ty & 0xf }; // SOCK_RAW is a datagram socket
+    let (ua, ub) = crate::unix::Unix::pair(base, crate::unix::cred_of(p))?;
     let fl = O_RDWR | (ty & O_NONBLOCK);
     let cloexec = ty & O_CLOEXEC != 0;
     let (fa, fb) = {
@@ -1313,16 +1369,22 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
             if nr == 52 && !u.is_connected() {
                 return Err(ENOTCONN);
             }
+            if a[1] == 0 || a[2] == 0 {
+                return Err(EFAULT);
+            }
             put_addr(p, a[1], a[2], &u.name(nr == 52))?;
             ok(0)
         }
         54 => {
-            u.setopt(a[1], a[2], &copy(m, a[3], (a[4] as usize).min(256))?);
+            u.setopt(a[1], a[2], &copy(m, a[3], (a[4] as usize).min(256))?)?;
             ok(0)
         }
         55 => {
             let v = u.getopt(a[1], a[2])?;
             let cap: u32 = read_val(m, a[4])?;
+            if (cap as i32) < 0 {
+                return Err(EINVAL);
+            }
             let n = (cap as usize).min(v.len());
             write(m, a[3], &v[..n])?;
             write_val(m, a[4], &(n as u32))?;

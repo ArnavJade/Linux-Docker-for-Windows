@@ -7,16 +7,17 @@
 //! A directory watch sees its children through records keyed by the parent's inode
 //! carrying the child name; self events (ATTRIB, MODIFY, DELETE_SELF ...) are keyed by
 //! the object's own inode.
-//! shortcuts: IN_ACCESS is never generated; mmap stores, fallocate and host-side
+//! shortcuts: mmap accesses and stores, fallocate and host-side
 //! changes (bind mounts) generate nothing; DELETE_SELF fires at unlink even while the
 //! file is still open; IN_CLOSE_* follows the last close inside one process (a file
 //! description shared with a forked child closes once per process, and exit without
 //! close sends none); a watch on a path that is renamed keeps following the inode;
 //! the event ring holds 2048 records (readers that fall behind get IN_Q_OVERFLOW);
 //! readers poll (2 ms) instead of waiting on an event; fork copies the watches and
-//! starts the child's queue empty; IN_EXCL_UNLINK is accepted and ignored.
+//! starts the child's queue empty.
 use crate::Process;
 use engine_abi::errno::*;
+use engine_vfs::named::CreateFileMappingW;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;
 
+pub const IN_ACCESS: u32 = 0x1;
 pub const IN_MODIFY: u32 = 0x2;
 pub const IN_ATTRIB: u32 = 0x4;
 pub const IN_CLOSE_WRITE: u32 = 0x8;
@@ -39,13 +41,17 @@ pub const IN_Q_OVERFLOW: u32 = 0x4000;
 pub const IN_IGNORED: u32 = 0x8000;
 pub const IN_ONLYDIR: u32 = 0x0100_0000;
 pub const IN_DONT_FOLLOW: u32 = 0x0200_0000;
+pub const IN_EXCL_UNLINK: u32 = 0x0400_0000;
+/// In a record only: the name it is about no longer is the file (IN_EXCL_UNLINK).
+const UNLINKED: u32 = 0x0080_0000;
 pub const IN_MASK_CREATE: u32 = 0x1000_0000;
 pub const IN_MASK_ADD: u32 = 0x2000_0000;
 pub const IN_ISDIR: u32 = 0x4000_0000;
 pub const IN_ONESHOT: u32 = 0x8000_0000;
 const ALL_EVENTS: u32 = 0xfff;
 /// Events that a watch on the object itself also sees (besides its parent's).
-const SELF_OK: u32 = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_OPEN;
+const SELF_OK: u32 =
+    IN_ACCESS | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CLOSE_NOWRITE | IN_OPEN;
 const MAX_QUEUED: usize = 16384;
 
 // ---- shared ring ----
@@ -62,6 +68,9 @@ struct Hdr {
     /// close leaks a count: only costs speed.
     nwatch: AtomicU32,
     cookie: AtomicU32,
+    /// Every mask any watch has asked for: reads and opens nobody wants cost one load
+    /// and do not fill the ring.
+    wanted: AtomicU32,
 }
 
 struct Ring(*mut u8);
@@ -141,6 +150,11 @@ static HOST: OnceLock<String> = OnceLock::new();
 static RING: OnceLock<Option<Ring>> = OnceLock::new();
 static PROC: OnceLock<Weak<Process>> = OnceLock::new();
 
+/// The container's name; empty before `set_host`.
+pub fn host() -> &'static [u8] {
+    HOST.get().map_or(b"", |h| h.as_bytes())
+}
+
 pub fn set_host(h: &[u8]) {
     let _ = HOST.set(String::from_utf8_lossy(h).into_owned());
 }
@@ -217,9 +231,10 @@ pub fn event_at(mask: u32, comps: &[Vec<u8>], self_key: u64, dir: bool) {
     let Some((name, parent)) = comps.split_last() else {
         return emit_self(mask | if dir { IN_ISDIR } else { 0 }, self_key);
     };
-    if active().is_some() {
+    if active().is_some_and(|r| r.hdr().wanted.load(Relaxed) & mask != 0) {
+        let gone = key_of(comps).is_none_or(|(k, _)| k != self_key);
         emit(
-            mask | if dir { IN_ISDIR } else { 0 },
+            mask | if dir { IN_ISDIR } else { 0 } | if gone { UNLINKED } else { 0 },
             parent,
             name,
             self_key,
@@ -234,6 +249,24 @@ pub fn attrib(comps: &[Vec<u8>]) {
         && let Some((k, d)) = key_of(comps)
     {
         event_at(IN_ATTRIB, comps, k, d);
+    }
+}
+
+/// `mask` for the object at `comps`, whatever it is (ACCESS, MODIFY by utimes).
+pub fn changed(mask: u32, comps: &[Vec<u8>]) {
+    if active().is_some()
+        && let Some((k, d)) = key_of(comps)
+    {
+        event_at(mask, comps, k, d);
+    }
+}
+
+/// `mask` for the object alone, not for its directory.
+pub fn changed_self(mask: u32, comps: &[Vec<u8>]) {
+    if active().is_some()
+        && let Some((k, _)) = key_of(comps)
+    {
+        emit_self(mask, k);
     }
 }
 
@@ -259,17 +292,19 @@ pub fn probe(parent: &[Vec<u8>], name: &[u8]) -> Option<Probe> {
     Some(Probe(n.st_ino(), n.inode.is_dir(), n.inode.nlink))
 }
 
-fn gone(p: Probe) {
-    if !p.1 {
-        emit_self(IN_ATTRIB, p.0); // link count changed
-    }
-    if p.1 || p.2 <= 1 {
-        emit_self(IN_DELETE_SELF | if p.1 { IN_ISDIR } else { 0 }, p.0);
+/// The object's own events, in Linux's order around the parent's IN_DELETE: a directory
+/// says goodbye first, a file says that its link count changed and goes afterwards.
+fn gone(p: Probe, before: bool) {
+    if before && !p.1 {
+        emit_self(IN_ATTRIB, p.0);
+    } else if before == p.1 && (p.1 || p.2 <= 1) {
+        emit_self(IN_DELETE_SELF, p.0);
     }
 }
 
 pub fn removed(parent: &[Vec<u8>], name: &[u8], pre: Option<Probe>) {
     let Some(p) = pre else { return };
+    gone(p, true);
     emit(
         IN_DELETE | if p.1 { IN_ISDIR } else { 0 },
         parent,
@@ -277,7 +312,7 @@ pub fn removed(parent: &[Vec<u8>], name: &[u8], pre: Option<Probe>) {
         0,
         0,
     );
-    gone(p);
+    gone(p, false);
 }
 
 pub fn renamed(
@@ -298,9 +333,10 @@ pub fn renamed(
     let cookie = r.hdr().cookie.fetch_add(1, Relaxed).wrapping_add(1);
     emit(IN_MOVED_FROM | d, sp, sn, 0, cookie);
     emit(IN_MOVED_TO | d, dp, dn, 0, cookie);
-    emit_self(IN_MOVE_SELF | d, s.0);
+    emit_self(IN_MOVE_SELF, s.0);
     if let Some(v) = dst {
-        gone(v);
+        gone(v, true);
+        gone(v, false);
     }
 }
 
@@ -367,6 +403,9 @@ impl St {
             .map(|(&wd, w)| (wd, w.mask))
             .collect();
         for (wd, wm) in hit {
+            if r.mask & UNLINKED != 0 && wm & IN_EXCL_UNLINK != 0 {
+                continue;
+            }
             if r.mask & wm & ALL_EVENTS != 0 {
                 self.queue(Ev {
                     wd,
@@ -482,6 +521,9 @@ impl Inotify {
     pub fn add(&self, key: u64, mask: u32) -> Result<i32, i32> {
         let mut s = self.0.lock().unwrap();
         s.pump(); // older events must not reach a watch added now
+        if let Some(r) = ring() {
+            r.hdr().wanted.fetch_or(mask & ALL_EVENTS, Relaxed);
+        }
         if let Some((&wd, w)) = s.watches.iter_mut().find(|(_, w)| w.key == key) {
             if mask & IN_MASK_CREATE != 0 {
                 return Err(EEXIST);
@@ -559,7 +601,11 @@ impl Inotify {
             if crate::signal::interrupted() {
                 return Err(EINTR);
             }
-            crate::waiter::sleep(&[], Some(Instant::now() + Duration::from_millis(2)));
+            crate::waiter::sleep_or_look(
+                &[],
+                None,
+                Some(Instant::now() + Duration::from_millis(2)),
+            );
         }
     }
 }

@@ -83,6 +83,9 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
     } else {
         At::Hint(addr)
     };
+    let limit = (flags & MAP_LOCKED != 0)
+        .then(|| lock_limit(p))
+        .transpose()?;
     let start = match &f {
         // MAP_STACK (thread stacks) is unnamed on Linux: only the main stack is
         // "[stack]", and musl Ruby takes the first "[stack]" line as its own.
@@ -90,6 +93,15 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
         None => map_zero(p, at, len, prot, true, "/dev/zero (deleted)")?,
         Some(f) => map_file(p, at, len, prot, shared, f, off)?,
     };
+    if flags & MAP_FIXED != 0 {
+        crate::sysvshm::sync(p); // it may have been put over a segment
+    }
+    if let Some(max) = limit
+        && let Err(e) = p.mem.lock(start, start + page_up(len), max, false)
+    {
+        let _ = p.mem.unmap(start, len);
+        return Err(if e == ENOMEM { EAGAIN } else { e });
+    }
     if flags & MAP_POPULATE != 0 {
         p.mem.populate(start, start + page_up(len));
     }
@@ -136,7 +148,14 @@ fn map_file(
         }
         FileKind::Host { file, .. } if shared && !copy => {
             let exec = prot & PROT_EXEC != 0;
-            let obj = Object::file(file, f.writable(), exec).ok_or(EACCES)?;
+            // a sealed memfd gives no new writable mapping, also not later through mprotect
+            let sealed = f.seals.as_ref().is_some_and(|s| {
+                s.get() & (crate::memfd::SEAL_WRITE | crate::memfd::SEAL_FUTURE_WRITE) != 0
+            });
+            if sealed && prot & PROT_WRITE != 0 {
+                return Err(EPERM);
+            }
+            let obj = Object::file(file, f.writable() && !sealed, exec).ok_or(EACCES)?;
             return p.mem.map_shared(at, len, prot, &obj, off, &name);
         }
         _ => {} // shortcut: shared mappings of virtual files are private copies
@@ -212,6 +231,7 @@ pub fn mprotect(p: &Process, addr: u64, len: u64, prot: u32) -> R<Flow> {
 pub fn munmap(p: &Process, addr: u64, len: u64) -> R<Flow> {
     p.mem.unmap(addr, len)?;
     p.cpu.on_code_invalidate(addr, len);
+    crate::sysvshm::sync(p);
     ok()
 }
 
@@ -318,7 +338,7 @@ pub fn madvise(p: &Process, addr: u64, len: u64, advice: i32) -> R<Flow> {
 }
 
 /// RLIMIT_MEMLOCK as it holds for the caller; EPERM if it may lock nothing.
-fn lock_limit(p: &Process) -> R<u64> {
+pub(crate) fn lock_limit(p: &Process) -> R<u64> {
     const CAP_IPC_LOCK: u32 = 14;
     const MEMLOCK: u64 = 8;
     if p.cred.lock().unwrap().cap(CAP_IPC_LOCK) {

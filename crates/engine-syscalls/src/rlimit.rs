@@ -113,6 +113,11 @@ pub fn start(p: &Arc<Process>) {
     }
 }
 
+/// RLIMIT_SIGPENDING soft limit.
+pub fn sigpending() -> u64 {
+    LIMITS.lock().unwrap()[11].rlim_cur
+}
+
 /// RLIMIT_FSIZE soft limit.
 pub fn fsize() -> u64 {
     LIMITS.lock().unwrap()[FSIZE].rlim_cur
@@ -174,7 +179,10 @@ pub fn save() -> Vec<u8> {
 }
 
 pub fn load(b: &[u8]) {
-    let mut t = LIMITS.lock().unwrap();
+    parse(b, &mut LIMITS.lock().unwrap());
+}
+
+fn parse(b: &[u8], t: &mut [Rlimit; NLIMITS]) {
     for (r, c) in t.iter_mut().zip(b.as_chunks::<16>().0) {
         let (lo, hi) = c.split_at(8);
         *r = l(
@@ -186,6 +194,11 @@ pub fn load(b: &[u8]) {
 
 /// /proc/<pid>/limits in the kernel's layout.
 pub fn proc_limits() -> String {
+    format_limits(&save())
+}
+
+/// The same of another process, from its `save`.
+pub fn format_limits(saved: &[u8]) -> String {
     const ROWS: [(&str, &str); NLIMITS] = [
         ("Max cpu time", "seconds"),
         ("Max file size", "bytes"),
@@ -204,7 +217,8 @@ pub fn proc_limits() -> String {
         ("Max realtime priority", ""),
         ("Max realtime timeout", "us"),
     ];
-    let t = *LIMITS.lock().unwrap();
+    let mut t = DEFAULTS;
+    parse(saved, &mut t);
     let n = |v: u64| {
         if v == INF {
             "unlimited".to_string()

@@ -36,7 +36,7 @@ pub const ENV_SUPERVISOR: &str = "WINLINUX_SUPERVISOR";
 const ENV_HKLM: &str = "WINLINUX_HKLM";
 
 /// All containers. S-1-9 is the authority for application-defined SIDs.
-const ALL: &str = "S-1-9-2003791467-1";
+pub(crate) const ALL: &str = "S-1-9-2003791467-1";
 /// TrustedInstaller: grants on the Windows files, on nothing of the user's. It is only a
 /// restricting SID, so access stays capped by what the user may do (read and execute).
 const WINDOWS_FILES: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
@@ -88,7 +88,7 @@ fn check(ok: i32, what: &str) -> io::Result<()> {
 }
 
 /// A security descriptor from SDDL; never freed (a few per process).
-fn descriptor(sddl: &str) -> io::Result<PSECURITY_DESCRIPTOR> {
+pub(crate) fn descriptor(sddl: &str) -> io::Result<PSECURITY_DESCRIPTOR> {
     let mut sd = null_mut();
     // SAFETY: NUL-terminated input, valid out-pointer.
     let ok = unsafe {
@@ -140,15 +140,22 @@ pub fn private() -> *const SECURITY_ATTRIBUTES {
         .as_ptr()
 }
 
+/// For named objects of the containers that have the volume in `dir`, and a name for it.
+pub fn of_volume(dir: &Path) -> io::Result<(String, Attributes)> {
+    let (rw, ro) = (volume_sid(dir, false)?, volume_sid(dir, true)?);
+    let a = attributes(Some(&format!("{rw})(A;;GA;;;{ro}")));
+    Ok((rw, a))
+}
+
 /// For the supervisor's objects that container `cid` uses.
 pub fn of_container(cid: &str) -> Attributes {
     attributes(Some(&container_sid(cid)))
 }
 
-struct Sid(PSID);
+pub(crate) struct Sid(pub(crate) PSID);
 
 impl Sid {
-    fn parse(s: &str) -> io::Result<Sid> {
+    pub(crate) fn parse(s: &str) -> io::Result<Sid> {
         let mut p = null_mut();
         // SAFETY: NUL-terminated input, valid out-pointer.
         check(
@@ -250,7 +257,7 @@ pub fn volumes_of(job: &Owned) -> io::Result<Vec<String>> {
 }
 
 /// The user's SID. (Not `OW`, owner rights: a restricted token does not get those.)
-fn user_sid() -> &'static str {
+pub(crate) fn user_sid() -> &'static str {
     static SID: OnceLock<String> = OnceLock::new();
     SID.get_or_init(|| {
         let mut tok = null_mut();
@@ -288,18 +295,8 @@ fn token(cid: &str, volumes: &[String]) -> io::Result<(Owned, PSECURITY_DESCRIPT
             Sid: sid,
             Attributes: 0,
         };
-        let mut list: Vec<_> = sids.iter().map(|s| entry(s.0)).collect();
-        // the logon session: its directory of named objects
-        let groups = token_info(tok.0, TokenGroups)?;
-        let groups = &*groups.as_ptr().cast::<TOKEN_GROUPS>();
-        let groups = std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize);
-        const LOGON_ID: u32 = 0xC000_0000; // SE_GROUP_LOGON_ID
-        list.extend(
-            groups
-                .iter()
-                .filter(|g| g.Attributes & LOGON_ID == LOGON_ID)
-                .map(|g| entry(g.Sid)),
-        );
+        // not the logon session's: it opens the user's processes and named objects (named.rs)
+        let list: Vec<_> = sids.iter().map(|s| entry(s.0)).collect();
         let admins = Sid::parse("S-1-5-32-544")?;
         let deny = [entry(admins.0)];
         let mut out = null_mut();
@@ -375,6 +372,7 @@ impl Launcher {
     /// `job`: the container's job object; every process is born in it. `volumes`: what it
     /// may open besides its own directory (`volume_sid`).
     pub fn new(cid: &str, job: Owned, volumes: &[String]) -> io::Result<Launcher> {
+        crate::named::directory()?; // the container cannot make it
         let (token, sd) = token(cid, volumes)?;
         Ok(Launcher {
             token,

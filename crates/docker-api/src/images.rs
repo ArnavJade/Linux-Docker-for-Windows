@@ -3,6 +3,7 @@
 use crate::api::{Resp::*, *};
 use crate::http::*;
 use crate::state::*;
+use engine_vfs::creds::Auth;
 use engine_vfs::registry::ImageRef;
 use serde_json::{Value, json};
 use std::io::{self, Write};
@@ -330,6 +331,48 @@ pub fn save(d: &Daemon, names: &[&str], conn: &mut Conn) -> io::Result<Resp> {
     Ok(Done)
 }
 
+/// `docker push`: the tag that is asked for, or all tags of the repository.
+pub fn push(d: &Daemon, repo: &str, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
+    let tag = req.query.get("tag").map_or("", |s| s.as_str());
+    let want = ImageRef::parse(&format!("{repo}:{tag}"));
+    let mut recs = engine_vfs::image_records(&d.store)?;
+    recs.retain(|r| {
+        let n = ImageRef::parse(r["name"].as_str().unwrap_or(""));
+        n.registry == want.registry && n.repo == want.repo && (tag.is_empty() || n.reference == tag)
+    });
+    if recs.is_empty() {
+        return err(
+            404,
+            format!("An image does not exist locally with the tag: {repo}"),
+        );
+    }
+    stream_head(conn.as_mut(), 200, "application/json")?;
+    let mut line = |v: Value| writeln!(conn, "{v}");
+    line(json!({"status": format!("The push refers to repository [{repo}]")}))?;
+    for rec in recs {
+        let name = rec["name"].as_str().unwrap_or("");
+        let auth = req.headers.get("x-registry-auth");
+        let auth = auth.map_or(Auth::Anonymous, |h| Auth::from_header(h));
+        let mut log = |id: &str, m: &str| {
+            let _ = line(json!({"status": m, "id": id, "progressDetail": {}}));
+        };
+        match engine_vfs::registry::push(&d.store, &rec, name, |_| auth, &mut log) {
+            Ok((digest, size)) => {
+                let tag = ImageRef::parse(name).reference;
+                line(json!({"status": format!("{tag}: digest: {digest} size: {size}")}))?;
+                line(json!({"aux": {"Tag": tag, "Digest": digest, "Size": size}}))?;
+                d.event("image", "push", name, json!({"name": name}));
+            }
+            Err(e) => {
+                let e = e.to_string();
+                line(json!({"errorDetail": {"message": e}, "error": e}))?;
+                break;
+            }
+        }
+    }
+    Ok(Done)
+}
+
 /// `docker load`
 pub fn load(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
     let Some(f) = &req.spool else {
@@ -352,14 +395,42 @@ pub fn load(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
     Ok(Done)
 }
 
-/// Shell-style `*` / `?` match (docker `reference` filter).
+/// Shell-style match with `*`, `?`, `[a-z]`, `[^a]` and `\` (Go's path.Match).
 pub fn glob(p: &str, s: &str) -> bool {
-    match (p.as_bytes().first(), s.as_bytes().first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => glob(&p[1..], s) || (!s.is_empty() && glob(p, &s[1..])),
-        (Some(a), Some(b)) if *a == b'?' || a == b => glob(&p[1..], &s[1..]),
-        _ => false,
+    /// `c` against the class behind `[`; and the pattern behind it.
+    fn class(p: &[char], c: char) -> Option<(bool, &[char])> {
+        let (not, mut p) = match p {
+            ['^', r @ ..] => (true, r),
+            _ => (false, p),
+        };
+        let (mut hit, mut first) = (false, true);
+        loop {
+            let (lo, r) = match p {
+                [']', r @ ..] if !first => return Some((hit != not, r)),
+                ['\\', a, r @ ..] | [a, r @ ..] => (*a, r),
+                [] => return None,
+            };
+            let (hi, r) = match r {
+                ['-', '\\', b, r @ ..] => (*b, r),
+                ['-', b, r @ ..] if *b != ']' => (*b, r),
+                _ => (lo, r),
+            };
+            hit |= (lo..=hi).contains(&c);
+            (p, first) = (r, false);
+        }
     }
+    fn go(p: &[char], s: &[char]) -> bool {
+        match (p, s) {
+            ([], []) => true,
+            (['*', r @ ..], _) => go(r, s) || !s.is_empty() && go(p, &s[1..]),
+            (['?', r @ ..], [_, t @ ..]) => go(r, t),
+            (['[', r @ ..], [c, t @ ..]) => class(r, *c).is_some_and(|(hit, r)| hit && go(r, t)),
+            (['\\', a, r @ ..] | [a, r @ ..], [c, t @ ..]) => a == c && go(r, t),
+            _ => false,
+        }
+    }
+    let chars = |s: &str| s.chars().collect::<Vec<_>>();
+    go(&chars(p), &chars(s))
 }
 
 /// `k` or `k=v` against a Labels object.
@@ -376,6 +447,8 @@ mod tests {
     #[test]
     fn globs_and_labels() {
         assert!(glob("wl*/x:?", "wltest/x:1") && !glob("a*", "ba") && glob("*", ""));
+        assert!(glob("[a-c]?.t*", "bé.txt") && !glob("[^a-c]*", "b") && glob("\\*", "*"));
+        assert!(!glob("[a", "a") && !glob("\\*", "x"));
         let l = json!({"a": "b"});
         assert!(
             has_label(&l, "a")

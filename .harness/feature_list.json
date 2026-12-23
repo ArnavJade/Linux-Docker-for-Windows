@@ -461,8 +461,8 @@
     "see design doc \u00a75 Stage 5"
    ],
    "verify_commands": [],
-   "passes": false,
-   "verified_commit": null, "notes": "written, not proven with a real containerd, branch s12-containerd; HANDOFF 11"
+   "passes": true,
+   "verified_commit": "787b153", "notes": "scripts/containerd-test.sh in CI with containerd 2.0.7 and 2.4.3; docs/S5-containerd.md"
   },
   {
    "id": "S6-01",
@@ -511,7 +511,7 @@
    ],
    "verify_commands": [],
    "passes": false,
-   "verified_commit": null, "notes": "LTP runs in CI (575 of 967, pinned); gVisor workflow on branch s12-gvisor, no result read yet; HANDOFF 10/11"
+   "verified_commit": null, "notes": "LTP 598 of 967 (787b153); gVisor 4549 cases pass, 3792 fail (76282ba); next rounds wait for the GitHub login; HANDOFF 10"
   }
  ]
 }

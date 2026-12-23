@@ -1,0 +1,442 @@
+//! getsockopt / setsockopt of AF_INET(6) sockets with Linux's defaults and errors. What Winsock
+//! also has is passed on to it, the rest is remembered and read back.
+//! shortcut: an option is only remembered where Winsock has no equal (SO_REUSEADDR alone,
+//! IP_RECVERR, SO_TIMESTAMP, SO_BINDTODEVICE, ...); add behaviour when a program needs it.
+//! A forked child gets a copy, later changes are not shared.
+use crate::R;
+use crate::net::Sock;
+use engine_abi::errno::*;
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering::Relaxed;
+use windows_sys::Win32::Networking::WinSock as ws;
+
+const SOL_SOCKET: u32 = 1;
+const IP: u32 = 0;
+const TCP: u32 = 6;
+const UDP: u32 = 17;
+const IPV6: u32 = 41;
+/// Pseudo levels of the map: joined multicast groups, and the two timeouts of a fork copy.
+const GROUP: u32 = u32::MAX;
+const TIMES: u32 = u32::MAX - 1;
+const WMEM_MAX: u32 = 212_992;
+
+pub type Opts = BTreeMap<(u32, u32), Vec<u8>>;
+
+/// Options that read back as 0 or 1.
+fn boolean(level: u32, name: u32) -> bool {
+    match level {
+        SOL_SOCKET => matches!(name, 2 | 5 | 6 | 9 | 10 | 11 | 15 | 16 | 29 | 34 | 35),
+        TCP => matches!(name, 1 | 3),
+        IP => matches!(name, 3 | 6 | 8 | 11 | 12 | 13),
+        IPV6 => matches!(name, 25 | 26 | 49 | 51 | 66),
+        _ => false,
+    }
+}
+
+impl Sock {
+    /// Does this socket have `level` at all, and `name` in it?
+    fn knows(&self, level: u32, name: u32) -> bool {
+        match level {
+            SOL_SOCKET => (1..80).contains(&name),
+            IP => (1..53).contains(&name),
+            TCP => self.ty == 1 && (1..44).contains(&name),
+            UDP => self.ty == 2 && name == 1,
+            // IPV6_ADDRFORM (1) is not to be had: Winsock cannot turn a socket into IPv4
+            IPV6 => self.is_v6() && (2..81).contains(&name),
+            58 | 255 => self.ty == 3, // ICMPV6_FILTER and friends
+            _ => false,
+        }
+    }
+
+    /// The Winsock (level, name) that does the same.
+    fn winsock(level: u32, name: u32) -> Option<(i32, i32)> {
+        Some(match (level, name) {
+            (SOL_SOCKET, 5) => (0xffff, 0x10),   // SO_DONTROUTE
+            (SOL_SOCKET, 6) => (0xffff, 0x20),   // SO_BROADCAST
+            (SOL_SOCKET, 7) => (0xffff, 0x1001), // SO_SNDBUF
+            (SOL_SOCKET, 8) => (0xffff, 0x1002), // SO_RCVBUF
+            (SOL_SOCKET, 9) => (0xffff, 8),      // SO_KEEPALIVE
+            (SOL_SOCKET, 10) => (0xffff, 0x100), // SO_OOBINLINE
+            (IP, 1) => (0, 3),                   // IP_TOS
+            (IP, 2) => (0, 4),                   // IP_TTL
+            (IP, 33) => (0, 10),                 // IP_MULTICAST_TTL
+            (IP, 34) => (0, 11),                 // IP_MULTICAST_LOOP
+            (TCP, 1) => (6, 1),                  // TCP_NODELAY
+            (TCP, 4) => (6, 3),                  // TCP_KEEPIDLE -> TCP_KEEPALIVE
+            (TCP, 5) => (6, 17),                 // TCP_KEEPINTVL
+            (TCP, 6) => (6, 16),                 // TCP_KEEPCNT
+            (IPV6, 18) => (41, 10),              // IPV6_MULTICAST_HOPS
+            (IPV6, 19) => (41, 11),              // IPV6_MULTICAST_LOOP
+            (IPV6, 26) => (41, 27),              // IPV6_V6ONLY
+            _ => return None,
+        })
+    }
+
+    fn win_set(&self, level: i32, name: i32, val: &[u8]) -> R<()> {
+        // SAFETY: valid socket; `val` is that long.
+        let r = unsafe { ws::setsockopt(self.s, level, name, val.as_ptr(), val.len() as i32) };
+        if r != 0 {
+            return Err(crate::net::map_err(crate::net::last()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn win_get(&self, level: i32, name: i32) -> R<i32> {
+        let mut v = 0i32;
+        let mut len = 4i32;
+        // SAFETY: valid socket, 4-byte buffer.
+        if unsafe { ws::getsockopt(self.s, level, name, &mut v as *mut i32 as _, &mut len) } != 0 {
+            return Err(crate::net::map_err(crate::net::last()));
+        }
+        Ok(v)
+    }
+
+    /// A stored int option; 0 if never set.
+    pub(crate) fn flag(&self, level: u32, name: u32) -> i32 {
+        self.opts
+            .lock()
+            .unwrap()
+            .get(&(level, name))
+            .map_or(0, |v| i32::from_le_bytes(v[..4].try_into().unwrap()))
+    }
+
+    fn keep(&self, level: u32, name: u32, v: &[u8]) {
+        self.opts.lock().unwrap().insert((level, name), v.to_vec());
+    }
+
+    /// Join or leave the group `addr`; EADDRINUSE and EADDRNOTAVAIL as Linux.
+    fn membership(&self, join: bool, addr: &[u8]) -> R<()> {
+        let multicast = match addr.len() {
+            4 => addr[0] & 0xf0 == 0xe0,
+            _ => addr[0] == 0xff,
+        };
+        if !multicast {
+            return Err(EINVAL);
+        }
+        let h = addr.iter().fold(0u32, |h, &b| h.rotate_left(5) ^ b as u32);
+        let mut o = self.opts.lock().unwrap();
+        if join == o.contains_key(&(GROUP, h)) {
+            return Err(if join { EADDRINUSE } else { EADDRNOTAVAIL });
+        }
+        // shortcut: in a bridge network nothing is joined (the host's interfaces are not the
+        // container's), so no multicast arrives; TCP sockets only remember, as on Linux.
+        if self.ty == 2 && crate::bridge::net().is_none() {
+            let mut req = addr.to_vec();
+            req.extend_from_slice(&[0; 4]); // any interface
+            let (level, name) = match addr.len() {
+                4 => (0, if join { 12 } else { 13 }),
+                _ => (41, if join { 12 } else { 13 }),
+            };
+            self.win_set(level, name, &req)?;
+        }
+        if join {
+            o.insert((GROUP, h), addr.to_vec());
+        } else {
+            o.remove(&(GROUP, h));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn setopt(&self, level: u64, name: u64, val: &[u8]) -> R<()> {
+        let (level, name) = (level as u32, name as u32);
+        if !self.knows(level, name) {
+            return Err(ENOPROTOOPT);
+        }
+        let part = |from: usize, n: usize| val.get(from..from + n).ok_or(EINVAL);
+        match (level, name) {
+            (SOL_SOCKET, 20 | 21) => {
+                // struct timeval
+                let sec = i64::from_le_bytes(part(0, 8)?.try_into().unwrap()).max(0) as u64;
+                let usec = i64::from_le_bytes(part(8, 8)?.try_into().unwrap()).max(0) as u64;
+                let t = if name == 20 {
+                    &self.rcvtimeo_ms
+                } else {
+                    &self.sndtimeo_ms
+                };
+                t.store(sec * 1000 + usec.div_ceil(1000), Relaxed);
+                return Ok(());
+            }
+            (SOL_SOCKET, 13) => {
+                // Linux {int onoff; int linger} -> Windows {u16; u16}
+                let v = part(0, 8)?;
+                let on = (i32::from_le_bytes(v[..4].try_into().unwrap()) != 0) as u16;
+                let secs = i32::from_le_bytes(v[4..].try_into().unwrap()).clamp(0, 65535) as u16;
+                self.win_set(
+                    0xffff,
+                    0x80,
+                    &[on.to_le_bytes(), secs.to_le_bytes()].concat(),
+                )?;
+                self.keep(level, name, v);
+                return Ok(());
+            }
+            (SOL_SOCKET, 25) | (TCP, 13) => {
+                // SO_BINDTODEVICE, TCP_CONGESTION: a name
+                self.keep(level, name, &val[..val.len().min(16)]);
+                return Ok(());
+            }
+            (SOL_SOCKET, 26 | 27 | 50..=52) | (IP, 41 | 43 | 44 | 48) => return Ok(()), // filters
+            (IP, 35 | 36) => return self.membership(name == 35, part(0, 4)?),
+            (IPV6, 20 | 21) => return self.membership(name == 20, part(0, 16)?),
+            // MCAST_JOIN_GROUP / MCAST_LEAVE_GROUP: {u32 interface; pad; sockaddr_storage}
+            (IP, 42 | 45) => return self.membership(name == 42, part(12, 4)?),
+            (IPV6, 42 | 45) => return self.membership(name == 42, part(16, 16)?),
+            (IP, 32) => {
+                // IP_MULTICAST_IF: in_addr, or ip_mreq(n) with the address second
+                let at = if val.len() >= 8 { 4 } else { 0 };
+                let ip = part(at, 4)?.to_vec();
+                if crate::bridge::net().is_none() {
+                    self.win_set(0, 9, &ip)?;
+                }
+                self.keep(level, name, &ip);
+                return Ok(());
+            }
+            _ => {}
+        }
+        // IP takes a single byte too
+        let v = match val.len() {
+            4.. => i32::from_le_bytes(val[..4].try_into().unwrap()),
+            1.. if level == IP => val[0] as i32,
+            _ => return Err(EINVAL),
+        };
+        let v = if boolean(level, name) {
+            (v != 0) as i32
+        } else {
+            v
+        };
+        match (level, name) {
+            // options that need CAP_NET_ADMIN, which a container does not have
+            (SOL_SOCKET, 1) if v != 0 => return Err(EACCES),
+            (SOL_SOCKET, 32 | 33 | 36) => return Err(EPERM),
+            (IP, 19) if v != 0 => return Err(EPERM),
+            (SOL_SOCKET, 12) if !(0..=6).contains(&v) => return Err(EPERM),
+            // read-only
+            (SOL_SOCKET, 3 | 4 | 19 | 28 | 30 | 38 | 39) => return Err(ENOPROTOOPT),
+            (IP, 2) if v == -1 => return Ok(()),
+            (IP, 2) if !(1..=255).contains(&v) => return Err(EINVAL),
+            (TCP, 4 | 5) if !(1..=32767).contains(&v) => return Err(EINVAL),
+            (TCP, 6) if !(1..=127).contains(&v) => return Err(EINVAL),
+            (SOL_SOCKET, 7 | 8) => {
+                // Linux doubles what is asked for, within its limits
+                let asked = (v as u32).min(WMEM_MAX);
+                let (w, n) = Sock::winsock(level, name).unwrap();
+                self.win_set(w, n, &(asked as i32).to_le_bytes())?;
+                let least = if name == 7 { 4608 } else { 2304 };
+                let got = (asked * 2).max(least) as i32;
+                self.keep(level, name, &got.to_le_bytes());
+                return Ok(());
+            }
+            _ => {}
+        }
+        if let Some((w, n)) = Sock::winsock(level, name) {
+            self.win_set(w, n, &v.to_le_bytes())?;
+        }
+        self.keep(level, name, &v.to_le_bytes());
+        match (level, name) {
+            (TCP, 3) | (UDP, 1) => {
+                self.corked.store(v != 0, Relaxed);
+                if v == 0 {
+                    self.flush()?;
+                }
+            }
+            (TCP, 1) if v != 0 => self.flush()?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Linux's value of an option that was never set.
+    fn unset(&self, level: u32, name: u32) -> i32 {
+        let stream = self.ty == 1;
+        match (level, name) {
+            (SOL_SOCKET, 7) => {
+                if stream {
+                    16384
+                } else {
+                    WMEM_MAX as i32
+                }
+            }
+            (SOL_SOCKET, 8) => {
+                if stream {
+                    131_072
+                } else {
+                    WMEM_MAX as i32
+                }
+            }
+            (SOL_SOCKET, 18 | 19) => 1, // SO_RCVLOWAT, SO_SNDLOWAT
+            (IP, 2) => 64,              // IP_TTL
+            (IP, 10) => 1,              // IP_MTU_DISCOVER: want
+            (IP, 33 | 34 | 49) => 1,    // multicast TTL, loop, all
+            (IPV6, 16) => 64,           // unicast hops
+            (IPV6, 18 | 19) => 1,       // multicast hops, loop
+            (TCP, 4) => 7200,           // keep idle
+            (TCP, 5) => 75,             // keep interval
+            (TCP, 6) => 9,              // keep count
+            (TCP, 7) => 6,              // SYN count
+            (TCP, 8) => 60,             // linger2
+            (TCP, 12) => 1,             // quick ack
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn getopt(&self, level: u64, name: u64) -> R<Vec<u8>> {
+        let (level, name) = (level as u32, name as u32);
+        if !self.knows(level, name) {
+            let level_there = self.knows(level, 1) || self.knows(level, 2);
+            return Err(if level_there { ENOPROTOOPT } else { EOPNOTSUPP });
+        }
+        let stored = self.opts.lock().unwrap().get(&(level, name)).cloned();
+        let connected = || self.name(true).is_ok();
+        let v = match (level, name) {
+            (SOL_SOCKET, 3) => self.ty as i32, // SO_TYPE
+            (SOL_SOCKET, 4) => match self.win_get(0xffff, 0x1007)? {
+                0 => 0,
+                e => crate::net::map_err(e),
+            },
+            (SOL_SOCKET, 38) => match self.ty {
+                1 => 6,
+                2 => 17,
+                _ => 1,
+            },
+            (SOL_SOCKET, 39) => {
+                if self.is_v6() {
+                    10
+                } else {
+                    2
+                }
+            }
+            (SOL_SOCKET, 30) => self.win_get(0xffff, 2)?, // SO_ACCEPTCONN
+            (SOL_SOCKET, 17) => {
+                // SO_PEERCRED says nothing on an internet socket
+                return Ok([0u32, u32::MAX, u32::MAX]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect());
+            }
+            (SOL_SOCKET, 13) => return Ok(stored.unwrap_or_else(|| vec![0; 8])),
+            (SOL_SOCKET, 25) => return Ok(stored.unwrap_or_default()),
+            (SOL_SOCKET, 20 | 21) => {
+                let ms = if name == 20 {
+                    &self.rcvtimeo_ms
+                } else {
+                    &self.sndtimeo_ms
+                }
+                .load(Relaxed);
+                return Ok([
+                    ((ms / 1000) as i64).to_le_bytes(),
+                    (((ms % 1000) * 1000) as i64).to_le_bytes(),
+                ]
+                .concat());
+            }
+            (IP, 14) if !connected() => return Err(ENOTCONN), // IP_MTU
+            (IP, 14) => 65535,
+            (TCP, 2) => {
+                if connected() {
+                    1448
+                } else {
+                    536
+                }
+            }
+            (TCP, 11) => {
+                // struct tcp_info, of which only the state is known
+                let mut i = vec![0u8; 104];
+                i[0] = if connected() {
+                    1
+                } else if self.win_get(0xffff, 2)? != 0 {
+                    10
+                } else {
+                    7
+                };
+                return Ok(i);
+            }
+            (TCP, 13) => {
+                let mut n = stored.unwrap_or_else(|| b"cubic".to_vec());
+                n.resize(16, 0);
+                return Ok(n);
+            }
+            (IPV6, 26) => self.win_get(41, 27)?,
+            _ => match stored {
+                Some(v) => return Ok(v),
+                None => self.unset(level, name),
+            },
+        };
+        Ok(v.to_le_bytes().to_vec())
+    }
+
+    /// The options for a fork snapshot.
+    pub(crate) fn options_to_bytes(&self) -> Vec<u8> {
+        let mut o = self.opts.lock().unwrap().clone();
+        for (i, t) in [&self.rcvtimeo_ms, &self.sndtimeo_ms].iter().enumerate() {
+            o.insert((TIMES, i as u32), t.load(Relaxed).to_le_bytes().to_vec());
+        }
+        let mut out = Vec::new();
+        for ((level, name), v) in o {
+            for n in [level, name, v.len() as u32] {
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+            out.extend_from_slice(&v);
+        }
+        out
+    }
+
+    pub(crate) fn set_options(&self, mut b: &[u8]) {
+        let mut opts = self.opts.lock().unwrap();
+        while b.len() >= 12 {
+            let n = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+            let (level, name, len) = (n(0), n(4), n(8) as usize);
+            let Some(v) = b.get(12..12 + len) else { break };
+            if level == TIMES {
+                let t = u64::from_le_bytes(v.try_into().unwrap_or_default());
+                [&self.rcvtimeo_ms, &self.sndtimeo_ms][name as usize & 1].store(t, Relaxed);
+            } else {
+                opts.insert((level, name), v.to_vec());
+            }
+            b = &b[12 + len..];
+        }
+        let cork = [(TCP, 3), (UDP, 1)].iter().any(|k| {
+            opts.get(k)
+                .is_some_and(|v| v.first().is_some_and(|&b| b != 0))
+        });
+        self.corked.store(cork, Relaxed);
+    }
+
+    /// accept(): Linux gives the new socket its listener's options, not its groups.
+    pub(crate) fn inherit(&self, from: &Sock) {
+        self.set_options(&from.options_to_bytes());
+        self.opts.lock().unwrap().retain(|k, _| k.0 != GROUP);
+    }
+
+    /// bind() to `addr` (Windows side): two sockets of this machine's containers may share a
+    /// port if both asked to (SO_REUSEPORT, for UDP also SO_REUSEADDR). Windows allows it only
+    /// if both carry SO_REUSEADDR, which on its own would let a container take a port from any
+    /// host service: only a port that is free, or held by such a socket of ours, gets it.
+    /// shortcut: Winsock does not balance the load between the sharing sockets.
+    pub(crate) fn bind_shared(&self, addr: &[u8], bind: impl FnOnce() -> R<()>) -> R<()> {
+        let shares =
+            self.flag(SOL_SOCKET, 15) != 0 || self.ty == 2 && self.flag(SOL_SOCKET, 2) != 0;
+        if !shares || addr.len() < 8 {
+            return bind();
+        }
+        let name = |port: u16| {
+            let ip: String = addr[4..].iter().map(|b| format!("{b:02x}")).collect();
+            format!("Local\\winlinux-share-{}-{port}-{ip}", self.ty)
+        };
+        let asked = u16::from_be_bytes([addr[2], addr[3]]);
+        if asked != 0 && !crate::bridge::held(&name(asked)) {
+            let probe = Sock::new(if self.is_v6() { 10 } else { 2 }, self.ty, 0)?;
+            // SAFETY: valid socket and sockaddr buffer.
+            if unsafe { ws::bind(probe.s, addr.as_ptr() as _, addr.len() as i32) } != 0 {
+                return bind(); // somebody else's: fails as usual
+            }
+        }
+        self.win_set(0xffff, 4, &1i32.to_le_bytes())?;
+        bind()?;
+        let real = if asked != 0 {
+            asked
+        } else {
+            let a = self.name(false)?;
+            u16::from_be_bytes([a[2], a[3]])
+        };
+        *self.share.lock().unwrap() = crate::bridge::hold(&name(real));
+        Ok(())
+    }
+}

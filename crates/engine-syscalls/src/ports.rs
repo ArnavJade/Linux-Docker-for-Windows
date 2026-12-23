@@ -8,6 +8,7 @@
 //!
 //! shortcut: a connection that outlives a remapped listener shows the Windows port in
 //! getsockname, until accepted sockets carry the registration too.
+use engine_vfs::named::{CreateFileMappingW, OpenFileMappingW};
 use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering::SeqCst;
 use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};

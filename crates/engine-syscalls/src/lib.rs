@@ -1,8 +1,11 @@
 //! Linux syscall personality on top of engine-cpu (execution) and engine-vfs (rootfs).
 //! One `Process` = one container init process (fork/threads arrive in S3).
+pub mod aio;
 pub mod bridge;
 pub mod cgroup;
+mod eventfd;
 pub mod events;
+mod files;
 pub mod fork;
 pub mod fpos;
 pub mod futex;
@@ -10,23 +13,29 @@ pub mod futex_shared;
 pub mod guest;
 pub mod inotify;
 pub mod locks;
+mod memfd;
 pub mod memory;
+pub mod mqueue;
 pub mod net;
 pub mod netlink;
 pub mod perm;
 pub mod pidfd;
 pub mod pipe;
 pub mod ports;
+pub mod procctl;
 pub mod procfs;
 pub mod proctab;
 pub mod pty;
 pub mod relay;
+pub mod ring;
 pub mod rlimit;
 pub mod rusage;
 pub mod seccomp;
 pub mod shm;
 pub mod sigbox;
 pub mod signal;
+pub mod sigsend;
+mod sockopt;
 pub mod splice;
 pub mod sys;
 pub mod sysvipc;
@@ -36,12 +45,13 @@ pub mod tty;
 pub mod unix;
 pub mod vfs;
 pub mod waiter;
+mod xattr;
 
 use engine_abi::KSigaction;
 use engine_abi::errno::*;
 use engine_abi::flags::{PROT_EXEC, PROT_READ, PROT_WRITE};
 pub use engine_cpu::ThreadCtx;
-use engine_cpu::elf::{brk_base_after, build_stack, load_elf};
+use engine_cpu::elf::{self, brk_base_after, build_stack, load_elf};
 use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend};
 use engine_vfs::Overlay;
 use engine_vfs::overlay::Comps;
@@ -198,6 +208,10 @@ pub struct Process {
     pub epoch: AtomicU32,
     /// Job control (SIGSTOP/SIGCONT).
     pub stop: signal::Stop,
+    /// Linux AIO contexts; not inherited by fork.
+    pub aio: aio::Contexts,
+    /// prctl and personality settings.
+    pub attrs: procctl::Attrs,
 }
 
 /// How the guest process ended.
@@ -212,7 +226,7 @@ impl Exit {
     pub fn docker_code(self) -> i32 {
         match self {
             Exit::Code(c) => c & 0xff,
-            Exit::Signal(s) => 128 + s,
+            Exit::Signal(s) => 128 + (s & 0x7f),
         }
     }
     /// Exit code of a forked winlinux child process (decoded by fork::wait_status).
@@ -288,6 +302,8 @@ impl Process {
             gthreads: Default::default(),
             epoch: AtomicU32::new(0),
             stop: Default::default(),
+            aio: Default::default(),
+            attrs: Default::default(),
         })
     }
 
@@ -326,11 +342,16 @@ impl Process {
         Ok(n)
     }
 
-    /// Creates or truncates a container file and writes `data` (resolv.conf etc.).
+    /// Creates or truncates a container file and writes `data` (resolv.conf etc.), but
+    /// never a file of the host: with `-v FILE:/etc/hosts` the container sees the user's.
     pub fn put_file(&self, path: &[u8], data: &[u8]) -> R<()> {
         use engine_abi::flags::{O_TRUNC, O_WRONLY};
         let f = match self.vfs.resolve(&[], path, true, &|| self.proc_info())? {
+            Target::Ov { comps, .. } if self.vfs.ov.mount_of(&comps).is_some() => return Ok(()),
             Target::Ov { comps, node } => self.vfs.open_node(comps, node, O_WRONLY | O_TRUNC)?,
+            Target::OvMissing { parent, .. } if self.vfs.ov.mount_of(&parent).is_some() => {
+                return Ok(());
+            }
             Target::OvMissing { parent, name } => {
                 let node = self.vfs.create_file(&parent, &name, 0o644, self.owner())?;
                 let mut comps = parent;
@@ -356,6 +377,7 @@ impl Process {
             Target::OvMissing { .. } => return Err(ENOENT),
             _ => return Err(ENOTDIR),
         }
+        proctab::update(self);
         Ok(())
     }
 
@@ -369,6 +391,7 @@ impl Process {
                     return Err(EPERM);
                 }
                 *self.root.lock().unwrap() = comps;
+                proctab::update(self);
                 Ok(())
             }
             Target::OvMissing { .. } => Err(ENOENT),
@@ -388,6 +411,7 @@ impl Process {
         };
         let vsize = self.mem.vmas().iter().map(|(s, v)| v.end - s).sum();
         let (pgid, sid) = crate::proctab::my_ids(self);
+        let row = crate::proctab::get(self.pid).unwrap_or_default();
         let c = self.cred.lock().unwrap();
         let me = crate::proctab::Info {
             pid: self.pid,
@@ -398,11 +422,13 @@ impl Process {
             uid: c.uid[1],
             gid: c.gid[1],
             threads: self.threads.load(Ordering::SeqCst) as u32,
-            start_ns: crate::proctab::get(self.pid).map_or(0, |i| i.start_ns),
+            start_ns: row.start_ns,
             comm: self.comm.lock().unwrap().clone(),
             cmdline: Vec::new(),
-            job: 0, // a stopped process cannot read its own /proc
+            job: 0,   // a stopped process cannot read its own /proc
+            state: 0, // and one that reads is running
             cred: Some(c.clone()),
+            ..row
         };
         drop(c);
         ProcInfo {
@@ -413,6 +439,7 @@ impl Process {
             environ: self.environ.lock().unwrap().clone(),
             hostname: self.hostname.clone(),
             fd_paths,
+            tids: self.gthreads.lock().unwrap().keys().copied().collect(),
             mem: self.mem.clone(),
             cwd: join(&self.cwd.lock().unwrap()),
             mounts,
@@ -423,7 +450,10 @@ impl Process {
     pub fn file_path(&self, f: &OpenFile) -> Vec<u8> {
         match &f.kind {
             FileKind::Host { comps, node, .. } | FileKind::Empty { comps, node } => {
-                let mut p = join(comps);
+                let mut p = match memfd::name_of(comps) {
+                    Some(n) => [b"/memfd:", n].concat(),
+                    None => join(comps),
+                };
                 // the path no longer names this inode (unlinked, or replaced): as Linux
                 if !matches!(self.vfs.ov.walk(comps), Ok(n) if (n.layer, n.ino) == (node.layer, node.ino))
                 {
@@ -436,7 +466,7 @@ impl Process {
             FileKind::Dev(d) => format!("/dev/{}", format!("{d:?}").to_lowercase()).into_bytes(),
             FileKind::Stdio(_) if f.is_tty() => b"/dev/pts/0".to_vec(),
             FileKind::Stdio(s) => format!("pipe:[{}]", *s as u32 + 1).into_bytes(),
-            FileKind::Pipe(h) => format!("pipe:[{}]", h.raw()).into_bytes(),
+            FileKind::Pipe(h) => format!("pipe:[{}]", h.id().unwrap_or(0)).into_bytes(),
             FileKind::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
             FileKind::Unix(u) => format!("socket:[{:p}]", u as *const _).into_bytes(),
             FileKind::Socket(s) => format!("socket:[{}]", s.s).into_bytes(),
@@ -446,6 +476,7 @@ impl Process {
             FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
             FileKind::PidFd(_) => b"anon_inode:[pidfd]".to_vec(),
             FileKind::Inotify(_) => b"anon_inode:inotify".to_vec(),
+            FileKind::Mq(m) => m.path(),
             FileKind::Pty(t) if t.master => b"/dev/ptmx".to_vec(),
             FileKind::Pty(t) if t.ctty => b"/dev/tty".to_vec(),
             FileKind::Pty(t) => format!("/dev/pts/{}", t.n).into_bytes(),
@@ -492,6 +523,10 @@ impl Process {
                 }
                 self.may(&node.inode, crate::perm::MAY_EXEC)?;
                 let data = self.vfs.ov.read_data(&node)?;
+                use crate::inotify::*;
+                for mask in [IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE] {
+                    event_at(mask, &comps, node.st_ino(), false);
+                }
                 Ok((data, join(&comps), node.inode.clone()))
             }
             Target::OvMissing { .. } => Err(ENOENT),
@@ -544,11 +579,12 @@ impl Process {
         if !data.starts_with(b"\x7fELF") {
             return Err(ENOEXEC);
         }
-        let interp_data = match goblin::elf::Elf::parse(&data)
-            .ok()
-            .and_then(|e| e.interpreter.map(|s| s.as_bytes().to_vec()))
-        {
-            Some(ip) => Some(self.read_whole(&ip)?.0),
+        let interp_data = match elf::check(&data)? {
+            Some(ip) => {
+                let d = self.read_whole(&ip)?.0;
+                elf::check(&d).map_err(|_| ELIBBAD)?;
+                Some(d)
+            }
             None => None,
         };
         // Point of no return: end the other threads (Linux de_thread), then tear
@@ -558,6 +594,7 @@ impl Process {
             self.cpu.on_code_invalidate(s, v.end - s);
         }
         self.mem.clear();
+        sysvshm::sync(self);
         timing("exec: files read");
         let main = load_elf(&self.mem, &*self.cpu, &data, true)?;
         timing("exec: main ELF loaded + rewritten");
@@ -570,11 +607,9 @@ impl Process {
         let rsp = build_stack(&self.mem, &argv, &envp, &path, &main, interp.as_ref())?;
         {
             let mut t = self.fds.lock().unwrap();
-            for e in t.fds.iter_mut() {
-                if e.as_ref().is_some_and(|e| e.cloexec)
-                    && let Some(e) = e.take()
-                {
-                    crate::locks::fd_closed(&e.file);
+            for fd in 0..t.fds.len() {
+                if t.fds[fd].as_ref().is_some_and(|e| e.cloexec) {
+                    let _ = t.close(fd as i32);
                 }
             }
         }
@@ -602,6 +637,8 @@ impl Process {
             c.exec();
         }
         self.timers.clear_posix();
+        self.aio.clear();
+        self.attrs.dumpable.store(true, Ordering::SeqCst);
         *self.exe.lock().unwrap() = canon;
         *self.cmdline.lock().unwrap() = argv
             .iter()
@@ -620,6 +657,7 @@ impl Process {
             .copied()
             .collect();
         crate::proctab::update(self);
+        crate::proctab::set_state(crate::proctab::EXECED, true);
         let mut ctx = ThreadCtx::new();
         ctx.regs.rsp = rsp;
         ctx.regs.rip = interp.as_ref().unwrap_or(&main).entry;
@@ -666,8 +704,9 @@ impl Process {
         crate::inotify::bind(self);
         crate::proctab::register(self);
         crate::locks::init(&self.hostname, self.pid);
+        crate::futex_shared::table(&self.hostname);
         match self.thread_loop(ctx) {
-            ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => e,
+            ThreadEnd::Group(e) if self.threads.load(Ordering::SeqCst) <= 1 => self.ending(e),
             ThreadEnd::Group(e) => self.exit_now(e),
             ThreadEnd::Thread(code) | ThreadEnd::Zapped(code) => {
                 // Main thread called SYS_exit (or another thread exec'd): the process
@@ -676,9 +715,41 @@ impl Process {
                 while self.threads.load(Ordering::SeqCst) > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Exit::Code(code)
+                self.ending(Exit::Code(code))
             }
         }
+    }
+
+    /// The process is about to end with `e`: its row becomes a zombie that knows why, and
+    /// its children go to their new parent.
+    fn ending(&self, mut e: Exit) -> Exit {
+        if let Exit::Signal(s) = e
+            && self.dumps_core(s)
+        {
+            e = Exit::Signal(s | 0x80); // WCOREDUMP for whoever waits
+        }
+        if self.pid == 1 {
+            return e; // init: the container ends with it
+        }
+        if let Some(to) = proctab::orphan(self.pid) {
+            sigbox::notify_adopt(self, to);
+        }
+        proctab::set_exited(self.pid, e.win_code());
+        e
+    }
+
+    /// Linux writes a core file named `core` (our core_pattern) into the working
+    /// directory: for these signals, with RLIMIT_CORE and a directory we may write.
+    /// shortcut: only the wait status says so, no file is written.
+    fn dumps_core(&self, sig: i32) -> bool {
+        matches!(sig, 3..=8 | 11 | 24 | 25 | 31)
+            && rlimit::get(4).is_ok_and(|r| r.rlim_cur != 0)
+            && self.attrs.dumpable.load(Ordering::Relaxed)
+            && self
+                .vfs
+                .ov
+                .walk(&self.cwd.lock().unwrap())
+                .is_ok_and(|n| self.may(&n.inode, perm::MAY_WRITE).is_ok())
     }
 
     /// Ends the whole process from any thread (exit_group with other threads alive,
@@ -702,7 +773,7 @@ impl Process {
             drop(fds); // closesocket (graceful), pipe ends, lock release
             break;
         }
-        (self.hard_exit)(e)
+        (self.hard_exit)(self.ending(e))
     }
 
     /// Starts a guest thread (clone with CLONE_THREAD) on a new host thread.
@@ -784,6 +855,7 @@ impl Process {
                                 status: nr as i32,
                                 addr: ctx.regs.rip,
                                 value: data as u64,
+                                uid: 0,
                             };
                             // forced: blocked or ignored SIGSYS kills, as on Linux
                             if signal::mask() & signal::bit(31) == 0
@@ -890,6 +962,7 @@ impl Process {
                         status: 0,
                         addr,
                         value: 0,
+                        uid: 0,
                     };
                     if signal::mask() & signal::bit(sig) == 0
                         && self.deliver(&mut ctx, info) == signal::Delivery::Handler

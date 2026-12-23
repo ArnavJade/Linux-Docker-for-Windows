@@ -347,7 +347,6 @@ dependencies = [
  "engine-abi",
  "engine-cpu",
  "engine-vfs",
- "goblin",
  "windows-sys 0.61.2",
 ]
 

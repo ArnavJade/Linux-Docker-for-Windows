@@ -28,6 +28,7 @@ pub const CLONE_THREAD: u64 = 0x10000;
 pub const CLONE_SETTLS: u64 = 0x80000;
 pub const CLONE_PARENT_SETTID: u64 = 0x100000;
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000;
+pub const CLONE_PARENT: u64 = 0x8000;
 const SA_NOCLDWAIT: u64 = 2;
 
 /// Windows exit code of a child process killed by Linux signal `sig`.
@@ -116,6 +117,7 @@ fn encode_file<T: Write>(
             o.u64(mtx)?;
             // OFD/flock locks belong to the description, which the receiver shares
             o.u64(f.lock.share(child))?;
+            o.u64(f.seals.as_ref().map_or(0, |s| put_h(s.handle())))?;
         }
         FileKind::Dir { comps, .. } => {
             o.u64(1)?;
@@ -136,7 +138,7 @@ fn encode_file<T: Write>(
         }
         FileKind::Pipe(h) => {
             o.u64(5)?;
-            o.u64(put_h(h.raw()))?;
+            o.bytes(&h.encode(put_h))?;
         }
         FileKind::Unix(u) => {
             o.u64(6)?;
@@ -150,6 +152,7 @@ fn encode_file<T: Write>(
                     o.u64(sk.family as u64)?;
                     o.bytes(&info)?;
                     o.u64(sk.guest_port() as u64)?;
+                    o.bytes(&sk.options_to_bytes())?;
                 }
                 None => o.u64(99)?,
             },
@@ -159,6 +162,7 @@ fn encode_file<T: Write>(
                 o.u64(sk.family as u64)?;
                 o.u64(put_h(sk.s as u64))?;
                 o.u64(sk.guest_port() as u64)?;
+                o.bytes(&sk.options_to_bytes())?;
             }
         },
         // shortcut: epoll/eventfd/timerfd/signalfd are copied, not shared, with the
@@ -181,8 +185,10 @@ fn encode_file<T: Write>(
         }
         FileKind::EventFd(e) => {
             o.u64(10)?;
-            o.u64(*e.count.lock().unwrap())?;
             o.u64(e.semaphore as u64)?;
+            for h in e.handles() {
+                o.u64(put_h(h))?;
+            }
         }
         FileKind::SignalFd(m) => {
             o.u64(11)?;
@@ -217,6 +223,10 @@ fn encode_file<T: Write>(
             o.u64(t.ctty as u64)?;
         }
         FileKind::Netlink(_) => o.u64(99)?,
+        FileKind::Mq(m) => {
+            o.u64(16)?;
+            o.u64(put_h(m.handle()))?;
+        }
     }
     Ok(())
 }
@@ -282,8 +292,15 @@ fn decode_file<T: Read>(
             };
             // shortcut: a handle that could not be duplicated (SCM_RIGHTS sender already
             // gone) falls back to re-opening by path; an unlinked file is then lost.
-            let f = f.or_else(|| reopen(&path));
+            let mut f = f.or_else(|| reopen(&path));
             let desc = i.u64().map_err(e)?;
+            // the sender's section: its file may be closed by now
+            let seals = crate::memfd::Seals::from_handle(get_h(i.u64().map_err(e)?));
+            if let Some(f) = f.as_mut().and_then(Arc::get_mut)
+                && seals.is_some()
+            {
+                f.seals = seals;
+            }
             if let Some(f) = &f {
                 f.lock.adopt(desc);
             }
@@ -310,10 +327,8 @@ fn decode_file<T: Read>(
             let s = [Stdio::In, Stdio::Out, Stdio::Err][i.u64().map_err(e)? as usize % 3];
             Some(OpenFile::new(FileKind::Stdio(s), flags))
         }
-        5 => match get_h(i.u64().map_err(e)?) {
-            0 => None,
-            h => Some(OpenFile::new(FileKind::Pipe(Handle(h as _)), flags)),
-        },
+        5 => crate::ring::Pipe::decode(&i.bytes().map_err(e)?, get_h)
+            .map(|p| OpenFile::new(FileKind::Pipe(p), flags)),
         6 => crate::unix::Unix::from_bytes(&i.bytes().map_err(e)?, p, get_h)
             .map(|u| OpenFile::new(FileKind::Unix(u), flags)),
         7 => {
@@ -321,16 +336,21 @@ fn decode_file<T: Read>(
             let fam = i.u64().map_err(e)? as u16;
             let info = i.bytes().map_err(e)?;
             let port = i.u64().map_err(e)? as u16;
-            crate::net::Sock::from_duplicate(&info, ty, fam)
-                .map(|s| OpenFile::new(FileKind::Socket(s.with_guest_port(port)), flags))
+            let opts = i.bytes().map_err(e)?;
+            crate::net::Sock::from_duplicate(&info, ty, fam).map(|s| {
+                s.set_options(&opts);
+                OpenFile::new(FileKind::Socket(s.with_guest_port(port)), flags)
+            })
         }
         8 => {
             let ty = i.u64().map_err(e)? as u32;
             let fam = i.u64().map_err(e)? as u16;
             let h = get_h(i.u64().map_err(e)?);
             let port = i.u64().map_err(e)? as u16;
+            let opts = i.bytes().map_err(e)?;
             (h != 0).then(|| {
                 let s = crate::net::Sock::wrap(h as _, ty, fam).with_guest_port(port);
+                s.set_options(&opts);
                 OpenFile::new(FileKind::Socket(s), flags)
             })
         }
@@ -347,13 +367,15 @@ fn decode_file<T: Read>(
             Some(f)
         }
         10 => {
-            let count = i.u64().map_err(e)?;
             let semaphore = i.u64().map_err(e)? != 0;
-            let ev = crate::events::EventFd {
-                count: std::sync::Mutex::new(count),
-                semaphore,
-            };
-            Some(OpenFile::new(FileKind::EventFd(ev), flags))
+            let mut hs = [0; 4];
+            for h in &mut hs {
+                *h = get_h(i.u64().map_err(e)?);
+            }
+            let hs = hs.map(|h| crate::pipe::Handle(h as _));
+            crate::eventfd::EventFd::from_handles(hs, semaphore)
+                .ok()
+                .map(|ev| OpenFile::new(FileKind::EventFd(ev), flags))
         }
         11 => Some(OpenFile::new(
             FileKind::SignalFd(i.u64().map_err(e)?.into()),
@@ -396,6 +418,10 @@ fn decode_file<T: Read>(
                     t.ctty = ctty;
                     OpenFile::new(FileKind::Pty(t), flags)
                 })
+        }
+        16 => {
+            let h = get_h(i.u64().map_err(e)?);
+            crate::mqueue::Mq::attach(p, h).map(|m| OpenFile::new(FileKind::Mq(m), flags))
         }
         99 => None,
         _ => return Err("bad file kind in snapshot".into()),
@@ -468,11 +494,27 @@ pub fn fork(
     let pid = ch.pid;
     ch.pgid.store(crate::proctab::my_ids(p).0, Ordering::SeqCst);
     let ch = Arc::new(ch);
+    // CLONE_PARENT: the child is our parent's, not ours.
+    let sibling = Some(crate::proctab::ppid(p)).filter(|&pp| flags & CLONE_PARENT != 0 && pp != 0);
     let mut out = W(BufWriter::with_capacity(1 << 20, w));
     let child_h = ch.h.0 as usize;
     // The child's mailbox and proctab row exist before fork() returns (B-G11).
     crate::sigbox::precreate(p, pid, child_h);
-    crate::proctab::register_child(p, pid);
+    match sibling {
+        Some(pp) => crate::proctab::register_sibling(p, pid, pp),
+        None => crate::proctab::register_child(p, pid),
+    }
+    crate::sysvshm::forked(p, pid);
+    // Linux ignores a bad pointer here. With CLONE_VM the child shares this memory and
+    // must see the id, so it is written before the copy; without, after it.
+    let settid = || {
+        if flags & CLONE_PARENT_SETTID != 0 {
+            let _ = crate::guest::write_val(&p.mem, ptid, &pid);
+        }
+    };
+    if flags & CLONE_VM != 0 {
+        settid();
+    }
     if let Err(e) = write_snapshot(p, ctx, &mut out, (pid, child_h), flags, newsp, ctid, tls) {
         // The child died while reading: say how (exit code / NTSTATUS) for diagnosis.
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -481,15 +523,19 @@ pub fn fork(
         unsafe { windows_sys::Win32::System::Threading::GetExitCodeProcess(ch.h.0, &mut st) };
         eprintln!("winlinux: fork: snapshot failed: {e}; child exit {st:x}");
         ch.terminate(1);
+        crate::proctab::set_exited(pid, 1);
+        crate::proctab::free(pid);
         return Err(EAGAIN);
     }
     drop(out);
     crate::timing("fork parent: snapshot sent");
-    if flags & CLONE_PARENT_SETTID != 0 {
-        crate::guest::write_val(&p.mem, ptid, &pid)?;
+    if flags & CLONE_VM == 0 {
+        settid();
     }
     // Insert before watching, so an instant exit (auto-reap) finds its entry.
-    p.children.m.lock().unwrap().insert(pid, ch.clone());
+    if sibling.is_none() {
+        p.children.m.lock().unwrap().insert(pid, ch.clone());
+    }
     if flags & CLONE_PIDFD != 0 {
         // CLONE_PIDFD: a close-on-exec pidfd for the child, stored at `pidfd`.
         let fd = crate::pidfd::PidFd::open(p, pid).and_then(|pf| {
@@ -503,7 +549,10 @@ pub fn fork(
             return Err(e);
         }
     }
-    watch_child(p, ch);
+    match sibling {
+        None => watch_child(p, ch),
+        Some(pp) => crate::sigbox::notify_adopt(p, pp),
+    }
     Ok(pid)
 }
 
@@ -667,6 +716,7 @@ fn write_snapshot<T: Write>(
     }
     o.bytes(&crate::rlimit::save())?;
     o.bytes(&crate::seccomp::save())?;
+    o.u64(p.attrs.dumpable.load(Ordering::SeqCst) as u64)?;
     o.bytes(&p.environ.lock().unwrap())?;
     {
         let s = p.sig.lock().unwrap();
@@ -741,6 +791,10 @@ fn write_snapshot<T: Write>(
     o.0.flush()
 }
 
+/// Runs of memory from this size on do not go through the pipe: the child reads them from
+/// us with several threads (`Pull`), while we wait.
+const DIRECT: usize = 256 << 10;
+
 fn snapshot_memory<T: Write>(
     o: &mut W<T>,
     child_h: usize,
@@ -788,6 +842,28 @@ fn snapshot_memory<T: Write>(
             o.u64(x)?;
         }
     }
+    let mut done = None;
+    // our process for reading, and what the child sets when it has read everything
+    for h in {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::*;
+        // SAFETY: handles of our own or of the child, which we hold; checked below.
+        unsafe {
+            let ev = Handle(CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()));
+            let me = GetCurrentProcess();
+            let (mut p, mut e) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let ok = DuplicateHandle(me, me, child_h as _, &mut p, PROCESS_VM_READ, 0, 0) != 0
+                && DuplicateHandle(me, ev.0, child_h as _, &mut e, 0, 0, DUPLICATE_SAME_ACCESS)
+                    != 0;
+            if ok {
+                done = Some(ev);
+            }
+            [p as u64, e as u64]
+        }
+    } {
+        o.u64(h)?;
+    }
+    let mut direct = false;
     o.u64(vmas.len() as u64)?;
     for (start, v) in vmas {
         o.u64(start)?;
@@ -811,8 +887,23 @@ fn snapshot_memory<T: Write>(
         let runs = nonzero_runs(mem);
         o.u64(runs.len() as u64)?;
         for (a, b) in runs {
-            o.u64(a as u64)?;
-            o.bytes(&mem[a..b])?;
+            let own = b - a < DIRECT || done.is_none();
+            for x in [a, b - a, own as usize] {
+                o.u64(x as u64)?;
+            }
+            if own {
+                o.0.write_all(&mem[a..b])?;
+            }
+            direct |= !own;
+        }
+    }
+    o.0.flush()?;
+    if let Some(ev) = done.filter(|_| direct) {
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+        let hs = [ev.0, child_h as _];
+        // SAFETY: two live handles.
+        if unsafe { WaitForMultipleObjects(2, hs.as_ptr(), 0, INFINITE) } != 0 {
+            return Err(std::io::Error::other("the child ended"));
         }
     }
     Ok(())
@@ -820,9 +911,10 @@ fn snapshot_memory<T: Write>(
 
 /// Page-granular [start, end) runs of pages that are not all zero.
 fn nonzero_runs(mem: &[u8]) -> Vec<(usize, usize)> {
+    const ZERO: [u8; PAGE as usize] = [0; PAGE as usize];
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for (i, pg) in mem.chunks(PAGE as usize).enumerate() {
-        if pg.iter().all(|&b| b == 0) {
+        if *pg == ZERO {
             continue;
         }
         let (a, b) = (i * PAGE as usize, i * PAGE as usize + pg.len());
@@ -843,6 +935,52 @@ fn regs_to_array(r: &engine_cpu::GuestRegs) -> [u64; 20] {
 
 /// Child side: reads the snapshot from inherited pipe `handle`, mounts the rootfs via
 /// `mount(mount_args)`, rebuilds the process and runs it to completion.
+/// The parent's side of `DIRECT` runs: its process, and an event it waits for.
+struct Pull {
+    parent: Handle,
+    done: Handle,
+    runs: Vec<(u64, usize)>,
+}
+
+impl Pull {
+    /// Copies all runs to the same addresses here, then lets the parent go on.
+    fn run(self) -> Result<(), String> {
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::Threading::SetEvent;
+        const PIECE: usize = 4 << 20;
+        let pieces = self.runs.iter().flat_map(|&(at, len)| {
+            let piece = move |o: usize| (at + o as u64, PIECE.min(len - o));
+            (0..len).step_by(PIECE).map(piece)
+        });
+        let pieces: Vec<_> = pieces.collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let parent = self.parent.0 as usize;
+        let work = || {
+            while let Some(&(at, len)) = pieces.get(next.fetch_add(1, Ordering::SeqCst)) {
+                let p = at as *mut std::ffi::c_void;
+                // SAFETY: the caller has just mapped the range writable, and no guest
+                // thread runs yet; the parent keeps its side as it is until `done`.
+                let ok =
+                    unsafe { ReadProcessMemory(parent as _, p, p, len, std::ptr::null_mut()) != 0 };
+                failed.fetch_or(!ok, Ordering::SeqCst);
+            }
+        };
+        std::thread::scope(|s| {
+            for _ in 1..pieces.len().min(4) {
+                s.spawn(work);
+            }
+            work();
+        });
+        // SAFETY: our own event handle.
+        unsafe { SetEvent(self.done.0) };
+        match failed.into_inner() {
+            true => Err("fork: cannot read the parent's memory".into()),
+            false => Ok(()),
+        }
+    }
+}
+
 pub fn child_main(
     handle: u64,
     mount: impl FnOnce(&[String]) -> Result<Overlay, String>,
@@ -929,6 +1067,9 @@ pub fn child_main(
     }
     crate::rlimit::load(&i.bytes().map_err(e)?);
     crate::seccomp::load(&i.bytes().map_err(e)?);
+    p.attrs
+        .dumpable
+        .store(i.u64().map_err(e)? != 0, Ordering::SeqCst);
     *p.environ.lock().unwrap() = i.bytes().map_err(e)?;
     {
         let mut s = p.sig.lock().unwrap();
@@ -951,7 +1092,7 @@ pub fn child_main(
     }
     {
         let mut t = p.fds.lock().unwrap();
-        t.fds.clear();
+        *t = Default::default();
         let n = i.u64().map_err(e)?;
         for _ in 0..n {
             let fd = i.u64().map_err(e)? as i32;
@@ -1044,6 +1185,12 @@ pub fn child_main(
             .restore_view(x[0], &view)
             .map_err(|en| format!("fork: map shared view {:#x}: errno {en}", x[0]))?;
     }
+    let mut pull = Pull {
+        parent: Handle(i.u64().map_err(e)? as _),
+        done: Handle(i.u64().map_err(e)? as _),
+        runs: Vec::new(),
+    };
+    let mut finish = Vec::new();
     let n = i.u64().map_err(e)?;
     for _ in 0..n {
         let (start, end, prot) = (
@@ -1079,14 +1226,24 @@ pub fn child_main(
             .map_err(|en| format!("fork: map {start:#x}+{len:#x}: errno {en}"))?;
         let runs = i.u64().map_err(e)?;
         for _ in 0..runs {
-            let off = i.u64().map_err(e)?;
-            let data = i.bytes().map_err(e)?;
-            if off + data.len() as u64 > len {
+            let (off, n) = (i.u64().map_err(e)?, i.u64().map_err(e)?);
+            if off.checked_add(n).is_none_or(|end| end > len) {
                 return Err("fork: run outside VMA".into());
             }
+            if i.u64().map_err(e)? == 0 {
+                pull.runs.push((start + off, n as usize));
+                continue;
+            }
+            let mut data = vec![0; n as usize];
+            i.0.read_exact(&mut data).map_err(e)?;
             crate::guest::write(&p.mem, start + off, &data)
                 .map_err(|en| format!("fork: write: errno {en}"))?;
         }
+        finish.push((start, end, prot, initial, flags));
+    }
+    pull.run()?;
+    for (start, end, prot, initial, flags) in finish {
+        let len = end - start;
         if prot != initial {
             p.mem
                 .protect(start, len, prot)
@@ -1106,6 +1263,7 @@ pub fn child_main(
             };
         }
     }
+    crate::sysvshm::inherited(&p);
     if ctid != 0 {
         let _ = crate::guest::write_val(&p.mem, ctid, &p.pid);
     }
@@ -1141,7 +1299,7 @@ fn exit_win(e: Exit) -> ! {
     std::process::exit(e.win_code() as i32)
 }
 
-/// One forked child. Its process handle closes only when the last `Arc` drops, so a
+/// One forked (or adopted) child. A child adopted after it ended has no handle. Its process handle closes only when the last `Arc` drops, so a
 /// waiter or watcher holding the entry can never see the handle value reused (B-G7);
 /// Windows also keeps the pid reserved while it is open (zombie semantics).
 pub struct Child {
@@ -1205,7 +1363,7 @@ pub enum Sel {
 /// `jobs`: WUNTRACED/WSTOPPED (2) and WCONTINUED (8) also report a stopped
 /// (status sig << 8 | 0x7f) or continued (0xffff) child once per event.
 pub fn wait(
-    p: &Process,
+    p: &Arc<Process>,
     sel: Sel,
     nohang: bool,
     nowait: bool,
@@ -1265,11 +1423,17 @@ pub fn wait(
                 // drops the handle once the watcher is done too
                 if let Some(ch) = m.remove(&pid) {
                     crate::rusage::reaped(ch.h.0);
+                    crate::proctab::free(pid);
                 }
             }
             return Ok((pid, wait_status(code)));
         }
         if !any {
+            drop(m);
+            // an orphan whose notice is still on the way
+            if adopt(p) {
+                continue;
+            }
             return Err(ECHILD);
         }
         if nohang && !ending {
@@ -1283,8 +1447,7 @@ pub fn wait(
     }
 }
 
-/// Starts the watcher of `ch`: at exit it records the status, wakes waiters, auto-reaps
-/// when SIGCHLD is SIG_IGN or SA_NOCLDWAIT, and raises SIGCHLD.
+/// Starts the watcher of `ch`, one thread that waits for it to end.
 /// shortcut: one small host thread per live child, until thread-pool waits
 /// (RegisterWaitForSingleObject) are needed for thousands of children.
 fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
@@ -1302,49 +1465,107 @@ fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
                 WaitForSingleObject(ch.h.0, INFINITE);
                 GetExitCodeProcess(ch.h.0, &mut code);
             }
-            let Some(p) = weak.upgrade() else { return };
-            if let Some(g) = crate::proctab::pgid_of(ch.pid) {
-                ch.pgid.store(g, Ordering::Relaxed);
+            if let Some(p) = weak.upgrade() {
+                child_ended(&p, &ch, code);
             }
-            let reap = {
-                let a = p.sig.lock().unwrap().actions[crate::signal::SIGCHLD as usize];
-                a.handler == 1 || a.flags & SA_NOCLDWAIT != 0
-            };
-            crate::sysvipc::gone(&p, ch.pid);
-            {
-                let mut m = p.children.m.lock().unwrap();
-                let _ = ch.code.set(code);
-                if reap {
-                    m.remove(&ch.pid);
-                }
-            }
-            let st = wait_status(code);
-            let (si_code, status) = if st & 0x7f == 0 {
-                (1, (st >> 8) & 0xff)
-            } else {
-                (2, st & 0x7f)
-            };
-            // Linux order (F44): SIGCHLD is pending before a waiter can reap the child,
-            // else it lands late and interrupts the parent's next blocking call.
-            // Always generated: `raise` drops it when ignored and unblocked, but a blocked
-            // SIGCHLD must reach sigtimedwait/signalfd (tini, s6).
-            p.raise(crate::signal::SigInfo {
-                signo: crate::signal::SIGCHLD as i32,
-                code: si_code,
-                pid: ch.pid,
-                status,
-                addr: 0,
-                value: 0,
-            });
-            let _g = p.children.m.lock().unwrap();
-            p.children.wake();
         });
+}
+
+/// A child ended: hands its children on, records the status, wakes waiters, auto-reaps
+/// when SIGCHLD is SIG_IGN or SA_NOCLDWAIT, and raises SIGCHLD.
+fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
+    let uid = crate::proctab::get(ch.pid).map_or(0, |i| i.ruid);
+    if let Some(g) = crate::proctab::pgid_of(ch.pid) {
+        ch.pgid.store(g, Ordering::Relaxed);
+    }
+    // before the status is published: whoever reaps the child finds its orphans moved
+    crate::proctab::set_exited(ch.pid, code);
+    if let Some(to) = crate::proctab::orphan(ch.pid) {
+        if to == p.pid {
+            adopt(p);
+        } else {
+            crate::sigbox::notify_adopt(p, to);
+        }
+    }
+    let reap = {
+        let a = p.sig.lock().unwrap().actions[crate::signal::SIGCHLD as usize];
+        a.handler == 1 || a.flags & SA_NOCLDWAIT != 0
+    };
+    crate::futex_shared::died(&p.hostname);
+    crate::sysvipc::gone(p, ch.pid);
+    {
+        let mut m = p.children.m.lock().unwrap();
+        let _ = ch.code.set(code);
+        if reap {
+            m.remove(&ch.pid);
+            crate::proctab::free(ch.pid);
+        }
+    }
+    let st = wait_status(code);
+    let (si_code, status) = chld_code(st);
+    // Linux order (F44): SIGCHLD is pending before a waiter can reap the child,
+    // else it lands late and interrupts the parent's next blocking call.
+    // Always generated: `raise` drops it when ignored and unblocked, but a blocked
+    // SIGCHLD must reach sigtimedwait/signalfd (tini, s6).
+    p.raise(crate::signal::SigInfo {
+        code: si_code,
+        status,
+        uid,
+        ..crate::signal::SigInfo::user(crate::signal::SIGCHLD, ch.pid)
+    });
+    let _g = p.children.m.lock().unwrap();
+    p.children.wake();
+}
+
+/// Takes the processes reparented to us (we are a subreaper, init, or the parent of a
+/// CLONE_PARENT clone) as children. True if there were any.
+pub fn adopt(p: &Arc<Process>) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+    let rows = crate::proctab::take_orphans(p.pid);
+    for i in &rows {
+        let h = if i.zombie() {
+            std::ptr::null_mut()
+        } else {
+            let access =
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+            // SAFETY: plain OpenProcess on a winpid from the process table.
+            unsafe { OpenProcess(access, 0, i.winpid) }
+        };
+        let gone = h.is_null();
+        let ch = Arc::new(Child {
+            pid: i.pid,
+            h: Handle(h),
+            ready: None,
+            low: Vec::new(),
+            code: Default::default(),
+            pgid: i.pgid.into(),
+            job_seen: i.job.into(),
+        });
+        p.children.m.lock().unwrap().insert(i.pid, ch.clone());
+        if gone {
+            child_ended(p, &ch, i.status);
+        } else {
+            watch_child(p, ch);
+        }
+    }
+    !rows.is_empty()
+}
+
+/// Wait status -> (si_code CLD_EXITED / KILLED / DUMPED, si_status).
+pub fn chld_code(st: i32) -> (i32, i32) {
+    match st {
+        _ if st & 0x7f == 0 => (1, (st >> 8) & 0xff),
+        _ if st & 0x80 != 0 => (3, st & 0x7f),
+        _ => (2, st & 0x7f),
+    }
 }
 
 /// Windows exit code of a winlinux child -> Linux wait(2) status.
 pub fn wait_status(code: u32) -> i32 {
     if code & 0xffff_ff00 == SIGNALED {
-        (code & 0x7f) as i32
+        (code & 0xff) as i32
     } else if code >= 0xC000_0000 {
         11 // host crash: report SIGSEGV
     } else {

@@ -7,6 +7,7 @@
 //! supervisor's business (cli-runner, supervise.rs).
 //! shortcut: a hole counts like data (NTFS allocates it, tmpfs does not), until a program
 //! makes sparse files larger than its limit.
+use crate::named::CreateFileMappingW;
 use crate::overlay::Res;
 use crate::sandbox::{Owned, wide};
 use engine_abi::errno::ENOSPC;

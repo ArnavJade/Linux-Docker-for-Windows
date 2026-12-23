@@ -74,10 +74,10 @@ pub enum FileKind {
     Dev(Dev),
     /// The winlinux process's own std handle (inherited by forked children).
     Stdio(Stdio),
-    /// One end of an inheritable anonymous pipe.
-    Pipe(crate::pipe::Handle),
+    /// An end of a pipe or FIFO.
+    Pipe(crate::ring::Pipe),
     Epoll(crate::events::Epoll),
-    EventFd(crate::events::EventFd),
+    EventFd(crate::eventfd::EventFd),
     TimerFd(crate::timer::TimerFd),
     /// signalfd: the signal mask it reads.
     SignalFd(std::sync::atomic::AtomicU64),
@@ -90,6 +90,8 @@ pub enum FileKind {
     Socket(crate::net::Sock),
     /// AF_NETLINK (NETLINK_ROUTE) socket, synthesized (netlink.rs).
     Netlink(crate::netlink::Netlink),
+    /// POSIX message queue (mqueue.rs).
+    Mq(crate::mqueue::Mq),
     /// One end of a software pseudo-terminal (pty.rs).
     Pty(crate::pty::Pty),
 }
@@ -116,6 +118,10 @@ pub struct OpenFile {
     edges: [AtomicU32; 2],
     /// Threads waiting for a change that only this process makes.
     pub waiters: Arc<crate::waiter::Waiters>,
+    /// Our own shutdown(SHUT_RD) of this socket.
+    pub rd_shut: std::sync::atomic::AtomicBool,
+    /// Seals of a memfd (memfd.rs).
+    pub seals: Option<crate::memfd::Seals>,
     /// Identity for OFD/flock locks (locks.rs).
     pub lock: crate::locks::Desc,
 }
@@ -123,6 +129,9 @@ pub struct OpenFile {
 impl Drop for OpenFile {
     fn drop(&mut self) {
         use crate::inotify::*;
+        if self.is_path() {
+            return;
+        }
         let (comps, key, dir, w) = match &self.kind {
             FileKind::Host { node, comps, .. } => (comps, node.st_ino(), false, self.writable()),
             FileKind::Empty { node, comps } => (comps, node.st_ino(), false, false),
@@ -145,11 +154,13 @@ impl Drop for OpenFile {
 impl OpenFile {
     pub fn new(kind: FileKind, flags: u32) -> Arc<OpenFile> {
         Arc::new(OpenFile {
-            kind,
             flags: AtomicU32::new(flags),
             pos: crate::fpos::Pos::new(0),
             edges: Default::default(),
             waiters: Default::default(),
+            rd_shut: Default::default(),
+            seals: crate::memfd::Seals::of(&kind),
+            kind,
             lock: Default::default(),
         })
     }
@@ -164,11 +175,15 @@ impl OpenFile {
     fn acc(&self) -> u32 {
         self.flags.load(Ordering::Relaxed) & O_ACCMODE
     }
+    /// Opened with O_PATH: it names a file, its data and metadata are out of reach.
+    pub fn is_path(&self) -> bool {
+        self.flags.load(Ordering::Relaxed) & O_PATH != 0
+    }
     pub fn readable(&self) -> bool {
-        self.acc() != O_WRONLY
+        self.acc() != O_WRONLY && !self.is_path()
     }
     pub fn writable(&self) -> bool {
-        self.acc() != O_RDONLY
+        self.acc() != O_RDONLY && !self.is_path()
     }
     pub fn nonblock(&self) -> bool {
         self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0
@@ -187,9 +202,22 @@ impl OpenFile {
         let mut pos = self.seekable().then(|| self.pos.lock().unwrap());
         let at = off.unwrap_or(pos.as_deref().copied().unwrap_or(0));
         let n = match &self.kind {
-            FileKind::Host { file, .. } => file
-                .seek_read(buf, at)
-                .map_err(|e| engine_vfs::overlay::io_errno(&e))?,
+            FileKind::Host {
+                file, node, comps, ..
+            } => {
+                let n = file
+                    .seek_read(buf, at)
+                    .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+                if n > 0 {
+                    crate::inotify::event_at(
+                        crate::inotify::IN_ACCESS,
+                        comps,
+                        node.st_ino(),
+                        false,
+                    );
+                }
+                n
+            }
             FileKind::Empty { .. } => 0,
             FileKind::Mem { data, .. } => {
                 let s = (at as usize).min(data.len());
@@ -220,14 +248,19 @@ impl OpenFile {
                     n
                 }
             }
-            FileKind::Pipe(h) => crate::pipe::read(h.0, buf, self.nonblock())?,
+            FileKind::Pipe(h) => h.read(buf, self.nonblock())?,
             FileKind::Unix(u) => u.recv(None, buf, 0, self.nonblock())?.n,
-            FileKind::Netlink(n) => n.recv(buf, false)?.0,
+            FileKind::Netlink(n) => {
+                if !self.nonblock() {
+                    n.wait(&self.waiters)?;
+                }
+                n.recv(buf, false)?.0
+            }
             FileKind::EventFd(e) => {
                 if buf.len() < 8 {
                     return Err(EINVAL);
                 }
-                buf[..8].copy_from_slice(&e.read(self.nonblock(), &self.waiters)?.to_le_bytes());
+                buf[..8].copy_from_slice(&e.read(self.nonblock())?.to_le_bytes());
                 return Ok(8);
             }
             FileKind::TimerFd(t) => {
@@ -265,7 +298,9 @@ impl OpenFile {
             }
             FileKind::Inotify(i) => return i.read(buf, self.nonblock()),
             FileKind::Pty(t) => t.read(buf, self.nonblock())?,
-            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) => return Err(EINVAL),
+            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) | FileKind::Mq(_) => {
+                return Err(EINVAL);
+            }
             FileKind::Dir { .. } => return Err(EISDIR),
         };
         if let (None, Some(p)) = (off, pos.as_deref_mut()) {
@@ -275,7 +310,7 @@ impl OpenFile {
     }
 
     /// Files with a meaningful position (everything else is a stream).
-    fn seekable(&self) -> bool {
+    pub fn seekable(&self) -> bool {
         matches!(
             self.kind,
             FileKind::Host { .. }
@@ -311,6 +346,11 @@ impl OpenFile {
                     off.unwrap_or(*pos)
                 };
                 let mut buf = buf;
+                if let Some(s) = &self.seals {
+                    let size = file.metadata().map_or(0, |m| m.len());
+                    let from = if append { size } else { at };
+                    buf = &buf[..s.clip(from, buf.len(), size)?];
+                }
                 if crate::rlimit::fsize() != u64::MAX {
                     // regular files only: write what fits, EFBIG + SIGXFSZ when nothing does
                     let end = if at == u64::MAX {
@@ -352,8 +392,7 @@ impl OpenFile {
             }
             FileKind::Stdio(s) => crate::pipe::write_std(std_handle(*s), buf)?,
             FileKind::Dev(Dev::Tty) => crate::pipe::write_std(std_handle(Stdio::Err), buf)?,
-            FileKind::Pipe(h) if self.nonblock() => crate::pipe::write_nonblock(h.0, buf, false)?,
-            FileKind::Pipe(h) => crate::pipe::write(h.0, buf)?,
+            FileKind::Pipe(h) => h.write(buf, self.nonblock())?,
             FileKind::Unix(u) => u.send(None, buf, &[], None, self.nonblock())?,
             FileKind::Netlink(n) => {
                 let r = n.send(buf)?;
@@ -363,7 +402,7 @@ impl OpenFile {
             FileKind::Pty(t) => t.write(buf, self.nonblock())?,
             FileKind::EventFd(e) => {
                 let v: [u8; 8] = buf.get(..8).and_then(|b| b.try_into().ok()).ok_or(EINVAL)?;
-                e.write(u64::from_le_bytes(v))?;
+                e.write(u64::from_le_bytes(v), self.nonblock())?;
                 self.edge(0); // every write is an edge on Linux, read or not (mio's waker)
                 8
             }
@@ -372,6 +411,7 @@ impl OpenFile {
             | FileKind::TimerFd(_)
             | FileKind::PidFd(_)
             | FileKind::Inotify(_)
+            | FileKind::Mq(_)
             | FileKind::SignalFd(_) => return Err(EINVAL),
             FileKind::Dev(Dev::Full) => return Err(ENOSPC),
             FileKind::Dev(_) => buf.len(),
@@ -381,8 +421,8 @@ impl OpenFile {
         Ok(n)
     }
 
-    /// read/write bytes of this kind are moved by the OS alone (it probes the buffer
-    /// and fails cleanly on a fault), so guest memory may be passed through unbounced.
+    /// read/write bytes of this kind are moved by the OS alone (it probes the buffer and
+    /// fails cleanly on a fault) or by `copy_guest`, so guest memory may be passed through unbounced.
     pub fn direct_io(&self, write: bool) -> bool {
         match &self.kind {
             FileKind::Host { .. }
@@ -403,7 +443,7 @@ impl OpenFile {
         match &self.kind {
             FileKind::Host { file, .. } => file.metadata().map(|m| m.len()).unwrap_or(0),
             FileKind::Mem { data, .. } => data.len() as u64,
-            FileKind::Pipe(h) => crate::pipe::available(h.0).unwrap_or(0) as u64,
+            FileKind::Pipe(h) => h.len() as u64,
             FileKind::Unix(u) => u.available(),
             FileKind::Socket(s) => s.available(),
             _ => 0,
@@ -445,6 +485,8 @@ pub struct FdEntry {
 #[derive(Default)]
 pub struct FdTable {
     pub fds: Vec<Option<FdEntry>>,
+    /// Every slot below this one is taken, so that dup of a million fds is not quadratic.
+    low: usize,
 }
 
 impl FdTable {
@@ -457,13 +499,13 @@ impl FdTable {
             .ok_or(EBADF)
     }
     pub fn insert_from(&mut self, min: usize, e: FdEntry) -> R<i32> {
-        let i = (min..)
-            .find(|&i| self.fds.get(i).is_none_or(|e| e.is_none()))
-            .unwrap();
         let lim = crate::rlimit::nofile();
         if min >= lim {
             return Err(EINVAL); // F_DUPFD at/above RLIMIT_NOFILE
         }
+        let i = (min.max(self.low)..)
+            .find(|&i| self.fds.get(i).is_none_or(|e| e.is_none()))
+            .unwrap();
         if i >= lim {
             return Err(EMFILE);
         }
@@ -471,6 +513,9 @@ impl FdTable {
             self.fds.resize(i + 1, None);
         }
         self.fds[i] = Some(e);
+        if min <= self.low {
+            self.low = i + 1;
+        }
         Ok(i as i32)
     }
     pub fn insert(&mut self, file: Arc<OpenFile>, cloexec: bool) -> R<i32> {
@@ -485,13 +530,15 @@ impl FdTable {
             crate::locks::fd_closed(&old.file);
         }
     }
+    /// Frees slot `i`.
+    pub fn take(&mut self, i: usize) -> Option<FdEntry> {
+        let e = self.fds.get_mut(i)?.take()?;
+        self.low = self.low.min(i);
+        Some(e)
+    }
     pub fn close(&mut self, fd: i32) -> R<()> {
-        let e = usize::try_from(fd)
-            .ok()
-            .and_then(|i| self.fds.get_mut(i))
-            .ok_or(EBADF)?;
-        let e = e.take().ok_or(EBADF)?;
-        crate::locks::fd_closed(&e.file);
+        let e = usize::try_from(fd).ok().and_then(|i| self.take(i));
+        crate::locks::fd_closed(&e.ok_or(EBADF)?.file);
         Ok(())
     }
 }
@@ -509,6 +556,7 @@ pub struct ProcInfo {
     pub environ: Vec<u8>,
     pub hostname: Vec<u8>,
     pub fd_paths: Vec<(i32, Vec<u8>)>,
+    pub tids: Vec<u32>,
     pub mem: Arc<engine_cpu::GuestMemory>,
     pub cwd: Vec<u8>,
     pub mounts: Vec<engine_vfs::overlay::Mounted>,
@@ -678,9 +726,10 @@ impl Vfs {
         use crate::inotify::*;
         let (key, dir) = (node.st_ino(), node.inode.is_dir());
         let f = self.open_node_raw(comps, node, flags)?;
-        if let FileKind::Host { comps, .. }
-        | FileKind::Empty { comps, .. }
-        | FileKind::Dir { comps, .. } = &f.kind
+        if flags & O_PATH == 0
+            && let FileKind::Host { comps, .. }
+            | FileKind::Empty { comps, .. }
+            | FileKind::Dir { comps, .. } = &f.kind
         {
             event_at(IN_OPEN, comps, key, dir);
             if flags & O_TRUNC != 0 && f.writable() {
@@ -690,7 +739,7 @@ impl Vfs {
         Ok(f)
     }
 
-    fn open_node_raw(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
+    pub(crate) fn open_node_raw(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
         let acc = flags & O_ACCMODE;
         if node.inode.is_dir() {
             if acc != O_RDONLY {
@@ -709,13 +758,18 @@ impl Vfs {
         if flags & O_DIRECTORY != 0 {
             return Err(ENOTDIR);
         }
+        if flags & O_PATH != 0 {
+            // a name only: nothing is opened (no FIFO wait, no device)
+            return Ok(OpenFile::new(FileKind::Empty { node, comps }, flags));
+        }
         if !node.inode.is_reg() {
-            return match (node.inode.kind(), &node.inode.data) {
-                (S_IFCHR, _) => Ok(OpenFile::new(FileKind::Dev(Dev::Null), flags)),
-                (S_IFIFO, Data::Inline(name)) => {
-                    let name = String::from_utf8_lossy(name);
+            return match node.inode.kind() {
+                S_IFCHR => Ok(OpenFile::new(FileKind::Dev(Dev::Null), flags)),
+                S_IFIFO => {
+                    let (vol, ino) = self.ov.identity(&node);
+                    let side = [acc != O_WRONLY, acc != O_RDONLY];
                     let nb = flags & O_NONBLOCK != 0;
-                    let h = crate::pipe::open_fifo(&name, acc == O_WRONLY, acc == O_RDWR, nb)?;
+                    let h = crate::ring::open(crate::inotify::host(), vol, ino, side, nb)?;
                     Ok(OpenFile::new(FileKind::Pipe(h), flags))
                 }
                 _ => Err(ENXIO),
@@ -954,33 +1008,30 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     .ok()
                     .and_then(|s| s.parse::<u32>().ok())
             };
+            // /proc/<pid>/task/<tid> is that thread: here the process, under its number
+            let mut tid = None;
             let r: Vec<&[u8]> = match r.as_slice() {
                 [b"self" | b"thread-self", tail @ ..] => [&[&b"self"[..]][..], tail].concat(),
                 [n, tail @ ..] if pid_of(n) == Some(pi.me.pid) => {
                     [&[&b"self"[..]][..], tail].concat()
                 }
                 [n, tail @ ..] if pid_of(n).is_some() => {
-                    // another process of the container (proctab.rs)
-                    let i = crate::proctab::get(pid_of(n).unwrap()).ok_or(ENOENT)?;
-                    return Ok(match tail {
-                        [] => dir(&[
-                            ("stat", 8),
-                            ("status", 8),
-                            ("cmdline", 8),
-                            ("comm", 8),
-                            ("cgroup", 8),
-                            ("statm", 8),
-                        ]),
-                        [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
-                        [b"statm"] => VNode::File(crate::proctab::statm(&i, 0).into_bytes()),
-                        [b"status"] => VNode::File(crate::proctab::status(&i, 0, 0).into_bytes()),
-                        [b"cmdline"] => VNode::File(i.cmdline),
-                        [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
-                        [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
-                        _ => return Err(ENOENT),
-                    });
+                    return other_process(pid_of(n).unwrap(), tail, pi);
                 }
                 other => other.to_vec(),
+            };
+            let r = match r.as_slice() {
+                [b"self", b"task", t, tail @ ..] => {
+                    let t = pid_of(t).filter(|t| pi.tids.contains(t)).ok_or(ENOENT)?;
+                    tid = Some(t);
+                    [&[&b"self"[..]][..], tail].concat()
+                }
+                _ => r,
+            };
+            let me = || {
+                let mut me = pi.me.clone();
+                me.pid = tid.unwrap_or(me.pid);
+                me
             };
             Ok(match r.as_slice() {
                 [] => {
@@ -995,6 +1046,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                         ("filesystems", 8),
                         ("mounts", 10),
                         ("sys", 4),
+                        ("sysvipc", 4),
                         ("loadavg", 8),
                         ("net", 4),
                         ("cgroups", 8),
@@ -1026,7 +1078,14 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     ("environ", 8),
                     ("limits", 8),
                     ("statm", 8),
+                    ("task", 4),
                 ]),
+                [b"self", b"task"] => VNode::Dir(
+                    pi.tids
+                        .iter()
+                        .map(|t| (t.to_string().into_bytes(), 4))
+                        .collect(),
+                ),
                 [b"self", b"comm"] => VNode::File([&pi.me.comm[..], b"\n"].concat()),
                 [b"self", b"exe"] => VNode::Symlink(pi.exe.clone()),
                 [b"self", b"cwd"] => VNode::Symlink(pi.cwd.clone()),
@@ -1038,10 +1097,10 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"smaps"] => VNode::File(crate::memory::maps(&pi.mem, true).into_bytes()),
                 [b"self", b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
                 [b"self", b"stat"] => {
-                    VNode::File(crate::proctab::stat_line(&pi.me, pi.vsize).into_bytes())
+                    VNode::File(crate::proctab::stat_line(&me(), pi.vsize).into_bytes())
                 }
                 [b"self", b"status"] => VNode::File(
-                    crate::proctab::status(&pi.me, pi.vsize, pi.mem.locked().0).into_bytes(),
+                    crate::proctab::status(&me(), pi.vsize, pi.mem.locked().0).into_bytes(),
                 ),
                 [b"self", b"statm"] => {
                     VNode::File(crate::proctab::statm(&pi.me, pi.vsize).into_bytes())
@@ -1073,6 +1132,12 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     )
                 }
                 [b"cpuinfo"] => VNode::File(crate::procfs::cpuinfo()),
+                [b"sysvipc"] => dir(&[("msg", 8), ("sem", 8), ("shm", 8)]),
+                [b"sysvipc", w] => VNode::File(
+                    crate::sysvipc::proc(w, &pi.hostname)
+                        .ok_or(ENOENT)?
+                        .into_bytes(),
+                ),
                 [b"cgroups"] => VNode::File(crate::procfs::CGROUPS.as_bytes().to_vec()),
                 [b"sys", tail @ ..] => crate::procfs::sys(tail, &pi.hostname).ok_or(ENOENT)?,
                 [b"meminfo"] => VNode::File(meminfo()),
@@ -1192,6 +1257,73 @@ fn mount_fields(m: &engine_vfs::overlay::Mounted) -> (String, String, &'static s
         Some(_) => (at, opts, "tmpfs", "tmpfs"),
         None => (at, opts, "ext4", "/dev/sda1"),
     }
+}
+
+/// /proc/<pid> of another process of the container (proctab.rs).
+/// shortcut: no fd/ and no maps (they would have to be asked for), only the main thread
+/// in task/, and the reader's mount table.
+fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
+    let i = crate::proctab::get(pid).ok_or(ENOENT)?;
+    let tail = match tail {
+        [b"task", t, rest @ ..] if *t == pid.to_string().as_bytes() => rest,
+        _ => tail,
+    };
+    // ptrace_may_access: root, or every id of the target is the caller's
+    let allowed = pi.me.uid == 0 || [i.uid, i.ruid, i.suid] == [pi.me.uid; 3] && i.gid == pi.me.gid;
+    let files = || {
+        if !allowed {
+            return Err(EACCES);
+        }
+        crate::proctab::files(pid).ok_or(ENOENT)
+    };
+    // a zombie has no memory and no directories any more
+    let link = |f: fn(crate::proctab::Files) -> Vec<u8>| {
+        let to = f(files()?);
+        if i.zombie() {
+            return Err(ENOENT);
+        }
+        Ok(VNode::Symlink(to))
+    };
+    Ok(match tail {
+        [] => dir(&[
+            ("exe", 10),
+            ("cwd", 10),
+            ("root", 10),
+            ("stat", 8),
+            ("status", 8),
+            ("cmdline", 8),
+            ("comm", 8),
+            ("cgroup", 8),
+            ("statm", 8),
+            ("environ", 8),
+            ("limits", 8),
+            ("mounts", 8),
+            ("mountinfo", 8),
+            ("task", 4),
+        ]),
+        [b"task"] => VNode::Dir(vec![(pid.to_string().into_bytes(), 4)]),
+        [b"exe"] => link(|f| f.exe)?,
+        [b"cwd"] => link(|f| f.cwd)?,
+        [b"root"] => link(|f| f.root)?,
+        [b"fd", ..] if !allowed => return Err(EACCES),
+        [b"environ"] => {
+            let env = files()?.environ;
+            VNode::File(if i.zombie() { Vec::new() } else { env })
+        }
+        [b"limits"] => {
+            let saved = crate::proctab::files(pid).ok_or(ENOENT)?.limits;
+            VNode::File(crate::rlimit::format_limits(&saved).into_bytes())
+        }
+        [b"mounts"] => VNode::File(mounts(&pi.mounts).into_bytes()),
+        [b"mountinfo"] => VNode::File(mountinfo(&pi.mounts).into_bytes()),
+        [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
+        [b"statm"] => VNode::File(crate::proctab::statm(&i, 0).into_bytes()),
+        [b"status"] => VNode::File(crate::proctab::status(&i, 0, 0).into_bytes()),
+        [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
+        [b"cmdline"] => VNode::File(i.cmdline),
+        [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
+        _ => return Err(ENOENT),
+    })
 }
 
 fn mounts(more: &[engine_vfs::overlay::Mounted]) -> String {
