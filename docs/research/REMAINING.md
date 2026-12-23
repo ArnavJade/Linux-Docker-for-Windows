@@ -193,6 +193,8 @@ a free register two instructions.
 Fix them when an image or [5] shows the need. "Note" = section of that name in the file of the area.
 
 **I/O and network** (`A-io-ipc.md`)
+- UDPLITE is not supported (224 errors in CPython's test_socket). F_NOTIFY is missing.
+- Data that was received before a reset is lost: Winsock drops it (test_ssl). Bridge network has no IPv6.
 - A7 socket options: done but for IP_RECVERR / MSG_ERRQUEUE (session 14). Winsock gives
   datagrams of a shared port to one socket only, and its SO_REUSEADDR allows stealing a port (orig).
 - A socket bound to a multicast group also gets unicast to its port, as Winsock cannot bind to a group. TCP_DEFER_ACCEPT does nothing.
@@ -203,6 +205,8 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
   by Windows are silent. pidfd_getfd works for the own process only.
 
 **Processes, signals** (`B-process-signals.md`)
+- A handler on another stack does not run after a stack overflow, except in Go programs (faulthandler, JVMs with deep recursion): give `faults.rs` more programs, or a guard.
+- A profile of many busy threads is 50 % short (SIGPROF coalesces).
 - Robust futexes of a process killed with SIGKILL stay locked (F110).
 - /proc/PID/fd/N of another process can be read as a link, not opened (procask.rs).
 - B12 ptrace: done (D142), only on x86-64, without: hardware breakpoints (debug registers; gdb needs `set can-use-hw-watchpoints 0`), PTRACE_O_TRACESECCOMP,
@@ -214,6 +218,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - RLIMIT_STACK, MEMLOCK and RSS are only stored.
 
 **Files** (`C-filesystem.md`)
+- **Next for speed:** each upper file is an NTFS file, 1 to 1.5 ms per create or open (virus scanner). Idea: data of files up to some KiB in the database, moved out when they grow or are mapped; open files are shared between processes, so the content needs a named section.
 - C8 device nodes: made with CAP_MKNOD, only the usual ones (null, zero, tty ...) can be opened. C11 directory positions are per process after fork; directory fds are
   re-opened by path. `/proc/self/fd/N` of a file shares its position.
 - C13 root directory without `./` in the tar shows 1970. C15 /proc, /dev, /sys must exist in the image.
