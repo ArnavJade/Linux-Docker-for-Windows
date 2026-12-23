@@ -18,6 +18,8 @@ const IPV6: u32 = 41;
 /// Pseudo levels of the map: joined multicast groups, and the two timeouts of a fork copy.
 const GROUP: u32 = u32::MAX;
 const TIMES: u32 = u32::MAX - 1;
+/// The connection's state (tcp.rs) in a fork copy.
+const STATE: u32 = u32::MAX - 2;
 const WMEM_MAX: u32 = 212_992;
 
 pub type Opts = BTreeMap<(u32, u32), Vec<u8>>;
@@ -74,7 +76,7 @@ impl Sock {
 
     fn win_set(&self, level: i32, name: i32, val: &[u8]) -> R<()> {
         // SAFETY: valid socket; `val` is that long.
-        let r = unsafe { ws::setsockopt(self.s, level, name, val.as_ptr(), val.len() as i32) };
+        let r = unsafe { ws::setsockopt(self.s(), level, name, val.as_ptr(), val.len() as i32) };
         if r != 0 {
             return Err(crate::net::map_err(crate::net::last()));
         }
@@ -85,7 +87,8 @@ impl Sock {
         let mut v = 0i32;
         let mut len = 4i32;
         // SAFETY: valid socket, 4-byte buffer.
-        if unsafe { ws::getsockopt(self.s, level, name, &mut v as *mut i32 as _, &mut len) } != 0 {
+        if unsafe { ws::getsockopt(self.s(), level, name, &mut v as *mut i32 as _, &mut len) } != 0
+        {
             return Err(crate::net::map_err(crate::net::last()));
         }
         Ok(v)
@@ -98,6 +101,13 @@ impl Sock {
             .unwrap()
             .get(&(level, name))
             .map_or(0, |v| i32::from_le_bytes(v[..4].try_into().unwrap()))
+    }
+
+    /// SO_LINGER in seconds, if it is on.
+    pub(crate) fn lingers(&self) -> Option<i32> {
+        let o = self.opts.lock().unwrap();
+        let v = o.get(&(SOL_SOCKET, 13))?;
+        (v[..4] != [0; 4]).then(|| i32::from_le_bytes(v[4..8].try_into().unwrap()))
     }
 
     fn keep(&self, level: u32, name: u32, v: &[u8]) {
@@ -160,12 +170,10 @@ impl Sock {
                 // Linux {int onoff; int linger} -> Windows {u16; u16}
                 let v = part(0, 8)?;
                 let on = (i32::from_le_bytes(v[..4].try_into().unwrap()) != 0) as u16;
-                let secs = i32::from_le_bytes(v[4..].try_into().unwrap()).clamp(0, 65535) as u16;
-                self.win_set(
-                    0xffff,
-                    0x80,
-                    &[on.to_le_bytes(), secs.to_le_bytes()].concat(),
-                )?;
+                // shortcut: close() does not wait for the peer's acknowledgement (closesocket of a
+                // non-blocking socket fails if it should); only 0 seconds, a reset, is passed on
+                let on = if v[4..] == [0; 4] { on } else { 0 };
+                self.win_set(0xffff, 0x80, &[on.to_le_bytes(), [0; 2]].concat())?;
                 self.keep(level, name, v);
                 return Ok(());
             }
@@ -288,6 +296,7 @@ impl Sock {
         let connected = || self.name(true).is_ok();
         let v = match (level, name) {
             (SOL_SOCKET, 3) => self.ty as i32, // SO_TYPE
+            (SOL_SOCKET, 4) if self.ty == 1 => self.take_error(),
             (SOL_SOCKET, 4) => match self.win_get(0xffff, 0x1007)? {
                 0 => 0,
                 e => crate::net::map_err(e),
@@ -304,7 +313,7 @@ impl Sock {
                     2
                 }
             }
-            (SOL_SOCKET, 30) => self.win_get(0xffff, 2)?, // SO_ACCEPTCONN
+            (SOL_SOCKET, 30) => (self.conn.get() == crate::tcp::LISTENING) as i32, // SO_ACCEPTCONN
             (SOL_SOCKET, 17) => {
                 // SO_PEERCRED says nothing on an internet socket
                 return Ok([0u32, u32::MAX, u32::MAX]
@@ -336,18 +345,7 @@ impl Sock {
                     536
                 }
             }
-            (TCP, 11) => {
-                // struct tcp_info, of which only the state is known
-                let mut i = vec![0u8; 104];
-                i[0] = if connected() {
-                    1
-                } else if self.win_get(0xffff, 2)? != 0 {
-                    10
-                } else {
-                    7
-                };
-                return Ok(i);
-            }
+            (TCP, 11) => return Ok(self.tcp_info()),
             (TCP, 13) => {
                 let mut n = stored.unwrap_or_else(|| b"cubic".to_vec());
                 n.resize(16, 0);
@@ -362,12 +360,32 @@ impl Sock {
         Ok(v.to_le_bytes().to_vec())
     }
 
+    /// Gives a new Windows socket the options that were set on the one before.
+    pub(crate) fn replay(&self) {
+        for (&(level, name), v) in self.opts.lock().unwrap().iter() {
+            if let (Some((w, n)), 4) = (Sock::winsock(level, name), v.len()) {
+                // Linux's buffer sizes read back doubled
+                let v = i32::from_le_bytes(v[..].try_into().unwrap());
+                let v = if matches!(name, 7 | 8) && level == SOL_SOCKET {
+                    v / 2
+                } else {
+                    v
+                };
+                let _ = self.win_set(w, n, &v.to_le_bytes());
+            }
+        }
+        if self.share.lock().unwrap().is_some() {
+            let _ = self.win_set(0xffff, 4, &1i32.to_le_bytes());
+        }
+    }
+
     /// The options for a fork snapshot.
     pub(crate) fn options_to_bytes(&self) -> Vec<u8> {
         let mut o = self.opts.lock().unwrap().clone();
         for (i, t) in [&self.rcvtimeo_ms, &self.sndtimeo_ms].iter().enumerate() {
             o.insert((TIMES, i as u32), t.load(Relaxed).to_le_bytes().to_vec());
         }
+        o.insert((STATE, 0), self.conn.to_bytes());
         let mut out = Vec::new();
         for ((level, name), v) in o {
             for n in [level, name, v.len() as u32] {
@@ -387,6 +405,8 @@ impl Sock {
             if level == TIMES {
                 let t = u64::from_le_bytes(v.try_into().unwrap_or_default());
                 [&self.rcvtimeo_ms, &self.sndtimeo_ms][name as usize & 1].store(t, Relaxed);
+            } else if level == STATE {
+                self.conn.restore(v);
             } else {
                 opts.insert((level, name), v.to_vec());
             }
@@ -402,6 +422,7 @@ impl Sock {
     /// accept(): Linux gives the new socket its listener's options, not its groups.
     pub(crate) fn inherit(&self, from: &Sock) {
         self.set_options(&from.options_to_bytes());
+        self.conn.restore(&[crate::tcp::UP, 0, 0]);
         self.opts.lock().unwrap().retain(|k, _| k.0 != GROUP);
     }
 
@@ -424,7 +445,7 @@ impl Sock {
         if asked != 0 && !crate::bridge::held(&name(asked)) {
             let probe = Sock::new(if self.is_v6() { 10 } else { 2 }, self.ty, 0)?;
             // SAFETY: valid socket and sockaddr buffer.
-            if unsafe { ws::bind(probe.s, addr.as_ptr() as _, addr.len() as i32) } != 0 {
+            if unsafe { ws::bind(probe.s(), addr.as_ptr() as _, addr.len() as i32) } != 0 {
                 return bind(); // somebody else's: fails as usual
             }
         }

@@ -162,7 +162,7 @@ fn encode_file<T: Write>(
                 o.u64(8)?;
                 o.u64(sk.ty as u64)?;
                 o.u64(sk.family as u64)?;
-                o.u64(put_h(sk.s as u64))?;
+                o.u64(put_h(sk.s() as u64))?;
                 o.u64(sk.guest_port() as u64)?;
                 o.bytes(&sk.options_to_bytes())?;
             }
@@ -351,7 +351,8 @@ fn decode_file<T: Read>(
             let port = i.u64().map_err(e)? as u16;
             let opts = i.bytes().map_err(e)?;
             (h != 0).then(|| {
-                let s = crate::net::Sock::wrap(h as _, ty, fam).with_guest_port(port);
+                let s =
+                    crate::net::Sock::wrap(h as _, ty, fam, crate::tcp::NEW).with_guest_port(port);
                 s.set_options(&opts);
                 OpenFile::new(FileKind::Socket(s), flags)
             })

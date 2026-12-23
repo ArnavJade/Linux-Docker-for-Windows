@@ -630,7 +630,7 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     fn wrap(s: impl IntoRawSocket) -> Sock {
-        Sock::wrap(s.into_raw_socket() as usize, 1, 2)
+        Sock::wrap(s.into_raw_socket() as usize, 1, 2, crate::tcp::UP)
     }
 
     /// True if a wait for `want` on `s` ends at once.

@@ -108,7 +108,7 @@ impl Epoll {
             // The request for a socket still pends: nothing new, and no system call.
             if let (FileKind::Socket(s), Some(p)) = (&f.kind, &i.poll)
                 && p.quiet(s.driver_events(ev & !i.last))
-                && !f.rd_shut.load(SeqCst)
+                && s.quiet()
             {
                 return;
             }
@@ -143,7 +143,9 @@ impl Epoll {
                 let want = ev & !i.last;
                 if let FileKind::Socket(s) = &f.kind {
                     let ev = s.driver_events(want);
-                    if ev != 0 {
+                    if let Some(d) = s.redial() {
+                        set.within(d);
+                    } else if ev != 0 {
                         i.poll = SockPoll::start(s.base(), ev, &self.wake);
                         if i.poll.is_none() {
                             set.within(Duration::from_millis(5));
@@ -283,11 +285,18 @@ pub fn readiness_all<'a>(
             _ => None,
         })
         .collect();
+    if let Some(set) = set.as_deref_mut() {
+        for (f, _) in files.clone() {
+            if matches!(f.kind, FileKind::Socket(_)) {
+                set.on(&f.waiters); // connect(), shutdown()
+            }
+        }
+    }
     let mut polled = crate::net::poll_many(&socks).into_iter();
     files
         .map(|(f, ev)| {
             if matches!(f.kind, FileKind::Socket(_)) {
-                return polled.next().unwrap_or(0) | shut_bits(f, ev);
+                return polled.next().unwrap_or(0);
             }
             if let Some(set) = set.as_deref_mut() {
                 match &f.kind {
@@ -367,7 +376,7 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
         FileKind::Netlink(n) => {
             (if n.readable() { events & EPOLLIN } else { 0 }) | (events & EPOLLOUT)
         }
-        FileKind::Socket(s) => s.poll_now(events) | shut_bits(f, events),
+        FileKind::Socket(s) => s.poll_now(events),
         FileKind::Mq(m) => m.poll(events),
         FileKind::Pty(t) => t.poll(events),
         FileKind::Stdio(Stdio::In) if !f.is_tty() => pipe_in(std_handle(Stdio::In)),

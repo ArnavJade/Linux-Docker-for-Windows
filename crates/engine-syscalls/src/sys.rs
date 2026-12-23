@@ -1611,7 +1611,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         48 => {
             let f = p.fd(a[0])?;
             let r = crate::net::call(p, nr, a)?;
-            if a[1] != 1 {
+            if a[1] != 1 && matches!(f.kind, FileKind::Unix(_)) {
                 // SHUT_RD, SHUT_RDWR: readable (end of file) and EPOLLRDHUP from now on
                 f.rd_shut.store(true, Ordering::SeqCst);
                 f.edge(0);

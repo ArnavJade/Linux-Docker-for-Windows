@@ -281,6 +281,37 @@ fn host_table(tcp: bool, af: u32) -> Vec<u8> {
     Vec::new()
 }
 
+/// Does a socket of this machine listen at `a` (Windows side)?
+pub(crate) fn listens(a: &[u8]) -> bool {
+    let port = [a[2], a[3], 0, 0];
+    let v4: [u8; 4] = match a.len() {
+        ..24 => a[4..8].try_into().unwrap(),
+        _ => a[20..24].try_into().unwrap(),
+    };
+    let is_v4 = a.len() < 24 || a[18..20] == [0xff, 0xff];
+    // rows: {state, address, port, ...} and {address, scope, port, ..., state, pid}
+    let t = host_table(true, 2);
+    let four = t
+        .get(4..)
+        .unwrap_or_default()
+        .as_chunks::<24>()
+        .0
+        .iter()
+        .any(|r| r[0] == 2 && r[8..12] == port && is_v4 && (r[4..8] == v4 || r[4..8] == [0; 4]));
+    let t = host_table(true, 23);
+    four || t
+        .get(4..)
+        .unwrap_or_default()
+        .as_chunks::<56>()
+        .0
+        .iter()
+        .any(|r| {
+            r[48] == 2
+                && r[20..24] == port
+                && (r[..16] == [0; 16] || a.get(8..24) == Some(&r[..16]))
+        })
+}
+
 /// /proc/net/{tcp,tcp6,udp,udp6} rows for sockets owned by this container's processes.
 /// shortcut: inode is 0 (no socket inode numbers), queues/timers are 0.
 pub fn net(name: &[u8]) -> Option<Vec<u8>> {
