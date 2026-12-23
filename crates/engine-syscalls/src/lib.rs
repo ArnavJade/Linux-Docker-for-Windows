@@ -856,6 +856,8 @@ impl Process {
                 }
             }
         }
+        // the old image's signal stack is unmapped now
+        signal::ALTSTACK.set(signal::NO_ALTSTACK);
         self.timers.clear_posix();
         self.aio.clear();
         self.attrs.dumpable.store(true, Ordering::SeqCst);

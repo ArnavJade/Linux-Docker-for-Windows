@@ -27,6 +27,7 @@ unsafe extern "C" {
     fn usleep(us: u32) -> i32;
     fn _exit(c: i32) -> !;
     fn write(fd: i32, b: *const u8, n: usize) -> isize;
+    fn execv(path: *const u8, argv: *const *const u8) -> i32;
 }
 
 static HITS: AtomicI32 = AtomicI32::new(0);
@@ -62,7 +63,21 @@ fn handle(sig: i32, f: extern "C" fn(i32), flags: i32) {
     assert_eq!(unsafe { sigaction(sig, &a, std::ptr::null_mut()) }, 0);
 }
 
+const BEFORE_EXEC: usize = 8123;
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("after-exec") {
+        let mut old = StackT { sp: std::ptr::null_mut(), flags: 0, size: 0 };
+        // SAFETY: plain libc calls with valid pointers.
+        unsafe {
+            assert_eq!(sigaltstack(std::ptr::null(), &mut old), 0);
+            handle(10, on_alt, 0x0800_0000); // SA_ONSTACK
+            assert_eq!(raise(10), 0);
+        }
+        // Rust's runtime may have made a stack of its own, but never the one from before
+        assert_ne!(old.size, BEFORE_EXEC);
+        return;
+    }
     // SAFETY (whole block): libc calls with valid arguments; single-threaded.
     unsafe {
         handle(10, on_usr, 0); // SIGUSR1
@@ -108,6 +123,19 @@ fn main() {
         let at = SP.load(SeqCst) as usize;
         assert!(at > low && at < low + 8192, "handler at {at:#x}, stack at {low:#x}");
         assert!(area[..8192].iter().all(|b| *b == 0x5a), "written below the alternate stack");
+
+        // execve forgets the alternate stack: its memory is gone
+        let pid = fork();
+        if pid == 0 {
+            let ss = StackT { sp: low as *mut u8, flags: 0, size: BEFORE_EXEC };
+            assert_eq!(sigaltstack(&ss, std::ptr::null_mut()), 0);
+            let argv = [c"signals".as_ptr().cast(), c"after-exec".as_ptr().cast(), std::ptr::null()];
+            execv(c"/proc/self/exe".as_ptr().cast(), argv.as_ptr());
+            _exit(100);
+        }
+        let mut st = -1;
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(st, 0, "signal stack after execve");
 
         // SIGSEGV handler on an alternate stack
         let stack = vec![0u8; 64 * 1024].leak();
