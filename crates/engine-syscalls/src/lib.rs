@@ -30,6 +30,7 @@ pub mod relay;
 pub mod ring;
 pub mod rlimit;
 pub mod rusage;
+mod sched;
 pub mod seccomp;
 pub mod shm;
 pub mod sigbox;

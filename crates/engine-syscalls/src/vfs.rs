@@ -122,6 +122,8 @@ pub struct OpenFile {
     parent_key: std::sync::OnceLock<u64>,
     /// Our own shutdown(SHUT_RD) of this socket.
     pub rd_shut: std::sync::atomic::AtomicBool,
+    /// Who gets SIGIO (sigsend.rs).
+    pub sigio: crate::sigsend::Sigio,
     /// Seals of a memfd (memfd.rs).
     pub seals: Option<crate::memfd::Seals>,
     /// Identity for OFD/flock locks (locks.rs).
@@ -171,6 +173,7 @@ impl OpenFile {
             waiters: Default::default(),
             parent_key: Default::default(),
             rd_shut: Default::default(),
+            sigio: Default::default(),
             seals: crate::memfd::Seals::of(&kind),
             kind,
             lock: Default::default(),
