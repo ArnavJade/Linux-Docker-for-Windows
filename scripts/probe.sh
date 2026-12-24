@@ -20,10 +20,11 @@ fixture() { # name, rounds
 
 powershell -NoProfile -File scripts/build-fixtures.ps1 2>&1 | tail -3
 timeout 900 cargo test --no-run -p engine-cpu 2>&1 | tail -3
-one "interrupts, quiet" 120 cargo test -p engine-cpu --test cpu_tests interrupt
-fixture ptrace 15
+fixture ptrace 10
+fixture restart 10
 busy=
 for i in 1 2 3 4 5 6; do (while :; do :; done) & busy="$busy $!"; done
 one "interrupts, six busy loops" 120 cargo test -p engine-cpu --test cpu_tests interrupt
-fixture ptrace 10
+fixture ptrace 15
+fixture restart 25
 kill $busy

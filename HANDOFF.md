@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D161, F133.
+> `docs/HANDOFF-archive.md`. Next free numbers: D161, F134.
 
 ## 1. Goal
 
@@ -238,6 +238,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `9519b1c` (session 15, `s14` with D159) | **906**, nothing lost; those that passed here and at `56a00f7` were pinned (888) | containerd passes; gate: four steps failed, all fixed after it; nobody of ours opened lsass.exe |
 | `3a56564` | **911**, 16 fail, 2 hang, 38 skip | containerd and all fixtures on real Linux pass |
 | `a99fbd6` | **912**, nothing lost | containerd and all fixtures on real Linux pass; the first gate that ran to its end: all steps but three (see the archive) |
+| `d801378`, `fca2a0a` | **914**, nothing lost (`epoll_pwait03` passed only when run again) | containerd and all fixtures on real Linux pass; gate of `fca2a0a`: all steps but `s3-restart-fixture` |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -291,5 +292,5 @@ different layouts of the shared sections must not run in one container.
 **The list of gVisor's failures** is `.harness/ltp-gvisor2/results.tsv`, of an engine before session 14: most of its groups were worked on since, so
 wait for a new round before you use it. In it, 51 cases are one start error (F112).
 
-**Work left by group**: LTP (18 left): setns/clone of namespaces, ptrace08 to 10, epoll01 and inotify09 (hang), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02; clocks of other processes; Shared_Dirty in smaps; SIGBUS beyond the end
+**Work left by group**: LTP (15 left): setns/clone of namespaces, ptrace08 to 10, epoll01 and inotify09 (hang), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02; clocks of other processes; Shared_Dirty in smaps; SIGBUS beyond the end
 of a private file mapping. Sockets: see REMAINING [10].

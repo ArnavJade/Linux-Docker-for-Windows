@@ -1204,6 +1204,7 @@ impl Process {
                 sig: sig.clone(),
             },
         );
+        ptrace::start(self, tid, &sig, trace);
         std::thread::Builder::new()
             .name(format!("guest-{tid}"))
             .stack_size(1 << 20)
@@ -1212,7 +1213,6 @@ impl Process {
                 signal::begin_thread(sig);
                 CLEAR_TID.set(clear_tid);
                 EPOCH.set(epoch);
-                ptrace::inherit(trace);
                 match p.thread_loop(ctx) {
                     ThreadEnd::Thread(_) | ThreadEnd::Zapped(_) => p.thread_exit(),
                     ThreadEnd::Group(e) => p.exit_now(e),
