@@ -3,7 +3,7 @@
 name: containerd
 on:
   push:
-    branches: [main, s12, wip/containerd]
+    branches: [main, "claude/**", wip/containerd]
     paths: ["crates/**", "Cargo.lock", "scripts/containerd-test.sh", ".github/workflows/containerd.yml"]
   workflow_dispatch:
 permissions:

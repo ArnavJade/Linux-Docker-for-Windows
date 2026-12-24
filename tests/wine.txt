@@ -49,6 +49,7 @@ limit_tests::cpus
 limit_tests::memory_suffixes
 limit_tests::sizes_of_filesystems
 mem::jit::tests::finds_calls_not_tables
+moves::tests::paths_follow
 mprotect_mixed_shared_private_applies_both
 net::tests::sockaddr_family_translation
 net::tests::tcp_loopback_roundtrip
