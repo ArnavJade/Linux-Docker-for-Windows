@@ -25,11 +25,11 @@ unsafe extern "C" {
     fn fork() -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn usleep(us: u32) -> i32;
-    fn gettid() -> i32;
     fn getpid() -> i32;
     fn kill(pid: i32, sig: i32) -> i32;
     fn _exit(c: i32) -> !;
     fn write(fd: i32, b: *const u8, n: usize) -> isize;
+    fn syscall(n: i64, ...) -> i64;
     fn execv(path: *const u8, argv: *const *const u8) -> i32;
 }
 
@@ -71,8 +71,8 @@ const BEFORE_EXEC: usize = 8123;
 static WHO: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_who(_: i32) {
-    // SAFETY: gettid.
-    WHO.store(unsafe { gettid() }, SeqCst);
+    // SAFETY: gettid; musl's own would tell the tid of the thread-local storage.
+    WHO.store(unsafe { syscall(186) as i32 }, SeqCst);
 }
 
 /// A signal for the process goes to the main thread while that does not block it.
@@ -131,6 +131,58 @@ fn main_thread_first() {
     }
 }
 
+static NEW: AtomicI32 = AtomicI32::new(0);
+static LET_GO: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn new_thread() -> ! {
+    // raw calls only: it has no thread-local storage of its own
+    while LET_GO.load(SeqCst) == 0 {
+        std::hint::spin_loop();
+    }
+    // SAFETY: exit(2) of this thread.
+    unsafe { std::arch::asm!("syscall", in("rax") 60, in("rdi") 0, options(noreturn)) }
+}
+
+/// A thread is there as soon as clone returns: in /proc, and for tgkill, whose signal it
+/// gets however early it comes.
+fn threads_from_the_start() {
+    let mut stack = vec![0u8; 65536];
+    // SAFETY: a stack of its own that outlives the thread (joined by its cleared tid);
+    // the thread and the handler make no libc calls but gettid.
+    unsafe {
+        handle(10, on_who, 0);
+        let top = ((stack.as_mut_ptr().add(65536 - 64)) as usize & !15) as *mut u8;
+        for i in 0..200 {
+            WHO.store(0, SeqCst);
+            LET_GO.store(0, SeqCst);
+            NEW.store(-1, SeqCst);
+            // VM FS FILES SIGHAND THREAD SYSVSEM CHILD_CLEARTID
+            let flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x200000;
+            let t: i64; // (musl's clone makes no threads)
+            std::arch::asm!(
+                "syscall", "test eax, eax", "jnz 2f", "xor ebp, ebp", "call {f}", "2:",
+                f = in(reg) new_thread as extern "C" fn() -> !,
+                inout("rax") 56i64 => t, in("rdi") flags as i64, in("rsi") top, in("rdx") 0,
+                in("r10") NEW.as_ptr(), in("r8") 0, out("rcx") _, out("r11") _,
+            );
+            let t = t as i32;
+            assert!(t > 0);
+            assert_eq!(syscall(234, getpid() as i64, t as i64, 10i64), 0, "tgkill, round {i}");
+            assert!(std::fs::metadata(format!("/proc/self/task/{t}")).is_ok(), "task, round {i}");
+            let t0 = std::time::Instant::now();
+            while WHO.load(SeqCst) == 0 {
+                assert!(t0.elapsed().as_secs() < 5, "round {i}: the signal is lost");
+                std::hint::spin_loop();
+            }
+            assert_eq!(WHO.load(SeqCst), t);
+            LET_GO.store(1, SeqCst);
+            while NEW.load(SeqCst) != 0 {
+                syscall(202, NEW.as_ptr(), 0i64, -1i64, 0usize);
+            }
+        }
+    }
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("after-exec") {
         let mut old = StackT { sp: std::ptr::null_mut(), flags: 0, size: 0 };
@@ -163,6 +215,7 @@ fn main() {
         sigprocmask(1, &set, std::ptr::null_mut()); // SIG_UNBLOCK
         assert_eq!((HITS.load(SeqCst), LAST.load(SeqCst)), (2, 12), "delivered on unblock");
 
+        threads_from_the_start();
         main_thread_first();
         handle(10, on_usr, 0);
 

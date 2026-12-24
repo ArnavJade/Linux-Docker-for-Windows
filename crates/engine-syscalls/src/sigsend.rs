@@ -102,15 +102,19 @@ impl Sigio {
 pub const O_ASYNC: u32 = 0x2000;
 
 /// Signals the owner of `f` when input comes up, for as long as O_ASYNC is set.
-/// shortcut: a thread per such file that looks for the change from "nothing to read", so
-/// data that follows unread data is not announced; nothing for output space.
+/// shortcut: a thread per such file; more data on top of unread data is announced for pipes
+/// and eventfds only (elsewhere after a read, too often); nothing for output space.
 pub fn watch_async(p: &Arc<Process>, f: &Arc<OpenFile>, fd: u32) {
     if f.flags.load(SeqCst) & O_ASYNC == 0 || f.sigio.watched.swap(true, SeqCst) {
         return;
     }
     f.sigio.fd.store(fd, SeqCst);
     // looked at before fcntl returns: input that comes right after it must count
-    let mut was = crate::events::readiness(f, 1) != 0;
+    let writes = matches!(f.kind, FileKind::Pipe(_) | FileKind::EventFd(_));
+    // of those that count their writes only the end is looked at
+    let level = move |f: &OpenFile| crate::events::readiness(f, 1) & if writes { !1 } else { !0 };
+    let mut was = level(f);
+    let mut seen = crate::events::edges_of(f)[0];
     let (p, f) = (Arc::downgrade(p), Arc::downgrade(f));
     std::thread::spawn(move || {
         loop {
@@ -119,7 +123,10 @@ pub fn watch_async(p: &Arc<Process>, f: &Arc<OpenFile>, fd: u32) {
                 f.sigio.watched.store(false, SeqCst);
                 return None::<()>;
             }
-            let ready = crate::events::readiness(&f, 1) != 0;
+            // It can be read empty and written again between two looks.
+            let now = crate::events::edges_of(&f)[0];
+            let up = level(&f);
+            let again = std::mem::replace(&mut seen, now) != now && (up != 0 || writes);
             let sig = f.sigio.sig.load(SeqCst);
             let info = match sig {
                 0 => SigInfo {
@@ -133,12 +140,12 @@ pub fn watch_async(p: &Arc<Process>, f: &Arc<OpenFile>, fd: u32) {
                     ..SigInfo::user(sig, 0x41)
                 },
             };
-            if ready && !was {
+            if up != 0 && was == 0 || again {
                 tell_owner(&p, &f, info);
             }
-            was = ready;
+            was = up;
             let next = Instant::now() + Duration::from_millis(100);
-            if ready {
+            if crate::events::readiness(&f, 1) != 0 {
                 std::thread::sleep(Duration::from_millis(10));
             } else {
                 crate::events::block_on(&f, 1, Some(next));

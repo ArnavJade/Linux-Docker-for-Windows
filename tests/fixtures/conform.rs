@@ -324,6 +324,26 @@ fn waits() {
     assert_eq!(sc(23, &[0, 0, 0, 0, tv.as_mut_ptr() as usize]), Ok(0));
     assert_eq!(tv, [0, 0]); // select writes back what is left
     assert_eq!(sc(23, &[usize::MAX, 0, 0, 0, tv.as_mut_ptr() as usize]), Err(EINVAL));
+    // ... but not with the personality STICKY_TIMEOUTS, pselect6 and ppoll neither
+    assert_eq!(sc(135, &[0x0400_0000]), Ok(0));
+    let (mut tv, mut ts) = ([0usize, 10_000], [0usize, 5_000_000]);
+    assert_eq!(sc(23, &[0, 0, 0, 0, tv.as_mut_ptr() as usize]), Ok(0));
+    assert_eq!(sc(270, &[0, 0, 0, 0, ts.as_mut_ptr() as usize, 0]), Ok(0));
+    assert_eq!(sc(271, &[0, 0, ts.as_mut_ptr() as usize, 0, 8]), Ok(0));
+    assert_eq!((tv, ts), ([0, 10_000], [0, 5_000_000]));
+    assert_eq!(sc(135, &[0]), Ok(0x0400_0000));
+    // timer slack: 0 sets the default, and a child's default is what its parent has
+    let slack = || sc(157, &[30]).unwrap();
+    let set = |v: usize| sc(157, &[29, v]);
+    let first = slack();
+    assert_eq!((set(70_000), slack()), (Ok(0), 70_000));
+    let st = child(|| {
+        assert_eq!((slack(), set(200)), (70_000, Ok(0)));
+        assert_eq!((slack(), set(0), slack()), (200, Ok(0), 70_000));
+        0
+    });
+    assert_eq!(st, 0);
+    assert_eq!((set(0), slack()), (Ok(0), first));
     let mut lim = [0usize; 2];
     sc(97, &[7, lim.as_mut_ptr() as usize]).unwrap();
     if lim[0] < 1 << 21 {

@@ -1,7 +1,8 @@
 //! Process-private futexes: one global wait-queue table keyed by guest address, plus 1 for
 //! FUTEX_PRIVATE_FLAG (`key`): a private wake does not reach a shared waiter, nor the reverse.
 //! The futex word is read under the table lock, so a waker that changes the word
-//! and then calls wake() can never be missed.
+//! and then calls wake() can never be missed. Words in shared memory (`Cross`) are waited for in
+//! the container's table instead (futex_shared.rs), except those of PI locks.
 use engine_abi::errno::*;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
@@ -36,24 +37,37 @@ pub fn key(addr: u64, private: bool) -> u64 {
 #[derive(Clone, Copy)]
 pub struct Cross {
     pub table: Option<&'static crate::futex_shared::Table>,
-    /// Offset of the word in its section.
-    pub offset: u64,
+    /// Of the word in that table.
+    pub key: u64,
+    /// In a file, which another container may have on a volume.
+    pub outside: bool,
 }
 
+/// How long a waiter sleeps before it looks whether another container changed the word.
+const OUTSIDE: Duration = Duration::from_millis(50);
+
 impl Cross {
-    /// Wakes the waiters in all processes if this one's were not enough (`woke` of `n`).
-    pub fn wake_more(cross: Option<Cross>, woke: u32, n: u32) -> u32 {
+    /// Wakes those that wait in the table if the ones here were not enough (`woke` of `n`).
+    pub fn wake_more(cross: Option<Cross>, woke: u32, n: u32, bitset: u32) -> u32 {
         match cross {
             Some(Cross {
                 table: Some(t),
-                offset,
-            }) if woke < n => woke + t.wake(offset).min(n - woke),
+                key,
+                ..
+            }) if woke < n => woke + t.wake_some(key, n - woke, bitset),
             _ => woke,
         }
     }
 
-    /// FUTEX_[CMP_]REQUEUE: this process woke and moved `ours` of its own waiters, of `n` to
-    /// wake and `n2` to move; the rest is for those of other processes.
+    /// Makes those that wait for a PI lock in other processes look at it.
+    pub fn wake_pi(cross: Option<Cross>) {
+        if let Some((t, c)) = cross.and_then(|c| Some((c.table?, c))) {
+            t.wake(c.key);
+        }
+    }
+
+    /// FUTEX_[CMP_]REQUEUE: `ours` were woken and moved here, of `n` to wake and `n2` to
+    /// move; the rest is for those in the table.
     pub fn requeue_more(
         cross: Option<Cross>,
         to: Option<Cross>,
@@ -66,13 +80,56 @@ impl Cross {
             (
                 Some(Cross {
                     table: Some(t),
-                    offset,
+                    key,
+                    ..
                 }),
                 Some(to),
-            ) => ours + t.requeue(offset, n - woke, to.offset, n2 - (ours - woke).min(n2)),
-            _ => Cross::wake_more(cross, ours, n.saturating_add(n2)),
+            ) => ours + t.requeue(key, n - woke, to.key, n2 - (ours - woke).min(n2)),
+            _ => Cross::wake_more(cross, ours, n.saturating_add(n2), !0),
         }
     }
+}
+
+/// FUTEX_WAIT[_BITSET] in the table.
+fn wait_cross(
+    slot: &crate::futex_shared::Entry,
+    c: Cross,
+    word: &AtomicU32,
+    val: u32,
+    deadline: Option<Instant>,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<(), i32> {
+    let changed = || word.load(Ordering::SeqCst) != val;
+    // A waker changes the word and then looks for us; one that has found us counted us.
+    if changed() && slot.leave_from(c.key) {
+        return Err(EAGAIN);
+    }
+    // A change seen in a look is given one look more: its waker may be about to come.
+    let mut seen = false;
+    while !slot.woken() {
+        let now = Instant::now();
+        let new = c.outside && changed();
+        let end = if deadline.is_some_and(|d| now >= d) {
+            Err(ETIMEDOUT)
+        } else if interrupted() {
+            Err(EINTR)
+        } else if new && seen {
+            Ok(()) // a permitted spurious wakeup
+        } else {
+            seen = new;
+            let look = if c.outside {
+                OUTSIDE
+            } else {
+                crate::waiter::LOOK
+            };
+            crate::waiter::sleep_or_look(&[slot.event()], deadline, Some(now + look));
+            continue;
+        };
+        if slot.leave() {
+            return end;
+        }
+    }
+    Ok(())
 }
 
 type Queues = HashMap<u64, VecDeque<Arc<Waiter>>>;
@@ -141,10 +198,14 @@ impl Futexes {
         cross: Option<Cross>,
         changed: &dyn Fn() -> bool,
     ) -> Result<bool, i32> {
-        let slot = cross.and_then(|c| c.table?.enter(c.offset));
-        // A waker in another container (a file on a volume) does not see our slot, and
-        // without a slot nobody does: look at the word as well.
-        let look = Duration::from_millis(if slot.is_some() { 50 } else { 2 });
+        // Who gets here without a PI lock found no slot: then nobody but its own process can
+        // wake it, and it looks at the word.
+        let slot = cross.filter(|_| w.pi).and_then(|c| c.table?.enter(c.key));
+        let look = if slot.is_some() {
+            OUTSIDE
+        } else {
+            Duration::from_millis(2)
+        };
         // A change seen first in a look is given one look more: its waker is about to come
         // and tells its caller how many it woke. Changed before we slept: go at once.
         let mut patience = 0;
@@ -187,8 +248,7 @@ impl Futexes {
 
     /// FUTEX_WAIT[_BITSET]. `word` must point at the (checked, mapped) futex word.
     /// When `interrupted` is true the wait ends with EINTR.
-    /// `cross`: the word is in shared memory. A wake-up from another process (or a change
-    /// of the word) ends the wait like a (permitted) spurious wakeup.
+    /// `cross`: the word is in shared memory.
     #[allow(clippy::too_many_arguments)]
     pub fn wait(
         &self,
@@ -202,6 +262,11 @@ impl Futexes {
     ) -> Result<(), i32> {
         if bitset == 0 {
             return Err(EINVAL);
+        }
+        if let Some(c) = cross
+            && let Some(slot) = c.table.and_then(|t| t.enter_futex(c.key, bitset))
+        {
+            return wait_cross(&slot, c, word, val, deadline, interrupted);
         }
         let w = {
             let mut q = self.q.lock().unwrap();
@@ -275,7 +340,8 @@ impl Futexes {
     }
 
     /// FUTEX_WAKE_OP: atomically `*word2 = op(*word2, oparg)`, wake `n` on `addr`
-    /// and, if `cmp(old, cmparg)` holds, `n2` on `addr2` (glibc <= 2.24 condvars).
+    /// and, if `cmp(old, cmparg)` holds, `n2` on `addr2` (glibc <= 2.24 condvars). How many
+    /// of `addr`, and of `addr2` if it came to that.
     pub fn wake_op(
         &self,
         addr: u64,
@@ -284,7 +350,7 @@ impl Futexes {
         word2: &AtomicU32,
         n2: u32,
         val3: u32,
-    ) -> Result<u32, i32> {
+    ) -> Result<(u32, Option<u32>), i32> {
         let (op, cmp) = ((val3 >> 28) & 7, (val3 >> 24) & 0xf);
         let mut oparg = (((val3 << 8) as i32) >> 20) as u32; // bits 12..24, signed
         let cmparg = ((val3 << 20) as i32) >> 20; // bits 0..12, signed
@@ -306,7 +372,7 @@ impl Futexes {
                 })
             })
             .unwrap() as i32;
-        let mut woke = wake_locked(&mut q, addr, n, !0)?;
+        let woke = wake_locked(&mut q, addr, n, !0)?;
         let hit = match cmp {
             0 => old == cmparg,
             1 => old != cmparg,
@@ -315,10 +381,10 @@ impl Futexes {
             4 => old > cmparg,
             _ => old >= cmparg,
         };
-        if hit {
-            woke += wake_locked(&mut q, addr2, n2, !0)?;
-        }
-        Ok(woke)
+        let more = hit
+            .then(|| wake_locked(&mut q, addr2, n2, !0))
+            .transpose()?;
+        Ok((woke, more))
     }
 
     /// FUTEX_LOCK_PI / TRYLOCK_PI (`try_only`): take the lock word for the calling
@@ -483,7 +549,7 @@ mod tests {
         let w2 = AtomicU32::new(5);
         // FUTEX_OP(SET, 1, CMP_GT, 4): *w2 = 1, wake addr2 if old > 4
         let op = (1 << 12) | (4 << 24) | 4;
-        assert_eq!(f.wake_op(1, 1, 2, &w2, 1, op), Ok(0));
+        assert_eq!(f.wake_op(1, 1, 2, &w2, 1, op), Ok((0, Some(0))));
         assert_eq!(w2.load(Ordering::SeqCst), 1);
         // ADD with OPARG_SHIFT: += 1 << 3
         let op = (8 << 28) | (1 << 28) | (3 << 12);
