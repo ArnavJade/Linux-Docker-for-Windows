@@ -52,7 +52,8 @@ jobs:
             echo "::$1 title=$2::$(sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"
           }
           iconv -f UTF-16 -t UTF-8 gate.txt > g.txt 2> /dev/null || cp gate.txt g.txt
-          sort -u g.txt .harness/logs/shard-*.txt .harness/logs/step-*.hangs 2> /dev/null | tr -d '\r\000' > all.txt
+          # (cat goes on without a file that is not there, sort does not)
+          cat g.txt .harness/logs/shard-*.txt .harness/logs/step-*.hangs 2> /dev/null | tr -d '\r\000' | sort -u > all.txt
           { grep '^FAIL' all.txt; cat .harness/logs/step-*.hangs | tr -d '\r'; } 2> /dev/null | cut -c1-150 | head -c 3800 | say error failed
           # where each part of the gate was when it ended
           tail -n 2 .harness/logs/shard-*.txt | tr -d '\r\000' | say notice "last steps"

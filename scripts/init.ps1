@@ -336,14 +336,16 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     Invoke-Expect 's4-tmpfs-fixture' '^tmpfs OK$' { & $wl run --tmpfs /q:size=1m --host-elf target/fixtures/tmpfs alpine:3.20 }
     Invoke-Expect 's4-storage-opt' '^full 8 0$' { & $wl run --storage-opt size=8m alpine:3.20 sh -c 'cat /dev/zero > /x; echo full $(df -m / | tail -1 | tr -s '' '' | cut -d '' '' -f 2,4)' }
     Invoke-Expect 's4-orphan-kill' '^orphans-0 ' {
-      $p = Start-Process -FilePath $wl -ArgumentList @('run', 'alpine:3.20', 'sh', '-c', '"for i in $(seq 10); do sleep 100 & done; sleep 100"') -PassThru -WindowStyle Hidden
+      # The pids inside are those of Windows. (Asking WMI for the children, Win32_Process, makes
+      # Windows open every process to read its memory, lsass.exe too: scanners report that.)
+      $out = '.harness/tmp/orphans.txt'
+      New-Item -ItemType Directory -Force .harness/tmp | Out-Null
+      $p = Start-Process -FilePath $wl -ArgumentList @('run', 'alpine:3.20', 'sh', '-c', '"for i in $(seq 10); do sleep 100 & echo $!; done; sleep 100"') -PassThru -WindowStyle Hidden -RedirectStandardOutput $out
       $kids = @()
       for ($i = 0; $i -lt 100 -and $kids.Count -lt 10; $i++) {
         Start-Sleep -Milliseconds 200
-        # (not Win32_Process: for that one Windows opens every process to read its memory, lsass.exe too)
-        $all = Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "Name like 'winlinux%'"
-        $kids = @(); $q = @($p.Id)
-        while ($q.Count) { $n = @($all | Where-Object { $q -contains $_.CreatingProcessID -and $_.IDProcess -ne $p.Id }); $q = @($n | ForEach-Object { [int]$_.IDProcess }); $kids += $q }
+        $kids = @(Get-Content $out -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+        $kids = @(Get-Process -Id $kids -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'winlinux*' } | ForEach-Object { $_.Id })
       }
       if ($kids.Count -lt 10) { "FAIL only $($kids.Count) descendants"; return }
       $sw = [Diagnostics.Stopwatch]::StartNew()
