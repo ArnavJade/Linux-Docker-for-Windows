@@ -1346,7 +1346,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             if s.dgram.unnamed.swap(false, Ordering::SeqCst) {
                 // Windows still has the name that Linux dropped with the peer
                 *s.bound.lock().unwrap() = None;
-                s.renew();
+                s.renew(0);
             }
             // shortcut: Winsock binds to no group's address; this socket also gets what is
             // sent to its port at the host's own addresses

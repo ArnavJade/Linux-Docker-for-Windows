@@ -8,6 +8,7 @@
 //! its parent reaps it or ends; `orphan` moves children to the nearest subreaper.
 use crate::Process;
 use engine_vfs::named::{CreateFileMappingW, OpenFileMappingW};
+use engine_vfs::peer;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::*;
@@ -155,20 +156,9 @@ fn put_bytes(dst: &[AtomicU8], src: &[u8]) -> usize {
 }
 
 pub(crate) fn alive(winpid: u32) -> bool {
-    // SAFETY: query-only handle, closed before return.
-    unsafe {
-        let h = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            0,
-            winpid,
-        );
-        if h.is_null() {
-            return false;
-        }
-        let live = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
-        CloseHandle(h);
-        live
-    }
+    let h = peer::open(winpid, peer::LOOK | peer::WAIT);
+    // SAFETY: a live handle.
+    h.is_some_and(|h| unsafe { WaitForSingleObject(h.0, 0) } == WAIT_TIMEOUT)
 }
 
 impl Slot {
@@ -861,15 +851,11 @@ fn cpu_ticks(winpid: u32) -> (u64, u64) {
         dwHighDateTime: 0,
     };
     let (mut c, mut e, mut k, mut u) = (z, z, z, z);
-    // SAFETY: query-only handle closed before return; out-pointers are locals.
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, winpid);
-        if h.is_null() {
-            return (0, 0);
-        }
-        GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
-        CloseHandle(h);
-    }
+    let Some(h) = peer::open(winpid, peer::LOOK) else {
+        return (0, 0);
+    };
+    // SAFETY: a live handle; out-pointers are locals.
+    unsafe { GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u) };
     let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 100_000;
     (t(u), t(k))
 }

@@ -336,6 +336,7 @@ fn connects() {
     let a = l.accept().unwrap();
     ok(unsafe { connect(n.0, [0u8; 16].as_ptr(), 16) });
     assert_eq!((n.state(), n.peer()), (CLOSE, -ENOTCONN));
+    assert_eq!((n.poll(ALL, 0), n.error()), (OUT | HUP | ERR, ECONNRESET));
     assert_eq!(a.recv(0), -ECONNRESET);
     assert_eq!(n.connect(p), -EINPROGRESS);
     assert_eq!(n.poll(OUT, 5000), OUT);
@@ -387,8 +388,29 @@ fn full_queue() {
         let n = Fd::new(STREAM | NONBLOCK);
         assert_eq!(n.connect(p), -EINPROGRESS);
         ok(n.shutdown(how));
-        assert_eq!((n.state(), n.poll(ALL, 0)), (CLOSE, OUT | HUP));
+        assert_eq!((n.state(), n.poll(ALL, 0)), (CLOSE, OUT | HUP | ERR));
+        // the attempt was reset: told once, by whatever asks first
+        let told = match how {
+            RD => n.recv(0),
+            WR => n.send(1),
+            _ => -n.error(),
+        };
+        assert_eq!((told, n.poll(ALL, 0)), (-ECONNRESET, OUT | HUP));
+        assert_eq!((n.recv(0), n.send(1)), (-ENOTCONN, -EPIPE));
     }
+    // so does connect() to AF_UNSPEC, and a new attempt forgets the error
+    let n = Fd::new(STREAM | NONBLOCK);
+    for _ in 0..2 {
+        assert_eq!(n.connect(p), -EINPROGRESS);
+        ok(unsafe { connect(n.0, [0u8; 16].as_ptr(), 16) });
+        assert_eq!(n.poll(ALL, 0), OUT | HUP | ERR);
+    }
+    assert_eq!((n.connect(p), n.error()), (-EINPROGRESS, 0));
+    // a blocked connect() says it too
+    let n = Fd::new(STREAM);
+    let end = || ok(n.shutdown(RDWR));
+    assert_eq!(blocked(|| n.connect(p), end), -ECONNRESET);
+    assert_eq!((n.error(), n.recv(0)), (0, -ENOTCONN));
     let n = Fd::new(STREAM | NONBLOCK);
     assert_eq!(n.connect(p), -EINPROGRESS);
     drop(l);
@@ -527,6 +549,15 @@ fn left_names() {
     assert_eq!(d.connect(p), -99); // EADDRNOTAVAIL
 }
 
+/// Was the kernel built with IPv6?
+fn has_v6() -> bool {
+    let s = r(unsafe { socket(10, DGRAM, 0) });
+    if s >= 0 {
+        drop(Fd(s));
+    }
+    s != -97
+}
+
 /// Options: checks, limits, what reads back.
 fn options() {
     // (level, name, set, result of that, reads back)
@@ -564,7 +595,12 @@ fn options() {
     assert_eq!((s.set(6, 2, 10), s.set(6, 2, 75000)), (-EINVAL, -EINVAL)); // TCP_MAXSEG
     assert_eq!(s.set(1, 27, 0), -2); // SO_DETACH_FILTER: there is none
     let name = |n: &[u8]| r(unsafe { setsockopt(s.0, 6, 13, n.as_ptr(), n.len() as u32) });
-    assert_eq!((name(b"nosuchcc"), name(b"cubic"), name(b"reno")), (-2, 0, 0));
+    assert_eq!((name(b"nosuchcc"), name(b"reno")), (-2, 0));
+    // where the default is another one, cubic takes CAP_NET_ADMIN
+    let list = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_allowed_congestion_control");
+    if list.is_err() || list.is_ok_and(|l| l.contains("cubic")) {
+        assert_eq!(name(b"cubic"), 0);
+    }
     assert_eq!(s.set(0, 35, 0x0101_01e0), -71); // no groups for TCP: EPROTO
 
     let u = Fd::new(DGRAM);
@@ -578,9 +614,9 @@ fn options() {
     ok(unsafe { setsockopt(u.0, 0, 1, v.as_ptr(), 0) });
     assert_eq!(u.get(0, 1), 0);
 
-    let six = Fd(ok(unsafe { socket(10, DGRAM, 0) }));
-    same(
-        &six,
+    let six = if has_v6() { Some(Fd(ok(unsafe { socket(10, DGRAM, 0) }))) } else { None };
+    six.iter().for_each(|six| same(
+        six,
         &[
             (41, 16, 9, 0, 9), // IPV6_UNICAST_HOPS
             (41, 16, 256, -EINVAL, 9),
@@ -590,7 +626,7 @@ fn options() {
             (41, 67, 256, -EINVAL, 0xc0),
             (41, 67, -1, 0, 0),
         ],
-    );
+    ));
 
     // TCP_MAXSEG counts when the connection is made
     let (l, p) = listener(5);
@@ -625,6 +661,9 @@ fn options() {
 
 /// Addresses that do not fit the socket. IPv6 may be off: then only what needs no address.
 fn families() {
+    if !has_v6() {
+        return;
+    }
     let four = |port: u16| sa(port).to_vec();
     let six = |last: &[u8], port: u16| {
         let mut a = vec![0u8; 28];
@@ -830,6 +869,18 @@ fn control() {
     assert_eq!((c.len(), c[0].0, c[0].1, c[0].2.len()), (1, 1, 29, 16));
     assert!(i64::from_ne_bytes(c[0].2[..8].try_into().unwrap()) > 1_700_000_000);
 
+    // TCP_INQ: what is left to read
+    let (c, a) = pair();
+    ok(a.set(6, 36, 1));
+    ok(c.send(600));
+    while a.recv(2 | DONTWAIT) < 600 {
+        nap(1);
+    }
+    assert_eq!(take(&a, 200, 0), (512, 0, vec![(6, 36, int(88))]));
+    if !has_v6() {
+        return;
+    }
+
     // IPv6 sockets, reached by both families
     let a = Fd(ok(unsafe { socket(10, DGRAM, 0) }));
     let mut any = [0u8; 28];
@@ -858,15 +909,6 @@ fn control() {
         let want = vec![(41, 50, info), (41, 52, int(42)), (41, 67, int(0x20))];
         assert_eq!(take(&a, 200, 0), (3, 0, want));
     }
-
-    // TCP_INQ: what is left to read
-    let (c, a) = pair();
-    ok(a.set(6, 36, 1));
-    ok(c.send(600));
-    while a.recv(2 | DONTWAIT) < 600 {
-        nap(1);
-    }
-    assert_eq!(take(&a, 200, 0), (512, 0, vec![(6, 36, int(88))]));
 }
 
 /// SO_REUSEADDR and SO_REUSEPORT share a UDP port only with their like.
@@ -909,6 +951,9 @@ fn sharing() {
 fn multicast() {
     // every host is in the all-hosts groups
     for (file, group) in [("igmp", "010000E0"), ("igmp6", "ff020000000000000000000000000001")] {
+        if file == "igmp6" && !has_v6() {
+            continue;
+        }
         let s = std::fs::read_to_string(format!("/proc/net/{file}")).unwrap();
         assert!(s.contains(group), "{file}: {s}");
     }

@@ -10,6 +10,7 @@ use engine_vfs::named::{CreateFileMappingW, CreateMutexW, OpenFileMappingW};
 
 use crate::{Cred, Process, R};
 use engine_abi::errno::*;
+use engine_vfs::peer;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
@@ -144,13 +145,11 @@ pub(crate) fn keep(h: HANDLE) -> usize {
         return 0;
     };
     let mut there: HANDLE = std::ptr::null_mut();
-    // SAFETY: duplicates our own handle into the process we open and close here.
-    unsafe {
-        let to = OpenProcess(PROCESS_DUP_HANDLE, 0, init.winpid);
-        if !to.is_null() {
+    if let Some(to) = peer::open(init.winpid, peer::HANDLES) {
+        // SAFETY: duplicates our own handle into a process we hold.
+        unsafe {
             let me = GetCurrentProcess();
-            DuplicateHandle(me, h, to, &mut there, 0, 0, DUPLICATE_SAME_ACCESS);
-            CloseHandle(to);
+            DuplicateHandle(me, h, to.0, &mut there, 0, 0, DUPLICATE_SAME_ACCESS);
         }
     }
     there as usize
@@ -161,16 +160,15 @@ pub(crate) fn unkeep(there: usize) {
     let Some(init) = crate::proctab::get(1).filter(|_| there != 0) else {
         return;
     };
+    let Some(from) = peer::open(init.winpid, peer::HANDLES) else {
+        return;
+    };
     // SAFETY: closes the handle in init that `keep` made for this object, and ours.
     unsafe {
-        let from = OpenProcess(PROCESS_DUP_HANDLE, 0, init.winpid);
-        if !from.is_null() {
-            let (me, mut h) = (GetCurrentProcess(), std::ptr::null_mut());
-            let how = DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS;
-            if DuplicateHandle(from, there as _, me, &mut h, 0, 0, how) != 0 {
-                CloseHandle(h);
-            }
-            CloseHandle(from);
+        let (me, mut h) = (GetCurrentProcess(), std::ptr::null_mut());
+        let how = DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS;
+        if DuplicateHandle(from.0, there as _, me, &mut h, 0, 0, how) != 0 {
+            CloseHandle(h);
         }
     }
 }

@@ -56,6 +56,7 @@ mod udp;
 pub mod unix;
 pub mod vfs;
 pub mod waiter;
+mod window;
 mod xattr;
 
 use engine_abi::KSigaction;

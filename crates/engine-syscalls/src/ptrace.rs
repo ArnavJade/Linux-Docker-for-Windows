@@ -15,6 +15,7 @@ use engine_abi::errno::*;
 use engine_cpu::ThreadCtx;
 use engine_cpu::cpu::{Kick, XSAVE_SIZE, interrupt, xsave_size};
 use engine_vfs::named::{CreateEventW, CreateFileMappingW, OpenEventW, OpenFileMappingW};
+use engine_vfs::peer;
 use std::cell::{Cell, UnsafeCell};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -342,18 +343,14 @@ fn watch_tracer(p: &Arc<Process>, tracer: u32) {
     let Some(i) = proctab::get(tracer) else {
         return;
     };
-    // SAFETY: plain OpenProcess on a winpid of the process table.
-    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, i.winpid) } as usize;
-    if h == 0 {
+    let Some(h) = peer::open(i.winpid, peer::WAIT) else {
         return;
-    }
+    };
     let weak = Arc::downgrade(p);
     std::thread::spawn(move || {
-        // SAFETY: opened above and closed here only.
-        unsafe {
-            WaitForSingleObject(h as _, INFINITE);
-            CloseHandle(h as _);
-        }
+        let h = h; // all of it, not the bare handle
+        // SAFETY: a live handle.
+        unsafe { WaitForSingleObject(h.0, INFINITE) };
         let Some(p) = weak.upgrade() else { return };
         let ours = |l: &Arc<Link>| l.sh().tracer.load(SeqCst) == tracer;
         let links: Vec<_> = (p.gthreads.lock().unwrap().values())
@@ -533,7 +530,7 @@ impl Process {
         if mine().is_some_and(|l| l.sh().mode.load(SeqCst) == STEP) {
             // a step over a system call ends behind it
             let info = SigInfo {
-                code: 2, // TRAP_TRACE
+                code: 1, // TRAP_BRKPT, unlike the other steps
                 addr: ctx.regs.rip,
                 ..SigInfo::user(SIGTRAP, 0)
             };
@@ -714,12 +711,8 @@ static TRACEES: Mutex<BTreeMap<u32, Arc<Tracee>>> = Mutex::new(BTreeMap::new());
 fn take(p: &Arc<Process>, tid: u32, link: Link) -> R<()> {
     let tgid = link.sh().tgid.load(SeqCst);
     let i = proctab::get(tgid).ok_or(ESRCH)?;
-    let access = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
-    // SAFETY: plain OpenProcess on a winpid of the process table.
-    let proc = unsafe { OpenProcess(access, 0, i.winpid) } as usize;
-    if proc == 0 {
-        return Err(ESRCH);
-    }
+    let proc = peer::open(i.winpid, peer::LOOK | peer::WAIT).ok_or(ESRCH)?;
+    let proc = proc.into_raw() as usize;
     let t = Arc::new(Tracee { link, tgid, proc });
     let first = {
         let mut all = TRACEES.lock().unwrap();
@@ -1081,39 +1074,34 @@ pub fn call(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
 /// shortcut: where the tracee shows a file of the image, a child it forks later sees the
 /// file's bytes again; send such pages in fork.rs when a debugger needs them there.
 fn poke(p: &Process, pid: u32, addr: u64, b: &[u8]) -> R<()> {
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        FlushInstructionCache, WriteProcessMemory,
+    crate::procself::may_touch(p, pid)?;
+    crate::procask::poke(&p.hostname, pid, addr, b).map_err(|e| if e == EIO { EIO } else { ESRCH })
+}
+
+/// `poke` in the tracee, whose guest threads are stopped; on its listener thread.
+pub(crate) fn poked(p: &Process, addr: u64, b: &[u8]) -> R<()> {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    if !p.mem.check(addr, b.len() as u64, 0) {
+        return Err(EIO);
+    }
+    let put = || {
+        // SAFETY: `b` is readable; faults at the destination are caught.
+        unsafe { engine_cpu::cpu::copy_guest(addr as *mut u8, b.as_ptr(), b.len()) }
     };
-    let access = PROCESS_VM_WRITE | PROCESS_VM_OPERATION;
-    let done = crate::procself::with_process(p, pid, access, |h| {
-        let put = || {
-            // SAFETY: `b` is readable; the destination is checked by the OS.
-            0 != unsafe {
-                WriteProcessMemory(
-                    h,
-                    addr as _,
-                    b.as_ptr().cast(),
-                    b.len(),
-                    std::ptr::null_mut(),
-                )
-            }
-        };
-        let mut old = 0;
-        // SAFETY: changes the protection of guest pages of a stopped tracee, and back.
-        unsafe {
-            // the second for pages shown from a file: they become the tracee's own
-            let done = put()
-                || [PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY]
-                    .iter()
-                    .any(|&prot| VirtualProtectEx(h, addr as _, b.len(), prot, &mut old) != 0)
-                    && {
-                        let r = put();
-                        VirtualProtectEx(h, addr as _, b.len(), old, &mut old);
-                        r
-                    };
-            FlushInstructionCache(h, addr as _, b.len());
-            done
-        }
-    })?;
-    if done { Ok(()) } else { Err(EIO) }
+    let mut old = 0;
+    // SAFETY: changes the protection of guest pages of ours, checked above, and back.
+    unsafe {
+        // the second for pages shown from a file: they become our own
+        let done = put()
+            || [PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY]
+                .iter()
+                .any(|&prot| VirtualProtect(addr as _, b.len(), prot, &mut old) != 0)
+                && {
+                    let r = put();
+                    VirtualProtect(addr as _, b.len(), old, &mut old);
+                    r
+                };
+        FlushInstructionCache(GetCurrentProcess(), addr as _, b.len());
+        if done { Ok(()) } else { Err(EIO) }
+    }
 }

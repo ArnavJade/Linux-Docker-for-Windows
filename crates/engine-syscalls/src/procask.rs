@@ -1,14 +1,17 @@
 //! /proc/<pid>/{maps,smaps,auxv,fd,fdinfo,task} and prlimit64 of another process: only that
-//! one knows, so its mailbox listener is asked. The question and the answer are in a section of the one
+//! one knows, so its mailbox listener is asked. So it is for its memory (/proc/<pid>/mem,
+//! process_vm_readv, ptrace): no process of ours opens another one to read or write there
+//! (D159), and the owner knows which pages are the guest's. The question and the answer are in a section of the one
 //! who asks, `Local\winlinux-ask-<container>-<number>`.
 use crate::vfs::OpenFile;
 use crate::vfs::VNode;
-use crate::{Process, R};
+use crate::{Process, R, guest};
 use engine_abi::Rlimit;
 use engine_abi::errno::*;
+use engine_abi::flags::{PROT_READ, PROT_WRITE};
 use engine_vfs::named::{CreateEventW, CreateFileMappingW, OpenEventW, OpenFileMappingW};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::*;
@@ -25,6 +28,9 @@ struct Page {
     sec: HANDLE,
     done: HANDLE,
 }
+
+// SAFETY: one thread at a time has it, and its handles and view belong to the process.
+unsafe impl Send for Page {}
 
 impl Drop for Page {
     fn drop(&mut self) {
@@ -102,16 +108,88 @@ impl Page {
 
 /// Question `kind` with its bytes to process `pid`; the answer's kind and bytes.
 fn question(host: &[u8], pid: u32, kind: u32, b: &[u8]) -> R<(u32, Vec<u8>)> {
+    /// Pages that are free, with their ids: a debugger asks for 8 bytes, thousands of times.
+    static FREE: Mutex<Vec<(u64, Page)>> = Mutex::new(Vec::new());
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let id = (std::process::id() as u64) << 32 | NEXT.fetch_add(1, SeqCst) as u64;
-    let page = Page::open(host, id, true).ok_or(ENOMEM)?;
+    let free = FREE.lock().unwrap().pop();
+    let (id, page) = match free {
+        Some(f) => f,
+        None => {
+            let id = (std::process::id() as u64) << 32 | NEXT.fetch_add(1, SeqCst) as u64;
+            (id, Page::open(host, id, true).ok_or(ENOMEM)?)
+        }
+    };
     page.put(kind, b);
     crate::sigbox::ask(host, pid, id)?;
     // SAFETY: a live event handle.
     if unsafe { WaitForSingleObject(page.done, PATIENCE_MS) } != WAIT_OBJECT_0 {
-        return Err(ENOENT);
+        return Err(ENOENT); // and never use this page again: the answer may still come
     }
-    Ok(page.take())
+    let answer = page.take();
+    let mut free = FREE.lock().unwrap();
+    if free.len() < 4 {
+        free.push((id, page));
+    }
+    Ok(answer)
+}
+
+/// Bytes of memory in one question.
+pub const MOST: usize = ROOM - (1 << 16);
+
+fn memory(host: &[u8], pid: u32, kind: u32, a: &[&[u8]]) -> R<Vec<u8>> {
+    match question(host, pid, kind, &a.concat())? {
+        (0, b) => Ok(b),
+        (e, _) => Err(e as i32),
+    }
+}
+
+/// Memory of process `pid` from `addr` on, up to its first hole; at most `MOST` bytes.
+pub fn read(host: &[u8], pid: u32, addr: u64, len: usize) -> R<Vec<u8>> {
+    let len = (len.min(MOST) as u64).to_le_bytes();
+    memory(host, pid, READ, &[&addr.to_le_bytes(), &len])
+}
+
+fn put(host: &[u8], pid: u32, kind: u32, addr: u64, b: &[u8]) -> R<usize> {
+    let b = &b[..b.len().min(MOST)];
+    let n = memory(host, pid, kind, &[&addr.to_le_bytes(), b])?;
+    Ok(<[u8; 8]>::try_from(n).map_or(0, u64::from_le_bytes) as usize)
+}
+
+/// Writes `b` (its first `MOST` bytes) up to the first page that the process could not write
+/// itself; how many bytes there were.
+pub fn write(host: &[u8], pid: u32, addr: u64, b: &[u8]) -> R<usize> {
+    put(host, pid, WRITE, addr, b)
+}
+
+/// PTRACE_POKE: all of `b` or nothing, to read-only pages as well.
+pub fn poke(host: &[u8], pid: u32, addr: u64, b: &[u8]) -> R<()> {
+    put(host, pid, POKE, addr, b).map(drop)
+}
+
+/// See `fork::take_back`.
+pub fn give_back(host: &[u8], pid: u32, addr: u64, b: &[u8]) -> R<()> {
+    put(host, pid, GIVE_BACK, addr, b).map(drop)
+}
+
+/// The answer's kind is an errno.
+fn answer_memory(p: &Process, kind: u32, q: &[u8]) -> R<Vec<u8>> {
+    let (addr, q) = q.split_first_chunk::<8>().ok_or(EINVAL)?;
+    let addr = u64::from_le_bytes(*addr);
+    let mut n = q.len();
+    match kind {
+        READ => {
+            let len = <[u8; 8]>::try_from(q).map_or(0, u64::from_le_bytes) as usize;
+            let n = guest::usable(&p.mem, addr, len.min(MOST), PROT_READ).unwrap_or(0);
+            return Ok(guest::copy(&p.mem, addr, n).unwrap_or_default());
+        }
+        WRITE => {
+            n = guest::usable(&p.mem, addr, n, PROT_WRITE).unwrap_or(0);
+            n = guest::write(&p.mem, addr, &q[..n]).map_or(0, |_| n);
+        }
+        POKE => crate::ptrace::poked(p, addr, q)?,
+        _ => crate::fork::take_back(p, addr, q),
+    }
+    Ok((n as u64).to_le_bytes().to_vec())
 }
 
 /// Question: /proc/<pid>/<path>.
@@ -122,9 +200,15 @@ const LIMIT: u32 = 1;
 /// Question: open file {fd}. The answer's kind is an errno, its bytes our Windows pid and the
 /// file as SCM_RIGHTS sends one.
 const FILE: u32 = 2;
+/// Questions about memory, {address} and {length} or the bytes: see `read`, `write`, `poke`
+/// and `give_back`.
+const READ: u32 = 3;
+const WRITE: u32 = 4;
+const POKE: u32 = 5;
+const GIVE_BACK: u32 = 6;
 /// Question: which open file description is {fd}? The answer's kind is an errno, its bytes a
 /// number that no other description has.
-const WHICH: u32 = 3;
+const WHICH: u32 = 7;
 
 /// Process `pid`'s open file `fd`, the same open file description.
 pub fn file(p: &Process, pid: u32, fd: u64) -> R<Arc<OpenFile>> {
@@ -262,6 +346,10 @@ pub fn answer(p: &Arc<Process>, id: u64) {
     let (kind, b) = match kind {
         LIMIT => answer_limit(p, &b),
         FILE => answer_file(p, &b),
+        READ..=GIVE_BACK => match answer_memory(p, kind, &b) {
+            Ok(b) => (0, b),
+            Err(e) => (e as u32, vec![]),
+        },
         WHICH => match <[u8; 8]>::try_from(b).map(|b| p.fd(u64::from_le_bytes(b))) {
             Ok(Ok(f)) => (0, f.lock.id().to_le_bytes().to_vec()),
             Ok(Err(e)) => (e as u32, vec![]),

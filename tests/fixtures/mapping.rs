@@ -425,6 +425,8 @@ fn huge() {
         assert_eq!((st, at(mid + 1).read()), (0, 0));
         assert_eq!(mprotect(a, pages, R), 0);
         assert_eq!((at(mid).read(), at(40000).read()), (9, 0));
+        // with a core dump handler in core_pattern, Linux would look at every page of it
+        assert_eq!(madvise(a, pages, 16), 0); // MADV_DONTDUMP
         assert_eq!(child(|| at(50000).write(1)), SIGSEGV);
         assert_eq!(mprotect(a, pages, RW), 0);
         assert_eq!(sys(28, [a, pages * PG, 4, 0, 0, 0]), 0); // MADV_DONTNEED
