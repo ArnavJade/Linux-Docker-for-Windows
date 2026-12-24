@@ -130,7 +130,9 @@ impl Layer {
             && db.get().is_none()
         {
             // a second thread may do the same now: the file is only read, and one of the two goes
-            let _ = db.set(ReadOnlyDatabase::open(path).map_err(dberr)?);
+            let file = Unchanging(FileBackend::new(std::fs::File::open(path)?));
+            let new = Builder::new().open_read_only_with_backend(file);
+            let _ = db.set(new.map_err(dberr)?);
         }
         Ok(())
     }
@@ -485,6 +487,51 @@ impl redb::StorageBackend for WriteThrough {
     }
     fn query_lock_range(&self, s: Bd, e: Bd) -> B<bool> {
         self.0.query_lock_range(s, e)
+    }
+}
+
+/// The file of an image layer. Nobody ever writes to it (it is made under another name), so
+/// nobody has to be kept out. redb's locks did that all the same: a process that `docker
+/// pause` froze while it had one stopped every container with a layer of that image.
+#[derive(Debug)]
+struct Unchanging(FileBackend);
+
+impl redb::StorageBackend for Unchanging {
+    fn len(&self) -> B<u64> {
+        self.0.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> B<()> {
+        self.0.read(offset, out)
+    }
+    fn set_len(&self, _: u64) -> B<()> {
+        Err(redb::BackendError::Unsupported)
+    }
+    fn sync_data(&self) -> B<()> {
+        Ok(())
+    }
+    fn write(&self, _: u64, _: &[u8]) -> B<()> {
+        Err(redb::BackendError::Unsupported)
+    }
+    fn close(&self) -> B<()> {
+        self.0.close()
+    }
+    fn try_lock_range(&self, _: Bd, _: Bd) -> B<bool> {
+        Ok(true)
+    }
+    fn try_lock_shared_range(&self, _: Bd, _: Bd) -> B<bool> {
+        Ok(true)
+    }
+    fn lock_range(&self, _: Bd, _: Bd) -> B<()> {
+        Ok(())
+    }
+    fn lock_shared_range(&self, _: Bd, _: Bd) -> B<()> {
+        Ok(())
+    }
+    fn unlock_range(&self, _: Bd, _: Bd) -> B<()> {
+        Ok(())
+    }
+    fn query_lock_range(&self, _: Bd, _: Bd) -> B<bool> {
+        Ok(false)
     }
 }
 

@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D160, F129.
+> `docs/HANDOFF-archive.md`. Next free numbers: D161, F131.
 
 ## 1. Goal
 

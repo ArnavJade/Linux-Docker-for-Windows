@@ -401,7 +401,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       # initdb chowns and chmods its data directory; the rows outlive the container
       Invoke-Expect 's5-cli-volume-postgres' '^sum-5050$' {
         Dk rm -f gatepg 2>$null; Dk volume rm -f gatepg 2>$null
-        $up = 'for i in $(seq 60); do pg_isready -qh 127.0.0.1 -U postgres && break; sleep 0.5; done;'
+        $up = 'for i in $(seq 240); do pg_isready -qh 127.0.0.1 -U postgres && break; sleep 0.5; done;'
         foreach ($sql in 'create table t as select generate_series(1,100) n', 'select $$sum-$$||sum(n) from t') {
           Dk run -d --name gatepg -e POSTGRES_PASSWORD=x -v gatepg:/var/lib/postgresql/data postgres:16-alpine | Out-Null
           Dk exec gatepg sh -c "$up psql -U postgres -Atc '$sql'"
@@ -467,15 +467,15 @@ services:
     networks: {default: {aliases: [site]}}
   db:
     image: alpine:3.20
-    command: sh -c 'echo db-up; sleep 120'
+    command: sh -c 'echo db-up; sleep 600'
     volumes: ["data:/data"]
 volumes: {data: {}}
 '@
       function Dc { & $wl run -v "${cd}:/work" -w /work -e DOCKER_HOST=tcp://127.0.0.1:23750 docker:cli docker compose @args }
-      Invoke-Expect 's5-cli-compose-up' 'db-up' { Dc up -d; Dc ps --format '{{.Service}} {{.State}}'; Dc logs db }
+      Invoke-Expect 's5-cli-compose-up' 'db-up' { Dc up -d; Dc ps --format '{{.Service}} {{.State}}'; Dc exec db true; for ($i = 0; $i -lt 30 -and -not ($l = Dc logs db); $i++) { Start-Sleep 1 }; $l }
       # service name + alias via the embedded DNS, the published port, a port already taken
       Invoke-Expect 's5-cli-compose-net' '^net-1-1-1-1$' {
-        $r = Dc exec db sh -c 'sleep 1; for h in web site; do wget -qO- http://$h/ | grep -c .title.Welcome; done'
+        $r = Dc exec db sh -c 'for i in $(seq 60); do wget -qO- http://web/ > /dev/null 2>&1 && break; sleep 1; done; for h in web site; do wget -qO- http://$h/ | grep -c .title.Welcome; done'
         $p = @(curl.exe -s --retry 10 --retry-connrefused http://127.0.0.1:28095/ | Select-String '<title>Welcome').Count
         $t = @(Dk run --rm -p 28095:80 alpine:3.20 true 2>&1 | Select-String 'already allocated').Count
         $global:LASTEXITCODE = 0

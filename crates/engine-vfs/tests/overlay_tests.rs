@@ -1210,3 +1210,44 @@ fn hard_link_to_a_lower_layer() {
         .find(|e| e.header().entry_type().is_hard_link());
     assert_eq!(link.unwrap().link_name_bytes().unwrap().as_ref(), b"d/a");
 }
+
+/// A process of a paused container may have a lock on the file of an image layer: others who
+/// read the layer do not wait for it.
+#[test]
+fn image_layers_are_read_without_locks() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+    let db = std::env::temp_dir().join(format!("winlinux-nolock-{}.redb", std::process::id()));
+    drop(Layer::open_rw(&db, None).unwrap());
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&db)
+        .unwrap();
+    // redb's lock bytes are from 1 << 62 on
+    // SAFETY: a live handle, and a zeroed OVERLAPPED with the offset.
+    unsafe {
+        let mut at: windows_sys::Win32::System::IO::OVERLAPPED = std::mem::zeroed();
+        at.Anonymous.Anonymous.OffsetHigh = 1 << 30;
+        let ok = LockFileEx(
+            f.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1024,
+            0,
+            &mut at,
+        );
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = db.clone();
+    std::thread::spawn(move || {
+        let l = Layer::open_ro(&path).unwrap();
+        tx.send(l.inode(engine_vfs::layer::ROOT_INO).unwrap())
+            .unwrap();
+    });
+    let root = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(root.expect("waits for the lock").is_some());
+    drop(f);
+    std::fs::remove_file(&db).unwrap();
+}

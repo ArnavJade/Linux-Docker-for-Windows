@@ -668,8 +668,7 @@ pub fn install_handler() {
 /// SET_CONTEXT access, and `ctx` the ThreadCtx it runs (or null if none yet).
 pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
     use windows_sys::Win32::System::Threading::{
-        ResumeThread, SetThreadPriority, SuspendThread, THREAD_PRIORITY_HIGHEST,
-        THREAD_PRIORITY_NORMAL,
+        SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
     };
     if ctx.is_null() {
         return Kick::InHost;
@@ -678,14 +677,40 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
     if let Some(a) = unsafe { (*ctx).a64.as_deref() } {
         return a.interrupt();
     }
+    // SAFETY: the contract of both.
+    unsafe {
+        // Windows suspends a thread that waits for a processor only once it runs again: with
+        // more busy threads than processors that took 11 ms of the one who asks.
+        SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+        let mut tries = 0;
+        let r = loop {
+            let r = stop_at_guest_code(thread, ctx);
+            tries += 1;
+            if r != Kick::Retry || tries == 50 {
+                break r;
+            }
+            // It is out of a stub after a few instructions. With its normal priority it might
+            // not come to run them for a long time, and the caller gives up at some point.
+            for _ in 0..500 {
+                std::hint::spin_loop();
+            }
+        };
+        // guest threads have no other; what we read could be from another `interrupt`
+        SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+        r
+    }
+}
+
+/// One attempt of `interrupt`.
+/// # Safety
+/// As for `interrupt`; `ctx` is not null.
+unsafe fn stop_at_guest_code(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
+    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
     // SAFETY: per the contract; the thread is suspended between Suspend and Resume,
     // and GetThreadContext waits until the suspension has taken effect. While a
     // thread runs guest code the host never touches its ctx.regs, so writing rip/r11
     // there is race-free.
     unsafe {
-        // Windows suspends a thread that waits for a processor only once it runs again: with
-        // more busy threads than processors that took 11 ms of the one who asks.
-        SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
         if SuspendThread(thread) == u32::MAX {
             return Kick::InHost;
         }
@@ -716,8 +741,6 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
             }
         };
         ResumeThread(thread);
-        // guest threads have no other; what we read could be from another `interrupt`
-        SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
         r
     }
 }
