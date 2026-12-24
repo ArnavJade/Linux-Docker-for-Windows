@@ -1381,7 +1381,10 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 addr[..2].copy_from_slice(&WIN_AF_INET6.to_le_bytes());
                 addr[23] = 1;
             }
-            if s.left_behind(&addr) {
+            let alone = s.ty == 1
+                && crate::bridge::net().is_none()
+                && s.flag(crate::sockopt::SOL_SOCKET, 15) == 0;
+            if s.left_behind(&addr) || alone && crate::procfs::clashes(&addr) {
                 return Err(EADDRINUSE);
             }
             let side = Side::of(&asked);

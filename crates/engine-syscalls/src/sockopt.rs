@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::Ordering::Relaxed;
 use windows_sys::Win32::Networking::WinSock as ws;
 
-const SOL_SOCKET: u32 = 1;
+pub(crate) const SOL_SOCKET: u32 = 1;
 const IP: u32 = 0;
 const TCP: u32 = 6;
 const UDP: u32 = 17;
