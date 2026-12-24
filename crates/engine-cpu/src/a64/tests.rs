@@ -1561,3 +1561,29 @@ fn compiled_forms_do_what_the_interpreter_does() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Flags that only the guest's operation raises, and an unsigned zero that is positive.
+#[test]
+fn no_flags_from_the_host_s_own_instructions() {
+    let host = super::mxcsr_get();
+    let run = |word: u32, fpcr: u32, x1: u64, d1: u64| {
+        let mut r = Regs {
+            fpcr,
+            ..Default::default()
+        };
+        r.x[1] = x1;
+        (r.v[1], r.v[2]) = (d1 as u128, d1 as u128);
+        super::mxcsr_set(fp::mxcsr(fpcr));
+        step(&mut r, word);
+        let flags = fp::flags_of(super::mxcsr_get()) | r.fpsr;
+        super::mxcsr_set(host);
+        (r.x[0], r.v[0] as u64, flags)
+    };
+    // fmul d0, d1, d2 of doubles whose low halves look like signalling NaNs
+    let d = 0x3ff0_0000_7f80_0001;
+    assert_eq!(run(0x1e62_0820, 0, 0, d).2 & fp::IOC, 0);
+    // fcvtzu x0, d1 of 1.0 is exact
+    assert_eq!(run(0x9e79_0020, 0, 0, 1.0f64.to_bits()), (1, 0, 0));
+    // ucvtf d0, x1 of zero, rounding down
+    assert_eq!(run(0x9e63_0020, 2 << 22, 0, 0).1, 0);
+}
