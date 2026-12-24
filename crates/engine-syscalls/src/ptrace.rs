@@ -533,7 +533,7 @@ impl Process {
         if mine().is_some_and(|l| l.sh().mode.load(SeqCst) == STEP) {
             // a step over a system call ends behind it
             let info = SigInfo {
-                code: 2, // TRAP_TRACE
+                code: 1, // TRAP_BRKPT, unlike the other steps
                 addr: ctx.regs.rip,
                 ..SigInfo::user(SIGTRAP, 0)
             };
