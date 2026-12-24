@@ -354,7 +354,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
   }
   # the real docker CLI (Linux, runs inside winlinux) drives the daemon below
   if ($Stage -ge 5) { Invoke-Step 'pull-docker-cli' { & $wl pull docker:cli } }
-  if ($Stage -ge 5 -and -not (Test-Skip 's5-')) {
+  if ($Stage -ge 5 -and -not (Test-Skip 's5-') -and (-not $env:GATE_ONLY -or $env:GATE_ONLY -like '*s5-*')) {
     # S5-01: Docker Engine API daemon. Integration tests (ephemeral port, own state dir) + curl on a real port.
     # cargo does not rebuild target/debug/winlinux.exe for this package's tests: use the gate's build
     $env:WINLINUX_EXE = $wl
@@ -367,7 +367,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       # PS 5.1 strips embedded double quotes from native args: send the JSON from a file
       $body = Join-Path $root '.harness/tmp/s5-create.json'
       Set-Content -Path $body -Encoding ascii -Value '{"Image":"alpine:3.20","Cmd":["echo","curl-hi"]}'
-      $cid = (curl.exe -s -X POST -H 'Content-Type: application/json' --data-binary "@$body" http://127.0.0.1:23750/containers/create | ConvertFrom-Json).Id
+      $cid = (curl.exe -s --retry 20 --retry-delay 1 --retry-connrefused -X POST -H 'Content-Type: application/json' --data-binary "@$body" http://127.0.0.1:23750/containers/create | ConvertFrom-Json).Id
       Invoke-Expect 's5-curl-run' 'curl-hi' { curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/start"; curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/wait"; curl.exe -s "http://127.0.0.1:23750/containers/$cid/logs?stdout=1" | Out-String }
       curl.exe -s -X DELETE "http://127.0.0.1:23750/containers/$cid?force=1" | Out-Null
       # Real docker CLI (docker:cli image) against the daemon: run/exec/cp/volume/network/events and compose
