@@ -1692,6 +1692,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         25 => memory::mremap(p, a),
+        216 => memory::remap_file_pages(p, a),
         26 => memory::msync(p, a[0], a[1], a[2]),
         27 => memory::mincore(p, a[0], a[1], a[2]),
         149 | 150 | 325 => memory::mlock(p, nr, a[0], a[1], a[2]),

@@ -153,7 +153,8 @@ fn answer_file(p: &Process, q: &[u8]) -> (u32, Vec<u8>) {
 
 /// kcmp(pid1, pid2, type, idx1, idx2): 0 = the same, 1 and 2 = some order.
 /// shortcut: processes share nothing but open files, whatever CLONE_* flags made them, and
-/// a thread of another process has no number here.
+/// a thread of another process has no number here. An inherited pipe, socket or directory
+/// counts as another one, only plain files keep their number over a fork.
 pub fn kcmp(p: &Process, a: [u64; 6]) -> R<u64> {
     const FILE: u32 = 0;
     const SYSVSEM: u32 = 6;

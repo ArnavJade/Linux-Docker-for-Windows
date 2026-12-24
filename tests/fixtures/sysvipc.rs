@@ -8,6 +8,7 @@ unsafe extern "C" {
     fn _exit(code: i32) -> !;
     fn kill(pid: i32, sig: i32) -> i32;
     fn pause() -> i32;
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     fn syscall(nr: i64, ...) -> i64;
     fn __errno_location() -> *mut i32;
 }
@@ -368,6 +369,48 @@ fn shared_memory() {
     assert_eq!(shm_stat(id), Err(-EINVAL));
 }
 
+extern "C" fn nothing(_: i32) {}
+
+/// A process is not shown asleep between kill() and the end of what the signal makes it do.
+fn wakes() {
+    const N: usize = 20;
+    let id = sys(29, [0, 4096, CREAT | 0o600, 0, 0]);
+    let asleep = |pid: i32| {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        s.rsplit_once(") ").unwrap().1.starts_with('S')
+    };
+    let kids: Vec<i32> = (0..N)
+        .map(|_| {
+            child(|| {
+                // SAFETY: the handler does nothing.
+                unsafe {
+                    signal(10, nothing);
+                    pause();
+                }
+                assert!(sys(30, [id, 0, 0, 0, 0]) > 0);
+                // SAFETY: as before.
+                unsafe { pause() };
+            })
+        })
+        .collect();
+    for want in [N as u64, 0] {
+        for &k in &kids {
+            until("asleep", || asleep(k));
+        }
+        for &k in &kids {
+            // SAFETY: a child that waits for it.
+            assert_eq!(unsafe { kill(k, 10) }, 0);
+            if want > 0 {
+                until("asleep again", || asleep(k));
+            } else {
+                assert_eq!(join(k), 0);
+            }
+        }
+        assert_eq!(nattch(id), want);
+    }
+    assert_eq!(sys(31, [id, RMID, 0, 0, 0]), 0);
+}
+
 fn main() {
     if let Some(id) = std::env::args().nth(1) {
         std::process::exit(nattch(id.parse().unwrap()) as i32);
@@ -377,6 +420,7 @@ fn main() {
     semaphores();
     messages();
     outlive();
+    wakes();
     let c = child(|| {
         semaphores();
         messages();
