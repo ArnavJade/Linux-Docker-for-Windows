@@ -19,6 +19,8 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
+/// The seconds that the clock can be set to: what fits in nanoseconds, less 30 years.
+const SETTABLE: std::ops::Range<i64> = 0..i64::MAX / 1_000_000_000 - 30 * 365 * 24 * 3600;
 const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
 
@@ -2518,9 +2520,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         164 => {
             if a[0] != 0 {
                 let tv: Timeval = read_val(m, a[0])?;
-                // (the largest second: what fits in ns, less 30 years)
-                let sec = 0..i64::MAX / 1_000_000_000 - 30 * 365 * 24 * 3600;
-                if !(0..1_000_000).contains(&tv.tv_usec) || !sec.contains(&tv.tv_sec) {
+                if !(0..1_000_000).contains(&tv.tv_usec) || !SETTABLE.contains(&tv.tv_sec) {
                     return Err(EINVAL);
                 }
             }
@@ -3342,17 +3342,45 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             })?)
         }
         436 => crate::files::close_range(p, a),
-        // setns: only what is a namespace can be refused for its rights
+        // setns: only a namespace of the kind named can be refused for its rights
         308 => {
-            let ns = |f: &OpenFile| match &f.kind {
-                FileKind::PidFd(_) => true,
-                FileKind::Mem { path, .. } => path.windows(4).any(|w| w == b"/ns/"),
+            let types = [
+                (&b"time"[..], 0x80),
+                (b"mnt", 0x2_0000),
+                (b"cgroup", 0x200_0000),
+                (b"uts", 0x400_0000),
+                (b"ipc", 0x800_0000),
+                (b"user", 0x1000_0000),
+                (b"pid", 0x2000_0000),
+                (b"net", 0x4000_0000),
+            ];
+            let want = a[1] as u32;
+            let fits = match &p.fd(a[0])?.kind {
+                FileKind::PidFd(_) => want != 0 && want & !0x7e02_0080 == 0,
+                // an opened /proc/PID/ns/NAME has the path "NAME:[inode]"; nobody may enter
+                // the user namespace that they are in
+                FileKind::Mem { path, .. } => types.iter().any(|(n, ty)| {
+                    let rest = path.strip_prefix(*n);
+                    rest.is_some_and(|r| r.starts_with(b":["))
+                        && *n != b"user"
+                        && [0, *ty].contains(&want)
+                }),
                 _ => false,
             };
-            Err(if ns(&*p.fd(a[0])?) { EPERM } else { EINVAL })
+            Err(if fits { EPERM } else { EINVAL })
+        }
+        // clock_settime: the clock and the time before the right to set it
+        227 => {
+            let id = a[0] as i32;
+            if id > 0 {
+                return Err(EINVAL);
+            }
+            let t: Timespec = read_val(m, a[1])?;
+            let fits = (0..1_000_000_000).contains(&t.tv_nsec) && SETTABLE.contains(&t.tv_sec);
+            Err(if fits || id < 0 { EPERM } else { EINVAL })
         }
         // What takes a capability that Docker does not grant: syslog, acct, swapon/off, reboot,
-        // set{host,domain}name, iopl, ioperm, modules, quotactl, clock_settime, kexec, perf,
+        // set{host,domain}name, iopl, ioperm, modules, quotactl, kexec, perf,
         // fanotify, bpf, userfaultfd, mounts, pivot_root (callers such as unshare(1)
         // expect EPERM). Keys and io_uring: see `seccomp::profile`.
         103
@@ -3362,7 +3390,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         | 175
         | 176
         | 179
-        | 227
         | 246
         | 298
         | 300

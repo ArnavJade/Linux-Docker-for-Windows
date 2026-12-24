@@ -930,6 +930,15 @@ fn rare() {
     assert_eq!(sc(164, &[[1u64 << 40, 0].as_ptr() as usize, 0]), Err(EINVAL));
     // setns: the descriptor before the right to do it
     assert_eq!((sc(308, &[999, 0]), sc(308, &[f, 0])), (Err(EBADF), Err(EINVAL)));
+    let ns = open("/proc/self/ns/uts", 0).unwrap();
+    let kind = |k| sc(308, &[ns.as_raw_fd() as usize, k]);
+    assert_eq!([0, 0x400_0000, 0x2_0000].map(kind), [Err(EPERM), Err(EPERM), Err(EINVAL)]);
+    let ns = open("/proc/self/ns/user", 0).unwrap();
+    assert_eq!(sc(308, &[ns.as_raw_fd() as usize, 0]), Err(EINVAL), "our own user namespace");
+    // clock_settime: the clock and the time come first as well
+    for (clock, t) in [(1, [1, 0]), (0, [u64::MAX, 0]), (0, [0, 1_000_000_000])] {
+        assert_eq!(sc(227, &[clock, t.as_ptr() as usize]), Err(EINVAL));
+    }
     // /dev/random knows how much it knows, and takes no orders
     let r = open("/dev/urandom", 0).unwrap();
     let mut left = [0u64];
