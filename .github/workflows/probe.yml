@@ -35,7 +35,9 @@ jobs:
           github-token: ${{ github.token }}
       - name: Probe
         timeout-minutes: 30
-        run: bash scripts/probe.sh 2>&1 | tr -d '\r\000' | tee probe.txt || true
+        run: bash scripts/probe.sh > probe.txt 2>&1 || true
       - name: Answer
         if: always()
-        run: echo "::notice title=probe::$(grep '^##' probe.txt | cut -c1-300 | head -c 3800 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+        run: |
+          tr -d '\r\000' < probe.txt
+          echo "::notice title=probe::$(tr -d '\r\000' < probe.txt | grep '^##' | cut -c1-300 | head -c 3800 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
