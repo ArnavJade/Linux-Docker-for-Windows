@@ -2,6 +2,7 @@
 name: arm64-reference
 on:
   push:
+    paths: ["tests/fixtures/**", "scripts/build-fixtures.ps1", ".github/workflows/arm64-reference.yml"]
   workflow_dispatch:
 permissions:
   contents: read

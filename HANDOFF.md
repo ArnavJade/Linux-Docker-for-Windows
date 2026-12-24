@@ -7,12 +7,13 @@
 > |---|---|
 > | How to build what is left (designs, traps, exit gates) | `docs/research/REMAINING.md`, only the section of your task |
 > | Why something was built this way: any `D12` / `F34` number here or in a code comment | `grep -n -A25 "\*\*D12\*\*" docs/HANDOFF-archive.md` (findings: `"\*\*F34"`) |
-> | dockerd endpoints and limits | `docs/S5-docker-api.md` |
+> | How to find causes fast, with little GitHub (the plan now) | `docs/FASTER.md` |
+| dockerd endpoints and limits | `docs/S5-docker-api.md` |
 > | Original design document (881 KB, mostly images) | `Native Linux Containers on Windows.md`: use grep, never read it whole |
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D162, F134.
+> `docs/HANDOFF-archive.md`. Next free numbers: D166, F138.
 
 ## 1. Goal
 
@@ -185,12 +186,24 @@ only the section REMAINING.md names, and check the code before you believe an "o
 
 ## 9. Next steps
 
+**What the user wants (2026-12-24):** all images run, whatever it costs in performance; the cause of a failure is shown by tools, not guessed; little GitHub: **never all of the
+nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
+
+**Where it stands (end of session 15).** `7b0abb8` broke about 58 images and most LTP tests: a patch inside an instruction of glibc's `__restore_rt` (F137). That is fixed and checked here
+against 9240 programs, **but nothing after `7b0abb8` has run on Windows**: the fix, POSIX ACLs (D163), the new `sweep` workflow (D165). So:
+
+a. Push a commit with `[sweep: ubuntu nginx mysql nodeapp pip javac dotnetsdk kong etcd syncthing envoy pandoc]` in its message and read the annotations: do F134 to F137 hold on Windows?
+b. If they do, one full push (gate and LTP): 912 LTP tests and ALL GREEN were the state of `40b7b2a`. It has to touch `crates/`, else the workflows do not start.
+c. Then experiment E3 of `docs/FASTER.md` (record Linux once, compare), beginning with scylla and unbound, whose causes are unknown.
+
+Further, as before:
+
 0. **Only a person with access to the company's Sophos Central can say what exactly triggered Creds_4a** (threat graph of 2026-12-24 07:10): the cause we removed
    (D159, D161) is inferred. If it names another program or call, start there.
 1. `git switch claude/cool-ritchie-6u3351` (session 15, on top of `s14`; `main` is session 13), `git log --oneline -8`, `git status`. `.archify/` and
    `.harness/{sweep,ci-mem,ctr2}/` are leftovers that the last commit of `s14` added; nothing needs them. Run the quick gate, or `scripts/cross.sh clippy`, `test`, `fixtures`.
-2. Read the CI results of the last push (§10), first `gate`: it is what the Windows machine did. **Push in batches**, not to try something: every push starts
-   some 15 runners, and we do not want to be blocked for abuse. What fails in `linux-reference` is a fault of the fixture, not of the engine.
+2. Read the CI results of the last push (§10), first `gate`: it is what the Windows machine did. **Push in batches**, not to try something: a push that touches `crates/`
+   starts 15 runners, and we do not want to be blocked for abuse. `[skip ci]`, `[sweep: NAMES]` and `[gate: REGEX]` in the message make it less (§10). What fails in `linux-reference` is a fault of the fixture, not of the engine.
 3. After each merge of a branch: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 6`.
    Change `main` only when the user says so.
 4. Pin tests that passed in two rounds: 7184 cases of gVisor are in `tests/conformance/gvisor.txt` (`67cd97f` and `6de103a`). LTP is pinned up to `9519b1c`.
@@ -245,6 +258,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `b5e00d6` | 912, nothing lost (`epoll_wait02`, `epoll_pwait03` only when run again) | **everything green, the gate too (ALL GREEN, first time in CI)** |
 | `3b4501d` (D161) | 912, nothing lost (three only when run again) | **everything green, the gate too**; none of our exes imports ReadProcessMemory or WriteProcessMemory |
 | `40b7b2a` | 912, nothing lost | everything green, the gate too; **sweep of 149 images: 148 pass in Docker on Linux, 135 of those here**; reasons of the 13 in the archive (F134 to F136) |
+| `7b0abb8` | broken by F137 | sweep: 60 pass, 59 fail, then stopped; etcd, aspnet, pandoc and syncthing pass now; the gate was stopped |
 | `6de103a` (gVisor only) | | **11,090 pass**, 859 fail, 33 hang, 1 crash, 784 skip, 644 not run |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
@@ -272,13 +286,13 @@ if the annotations do not hold the reason. Never ask for a token or a password.
 | Workflow | Runs on | Does |
 |---|---|---|
 | `gate` | push that touches `crates/`, fixtures or `init.ps1`, to `main` or `claude/**` | `init.ps1 -Stage 6` on Windows with `GATE_KEEP_GOING=1` (all failures in one run); who opened lsass.exe (Windows' audit log: must not be us); Defender on our exes; `scripts/bench.sh` against an older exe; `gate-watch.ps1` ends a step after 7 min and writes what hung |
-| `linux-reference` | every push | all fixtures on real Linux (Docker), about 2 min |
-| `arm64-reference` | every push | the arm64 fixtures on a real arm64 Linux |
+| `linux-reference` | push that changes fixtures | all fixtures on real Linux (Docker), about 2 min |
+| `arm64-reference` | push that changes fixtures | the arm64 fixtures on a real arm64 Linux |
 | `conformance` | push that touches `crates/`, `tests/conformance/` or itself; not on `wip/**` | LTP on Linux (cached), then in winlinux on 10 runners, about 12 min. A pinned test that fails runs once more, alone; the warning `passed only when run again` names those |
 | `probe` | push that changes `scripts/probe.sh`, on `claude/**` | builds, fetches the exe of `56a00f7` and runs that script on Windows: for single questions (write them there); lines with `##` are in the annotation; 10 to 20 min |
 | `containerd` | push to `main`, `claude/**`, `wip/containerd` | `scripts/containerd-test.sh` with two versions of containerd, about 5 min |
 | `gvisor` | push to `wip/gvisor`, or by hand | gVisor's syscall tests, 1 to 3 hours |
-| `sweep` | push that changes `sweep.yml` or `scripts/sweep.sh`, on `claude/**` | `scripts/sweep.sh`: 149 real images, first in Docker on Linux, then here on 5 runners, about 30 min |
+| `sweep` | only with `[sweep: NAMES]` in the message of the last commit, or by hand; 1 to 20 names | these tests of `scripts/sweep.sh` on one Windows runner; gate, LTP and containerd stay off. Linux is not asked again: `tests/sweep-linux.tsv` |
 
 **To look at a few failed steps only**, end the commit message with `[gate: s3-inet|s5-.*-tests]` (a regex of step names): the gate then builds, pulls and runs only those (about 15 instead of 45 minutes), and LTP's ten runners stay off.
 The next push without it runs everything.
@@ -291,7 +305,7 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 |---|---|
 | `main`, `s12` | everything of sessions 12 and 13 |
 | `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
-| `claude/cool-ritchie-6u3351` | session 15: `s14`, the virus scanner's finding (D159), the regressions of `s14` in CI. All workflows green at `3b4501d`; not merged into `main` |
+| `claude/cool-ritchie-6u3351` | session 15: `s14`, the virus scanner's finding (D159), the regressions of `s14` in CI. All workflows green at `40b7b2a`; `7b0abb8` is broken, fixed after it but not yet run on Windows (§9). Not merged into `main`: the user has not said so |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with

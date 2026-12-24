@@ -2572,3 +2572,14 @@ PE files are not looked at. For a file from the store the supervisor reads the f
 **F136** `winlinux run` made no directory for a `VOLUME` of the image that the image does not contain (uptime-kuma, syncthing); dockerd does. `chown user /dev/stdout` was EPERM (envoy); now it is accepted and forgotten, like fchown of a pipe before.
 * Not known yet: scylla ("fork snapshot: failed to fill whole buffer", then 240 s of nothing) and unbound (answers without an address). Both tests now print their logs.
 * gVisor, round 3: 11,090 cases pass (7200 before session 14). Small ones fixed with this: sizes of signal masks (ppoll, pselect6, epoll_pwait), PR_SET_MM, SO_LINGER on UDP, IP_MULTICAST_TTL and _LOOP on IPv6 sockets, -1 for the default, process_vm_readv with the number of a thread of our own.
+
+### Session 15: the mistake of `7b0abb8`, ACLs, a new way of working
+
+**F137** `7b0abb8` broke about 58 of the images and most LTP tests: SIGILL at `__restore_rt`, wherever glibc returned from a signal handler. glibc's `.eh_frame` entry of that function begins one byte early (old unwinders look up the address before the return address), and `functions.rs` (D162)
+took it at its word: decoded from there, `syscall` is still found, but the window of the patch began inside `mov rax, 15`. 50 of 50 entries in the corpus are so; OCaml's signal frames (also marked `S`) begin where they say, so the bytes decide (`starts_early`). `corpus.rs` had only asked whether a system call is
+missed, not where the patch begins; now it asks both, and reports 50 "torn" with the mistake put back. All 1,315,971 patches of files up to 60 MB begin where `objdump` sees an instruction.
+**D163** POSIX ACLs (`engine-vfs/src/acl.rs`): `system.posix_acl_access` and `_default` are kept as xattrs in the inode record, minimal lists are folded into the mode, chmod changes the list, new files take the directory's default list in place of the umask (`Inode.umask`, never stored). Checked by unit tests under Wine only: not
+compared with real Linux yet, and gVisor's 30 cases have not run since. Bind mounts of the host have none (EOPNOTSUPP, as for other xattrs).
+**D164** Under Wine, and only with `WINLINUX_NO_SANDBOX=1`, `named.rs` uses a plain object directory in place of the private namespace, which Wine 9 does not have. For experiment E4 of `docs/FASTER.md`; it compiles, whether a container runs was not seen.
+**D165** The user: little GitHub, never all images there. `sweep` runs only the tests that a commit message names, at most 20 (`scripts/sweep-names.sh`), and never on Linux; the results from there are in `tests/sweep-linux.tsv` (149 pass at `7b0abb8`, 148 at `40b7b2a`, where gradle's test was wrong). The output of the Linux runs was not kept by the workflow, and no
+system calls were recorded. Fixture workflows start only when fixtures change. One full push had cost 114 minutes of runners.

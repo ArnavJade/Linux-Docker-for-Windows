@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   linux:
-    if: "!contains(github.event.head_commit.message, '[gate: ')" # a push that asks for single steps of the gate
+    if: "!contains(github.event.head_commit.message, '[gate: ') && !contains(github.event.head_commit.message, '[sweep: ')" # a push that asks for less
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -36,7 +36,7 @@ jobs:
           path: ref/
           retention-days: 7
   build:
-    if: "!contains(github.event.head_commit.message, '[gate: ')" # a push that asks for single steps of the gate
+    if: "!contains(github.event.head_commit.message, '[gate: ') && !contains(github.event.head_commit.message, '[sweep: ')" # a push that asks for less
     runs-on: windows-latest
     timeout-minutes: 40
     defaults:

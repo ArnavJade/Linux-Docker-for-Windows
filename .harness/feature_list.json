@@ -515,7 +515,7 @@
    "verify_commands": [],
    "passes": false,
    "verified_commit": null,
-   "notes": "LTP 912 to 914 of 967 (fca2a0a, b5e00d6); gate ALL GREEN at 3b4501d, 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a); sweep of 149 images in CI (40b7b2a: 135 of 148); HANDOFF 10, 11"
+   "notes": "LTP 912 to 914 of 967 (fca2a0a, b5e00d6); gate ALL GREEN at 3b4501d, 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a); sweep of 149 images in CI (40b7b2a: 135 of 148); 7b0abb8 broke 58 (F137), fixed, not run on Windows yet; next: docs/FASTER.md; HANDOFF 10, 11"
   }
  ]
 }

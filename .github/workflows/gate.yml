@@ -15,6 +15,8 @@ concurrency:
   cancel-in-progress: true
 jobs:
   gate:
+    # "[sweep: NAMES]" asks for a few images only, unless steps of the gate are named as well
+    if: "!contains(github.event.head_commit.message, '[sweep: ') || contains(github.event.head_commit.message, '[gate: ')"
     runs-on: windows-latest
     timeout-minutes: 120
     env:

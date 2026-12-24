@@ -1,56 +1,51 @@
-# scripts/sweep.sh on Windows: about 150 real images, one container each, split over several
-# runners. Docker on Linux says which of the tests are right (`reference`): only a test that
-# passes there and fails here counts. Runs when this file or the script changes, or by hand. Results: annotations.
+# A few real images of scripts/sweep.sh on Windows, on one runner. Runs only when it is asked for by
+# name: "[sweep: nginx mysql etcd]" in the message of the last commit, or by hand; at most 20, so
+# never all of them (the user's rule, docs/FASTER.md). Whether a test passes on real Linux is in
+# tests/sweep-linux.tsv and is not run again. Results: annotations.
 name: sweep
 on:
   push:
     branches: ["claude/**"]
-    paths: [".github/workflows/sweep.yml", "scripts/sweep.sh"]
   workflow_dispatch:
+    inputs:
+      names:
+        description: "Tests of scripts/sweep.sh, at most 20"
+        required: true
 permissions:
   contents: read
 concurrency:
   group: sweep-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ contains(github.event.head_commit.message, '[sweep:') }}
 jobs:
-  reference:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1]
-    steps:
-      - uses: actions/checkout@v4
-      - run: W=docker CLEAN=1 SHARD=${{ matrix.shard }}/2 bash scripts/sweep.sh -j 3
-      - name: Report
-        if: always()
-        run: bash scripts/sweep-report.sh .harness/logs/docker
   sweep:
+    if: "github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[sweep:')"
     runs-on: windows-latest
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [0, 1, 2, 3, 4]
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - name: Which
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+          NAMES: ${{ inputs.names }}
+        run: bash scripts/sweep-names.sh "${NAMES:-$MESSAGE}" > names.txt
       - name: Build
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target x86_64-unknown-linux-musl
           cargo build --release -p cli-runner
       - name: Sweep
-        timeout-minutes: 95
-        run: CLEAN=1 SHARD=${{ matrix.shard }}/5 bash scripts/sweep.sh -j 2
+        timeout-minutes: 70
+        run: CLEAN=1 bash scripts/sweep.sh -j 2 $(cat names.txt)
       - name: Report
         if: always()
         run: bash scripts/sweep-report.sh .harness/logs
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sweep-${{ matrix.shard }}
+          name: sweep
           path: .harness/logs/
-          retention-days: 7
+          retention-days: 90
+      - name: All passed
+        run: test -s .harness/logs/sweep-summary.txt && ! grep -v '^PASS' .harness/logs/sweep-summary.txt
