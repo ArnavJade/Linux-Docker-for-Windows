@@ -394,11 +394,12 @@ impl Overlay {
         follow_last: bool,
         is_mount: &dyn Fn(&[Vec<u8>]) -> bool,
     ) -> Res<Resolved> {
-        self.resolve_as(&[], cwd, path, follow_last, is_mount, &|_| Ok(()), 0)
+        self.resolve_as(&[], cwd, path, follow_last, is_mount, &|_, _| Ok(()), 0)
     }
 
-    /// `resolve` that calls `search(dir)` before looking a name up in each directory
-    /// it walks (the caller's search-permission check). The `cwd` prefix of a
+    /// `resolve` that calls `may(dir, None)` before looking a name up in each directory
+    /// it walks (the caller's search-permission check), and `may(dir, Some(link))` before it
+    /// follows a symlink at the end of the path (fs.protected_symlinks). The `cwd` prefix of a
     /// relative path is not re-checked: Linux starts the walk at the cwd.
     /// `root` (canonical) is the caller's chroot: absolute paths and symlinks start
     /// there and `..` stops there.
@@ -409,7 +410,7 @@ impl Overlay {
         path: &[u8],
         follow_last: bool,
         is_mount: &dyn Fn(&[Vec<u8>]) -> bool,
-        search: &dyn Fn(&Inode) -> Res<()>,
+        may: &dyn Fn(&Inode, Option<&Inode>) -> Res<()>,
         resolve: u64,
     ) -> Res<Resolved> {
         if path.is_empty() {
@@ -460,7 +461,7 @@ impl Overlay {
                 return Err(ENOTDIR);
             }
             if checked {
-                search(&dir.inode)?;
+                may(&dir.inode, None)?;
             }
             let last = queue.is_empty();
             if c.len() > 255 {
@@ -499,6 +500,9 @@ impl Overlay {
                 hops += 1;
                 if hops > MAX_SYMLINK_HOPS || has(RESOLVE_NO_SYMLINKS) {
                     return Err(ELOOP);
+                }
+                if last {
+                    may(&dir.inode, Some(&n.inode))?;
                 }
                 let target = self.read_link(&n)?;
                 if target.first() == Some(&b'/') {

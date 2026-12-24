@@ -14,6 +14,7 @@ pub mod layer;
 pub mod named;
 pub mod overlay;
 pub mod pack;
+pub mod peer;
 pub mod quota;
 pub mod registry;
 pub mod sandbox;

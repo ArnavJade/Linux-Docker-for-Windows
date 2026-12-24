@@ -5,6 +5,9 @@
 # Usage: powershell -NoProfile -File scripts/stackscan.ps1 -ProcessId <pid> [-Frames 12]
 param([Parameter(Mandatory)][int]$ProcessId, [int]$Frames = 12)
 $ErrorActionPreference = 'Stop'
+# Reading another process's memory from PowerShell is also what tools that steal passwords do:
+# only for our own processes, and not on a machine whose virus scanner is not yours to configure.
+if ((Get-Process -Id $ProcessId).ProcessName -notlike 'winlinux*') { throw "$ProcessId is not winlinux" }
 
 Add-Type -TypeDefinition @'
 using System;

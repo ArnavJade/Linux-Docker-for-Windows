@@ -108,9 +108,10 @@ impl Conn {
         self.wake.notify();
     }
 
-    fn clear(&self) {
+    /// Not connected; the next call reports `err`.
+    fn clear(&self, err: i32) {
+        self.err.store(err, SeqCst);
         self.set(NEW);
-        self.err.store(0, SeqCst);
         self.rd_shut.store(false, SeqCst);
         self.shut_wr.store(false, SeqCst);
         self.first.store(false, SeqCst);
@@ -252,6 +253,7 @@ impl Sock {
         };
         match st {
             DIALING | ANSWERED | UP => Err(WSAEWOULDBLOCK),
+            NEW if self.conn.failed() => Err(-self.conn.pending().unwrap_or(ECONNRESET)),
             NEW | LISTENING if !read => Err(-EPIPE),
             NEW if self.conn.rd_shut.load(SeqCst) => Ok(0),
             NEW | LISTENING => Err(-ENOTCONN),
@@ -285,12 +287,9 @@ impl Sock {
 
     pub(crate) fn state_bits(&self, st: u8) -> Option<u32> {
         match st {
-            NEW => Some(4 | 0x10),
+            NEW => Some(4 | 0x10 | (self.conn.failed() as u32 * 8)),
             DIALING => Some(0),
-            DEAD | REFUSED => {
-                let err = (self.conn.err.load(SeqCst) != 0) as u32 * 8;
-                Some(1 | 4 | 0x10 | 0x2000 | err)
-            }
+            DEAD | REFUSED => Some(1 | 4 | 0x10 | 0x2000 | (self.conn.failed() as u32 * 8)),
             _ => None,
         }
     }
@@ -382,11 +381,12 @@ impl Sock {
             }
             REFUSED => {
                 let e = self.conn.err.load(SeqCst);
-                self.renew();
+                self.renew(0);
                 return Err(if e == 0 { ECONNABORTED } else { e });
             }
             _ => return Err(EISCONN),
         }
+        self.conn.err.store(0, SeqCst); // of the attempt before
         // SAFETY: valid socket and sockaddr buffer.
         let r = unsafe { ws::connect(self.s(), addr.as_ptr() as _, addr.len() as i32) };
         if r != 0 && last() != WSAEWOULDBLOCK {
@@ -415,10 +415,11 @@ impl Sock {
                 DIALING => Err(WSAEWOULDBLOCK),
                 REFUSED => {
                     let e = self.conn.err.load(SeqCst);
-                    self.renew();
+                    self.renew(0);
                     Err(-if e == 0 { ECONNABORTED } else { e })
                 }
-                NEW => Err(-ECONNABORTED), // shutdown() by another thread
+                // shutdown() by another thread
+                NEW => Err(-self.conn.pending().unwrap_or(ECONNABORTED)),
                 ANSWERED => {
                     self.conn.set(UP);
                     Ok(())
@@ -434,14 +435,25 @@ impl Sock {
 
     /// connect() to AF_UNSPEC: back to a socket without a peer.
     pub(crate) fn hang_up(&self, f: &OpenFile) {
-        self.renew();
+        let reset = match self.settle() {
+            DIALING => true,
+            // not after both sides have closed
+            UP | ANSWERED => matches!(self.tcp_state(), 1 | 4 | 5 | 8),
+            _ => false,
+        };
+        self.renew(if reset {
+            ECONNRESET
+        } else {
+            self.conn.err.load(SeqCst)
+        });
         self.conn.changed();
         f.waiters.notify();
     }
 
     /// Back to an unconnected socket with the same options, and the same name if the guest
-    /// chose its port (a listener keeps any port, its connections hold it on Linux).
-    pub(crate) fn renew(&self) {
+    /// chose its port (a listener keeps any port, its connections hold it on Linux). The next
+    /// call reports `err`.
+    pub(crate) fn renew(&self, err: i32) {
         let listener = self.conn.get() == LISTENING;
         let domain = if self.is_v6() { 10 } else { 2 };
         let Ok(new) = Sock::new(domain, self.ty, 0) else {
@@ -451,6 +463,8 @@ impl Sock {
         let named = listener || asked.is_some();
         let name = named.then(|| self.raw_name(false).ok()).flatten();
         let lock = listener.then(|| self.lock_accept());
+        // whoever waits in connect() must not take the new handle for an answer
+        let dial = self.conn.dial.lock().unwrap();
         let old = self.h.swap(new.h.swap(ws::INVALID_SOCKET, SeqCst), SeqCst);
         self.base.store(0, SeqCst);
         abort(old);
@@ -464,7 +478,8 @@ impl Sock {
             }
         }
         drop(lock);
-        self.conn.clear();
+        self.conn.clear(err);
+        drop(dial);
     }
 
     pub(crate) fn shut(&self, f: &OpenFile, how: u64) -> R<()> {
@@ -472,8 +487,12 @@ impl Sock {
         let st = self.settle();
         let r = match st {
             LISTENING if how == 1 => return Ok(()),
-            LISTENING | DIALING => {
-                self.renew();
+            LISTENING => {
+                self.renew(0);
+                Ok(())
+            }
+            DIALING => {
+                self.renew(ECONNRESET);
                 Ok(())
             }
             NEW | DEAD | REFUSED => Err(ENOTCONN),

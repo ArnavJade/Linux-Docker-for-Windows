@@ -235,6 +235,8 @@ fn events() {
     let mut seen = vec![];
     let mut new = vec![]; // children that have not stopped yet
     let mut early = vec![]; // children that stopped before we knew them
+    let mut vforked = 0;
+    let mut ends = 0; // of the vfork child
     loop {
         let (p, st) = wait(-1);
         if st & 0xff != 0x7f {
@@ -242,6 +244,7 @@ fn events() {
                 assert_eq!(st, 7 << 8);
                 break;
             }
+            ends += (p == vforked) as i32;
             continue;
         }
         let event = st >> 16;
@@ -254,6 +257,9 @@ fn events() {
             if p == pid {
                 seen.push(event);
             }
+        }
+        if event == 2 {
+            vforked = msg as i32;
         }
         if (1..=3).contains(&event) {
             match early.iter().position(|e| *e == msg as i32) {
@@ -273,6 +279,12 @@ fn events() {
     }
     assert_eq!(seen, [1, 2, 5, 3, 4, 6]);
     assert!(new.is_empty() && early.is_empty());
+    // its end is told to the tracer, and as nobody waited for it, again to init
+    if getpid() == 1 && ends < 2 {
+        assert_eq!(wait(-1), (vforked, 4 << 8));
+        ends += 1;
+    }
+    assert_eq!(ends, if getpid() == 1 { 2 } else { 1 });
 }
 
 
@@ -395,7 +407,8 @@ fn steps() {
         }
         let mut si = [0i32; 32];
         pt(GETSIGINFO, pid, 0, &mut si as *mut _ as usize).unwrap();
-        assert_eq!((si[0], si[2]), (5, 2));
+        // TRAP_TRACE, or TRAP_BRKPT behind a system call
+        assert_eq!((si[0], si[2]), (5, if ends.last() == Some(&14) { 1 } else { 2 }));
     }
     ends.retain(|e| *e != 12);
     assert_eq!(ends, [3, 7, 14, 15]);

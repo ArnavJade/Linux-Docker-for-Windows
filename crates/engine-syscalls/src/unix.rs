@@ -25,6 +25,7 @@ use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_vfs::inode::{Data, Inode};
 use engine_vfs::named::{CreateEventW as NamedEvent, CreateFileMappingW, CreateMutexW, OpenEventW};
+use engine_vfs::peer;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -329,11 +330,9 @@ impl Queue {
                         got = Some(Handle(h));
                         continue;
                     }
-                    let src = OpenProcess(PROCESS_DUP_HANDLE, 0, pid);
-                    if src.is_null() {
+                    let Some(src) = peer::open(pid, peer::HANDLES) else {
                         continue;
-                    }
-                    let src = Handle(src);
+                    };
                     let mut out: HANDLE = std::ptr::null_mut();
                     let me = GetCurrentProcess();
                     let how = DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE;
@@ -2205,12 +2204,9 @@ fn close_fds(msg: &[u8]) -> bool {
     let Some((dups, _)) = msg.get(HDR + flen..HDR + flen + dlen).and_then(split_fds) else {
         return false;
     };
-    // SAFETY: plain process open; closed by `Handle`.
-    let src = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, u32_at(msg, 4)) };
-    if src.is_null() {
+    let Some(src) = peer::open(u32_at(msg, 4), peer::HANDLES) else {
         return false;
-    }
-    let src = Handle(src);
+    };
     for h in dups.as_chunks::<8>().0 {
         // SAFETY: closes the duplicate that the sender made for this message.
         unsafe {
@@ -2243,21 +2239,19 @@ fn last_handle(h: HANDLE) -> bool {
 
 /// SCM_RIGHTS receive side: pulls the handles out of the sender (Windows pid `win_pid`).
 pub(crate) fn take_fds(p: &Process, win_pid: u32, blob: &[u8]) -> Vec<Arc<OpenFile>> {
-    // SAFETY: plain process open; the handle is closed below.
-    let src = unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, win_pid) };
-    let _src = (!src.is_null()).then(|| Handle(src));
+    let src = peer::open(win_pid, peer::HANDLES);
     let Some((_, blob)) = split_fds(blob) else {
         return Vec::new();
     };
     let files = crate::fork::files_from_bytes(blob, p, &|v| {
-        if src.is_null() {
+        let Some(src) = &src else {
             return 0; // shortcut: the sender exited before we received; its fds are lost
-        }
+        };
         let mut out: HANDLE = std::ptr::null_mut();
         // SAFETY: valid process handle; failure leaves `out` null.
         unsafe {
             DuplicateHandle(
-                src,
+                src.0,
                 v as HANDLE,
                 GetCurrentProcess(),
                 &mut out,

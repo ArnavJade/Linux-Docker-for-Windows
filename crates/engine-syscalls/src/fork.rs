@@ -7,7 +7,7 @@
 //! and stubs included, so no re-rewriting) and resumes with rax = 0.
 use crate::pipe::Handle;
 use crate::vfs::{Dev, FdEntry, FileKind, OpenFile, Stdio, Target, join};
-use crate::{Exit, Process, R};
+use crate::{Exit, Process, R, procask, window};
 use engine_abi::KSigaction;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
@@ -16,7 +16,7 @@ use engine_cpu::cpu::XSAVE_SIZE;
 use engine_cpu::mem::{self, PAGE, Vma};
 use engine_cpu::section::{Object, View};
 use engine_vfs::sandbox::{ENV_SUPERVISOR, Owned};
-use engine_vfs::{Overlay, spares};
+use engine_vfs::{Overlay, peer, spares};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::Range;
@@ -108,11 +108,11 @@ fn encode_file<T: Write>(
     o.u64(f.flags.load(Ordering::Relaxed) as u64)?;
     o.u64(*f.pos.lock().unwrap())?;
     match &f.kind {
-        FileKind::Host { comps, node, .. } | FileKind::Empty { comps, node } => {
+        FileKind::Host { node, .. } | FileKind::Empty { node, .. } => {
             o.u64(0)?;
             // The path is metadata only (readlink, copy-up on metadata calls); the
             // data is the duplicated handle, so unlinked/renamed files stay the same file.
-            o.bytes(&join(comps))?;
+            o.bytes(&join(&f.comps().unwrap_or_default()))?;
             o.u64(node.layer as u64)?;
             o.u64(node.ino)?;
             o.bytes(&node.inode.encode())?;
@@ -138,9 +138,9 @@ fn encode_file<T: Write>(
             o.u64(f.lock.share(child))?;
             o.u64(f.seals.as_ref().map_or(0, |s| put_h(s.handle())))?;
         }
-        FileKind::Dir { comps, .. } => {
+        FileKind::Dir { .. } => {
             o.u64(1)?;
-            o.bytes(&join(comps))?;
+            o.bytes(&join(&f.comps().unwrap_or_default()))?;
         }
         FileKind::Mem { data, path } => {
             o.u64(2)?;
@@ -674,6 +674,8 @@ fn write_snapshot<T: Write>(
     }
     o.bytes(&p.hostname)?;
     o.u64(p.pid as u64)?;
+    crate::moves::catch_up(p);
+    o.u64(crate::moves::seen())?;
     for dir in [&p.cwd, &p.root] {
         let comps = dir.lock().unwrap().clone();
         o.u64(comps.len() as u64)?;
@@ -813,19 +815,17 @@ fn write_snapshot<T: Write>(
     };
     o.u64(ctx.regs.rsp)?;
     o.u64(loan)?;
-    p.mem
-        .frozen(|map| snapshot_memory(o, child_h, loan != 0, map))?;
+    p.mem.frozen(|map| snapshot_memory(o, child_h, map))?;
     o.0.flush()
 }
 
-/// Runs of memory from this size on do not go through the pipe: the child reads them from
-/// us with several threads (`Pull`), while we wait.
+/// Runs of memory from this size on do not go through the pipe, but through a section, with
+/// several threads (window.rs).
 const DIRECT: usize = 256 << 10;
 
 fn snapshot_memory<T: Write>(
     o: &mut W<T>,
     child_h: usize,
-    lend: bool,
     map: mem::Frozen,
 ) -> std::io::Result<()> {
     let (views, vmas) = (map.views, map.vmas);
@@ -870,32 +870,7 @@ fn snapshot_memory<T: Write>(
             o.u64(x)?;
         }
     }
-    let mut done = None;
-    // our process for reading, and what the child sets when it has read everything
-    for h in {
-        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
-        use windows_sys::Win32::System::Threading::*;
-        // SAFETY: handles of our own or of the child, which we hold; checked below.
-        unsafe {
-            let ev = Handle(CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()));
-            let me = GetCurrentProcess();
-            let (mut p, mut e) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let access = match lend {
-                true => PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION,
-                false => PROCESS_VM_READ,
-            };
-            let ok = DuplicateHandle(me, me, child_h as _, &mut p, access, 0, 0) != 0
-                && DuplicateHandle(me, ev.0, child_h as _, &mut e, 0, 0, DUPLICATE_SAME_ACCESS)
-                    != 0;
-            if ok {
-                done = Some(ev);
-            }
-            [p as u64, e as u64]
-        }
-    } {
-        o.u64(h)?;
-    }
-    let mut direct = false;
+    let mut direct = Vec::new();
     let images = views.iter().filter(|(_, v)| v.obj.image);
     // the child has these pages already: shown from an image, or never touched
     let images = images.map(|(b, v)| *b..b + v.size);
@@ -932,26 +907,31 @@ fn snapshot_memory<T: Write>(
         let runs = nonzero_runs(mem, &skip.collect::<Vec<_>>());
         o.u64(runs.len() as u64)?;
         for (a, b) in runs {
-            let own = b - a < DIRECT || done.is_none();
+            let own = b - a < DIRECT;
             for x in [a, b - a, own as usize] {
                 o.u64(x as u64)?;
             }
             if own {
                 o.0.write_all(&mem[a..b])?;
+            } else {
+                direct.push((start + a as u64, b - a));
             }
-            direct |= !own;
         }
     }
-    o.0.flush()?;
-    if let Some(ev) = done.filter(|_| direct) {
-        use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
-        let hs = [ev.0, child_h as _];
-        // SAFETY: two live handles.
-        if unsafe { WaitForMultipleObjects(2, hs.as_ptr(), 0, INFINITE) } != 0 {
-            return Err(std::io::Error::other("the child ended"));
-        }
-    }
-    Ok(())
+    let o = std::cell::RefCell::new(o);
+    let say = |v: &[u64]| {
+        let mut o = o.borrow_mut();
+        v.iter().try_for_each(|&v| o.u64(v))?;
+        o.0.flush()
+    };
+    let plain = |(at, len): window::Run| {
+        // SAFETY: as `mem` above.
+        let b = unsafe { std::slice::from_raw_parts(at as *const u8, len) };
+        o.borrow_mut().0.write_all(b)
+    };
+    let give = |h| dup_into(child_h, h as u64);
+    // SAFETY: as `mem` above.
+    unsafe { window::send(&direct, child_h as _, say, give, plain) }
 }
 
 /// Page-granular [start, end) runs of pages that are not all zero, nor in `skip`: ranges,
@@ -992,7 +972,8 @@ fn regs_to_array(r: &engine_cpu::GuestRegs) -> [u64; 20] {
 /// shortcut: nothing is given back at an execve; of a parent with more threads only what lies
 /// on the stack just above the calling frame. Upgrade when a program needs more of vfork.
 pub struct Loan {
-    parent: Handle,
+    /// The parent's process id in the container.
+    parent: u32,
     /// Parent with other threads: this piece of the stack as it was, and where it is.
     was: Option<(u64, Vec<u8>)>,
 }
@@ -1002,7 +983,7 @@ impl Loan {
     const STACK: u64 = 64 << 10;
 
     /// `sp`: the stack pointer of the thread that waits.
-    fn new(p: &Process, parent: Handle, sp: u64, all: bool) -> Loan {
+    fn new(p: &Process, parent: u32, sp: u64, all: bool) -> Loan {
         let stack = || {
             let (_, v) = p.mem.vma_at(sp).filter(|(_, v)| !v.shared)?;
             let mut b = vec![0; (v.end - sp).min(Self::STACK) as usize];
@@ -1022,44 +1003,56 @@ impl Loan {
             // byte for byte: the parent's other threads may have changed what is beside it
             let mut now = vec![0; was.len()];
             if crate::guest::read(&p.mem, *at, &mut now).is_ok() {
-                self.put(*at, &now, was, 1);
+                for (lo, hi) in changed(&now, was, 1) {
+                    let _ = procask::write(&p.hostname, self.parent, at + lo as u64, &now[lo..hi]);
+                }
             }
             return;
         }
-        const PIECE: u64 = 1 << 20;
-        let (mut own, mut its) = (vec![0u8; PIECE as usize], vec![0u8; PIECE as usize]);
+        // never touched: as the parent has it
+        let untouched = p.mem.frozen(|m| m.untouched);
+        let mut own = vec![0u8; procask::MOST];
         for (start, v) in p.mem.vmas() {
             let gone = mem::GUARD | mem::WIPEONFORK | mem::DONTFORK;
             if v.shared || v.prot & PROT_WRITE == 0 || v.flags & gone != 0 {
                 continue;
             }
-            for at in (start..v.end).step_by(PIECE as usize) {
-                let n = (v.end - at).min(PIECE) as usize;
-                if self.get(at, &mut its[..n])
-                    && crate::guest::read(&p.mem, at, &mut own[..n]).is_ok()
-                {
-                    self.put(at, &own[..n], &its[..n], PAGE as usize);
+            for part in without(start..v.end, &untouched) {
+                for at in part.clone().step_by(own.len()) {
+                    let b = &mut own[..(part.end - at).min(procask::MOST as u64) as usize];
+                    if crate::guest::read(&p.mem, at, b).is_ok()
+                        && procask::give_back(&p.hostname, self.parent, at, b).is_err()
+                    {
+                        return; // the parent has ended
+                    }
                 }
             }
         }
     }
+}
 
-    fn get(&self, at: u64, b: &mut [u8]) -> bool {
-        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-        let (to, n) = (b.as_mut_ptr().cast(), std::ptr::null_mut());
-        // SAFETY: `b` is writable for its length; the OS checks the source.
-        unsafe { ReadProcessMemory(self.parent.0, at as _, to, b.len(), n) != 0 }
+/// What is left of `r` without the ranges `holes`, which are in order.
+fn without(r: Range<u64>, holes: &[Range<u64>]) -> Vec<Range<u64>> {
+    let (mut out, mut from) = (Vec::new(), r.start);
+    for h in holes.iter().filter(|h| h.end > r.start && h.start < r.end) {
+        if h.start > from {
+            out.push(from..h.start);
+        }
+        from = h.end;
     }
+    if from < r.end {
+        out.push(from..r.end);
+    }
+    out
+}
 
-    /// Writes the runs of `unit` bytes of `now` that differ from `was` to `at` in the parent.
-    fn put(&self, at: u64, now: &[u8], was: &[u8], unit: usize) {
-        use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-        for (lo, hi) in changed(now, was, unit) {
-            let b = &now[lo..hi];
-            let (to, from) = ((at + lo as u64) as _, b.as_ptr().cast());
-            // SAFETY: `b` is readable; the OS checks the destination, memory of the guest
-            // whose thread waits for us.
-            unsafe { WriteProcessMemory(self.parent.0, to, from, b.len(), std::ptr::null_mut()) };
+/// Another process of the container gives back memory that we lent it: the pages of `b`, for
+/// address `at`, that differ from ours.
+pub(crate) fn take_back(p: &Process, at: u64, b: &[u8]) {
+    let mut was = vec![0; b.len()];
+    if crate::guest::read(&p.mem, at, &mut was).is_ok() {
+        for (lo, hi) in changed(b, &was, PAGE as usize) {
+            let _ = crate::guest::write(&p.mem, at + lo as u64, &b[lo..hi]);
         }
     }
 }
@@ -1078,53 +1071,6 @@ fn changed(a: &[u8], b: &[u8], unit: usize) -> Vec<(usize, usize)> {
         }
     }
     runs
-}
-
-/// The parent's side of `DIRECT` runs: its process, and an event it waits for.
-struct Pull {
-    parent: Handle,
-    done: Handle,
-    runs: Vec<(u64, usize)>,
-}
-
-impl Pull {
-    /// Copies all runs to the same addresses here, then lets the parent go on. Gives the
-    /// handle of the parent back.
-    fn run(self) -> Result<Handle, String> {
-        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-        use windows_sys::Win32::System::Threading::SetEvent;
-        const PIECE: usize = 4 << 20;
-        let pieces = self.runs.iter().flat_map(|&(at, len)| {
-            let piece = move |o: usize| (at + o as u64, PIECE.min(len - o));
-            (0..len).step_by(PIECE).map(piece)
-        });
-        let pieces: Vec<_> = pieces.collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let failed = std::sync::atomic::AtomicBool::new(false);
-        let parent = self.parent.0 as usize;
-        let work = || {
-            while let Some(&(at, len)) = pieces.get(next.fetch_add(1, Ordering::SeqCst)) {
-                let p = at as *mut std::ffi::c_void;
-                // SAFETY: the caller has just mapped the range writable, and no guest
-                // thread runs yet; the parent keeps its side as it is until `done`.
-                let ok =
-                    unsafe { ReadProcessMemory(parent as _, p, p, len, std::ptr::null_mut()) != 0 };
-                failed.fetch_or(!ok, Ordering::SeqCst);
-            }
-        };
-        std::thread::scope(|s| {
-            for _ in 1..pieces.len().min(4) {
-                s.spawn(work);
-            }
-            work();
-        });
-        // SAFETY: our own event handle.
-        unsafe { SetEvent(self.done.0) };
-        match failed.into_inner() {
-            true => Err("fork: cannot read the parent's memory".into()),
-            false => Ok(self.parent),
-        }
-    }
 }
 
 /// Child side: reads the snapshot from inherited pipe `handle`, mounts the rootfs via
@@ -1191,6 +1137,7 @@ pub fn child_main(
     p.mount_args = args;
     p.ppid = i.u64().map_err(e)? as u32;
     p.pid = std::process::id();
+    crate::moves::inherit(i.u64().map_err(e)?);
     for dir in [&p.cwd, &p.root] {
         for _ in 0..i.u64().map_err(e)? {
             let c = i.bytes().map_err(e)?;
@@ -1383,11 +1330,7 @@ pub fn child_main(
             .restore_view(x[0], &view)
             .map_err(|en| format!("fork: map shared view {:#x}: errno {en}", x[0]))?;
     }
-    let mut pull = Pull {
-        parent: Handle(i.u64().map_err(e)? as _),
-        done: Handle(i.u64().map_err(e)? as _),
-        runs: Vec::new(),
-    };
+    let mut direct = Vec::new();
     let mut finish = Vec::new();
     let n = i.u64().map_err(e)?;
     for _ in 0..n {
@@ -1439,7 +1382,7 @@ pub fn child_main(
                 if !p.mem.check(start + off, n, PROT_WRITE) {
                     return Err("fork: no memory".into());
                 }
-                pull.runs.push((start + off, n as usize));
+                direct.push((start + off, n as usize));
                 continue;
             }
             let mut data = vec![0; n as usize];
@@ -1449,9 +1392,19 @@ pub fn child_main(
         }
         finish.push((start, end, prot, initial, flags));
     }
-    let parent = pull.run()?;
-    if loan != 0 && !parent.0.is_null() {
-        *p.loan.lock().unwrap() = Some(Loan::new(&p, parent, sp, loan == Loan::ALL));
+    {
+        let put = |at, b: &[u8]| crate::guest::write(&p.mem, at, b).is_ok();
+        let i = std::cell::RefCell::new(&mut i);
+        let hear = || i.borrow_mut().u64().map_err(e);
+        let plain = |(at, len): window::Run| {
+            let mut b = vec![0; len];
+            i.borrow_mut().0.read_exact(&mut b).map_err(e)?;
+            put(at, &b).then_some(()).ok_or("fork: write".into())
+        };
+        window::receive(&direct, hear, plain, put)?;
+    }
+    if loan != 0 {
+        *p.loan.lock().unwrap() = Some(Loan::new(&p, p.ppid, sp, loan == Loan::ALL));
     }
     for (start, end, prot, initial, flags) in finish {
         let len = end - start;
@@ -1763,18 +1716,13 @@ fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
 /// Takes the processes reparented to us (we are a subreaper, init, or the parent of a
 /// CLONE_PARENT clone) as children. True if there were any.
 pub fn adopt(p: &Arc<Process>) -> bool {
-    use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    };
     let rows = crate::proctab::take_orphans(p.pid);
     for i in &rows {
         let h = if i.zombie() {
             std::ptr::null_mut()
         } else {
-            let access =
-                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
-            // SAFETY: plain OpenProcess on a winpid from the process table.
-            unsafe { OpenProcess(access, 0, i.winpid) }
+            let it = peer::open(i.winpid, peer::WAIT | peer::LOOK | peer::END);
+            it.map_or(std::ptr::null_mut(), Owned::into_raw)
         };
         let gone = h.is_null();
         let ch = Arc::new(Child {

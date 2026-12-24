@@ -86,6 +86,16 @@ impl Cred {
     }
 }
 
+/// fs.protected_symlinks=1: in a sticky directory that everybody may write to, only one's own
+/// links and those of the directory's owner are followed. No capability overrides this.
+pub fn may_follow(uid: u32, dir: &Inode, link: &Inode) -> R<()> {
+    const OPEN: u32 = S_ISVTX | 0o002;
+    if link.uid == uid || dir.mode & OPEN != OPEN || dir.uid == link.uid || disabled() {
+        return Ok(());
+    }
+    Err(EACCES)
+}
+
 /// Mask an open(2) needs on an existing file.
 pub fn open_mask(flags: u32) -> u32 {
     use engine_abi::flags::*;

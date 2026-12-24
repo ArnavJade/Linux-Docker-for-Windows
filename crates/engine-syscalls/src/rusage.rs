@@ -3,8 +3,9 @@
 //! child while its process handle is still open; wait4 reads it back via `last_reaped`.
 //! shortcut: a child's own waited-for descendants are not folded into its times
 //! (Windows has no cutime), until the B2 child table carries child rusage back.
+use engine_vfs::peer;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::*;
 
@@ -63,19 +64,9 @@ pub fn mem_of(winpid: u32) -> (u64, u64, u64) {
         // SAFETY: pseudo-handle of this process.
         mem(unsafe { GetCurrentProcess() })
     } else {
-        // SAFETY: query-only handle, closed before return.
-        unsafe {
-            let h = OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                0,
-                winpid,
-            );
-            if h.is_null() {
-                return (0, 0, 0);
-            }
-            let m = mem(h);
-            CloseHandle(h);
-            m
+        match peer::open(winpid, peer::LOOK) {
+            Some(h) => mem(h.0),
+            None => return (0, 0, 0),
         }
     };
     (

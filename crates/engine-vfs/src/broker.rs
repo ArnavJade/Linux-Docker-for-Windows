@@ -8,6 +8,7 @@
 use crate::faults;
 use crate::hostfs::{self, HostMount};
 use crate::overlay::Res;
+use crate::peer;
 use crate::sandbox::{self, Launcher, Owned, wide};
 use crate::spares::{self, Spares};
 use engine_abi::errno::*;
@@ -21,9 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
 use windows_sys::Win32::System::Pipes::*;
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
-};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 pub type Msg = Vec<Vec<u8>>;
 
@@ -286,14 +285,11 @@ fn connection(mut f: File, b: &Arc<Broker>) -> io::Result<()> {
     let mut pid = 0;
     // SAFETY: valid pipe handle and out-pointer.
     unsafe { GetNamedPipeClientProcessId(f.as_raw_handle() as _, &mut pid) };
-    let rights = PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION;
-    // SAFETY: plain call; the handle is owned below.
-    let client = Owned(unsafe { OpenProcess(rights, 0, pid) });
     // The pid may meanwhile be that of a program of the user, whose handles we would then
     // pass on; from here on our handle keeps it from being reused.
-    if client.0.is_null() || !b.launcher.owns(&client) {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    let client = peer::open(pid, peer::HANDLES | peer::LOOK);
+    let client = client.filter(|c| b.launcher.owns(c));
+    let client = client.ok_or(io::ErrorKind::PermissionDenied)?;
     loop {
         let (_, m, _share) = recv(&mut f)?;
         let r = match m.first().map(|m| &m[..]) {

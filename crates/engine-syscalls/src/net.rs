@@ -265,7 +265,6 @@ impl Sock {
         let af = match domain {
             AF_INET => 2,
             AF_INET6 => WIN_AF_INET6 as i32,
-            17 => return Err(EPERM), // AF_PACKET needs CAP_NET_RAW
             _ => return Err(EAFNOSUPPORT),
         };
         let base = ty & 0xf;
@@ -579,7 +578,10 @@ impl Sock {
             let k = n.min(buf.len());
             buf[..k].copy_from_slice(&w[..k]);
         }
-        if let Some(f) = from {
+        // a stream says who sent it only when asked (getpeername)
+        if let Some(f) = from
+            && self.ty != 1
+        {
             *f = from_win(crate::bridge::peer(
                 addr[..(alen.max(0) as usize).min(128)].to_vec(),
                 self.ty == 2,
@@ -1177,7 +1179,8 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 return ok(p.fds.lock().unwrap().insert(f, ty & O_CLOEXEC != 0)?);
             }
             const CAP_NET_RAW: u32 = 13;
-            let raw = ty & 0xf == 3 && a[2] as i32 > 0 && matches!(a[0], AF_INET | AF_INET6);
+            let raw = ty & 0xf == 3 && a[2] as i32 > 0 && matches!(a[0], AF_INET | AF_INET6)
+                || a[0] == 17; // AF_PACKET, which nobody has here
             if raw && !p.cred.lock().unwrap().cap(CAP_NET_RAW) {
                 return Err(EPERM); // whatever Windows thinks of us
             }
@@ -1340,7 +1343,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             if s.dgram.unnamed.swap(false, Ordering::SeqCst) {
                 // Windows still has the name that Linux dropped with the peer
                 *s.bound.lock().unwrap() = None;
-                s.renew();
+                s.renew(0);
             }
             // shortcut: Winsock binds to no group's address; this socket also gets what is
             // sent to its port at the host's own addresses
