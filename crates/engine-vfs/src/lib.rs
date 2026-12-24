@@ -250,6 +250,21 @@ pub fn open_volume(store: &Store, dir: &std::path::Path, ro: bool) -> io::Result
 /// Mounts an image's layers under the writable upper layer of container `id`
 /// (created on first use, reused afterwards).
 pub fn mount_container(store: &Store, image: &Value, id: &str) -> io::Result<Overlay> {
+    mount_with(store, image, id, Layer::open_ro)
+}
+
+/// `mount_container` that opens the image's layers when they are needed (`Overlay::open_layers`):
+/// for a fork child, whose parent waits for it and which may not look at any file.
+pub fn mount_forked(store: &Store, image: &Value, id: &str) -> io::Result<Overlay> {
+    mount_with(store, image, id, |db| Ok(Layer::open_later(db)))
+}
+
+fn mount_with(
+    store: &Store,
+    image: &Value,
+    id: &str,
+    open: impl Fn(&std::path::Path) -> io::Result<Layer>,
+) -> io::Result<Overlay> {
     let dir = store.container_dir(id);
     std::fs::create_dir_all(&dir)?;
     let scratch = !dir.join("keep").exists(); // `claim_container`
@@ -265,7 +280,7 @@ pub fn mount_container(store: &Store, image: &Value, id: &str) -> io::Result<Ove
             .as_str()
             .and_then(|d| d.strip_prefix("sha256:"))
             .ok_or_else(|| io::Error::other("bad layer digest"))?;
-        lower.push(Layer::open_ro(&store.layer_db_path(h))?);
+        lower.push(open(&store.layer_db_path(h))?);
     }
     Ok(Overlay::new(store.clone(), upper, lower))
 }

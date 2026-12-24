@@ -83,11 +83,13 @@ runcfg::tests::env_order_and_dedup
 runcfg::tests::security_opt_and_privileged_choose_the_profile
 runcfg::tests::user_resolution
 rusage::tests::self_usage_is_live
+rusage::tests::times_grow_as_they_are_used
 seccomp::tests::libseccomp_style_filter
 seccomp::tests::rejects_bad_programs
 seccomp_profile::tests::rules_follow_arguments_and_capabilities
 seccomp_profile::tests::security_options
 seccomp_profile::tests::what_is_refused
+spares::tests::keys_share_the_places
 supervise::tests::program_name_is_cut_off
 sweep_removes_only_dead_containers
 sysno::tests::table_is_aligned

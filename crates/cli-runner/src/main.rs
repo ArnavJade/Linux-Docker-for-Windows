@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use engine_syscalls::Process;
 use engine_vfs::overlay::{Resolved, split};
 use engine_vfs::sandbox::{self, Owned};
-use engine_vfs::{Store, load_image, mount_container};
+use engine_vfs::{Store, load_image, mount_container, mount_forked};
 use serde_json::{Value, json};
 use std::process::ExitCode;
 
@@ -173,13 +173,18 @@ enum Cmd {
 }
 
 /// Mount spec a forked child needs: [store root, image, container id, -v specs...].
-fn mount_from_args(a: &[String]) -> Result<engine_vfs::Overlay, String> {
+fn mount_from_args(a: &[String], forked: bool) -> Result<engine_vfs::Overlay, String> {
     let [root, image, id, vols @ ..] = a else {
         return Err("bad mount args".into());
     };
     let store = Store::new(root).map_err(|e| e.to_string())?;
     let rec = load_image(&store, image).map_err(|e| e.to_string())?;
-    let mut ov = mount_container(&store, &rec, id).map_err(|e| e.to_string())?;
+    let mount = if forked {
+        mount_forked
+    } else {
+        mount_container
+    };
+    let mut ov = mount(&store, &rec, id).map_err(|e| e.to_string())?;
     for v in vols {
         match open_mount(&store, v)? {
             Mount::Host(m, _) => ov.add_mount(m),
@@ -705,7 +710,7 @@ fn exec_container(
     }
     set_hostname(spec["hostname"].as_str().unwrap_or(cid));
     let args = strs(&spec["mount_args"]);
-    let mut p = Process::new(mount_from_args(&args)?, cid, strace)?;
+    let mut p = Process::new(mount_from_args(&args, false)?, cid, strace)?;
     p.mount_args = args;
     p.pid = std::process::id();
     if let Some(op) = &archive {
@@ -1020,7 +1025,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let _ = split; // re-exported helper kept for path tooling
         }
         Cmd::Fork { handle } => {
-            let exit = engine_syscalls::fork::child_main(handle, mount_from_args)?;
+            let exit = engine_syscalls::fork::child_main(handle, |a| mount_from_args(a, true))?;
             std::process::exit(exit.win_code() as i32);
         }
         Cmd::Run {

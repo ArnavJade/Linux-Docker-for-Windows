@@ -1116,12 +1116,23 @@ pub fn child_main(
     crate::timing("fork child: snapshot header read");
     let ov = mount(&args)?;
     crate::timing("fork child: container mounted");
-    for n in STD {
+    // a spare has time for the rest
+    let nothing_yet = || {
+        let pipe = i.0.get_ref().as_raw_handle() as HANDLE;
+        i.0.buffer().is_empty() && crate::pipe::available(pipe) == Some(0)
+    };
+    ov.open_layers(nothing_yet);
+    // SAFETY: trivially safe query.
+    let was = STD.map(|n| unsafe { GetStdHandle(n) });
+    for (k, n) in STD.into_iter().enumerate() {
         let h = i.u64().map_err(e)? as HANDLE;
         // SAFETY: a handle the parent put into this process, instead of the one of the start,
-        // which is the supervisor's (`docker exec` has others). No thread uses it yet.
+        // which is the supervisor's (`docker exec` has others). No thread uses it yet. Two may
+        // be the same: once closed, the value can be that of another handle from the parent.
         unsafe {
-            CloseHandle(GetStdHandle(n));
+            if !was[..k].contains(&was[k]) {
+                CloseHandle(was[k]);
+            }
             SetStdHandle(n, h);
         }
     }
