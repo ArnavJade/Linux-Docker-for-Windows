@@ -79,6 +79,9 @@ enum Cmd {
         /// Mount an empty directory that lasts for this run: PATH[:size=64m,mode=1777,ro]
         #[arg(long)]
         tmpfs: Vec<String>,
+        /// Size of /dev/shm, e.g. 1g (default: no limit, and `df` shows the disk)
+        #[arg(long, value_parser = parse_memory)]
+        shm_size: Option<u64>,
         /// Limit of what the container may write to its own files: size=10g
         #[arg(long, value_parser = parse_storage)]
         storage_opt: Option<u64>,
@@ -978,7 +981,8 @@ fn run(cli: Cli) -> Result<(), String> {
             interactive: _,
             keep,
             volume,
-            tmpfs,
+            mut tmpfs,
+            shm_size,
             storage_opt,
             memory,
             cpus,
@@ -1005,6 +1009,14 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let caps = runcfg::cap_set(&cap_add, &cap_drop, privileged)?;
             let security = runcfg::security(&security_opt, privileged)?;
+            // as Docker: a mount of the user's own at /dev/shm wins
+            let own = |v: &String| v.ends_with(":/dev/shm") || v.contains(":/dev/shm:");
+            let own_tmpfs = |t: &String| t == "/dev/shm" || t.starts_with("/dev/shm:");
+            if let Some(n) =
+                shm_size.filter(|_| !volume.iter().any(own) && !tmpfs.iter().any(own_tmpfs))
+            {
+                tmpfs.push(format!("/dev/shm:size={n}"));
+            }
             let limits = Limits {
                 storage: storage_opt,
                 memory,

@@ -272,6 +272,9 @@ impl Container {
         if let Some(m) = hc["Memory"].as_u64().filter(|m| *m > 0) {
             a.extend(["--memory".into(), m.to_string()]);
         }
+        if let Some(m) = hc["ShmSize"].as_u64().filter(|m| *m > 0) {
+            a.extend(["--shm-size".into(), m.to_string()]);
+        }
         let cpus = match (
             hc["NanoCpus"].as_u64(),
             hc["CpuQuota"].as_u64(),

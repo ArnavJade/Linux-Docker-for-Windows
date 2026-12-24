@@ -2195,3 +2195,32 @@ fn exec_privileged_and_no_new_privileges() {
     assert_eq!(status(json!({"Privileged": true})), want(all, all));
     d.req("DELETE", &format!("/containers/{id}?force=1"), None);
 }
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn shm_size() {
+    let d = Daemon::start();
+    let script = "df -k /dev/shm | awk 'END{print $2}'; grep -c ' /dev/shm ' /proc/mounts
+                  dd if=/dev/zero of=/dev/shm/x bs=64k count=20; stat -c %s /dev/shm/x";
+    let run = |hc: Value| {
+        let id = d.create(json!({"Image": IMG, "Cmd": ["sh", "-c", script], "HostConfig": hc}));
+        d.req("POST", &format!("/containers/{id}/start"), None);
+        d.req("POST", &format!("/containers/{id}/wait"), None);
+        let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+        let (_, _, b) = d.req(
+            "GET",
+            &format!("/containers/{id}/logs?stdout=1&stderr=1"),
+            None,
+        );
+        (demux(&b), c["HostConfig"]["ShmSize"].as_u64().unwrap())
+    };
+    let ((out, e), shm) = run(json!({"ShmSize": 1 << 20}));
+    assert_eq!((out.as_str(), shm), ("1024\n1\n1048576\n", 1 << 20), "{e}");
+    assert!(e.contains("No space left"), "{e}");
+    // what the docker CLI sends without --shm-size
+    let ((out, e), shm) = run(json!({"ShmSize": 0}));
+    assert!(out.ends_with("\n1\n1310720\n"), "{out} {e}");
+    assert_eq!(shm, 64 << 20);
+    let body = json!({"Image": IMG, "HostConfig": {"ShmSize": -1}});
+    assert_eq!(d.json("POST", "/containers/create", Some(&body)).0, 400);
+}

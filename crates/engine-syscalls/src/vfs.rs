@@ -1712,21 +1712,32 @@ const ASKED: [(&str, u8); 5] = [
     ("auxv", 8),
 ];
 
+/// The fixed table, without its last line when something is really mounted at /dev/shm.
+fn fixed<'a>(table: &'a str, last: &str, more: &[engine_vfs::overlay::Mounted]) -> &'a str {
+    let shm = more.iter().any(|m| join(&m.at) == b"/dev/shm");
+    match table.split_once(last) {
+        Some((before, _)) if shm => before,
+        _ => table,
+    }
+}
+
 fn mounts(more: &[engine_vfs::overlay::Mounted]) -> String {
+    let table = fixed(PROC_MOUNTS, "shm /dev/shm", more).to_string();
     let more = more.iter().map(|m| {
         let (at, opts, fs, src) = mount_fields(m);
         format!("{src} {at} {fs} {opts} 0 0\n")
     });
-    PROC_MOUNTS.to_string() + &more.collect::<String>()
+    table + &more.collect::<String>()
 }
 
 fn mountinfo(more: &[engine_vfs::overlay::Mounted]) -> String {
+    let table = fixed(MOUNTINFO, "7 3 0:9", more).to_string();
     let more = more.iter().enumerate().map(|(k, m)| {
         let (at, opts, fs, src) = mount_fields(m);
         let (id, dev) = (k + 8, m.dev);
         format!("{id} 1 0:{dev} / {at} {opts} - {fs} {src} rw\n")
     });
-    MOUNTINFO.to_string() + &more.collect::<String>()
+    table + &more.collect::<String>()
 }
 
 /// (total, avail phys, free phys, total pagefile, avail pagefile) in bytes.

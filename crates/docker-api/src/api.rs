@@ -422,6 +422,9 @@ fn create(d: &Arc<Daemon>, req: &Req) -> io::Result<Resp> {
     if let Err(e) = security_opts(opts.iter().map(String::as_str)) {
         return err(400, e);
     }
+    if b["HostConfig"]["ShmSize"].as_i64().is_some_and(|n| n < 0) {
+        return err(400, "SHM size can not be less than 0");
+    }
     let c = match d.create(
         name,
         &image,
@@ -630,6 +633,9 @@ fn inspect(d: &Daemon, c: &Container) -> Value {
         hc["NetworkMode"] = json!("default");
     }
     hc["AutoRemove"] = json!(hc["AutoRemove"].as_bool().unwrap_or(false));
+    // the default daemon value; only a size the user gave is a limit here
+    let shm = hc["ShmSize"].as_u64().filter(|n| *n > 0);
+    hc["ShmSize"] = json!(shm.unwrap_or(64 << 20));
     hc["RestartPolicy"] = st.policy.clone();
     hc["LogConfig"] = json!({"Type": "json-file", "Config": {}});
     if cfg["Hostname"].as_str().is_none_or(str::is_empty) {

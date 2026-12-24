@@ -105,6 +105,9 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - Exec `Privileged` -> `winlinux exec --privileged`: every capability; the container's seccomp profile stays (as
   moby). A non-root exec user has no effective capabilities after execve, only the bounding set. `Seccomp:` in
   /proc/PID/status and PR_GET_SECCOMP are 2 under any profile; `Seccomp_filters:` is not a count of the program's own.
+- HostConfig.ShmSize -> `winlinux run --shm-size`, only when given: /dev/shm is then a size-limited tmpfs volume
+  (ENOSPC, `df`), which starts a container 25-60 ms later and creates small files there about 5 times slower.
+  Without it /dev/shm is a directory of the writable layer with no 64 MB limit (inspect still says 64 MB).
 - Build (`build.rs`, `dockerfile.rs`): `docker build`, `docker compose build` and buildx with its docker driver work without
   settings. `buildkit.rs` speaks BuildKit's protocol (gRPC over `POST /grpc` and `POST /session`, D140) and lets the
   same builder do the work as the classic API (`POST /build`, `DOCKER_BUILDKIT=0`). All instructions, multi-stage, `--target`, build args, ONBUILD, `ADD` of tar files. The
