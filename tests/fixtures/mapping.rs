@@ -468,7 +468,27 @@ fn behind_the_file() {
     assert_eq!((get(a + 50 * PG), munmap(a, big)), (6, 0));
 }
 
+/// pkey_alloc says ENOSPC without the CPU's keys, not ENOSYS; key -1 is mprotect.
+fn pkeys() {
+    unsafe extern "C" {
+        fn syscall(nr: i64, ...) -> i64;
+    }
+    let errno = || std::io::Error::last_os_error().raw_os_error().unwrap();
+    // SAFETY: plain calls; the page is our own.
+    unsafe {
+        let key = syscall(330, 0u64, 0u64);
+        assert!(key > 0 || errno() == 28, "pkey_alloc: {key}, errno {}", errno());
+        assert!(syscall(330, 1u64, 0u64) == -1 && errno() == 22);
+        assert!(syscall(331, 77u64) == -1 && errno() == 22);
+        let page = syscall(9, 0u64, 4096u64, 0u64, 0x22u64, -1i64, 0u64);
+        assert!(page > 0);
+        assert_eq!(syscall(329, page, 4096u64, 3u64, -1i64), 0);
+        *(page as *mut u8) = 1;
+    }
+}
+
 fn main() {
+    pkeys();
     behind_the_file();
     hints();
     huge();

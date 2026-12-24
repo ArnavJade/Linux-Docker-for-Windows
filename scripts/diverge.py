@@ -159,8 +159,13 @@ def key(c):
     return c.name, tuple(map(tidy, names)), tidy(file), opt
 
 
+def of_machine(c):
+    """The recordings were made with cgroup v1 and without IPv6."""
+    return "/sys/fs/cgroup" in c.args or c.name == "socket" and number(c.args.split(",")[0]) == 10
+
+
 def useful(threads):
-    all = [c for th in threads for c in th.calls if c.name not in NOISE and outcome(c.res) not in AGAIN and outcome(c.res) != "?"]
+    all = [c for th in threads for c in th.calls if c.name not in NOISE and not of_machine(c) and outcome(c.res) not in AGAIN and outcome(c.res) != "?"]
     return sorted(all, key=lambda c: c.at)
 
 

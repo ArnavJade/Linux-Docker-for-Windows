@@ -2583,3 +2583,14 @@ compared with real Linux yet, and gVisor's 30 cases have not run since. Bind mou
 **D164** Under Wine, and only with `WINLINUX_NO_SANDBOX=1`, `named.rs` uses a plain object directory in place of the private namespace, which Wine 9 does not have. For experiment E4 of `docs/FASTER.md`; it compiles, whether a container runs was not seen.
 **D165** The user: little GitHub, never all images there. `sweep` runs only the tests that a commit message names, at most 20 (`scripts/sweep-names.sh`), and never on Linux; the results from there are in `tests/sweep-linux.tsv` (149 pass at `7b0abb8`, 148 at `40b7b2a`, where gradle's test was wrong). The output of the Linux runs was not kept by the workflow, and no
 system calls were recorded. Fixture workflows start only when fixtures change. One full push had cost 114 minutes of runners.
+
+### Session 15, end: recordings of Linux, and the last two images without a cause
+
+**D166** Linux is recorded once: `record.sh`, `diverge.py` and `--strace` in a form that both sides share (`strace.rs`). What is compared is the *outcome* of a call (which error, or none) with all outcomes that the same call (name, paths, kind of file, option) had on Linux, over the whole run.
+Comparing thread by thread was tried first: useless for Go and Java, whose work moves between threads. Condensed to outcomes, a recording is some KB (mysql with 436,000 calls: 360 KB). The trace names the first program itself: no call of a guest's starts it, and without that line no family of processes had a name.
+**F138** scylla maps 32 TiB (PROT_NONE) to cut 16 aligned ones out of them; the arena has 16. What does not fit goes to 0x4000_0000_0000 and up, reserved when asked for. Then it ended because `/proc/sys/fs/aio-nr` was missing; with it nine other files that images open on Linux (`tests/kernel-files.txt`).
+**F139** unbound refused dig: a UDP socket that was bound to 0.0.0.0:0 stays on Windows' wildcard, so that it can send inside and outside. What it sent to its own container came from 127.0.0.1, which stands for the *host* there (172.x.0.1), and unbound answers only 127.0.0.0/8. connect() now gives it a new
+Windows socket on the container's address with the same port, sendto() names that address in IN_PKTINFO. The fixture `net`, which the gate also runs on a bridge, has both.
+**F140** `7b0abb8` made fchmod and fchown of an open FIFO do nothing (FIFOs count as pipes there, and pipes keep no owner here). Found by the fixture `pipes`, in the first full gate after it.
+**F141** engine-vfs did not compile alone: `named.rs` (D164) used a feature of windows-sys that only other crates asked for, so that builds of the whole workspace hid it, and dockerd's and the shim's tests failed in the gate. `cross.sh clippy` now checks each crate alone too.
+* `s3-restart-fixture` failed once more (2297 ms, not 1000): in that round the parent's own sleep of 500 ms took 1500 ms as well, so the runner stood still. It passed in the next.

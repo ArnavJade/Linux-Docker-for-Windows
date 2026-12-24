@@ -28,7 +28,8 @@ Of the 13 images that failed at `40b7b2a`:
 | A `VOLUME` directory was not made (F136) | uptimekuma, syncthing | E3: the first call with another result |
 | `chown /dev/stdout` refused (F136) | envoy | E3: the same |
 | MAP_POPULATE of 10 GB (F135) | etcd | E3: the call that never returns |
-| Not known | scylla, unbound | E3 is to show it |
+| Mapping 32 TiB failed, then `fs/aio-nr` was missing (F138) | scylla | E3 named both |
+| A UDP sender in the container was taken for the host (F139) | unbound | read from the log and the code; it has no recording |
 
 ## 2. The new way of working
 
@@ -56,35 +57,30 @@ Rules:
 `bash scripts/corpus.sh [IMAGE...]` unpacks images and checks them (5 images, 2353 files: 26 s with the pull). Run it before every push that touches `crates/engine-cpu`.
 Look at each place it calls "missed" with `objdump`: so far all were data, or the distance of a jump (`e9 0f 05 00 00`). "torn" is always a mistake.
 
-### E2. Which system calls do the images use, and do we have them?
-*Question:* how much can be found by comparing lists, without running anything on Windows? **Status: not started** (needs E3's recordings).
-From the recordings: every (call, option, ioctl, socket option, `/proc` file) with the images that use it. Against that, what `sys.rs` answers with ENOSYS or EINVAL.
-The most used gaps come first; one fix may help many images, also ones we never tested.
-*Worked if* it names at least one real gap that no image test has shown.
+### E2. What do the images use, and do we have it?
+*Question:* how much can be found by comparing lists, without running anything on Windows? **Status: works for `/proc` and `/sys`; system calls and options not begun.**
+`python3 scripts/diverge.py --files tests/record/*.gz` lists the files of `/proc` and `/sys` that the 109 recorded images find on Linux. `tests/kernel-files.txt` keeps those that do not
+depend on the machine, and the unit test `what_images_open` looks for each of them here (also under Wine). First use: 10 files were missing, one of them the reason why scylla ended.
+Lines with a `-` are known gaps that no image is known to need (CPU caches: .NET and scylla read them and go on without).
+*Next:* the same for (call, option, ioctl, socket option) against what `sys.rs` answers with ENOSYS or EINVAL.
 
 ### E3. Record Linux once, compare every Windows run
-*Question:* does the first difference between two traces name the cause? **Status: not started; this is the main bet.**
+*Question:* does the first difference between two traces name the cause? **Status: works.** scylla: the first Windows run with it named the refused mapping of 32 TiB as item 5 of 10, the second
+one led to the missing file. For aspnet, redisstack and mongo the programs of both sides pair up without a remainder. Tried before that with errors injected into runs on Linux (envoy, mysql, syncthing, nginx): the cause was item 1 in all four.
 
-What exists already: `tests/sweep-linux.tsv` has the Linux result, exit code and time of all 149 tests (148 passed at `40b7b2a`; the test of `gradle` was wrong and
-is corrected). **Those need not run on Linux again.** But GitHub kept neither the output nor any system calls: only 62 output logs are left, in the container of
-session 15. So one recording is still needed. It runs in a cloud session's own Docker, not on GitHub.
+| Piece | What it does |
+|---|---|
+| `scripts/record.sh NAME...` | runs tests of `sweep.sh` in Docker under `strace`, condenses what passed into `tests/record/NAME.gz`; `list.tsv` has the image digest and date. `RMI=1` removes images again. `-o DIR` keeps the whole trace |
+| `tests/record/` | **109 of the 149 tests, 8 MB. They need not run on Linux again**, unless a test in `sweep.sh` changes |
+| `winlinux run --strace` | prints each call with paths, files, all arguments and the result, and which process and thread made it |
+| `scripts/diverge.py LINUX OURS` | 1. calls with an outcome that the same call never had on Linux, 2. programs that end in another way or hang, 3. programs that ran on one side only |
 
-1. `scripts/record.sh NAME...`: runs a test of `sweep.sh` in Docker with a static `strace -f -tt -y -s 128` in front of the command. Keeps the output, the exit code,
-   the trace, and the **digest** of the image (tags like `nginx:latest` move on; Windows must then run the same digest).
-2. Condense it: per process its program, parent and end; per call the name, decoded paths and flags, and the result. Times, addresses, pids and lengths of reads go.
-   Measure the size with 5 images before choosing where to keep it (the repository if it is a few MB, else a release file).
-3. `winlinux run --trace FILE`: the same form from our side. `--strace` is not enough: it prints four raw numbers for each call, without paths, and does not say
-   which process is whose child.
-4. `scripts/diverge.py LINUX WINDOWS`: pairs the processes by parent, program and order, walks each pair and prints
-   - the first call with another result (success or not, or another errno), with some calls around it on both sides;
-   - a call that never returned (a hang), or a process that ended in another way;
-   - calls that only one side made.
-   Expected differences (a list of its own, each with a reason) are left out.
+Not recorded: 40 tests. Containers of a cloud session have no internet (tests with `pip install`, `apk add`, ...), quay.io and Red Hat's registry are blocked there, and nextcloud and redmine are too large (over 1 MB).
+A machine with Docker and internet can add them with the same command.
 
-*Worked if*, on the 13 images above with the exe of `40b7b2a`, it names the known cause of at least 8 of 11 within its first three lines, and shows something new for
-scylla and unbound. *Drop it if* thread order makes the first difference mostly noise even when each thread is compared alone.
-*Known limits:* a trace changes timing, so races can hide (F95). A program that does not go through a wrong call (F134: changed data) shows only later, as a strange end; that is
-what E1 is for. A trace is written by our own engine about its own calls; it must not read other processes' memory (D159).
+*Limits.* It compares outcomes, not data: a wrong byte that was read shows only later. Items that come first are not always the cause: what a run of some seconds left behind on Linux
+(`/root/.cassandra` exists) differs too; two runs of scylla on Linux differ in 5 calls. Tags move on: when the test runs `nginx:latest` of next month, programs may differ for that reason (compare the digest in `list.tsv`).
+A trace changes timing, so races can hide (F95). It is written by our own engine about its own calls; it must not read other processes' memory (D159).
 
 ### E4. Run containers here, under Wine
 *Question:* can simple images run without any Windows? **Status: begun, stopped on 2026-12-24 at the user's word. No container has run.**
@@ -96,11 +92,13 @@ To go on: `docker run -d -p 127.0.0.1:5000:5000 registry:2`, push `alpine` there
 A pass under Wine is no proof for Windows; it is a quick way to find crashes.
 
 ### E5. One report for each failure
-*Question:* can a failed test bring its cause along? **Status: partly there** (`sweep-report.sh`: unimplemented calls, lines with errors, the end of the log).
-To add: for a failed test, run it once more with `--trace` in the same job and put the output of E3 into the annotation. Then one GitHub run is enough for the cause.
+*Question:* can a failed test bring its cause along? **Status: works** (in `sweep.sh`, both on Windows and here).
+A test that fails and has a recording runs once more with `--strace`, for at most 120 s and 150,000 calls a process (`WINLINUX_STRACE_MAX`); the differences are in the annotation of the run.
+`[trace]` in the commit message, next to `[sweep: ...]`, does that for tests that pass as well: a way to find what is wrong but not fatal.
+The limits are there for a reason: scylla polls, and its first trace took 45 minutes of a runner and was lost.
 
 ### E6. A small budget for GitHub
-**Status: in place** (`sweep.yml`, D165), the new workflow has not run yet.
+**Status: works** (`sweep.yml`, D165): 12 images on one runner took 4.6 minutes, 4 with a trace of each 7.
 
 | Step | Where | When |
 |---|---|---|
@@ -117,10 +115,10 @@ A push looks only at its own commits: after one with `[skip ci]`, the next full 
 
 ## 4. Order
 
-1. `[sweep: ...]` with the set above: confirms F134 to F137 on Windows. Nothing of them has been confirmed there yet, except for etcd, aspnet, pandoc and syncthing, which passed at `7b0abb8`.
-2. E3, first for five images: small (alpine-like), a server, Java, scylla, unbound. Decide by the result whether to record all.
-3. E2 from the recordings.
-4. E5, then E4 if there is still a need.
+1. E2 for system calls and options, from the recordings.
+2. The 40 tests without a recording, on a machine with internet.
+3. New images, five to ten at a time: record here, one `[sweep: ...]` on Windows, read the differences, fix by group.
+4. E4 only if there is still a need.
 
 What this cannot do: images that need a real Linux kernel (modules, eBPF, KVM, real mounts) will not run, however good the tools are. Passing all tests of `sweep.sh`
 also says little about images that are not in it: one command each was tried.

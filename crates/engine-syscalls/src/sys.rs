@@ -1437,6 +1437,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         8 => p.lseek(a[0], a[1] as i64, a[2] as u32),
         9 => memory::mmap(p, a),
         10 => memory::mprotect(p, a[0], a[1], a[2] as u32),
+        // memory protection keys, as on a CPU without them (redis asks): there is only key -1
+        329 if a[3] as i32 == -1 => memory::mprotect(p, a[0], a[1], a[2] as u32),
+        330 if a[0] == 0 && a[1] & !3 == 0 => Err(ENOSPC),
+        329..=331 => Err(EINVAL),
         29 => ok(crate::sysvshm::shmget(p, a[0] as i32, a[1], a[2])?),
         30 => ok(crate::sysvshm::shmat(p, a[0] as i32, a[1], a[2])?),
         31 => ok(crate::sysvshm::shmctl(p, a[0] as i32, a[1], a[2])?),

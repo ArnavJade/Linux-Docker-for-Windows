@@ -13,7 +13,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D166, F138.
+> `docs/HANDOFF-archive.md`. Next free numbers: D167, F142.
 
 ## 1. Goal
 
@@ -126,8 +126,9 @@ token → guest. Syscall: patched site → stub → `sys::dispatch` → result i
 - Quick gate, before each commit: `powershell -NoProfile -File scripts/init.ps1`, must print
   `ALL GREEN`. `-Stage 5` adds all real-image steps, `-Stage 6` arm64. Real programs: `bash scripts/sweep.sh -j 2 [NAME...]`
   (`elastic` alone, about 150 s).
-- `winlinux run --strace IMAGE CMD`: every syscall; a last line that ends in `...` is where a thread
-  is blocked. `WINLINUX_WARN=1`: unimplemented calls. `WINLINUX_TIMING=1`: fork/exec phases.
+- **An image fails: do not guess.** `[sweep: NAME]` in a commit message runs it on Windows, traces it and says where it first differs from Linux (`docs/FASTER.md`, E3, E5).
+- `winlinux run --strace IMAGE CMD`: every syscall as `[strace PID TID] name(paths, fd<file>, ...) = result`; a last line that ends in `...` is where a thread
+  is blocked. `scripts/diverge.py tests/record/NAME.gz OUTPUT` compares it with Linux. `WINLINUX_WARN=1`: unimplemented calls. `WINLINUX_TIMING=1`: fork/exec phases.
 - One fixture: `winlinux run --security-opt seccomp=unconfined --host-elf target/fixtures/NAME alpine:3.20` (some need calls that
   Docker's profile refuses), parameters with `-e K=V`.
 - Something fails only here and not without `--security-opt seccomp=unconfined`: see `seccomp::profile` (D154).
@@ -189,12 +190,13 @@ only the section REMAINING.md names, and check the code before you believe an "o
 **What the user wants (2026-12-24):** all images run, whatever it costs in performance; the cause of a failure is shown by tools, not guessed; little GitHub: **never all of the
 nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
 
-**Where it stands (end of session 15).** `7b0abb8` broke about 58 images and most LTP tests: a patch inside an instruction of glibc's `__restore_rt` (F137). That is fixed and checked here
-against 9240 programs, **but nothing after `7b0abb8` has run on Windows**: the fix, POSIX ACLs (D163), the new `sweep` workflow (D165). So:
+**Where it stands (end of session 15).** The 13 images that failed at `40b7b2a` all have a known cause that is fixed (F134 to F139). Seen to pass on Windows after the mistake of `7b0abb8` (F137): ubuntu nginx
+mysql nodeapp pip javac dotnetsdk kong etcd syncthing envoy pandoc postgres unbound scylla mongo aspnet redisstack. The last full run is in §10. **Not run again since: jellyfin, powershell, haskell and uptimekuma** (same causes as images that pass
+now), and the images that passed at `40b7b2a`.
 
-a. Push a commit with `[sweep: ubuntu nginx mysql nodeapp pip javac dotnetsdk kong etcd syncthing envoy pandoc]` in its message and read the annotations: do F134 to F137 hold on Windows?
-b. If they do, one full push (gate and LTP): 912 LTP tests and ALL GREEN were the state of `40b7b2a`. It has to touch `crates/`, else the workflows do not start.
-c. Then experiment E3 of `docs/FASTER.md` (record Linux once, compare), beginning with scylla and unbound, whose causes are unknown.
+a. `[sweep: jellyfin powershell haskell uptimekuma]` with the next batch; not all images.
+b. New images in small groups, with the tools of `docs/FASTER.md`, §4.
+c. gVisor's group of POSIX ACLs (30 cases, D163) has not run since it was built.
 
 Further, as before:
 
