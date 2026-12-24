@@ -31,18 +31,20 @@ pub const PAGE: u64 = 0x1000;
 pub static AS_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 pub static DATA_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 const GRAN: u64 = 0x10000;
-const ARENA_BASE: u64 = 0x1000_0000_0000;
+// Where Linux has its mappings, too: above 0x4000_0000_0000, below which SQL Server for Linux takes
+// everything for itself. Windows puts its own things below 3 TiB and above 0x7000_0000_0000 or so.
+const ARENA_BASE: u64 = 0x6000_0000_0000;
 /// Largest heap (brk) growth; `map_near` keeps stubs out of this window.
 pub const BRK_MAX: u64 = 1 << 30;
 // 16 TiB of address space, reserved only (no cost until committed): MariaDB 11
 // reserves innodb_buffer_pool_size_max = 8 TiB up front (PROT_NONE, NORESERVE).
 const ARENA_SIZE: u64 = 0x1000_0000_0000;
 /// Mappings that do not fit into the arena go here; reserved when first asked for. Scylla takes
-/// 32 TiB to cut 16 aligned ones out of them. Windows puts its own things below 3 TiB and
-/// above 0x7000_0000_0000 or so.
-const HUGE: std::ops::Range<u64> = 0x4000_0000_0000..0x7000_0000_0000;
-const SHARED_BASE: u64 = 0x3000_0000_0000;
-const SHARED_SIZE: u64 = 0x1000_0000_0000; // LMDB users map up to TiBs
+/// 32 TiB to cut 16 aligned ones out of them.
+const HUGE: std::ops::Range<u64> = 0x1000_0000_0000..0x4000_0000_0000;
+/// Not from 0x4000_0000_0000 on, where SQL Server puts a page of its own; not at 0x55.., where Wine is.
+const SHARED_BASE: u64 = 0x4100_0000_0000;
+const SHARED_SIZE: u64 = 0x0f00_0000_0000; // LMDB users map up to TiBs
 
 pub fn page_down(x: u64) -> u64 {
     x & !(PAGE - 1)

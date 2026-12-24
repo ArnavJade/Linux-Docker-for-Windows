@@ -183,10 +183,24 @@ nocodb|150|^HTTP/1.1 200|nocodb/nocodb:0.258.0||@8080 /api/v1/health
 trino|240|"starting":false|trinodb/trino:467||@8080 /v1/info
 adguard|40|AdGuard Home|adguard/adguardhome:v0.107.55||@3000 /install.html
 rstudio|90|RStudio|rocker/rstudio:4.4.2|-e DISABLE_AUTH=true|@8787 /
-jfwx|150|^HTTP/1.1 200|jellyfin/jellyfin:10.10.3|-e DOTNET_EnableWriteXorExecute=0|@8096 /health
-jftc|150|^HTTP/1.1 200|jellyfin/jellyfin:10.10.3|-e DOTNET_TieredCompilation=0|@8096 /health
-jfgc|150|^HTTP/1.1 200|jellyfin/jellyfin:10.10.3|-e DOTNET_gcConcurrent=0|@8096 /health
-jfrtr|150|^HTTP/1.1 200|jellyfin/jellyfin:10.10.3|-e DOTNET_ReadyToRun=0|@8096 /health
+postgis|120|^POINT\(3 4\)$|postgis/postgis:17-3.5|-e POSTGRES_PASSWORD=pw|(docker-entrypoint.sh postgres >/tmp/l 2>&1 &); for i in $(seq 90); do psql -h127.0.0.1 -Upostgres -Atc 'create extension if not exists postgis; select ST_AsText(ST_Point(3,4))' 2>/dev/null && break; sleep 1; done; tail -4 /tmp/l
+verdaccio|60|Verdaccio|verdaccio/verdaccio:6||@4873 /
+gogs|60|Gogs|gogs/gogs:0.13||@3000 /install
+wiremock|60|^HTTP/1.1 200|wiremock/wiremock:3.10.0||@8080 /__admin/mappings
+swaggerui|40|Swagger UI|swaggerapi/swagger-ui:v5.18.2||@8080 /
+plantuml|90|PlantUML|plantuml/plantuml-server:jetty-v1.2024.8||@8080 /
+directus|150|^HTTP/1.1 200|directus/directus:11.3.5|-e SECRET=x -e ADMIN_EMAIL=a@example.com -e ADMIN_PASSWORD=pw|@8055 /server/ping
+filebrowser|40|File Browser|filebrowser/filebrowser:v2.31.2||@80 /
+crate|120|"cluster_name"|crate:5.9||@4200 / crate -Cdiscovery.type=single-node
+rabbit4|120|RabbitMQ Management|rabbitmq:4-management||@15672 /
+airflow|240|"scheduler"|apache/airflow:2.10.4||@8080 /health standalone
+nifi|240|^HTTP/1.1 [234]|apache/nifi:1.28.1|-e NIFI_WEB_HTTP_PORT=8080|@8080 /nifi/
+mono|60|^mono-3$|mono:6||cd /tmp && echo 'class A{static void Main(){System.Console.WriteLine("mono-"+(1+2));}}' >a.cs && mcs a.cs && mono a.exe
+racket|40|^rkt-3$|racket/racket:8.14||racket -e '(printf "rkt-~a\n" (+ 1 2))'
+groovy|60|^gr-3$|groovy:4-jdk21||groovy -e 'println "gr-${1+2}"'
+oracle|40|^ol-9|oraclelinux:9||. /etc/os-release; rpm -qa | wc -l; echo ol-$VERSION_ID
+sbcl|40|^cl-3$|clfoundation/sbcl:2.2.4||sbcl --noinform --eval '(progn (format t "cl-~a~%" (+ 1 2)) (exit))'
+rakudo|60|^raku-3$|rakudo-star:latest||raku -e 'say "raku-{1+2}"'
 T
 }
 
