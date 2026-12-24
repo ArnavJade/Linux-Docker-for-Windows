@@ -43,6 +43,12 @@ impl Regs {
         self.set_x(i.rd, if i.sf { v } else { v & 0xffff_ffff });
     }
 
+    /// Does the monitor cover this store? It is open afterwards either way.
+    #[inline(always)]
+    fn take_exclusive(&mut self, a: u64, bytes: u32) -> bool {
+        std::mem::take(&mut self.excl_len) == bytes && self.excl_addr == a
+    }
+
     #[inline(always)]
     pub(super) fn holds(&self, cond: u8) -> bool {
         CONDITIONS[(cond & 15) as usize] >> (self.nzcv & 15) & 1 != 0
@@ -218,7 +224,7 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
         Op::Nop => {}
         Op::Svc => return Ok(Step::Svc),
         Op::Brk => return Err(trap(BREAKPOINT, pc)),
-        Op::Clrex => c.excl = None,
+        Op::Clrex => c.excl_len = 0,
         Op::Fence => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
         Op::EndBlock => return Ok(Step::End),
         Op::Mrs => {
@@ -690,7 +696,7 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
             let a = c.x(i.rn);
             aligned(a, i.size as u64)?;
             let v = mem::load(a, i.size as u32)?;
-            c.excl = Some((a, i.size as u32, v as u128));
+            (c.excl_addr, c.excl_len, c.excl_val) = (a, i.size as u32, v as u128);
             c.set_x(i.rd, v);
         }
         Op::Stxr => {
@@ -699,11 +705,9 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
             let a = c.x(i.rn);
             aligned(a, i.size as u64)?;
             let n = i.size as u32;
-            let done = match c.excl.take() {
-                Some((at, len, old)) if at == a && len == n => {
-                    mem::cas(a, n, old as u64, c.x(i.rd))? == old as u64
-                }
-                _ => false,
+            let done = c.take_exclusive(a, n) && {
+                let old = c.excl_val as u64;
+                mem::cas(a, n, old, c.x(i.rd))? == old
             };
             c.set_x(i.rm, !done as u64);
         }
@@ -717,7 +721,7 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
             } else {
                 mem::load64(a)? as u128
             };
-            c.excl = Some((a, 2 * n, v));
+            (c.excl_addr, c.excl_len, c.excl_val) = (a, 2 * n, v);
             let (lo, hi) = if n == 8 {
                 (v as u64, (v >> 64) as u64)
             } else {
@@ -730,17 +734,15 @@ pub fn exec(c: &mut Regs, i: &Insn, pc: u64) -> Result<Step, Fault> {
             let a = c.x(i.rn);
             let n = i.size as u32;
             aligned(a, 2 * n as u64)?;
-            let done = match c.excl.take() {
-                Some((at, len, old)) if at == a && len == 2 * n => {
-                    if n == 8 {
-                        let new = c.x(i.rd) as u128 | (c.x(i.ra) as u128) << 64;
-                        mem::cas128(a, old, new)? == old
-                    } else {
-                        let new = c.x(i.rd) as u32 as u64 | c.x(i.ra) << 32;
-                        mem::cas(a, 8, old as u64, new)? == old as u64
-                    }
+            let done = c.take_exclusive(a, 2 * n) && {
+                let old = c.excl_val;
+                if n == 8 {
+                    let new = c.x(i.rd) as u128 | (c.x(i.ra) as u128) << 64;
+                    mem::cas128(a, old, new)? == old
+                } else {
+                    let new = c.x(i.rd) as u32 as u64 | c.x(i.ra) << 32;
+                    mem::cas(a, 8, old as u64, new)? == old as u64
                 }
-                _ => false,
             };
             c.set_x(i.rm, !done as u64);
         }

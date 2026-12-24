@@ -42,8 +42,10 @@ pub struct Regs {
     pub fpcr: u32,
     pub fpsr: u32,
     pub tpidr: u64,
-    /// The exclusive monitor: address, bytes, value loaded.
-    excl: Option<(u64, u32, u128)>,
+    /// The exclusive monitor: address, bytes (0 = open), value loaded.
+    excl_addr: u64,
+    excl_len: u32,
+    excl_val: u128,
     /// x0 as the last SVC had it (a restarted call needs it back).
     pub orig_x0: u64,
     /// The `rt_sigreturn` trampoline for handlers without SA_RESTORER.
@@ -62,7 +64,9 @@ impl Default for Regs {
             fpcr: 0,
             fpsr: 0,
             tpidr: 0,
-            excl: None,
+            excl_addr: 0,
+            excl_len: 0,
+            excl_val: 0,
             orig_x0: 0,
             vdso: 0,
             jit_fault: [0; 2],
@@ -102,7 +106,7 @@ impl Regs {
             r.set_sp(stack);
         }
         r.tpidr = tls.unwrap_or(r.tpidr);
-        r.excl = None;
+        r.excl_len = 0;
         r
     }
 

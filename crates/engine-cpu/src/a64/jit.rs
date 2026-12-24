@@ -7,6 +7,10 @@
 //! Compiled code keeps: r15 = `Regs`, r14 = the thread's kick flag, r13 = the `CHANGES` it was
 //! made under. It leaves with a status in eax and `Regs::pc` set. A jump that goes backward or
 //! through a register looks at the flag and at `CHANGES` first, so no loop runs past them.
+mod int;
+mod scalar;
+mod vector;
+
 use super::decode::{Insn, Op, mode, ones};
 use super::{CHANGES, Regs, exec, mem};
 use crate::backend::CpuStopReason;
@@ -14,6 +18,12 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::atomic::AtomicBool;
 use windows_sys::Win32::System::Memory::*;
+
+#[cfg(test)]
+thread_local! {
+    /// Instructions that were compiled to a call of `exec`.
+    pub(super) static HELPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
 
 /// Runs of a block before it is compiled.
 pub const HOT: u32 = 50;
@@ -257,6 +267,11 @@ struct Block<'a> {
     stubs: Vec<(usize, Stub)>,
     /// Jumps (position of the displacement) to guest addresses that have no code yet.
     links: Vec<(usize, u64)>,
+    /// Jumps of the current instruction to where `exec` does all of it instead: what the
+    /// compiled form cannot do exactly. Nothing may be written before them.
+    slow: Vec<usize>,
+    /// And those of the instructions before: with their instruction, and where to go on.
+    slow_paths: Vec<(Vec<usize>, &'a Insn, u64, usize)>,
     jit: &'a Jit,
     start: u64,
 }
@@ -270,6 +285,8 @@ pub struct Jit {
     exit: u64,
     go: u64,
     table: Box<[[u64; 2]; TABLE]>,
+    /// SSE4.2 and what it includes: without, those forms go to `exec`.
+    sse4: bool,
     /// Guest address of a block to its code.
     code: HashMap<u64, u64>,
     /// Guest address to the jumps in the buffer that wait for its code.
@@ -327,6 +344,7 @@ impl Jit {
             table: vec![[0; 2]; TABLE].into_boxed_slice().try_into().unwrap(),
             code: HashMap::new(),
             waiting: HashMap::new(),
+            sse4: std::arch::is_x86_feature_detected!("sse4.2"),
         };
         let mut a = Asm {
             code: Vec::new(),
@@ -423,10 +441,13 @@ impl Jit {
             },
             stubs: Vec::new(),
             links: Vec::new(),
+            slow: Vec::new(),
+            slow_paths: Vec::new(),
             jit: self,
             start: pc,
         };
         b.block(insns, pc);
+        b.slow_paths();
         let Block {
             mut a,
             stubs,
@@ -501,8 +522,8 @@ impl Jit {
     }
 }
 
-impl Block<'_> {
-    fn block(&mut self, insns: &[Insn], mut pc: u64) {
+impl<'a> Block<'a> {
+    fn block(&mut self, insns: &'a [Insn], mut pc: u64) {
         let mut k = 0;
         while k < insns.len() {
             let i = &insns[k];
@@ -513,6 +534,11 @@ impl Block<'_> {
             }
             if !self.insn(i, pc) {
                 self.call_exec(i, pc);
+                #[cfg(test)]
+                HELPED.set(HELPED.get() + 1);
+            } else if !self.slow.is_empty() {
+                let (jumps, back) = (std::mem::take(&mut self.slow), self.a.code.len());
+                self.slow_paths.push((jumps, i, pc, back));
             }
             (k, pc) = (k + 1, pc + 4);
         }
@@ -537,6 +563,22 @@ impl Block<'_> {
         a.put(&[0x85, 0xC0]); // test eax, eax
         let p = a.jcc(NOT_ZERO);
         a.bind(p, self.jit.exit);
+    }
+
+    fn slow_paths(&mut self) {
+        for (jumps, i, pc, back) in std::mem::take(&mut self.slow_paths) {
+            for pos in jumps {
+                self.a.land(pos);
+            }
+            self.call_exec(i, pc);
+            self.a.jmp_to(self.a.at + back as u64);
+        }
+    }
+
+    /// Leaves the fast form for `exec` if the x86 condition holds.
+    fn slow_if(&mut self, cc: u8) {
+        let p = self.a.jcc(cc);
+        self.slow.push(p);
     }
 
     /// Leaves for `to` if the flag says so or code has changed.
@@ -1078,7 +1120,11 @@ impl Block<'_> {
                 self.read(pc, RDX, 0, i.size, signed, sf);
                 self.a.store(true, x(i.rd), RDX);
             }
-            _ => return false,
+            Op::Fp => return self.fp(i),
+            Op::Simd => return self.vector(i),
+            Op::SimdMulti => return self.vector_multi(i, pc),
+            Op::SimdSingle => return self.vector_single(i, pc),
+            _ => return self.integer(i, pc),
         }
         true
     }
