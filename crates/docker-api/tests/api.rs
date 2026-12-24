@@ -2108,7 +2108,7 @@ fn oom_killed_is_reported() {
             d.req("POST", &format!("/containers/{id}/start"), None).0,
             204
         );
-        d.json("POST", &format!("/containers/{id}/wait"), None).1;
+        d.json("POST", &format!("/containers/{id}/wait"), None);
         d.json("GET", &format!("/containers/{id}/json"), None).1
     };
     let c = run(&id);
