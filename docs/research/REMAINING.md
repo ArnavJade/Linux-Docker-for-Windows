@@ -181,10 +181,7 @@ contains the source, so old plans expire by themselves.
 MAP_GROWSDOWN mapping, is watched (`watch_faults`): Go, Rust programs, CPython's faulthandler; not HotSpot. Costs
 4 ms at start and 40 us for each thread made and ended; switches and computation are as before.
 
-**D6, vDSO (2.11).** An ELF image with `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
-`__vdso_getcpu`, version `LINUX_2.6`, announced by `AT_SYSINFO_EHDR` (orig). Go needs `DT_VERDEF`. Clock from
-the TSC with values in a page the host updates, or simply a syscall. Speed only: measure first whether
-clock calls matter.
+**D6, vDSO: DONE** (D158), without `__vdso_getcpu`.
 
 **B14, `fs:` stubs (`B-process-signals.md` "B14").** `mov reg, fs:[0]` can become one `gs:` load, reads into
 a free register two instructions.

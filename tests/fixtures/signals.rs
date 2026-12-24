@@ -134,6 +134,7 @@ fn main_thread_first() {
 static NEW: AtomicI32 = AtomicI32::new(0);
 static LET_GO: AtomicI32 = AtomicI32::new(0);
 
+#[cfg(target_arch = "x86_64")] // its assembly
 extern "C" fn new_thread() -> ! {
     // raw calls only: it has no thread-local storage of its own
     while LET_GO.load(SeqCst) == 0 {
@@ -145,6 +146,7 @@ extern "C" fn new_thread() -> ! {
 
 /// A thread is there as soon as clone returns: in /proc, and for tgkill, whose signal it
 /// gets however early it comes.
+#[cfg(target_arch = "x86_64")] // its assembly
 fn threads_from_the_start() {
     let mut stack = vec![0u8; 65536];
     // SAFETY: a stack of its own that outlives the thread (joined by its cleared tid);
@@ -215,6 +217,7 @@ fn main() {
         sigprocmask(1, &set, std::ptr::null_mut()); // SIG_UNBLOCK
         assert_eq!((HITS.load(SeqCst), LAST.load(SeqCst)), (2, 12), "delivered on unblock");
 
+        #[cfg(target_arch = "x86_64")]
         threads_from_the_start();
         main_thread_first();
         handle(10, on_usr, 0);
