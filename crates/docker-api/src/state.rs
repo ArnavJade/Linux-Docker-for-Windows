@@ -247,7 +247,7 @@ impl Container {
     }
 
     /// `winlinux run` arguments (everything before the image) from the create config.
-    fn run_args(&self, d: &Daemon, tty: bool) -> Result<Vec<String>, String> {
+    pub(crate) fn run_args(&self, d: &Daemon, tty: bool) -> Result<Vec<String>, String> {
         let cfg = &self.cfg;
         let hc = &cfg["HostConfig"];
         let mut a: Vec<String> = ["run", "--keep", "--cid", self.cid()]
@@ -320,21 +320,11 @@ impl Container {
     }
 
     /// The image name for winlinux: by id, or by name for containers of older versions.
-    fn image_ref(&self) -> &str {
+    pub(crate) fn image_ref(&self) -> &str {
         let by_id = self.cfg["_ImageRef"].as_str();
         by_id
             .or(self.cfg["_ImageName"].as_str())
             .unwrap_or(&self.image)
-    }
-
-    /// `winlinux run` of `argv` on this (stopped) container's own writable layer and
-    /// mounts: `docker cp` into/out of an exited container.
-    pub fn oneshot(&self, d: &Daemon, argv: &[&str]) -> Result<Command, String> {
-        let mut cmd = Command::new(&d.exe);
-        cmd.args(self.run_args(d, false)?);
-        let image = self.image_ref();
-        cmd.args(["--entrypoint", "", image]).args(argv);
-        Ok(cmd)
     }
 
     /// Spawns the container; Ok(false) if it already runs. A failed start counts as a run

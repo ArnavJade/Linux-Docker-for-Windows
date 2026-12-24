@@ -3,7 +3,7 @@ use crate::api::{Resp, Resp::*, err};
 use crate::http::*;
 use crate::state::*;
 use serde_json::{Value, json};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -298,84 +298,70 @@ pub fn update(c: &Container, req: &Req) -> io::Result<Resp> {
 
 // ------------------------------------------------------------ archive (cp)
 
-/// Runs `argv` in the container (non-tty); returns (exit code, stdout, stderr).
-fn run_in(
-    d: &Daemon,
-    c: &Container,
-    argv: &[&str],
-    stdin: &[u8],
-) -> io::Result<(i32, Vec<u8>, String)> {
-    let running = lock(&c.st).status == "running";
-    let mut cmd = if running {
-        crate::exec::wait_ready(d, c.cid());
-        let mut x = Command::new(&d.exe);
-        x.arg("exec").arg(c.cid()).args(argv);
-        x
-    } else {
-        c.oneshot(d, argv).map_err(io::Error::other)?
+/// `winlinux --archive OP`: the engine reads or writes the container's files itself, inside
+/// its sandbox (as exec when it runs, as a run of its file system when it does not).
+fn helper(d: &Daemon, c: &Container, op: &str, path: &str) -> Result<Command, String> {
+    let (running, paused) = {
+        let st = lock(&c.st);
+        (st.status == "running", st.paused)
     };
-    let mut ch = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut sin = ch
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("no stdin"))?;
-    let (mut so, mut se) = (ch.stdout.take().unwrap(), ch.stderr.take().unwrap());
-    let eh = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = se.read_to_end(&mut v);
-        v
-    });
-    let data = stdin.to_vec();
-    let wh = std::thread::spawn(move || {
-        let _ = sin.write_all(&data);
-    });
-    let mut out = Vec::new();
-    so.read_to_end(&mut out)?;
-    let _ = wh.join();
-    let code = ch.wait()?.code().unwrap_or(255);
-    Ok((
-        code,
-        out,
-        String::from_utf8_lossy(&eh.join().unwrap_or_default()).into_owned(),
-    ))
+    let mut cmd = Command::new(&d.exe);
+    if running {
+        crate::exec::wait_ready(d, c.cid());
+        cmd.args(["exec", "--archive", op]);
+        if paused {
+            cmd.arg("--apart"); // the container's job is frozen
+        }
+        cmd.arg(c.cid()).arg(path);
+    } else {
+        let args = c.run_args(d, false)?;
+        cmd.arg(&args[0]).args(["--archive", op]).args(&args[1..]);
+        cmd.args(["--entrypoint", "", c.image_ref(), path]);
+    }
+    Ok(cmd)
 }
 
-/// docker's `X-Docker-Container-Path-Stat` header value for `path`.
-fn path_stat(d: &Daemon, c: &Container, path: &str) -> Result<String, (u16, String)> {
-    let (code, out, _) = run_in(d, c, &["stat", "-c", "%s|%f|%Y|%F|%N", "--", path], &[])
-        .map_err(|e| (500, e.to_string()))?;
-    if code != 0 {
-        return Err((
+/// What the helper said on stderr, bounded.
+fn said(e: impl Read + Send + 'static) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut v = Vec::new();
+        let mut e = e.take(1 << 16);
+        let _ = e.read_to_end(&mut v);
+        let _ = io::copy(&mut e.into_inner(), &mut io::sink());
+        String::from_utf8_lossy(&v).trim().to_string()
+    })
+}
+
+/// The reply for a helper that failed (`engine_vfs::archive`'s exit codes).
+fn failed(c: &Container, path: &str, code: Option<i32>, said: &str) -> io::Result<Resp> {
+    match code {
+        Some(engine_vfs::archive::NOT_FOUND) => err(
             404,
             format!("Could not find the file {path} in container {}", c.id),
-        ));
+        ),
+        Some(engine_vfs::archive::READ_ONLY) => err(403, "mounted volume is marked read-only"),
+        _ => err(500, said.trim_start_matches("winlinux: ")),
     }
-    let out = String::from_utf8_lossy(&out);
-    let p: Vec<&str> = out.trim_end().splitn(5, '|').collect();
-    let mode = u32::from_str_radix(p.get(1).unwrap_or(&"0"), 16).unwrap_or(0);
+}
+
+/// docker's `X-Docker-Container-Path-Stat` header from the helper's first line.
+fn path_stat(line: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(line).ok()?;
+    // Go's os.FileMode
+    let mode = v["mode"].as_u64()? as u32;
     let mut m = mode & 0o777;
     match mode & 0o170000 {
         0o040000 => m |= 1 << 31,
         0o120000 => m |= 1 << 27,
+        0o010000 => m |= 1 << 25,
+        0o020000 => m |= 1 << 26 | 1 << 21,
+        0o060000 => m |= 1 << 26,
         _ => {}
     }
-    let target = if mode & 0o170000 == 0o120000 {
-        p.get(4)
-            .and_then(|n| n.split_once(" -> "))
-            .map_or("", |t| t.1.trim_matches('\''))
-            .to_string()
-    } else {
-        String::new()
-    };
-    let secs: i64 = p.get(2).and_then(|x| x.parse().ok()).unwrap_or(0);
-    let mtime = rfc3339(std::time::UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64));
-    let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("");
-    let j = json!({"name": name, "size": p.first().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0), "mode": m, "mtime": mtime, "linkTarget": target});
-    Ok(engine_vfs::creds::base64(j.to_string().as_bytes()))
+    let secs = v["mtime"].as_i64().unwrap_or(0).max(0) as u64;
+    let mtime = rfc3339(std::time::UNIX_EPOCH + Duration::from_secs(secs));
+    let j = json!({"name": v["name"], "size": v["size"], "mode": m, "mtime": mtime, "linkTarget": v["link"]});
+    Some(engine_vfs::creds::base64(j.to_string().as_bytes()))
 }
 
 pub fn archive(
@@ -384,55 +370,61 @@ pub fn archive(
     req: &mut Req,
     conn: &mut Box<dyn Duplex>,
 ) -> io::Result<Resp> {
-    // shortcut: runs `tar`/`stat` of the image inside the container (exec when running,
-    // a one-shot run on its layer when stopped), so the image needs them (busybox does).
     let path = req.query.get("path").cloned().unwrap_or_default();
     if path.is_empty() {
         return err(400, "bad parameter: path cannot be empty");
     }
-    let stat = match path_stat(d, c, &path) {
-        Ok(s) => s,
-        Err((s, m)) => return err(s, m),
+    let op = match req.method.as_str() {
+        "HEAD" => "stat",
+        "GET" => "get",
+        "PUT" => "put",
+        _ => return err(404, "page not found"),
     };
-    match req.method.as_str() {
-        "HEAD" => {
+    let mut cmd = match helper(d, c, op, &path) {
+        Ok(cmd) => cmd,
+        Err(e) => return err(500, e),
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    match &req.spool {
+        Some(body) if op == "put" => cmd.stdin(body.open()?),
+        _ => cmd.stdin(Stdio::null()),
+    };
+    let mut ch = cmd.spawn()?;
+    let errors = said(
+        ch.stderr
+            .take()
+            .ok_or_else(|| io::Error::other("no stderr"))?,
+    );
+    let mut out = BufReader::new(
+        ch.stdout
+            .take()
+            .ok_or_else(|| io::Error::other("no stdout"))?,
+    );
+    let mut line = String::new();
+    if op != "put" {
+        (&mut out).take(1 << 16).read_line(&mut line)?;
+    }
+    let stat = path_stat(&line);
+    if let Some(stat) = stat.filter(|_| op == "get") {
+        let h = format!("X-Docker-Container-Path-Stat: {stat}\r\n");
+        stream_head_with(conn.as_mut(), 200, "application/x-tar", &h)?;
+        let sent = io::copy(&mut out, conn);
+        if sent.is_err() {
+            let _ = ch.kill(); // the client is gone
+        }
+        ch.wait()?;
+        sent?;
+        return Ok(Done);
+    }
+    let code = ch.wait()?.code();
+    let errors = errors.join().unwrap_or_default();
+    match (op, path_stat(&line)) {
+        ("put", _) if code == Some(0) => Ok(Empty(200)),
+        ("stat", Some(stat)) => {
             let h = format!("X-Docker-Container-Path-Stat: {stat}\r\n");
             respond_with(conn.as_mut(), 200, "application/x-tar", &h, &[], true)?;
             Ok(Sent)
         }
-        "GET" => {
-            let (dir, base) = match path.strip_suffix("/.") {
-                Some(p) => (
-                    if p.is_empty() { "/" } else { p }.to_string(),
-                    ".".to_string(),
-                ),
-                None => {
-                    let t = path.trim_end_matches('/');
-                    match t.rsplit_once('/') {
-                        Some((d, b)) => (
-                            if d.is_empty() { "/" } else { d }.to_string(),
-                            b.to_string(),
-                        ),
-                        None => (".".to_string(), t.to_string()),
-                    }
-                }
-            };
-            let (code, tar, e) = run_in(d, c, &["tar", "-cf", "-", "-C", &dir, &base], &[])?;
-            if code != 0 {
-                return err(500, format!("tar failed: {e}"));
-            }
-            let h = format!("X-Docker-Container-Path-Stat: {stat}\r\n");
-            respond_with(conn.as_mut(), 200, "application/x-tar", &h, &tar, false)?;
-            Ok(Sent)
-        }
-        "PUT" => {
-            let body = std::mem::take(&mut req.body);
-            let (code, _, e) = run_in(d, c, &["tar", "-xf", "-", "-C", &path], &body)?;
-            if code != 0 {
-                return err(500, format!("tar failed: {e}"));
-            }
-            Ok(Empty(200))
-        }
-        _ => err(404, "page not found"),
+        _ => failed(c, &path, code, &errors),
     }
 }

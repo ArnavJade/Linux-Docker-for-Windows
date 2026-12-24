@@ -2224,3 +2224,104 @@ fn shm_size() {
     let body = json!({"Image": IMG, "HostConfig": {"ShmSize": -1}});
     assert_eq!(d.json("POST", "/containers/create", Some(&body)).0, 400);
 }
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn cp_needs_no_tar_in_the_image() {
+    let d = Daemon::start();
+    let bind = std::env::temp_dir().join(format!("wl-cp-{}", std::process::id()));
+    std::fs::create_dir_all(&bind).unwrap();
+    std::fs::write(bind.join("host.txt"), "from the host").unwrap();
+    // busybox is gone before anything is copied: no tar, no stat, no shell
+    let script = "echo data > /v/in-volume; echo big > /tmp/f; ln -s f /tmp/link; mknod /tmp/pipe p
+                  cp /bin/busybox /bin/sleep.copy; ln -sf sleep.copy /bin/sleep
+                  rm /bin/busybox; exec /bin/sleep 60";
+    let id = d.create(json!({"Image": IMG, "Volumes": {"/v": {}}, "Cmd": ["sh", "-c", script],
+        "HostConfig": {"Binds": [format!("{}:/b", bind.display()), format!("{}:/ro:ro", bind.display())]}}));
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/start"), None).0,
+        204
+    );
+    let get = |path: &str| {
+        let (st, head, b) = d.req(
+            "GET",
+            &format!("/containers/{id}/archive?path={path}"),
+            None,
+        );
+        let mut files = Vec::new();
+        if st == 200 {
+            assert!(head.contains("X-Docker-Container-Path-Stat: "), "{head}");
+            for e in tar::Archive::new(b.as_slice()).entries().unwrap() {
+                let mut e = e.unwrap();
+                let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+                let mut s = Vec::new();
+                e.read_to_end(&mut s).unwrap();
+                files.push((name, String::from_utf8_lossy(&s).into_owned()));
+            }
+        }
+        (st, files)
+    };
+    let put =
+        |path: &str, t: &[u8]| d.send("PUT", &format!("/containers/{id}/archive?path={path}"), t);
+    let t = Instant::now();
+    while get("/bin/busybox").0 != 404 {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "busybox is still there"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let one = |name: &str, s: &str| (200, vec![(name.to_string(), s.to_string())]);
+    for state in ["running", "paused", "stopped"] {
+        match state {
+            "paused" => assert_eq!(
+                d.req("POST", &format!("/containers/{id}/pause"), None).0,
+                204
+            ),
+            "stopped" => {
+                assert_eq!(
+                    d.req("POST", &format!("/containers/{id}/unpause"), None).0,
+                    204
+                );
+                d.req("POST", &format!("/containers/{id}/kill"), None);
+                d.json("POST", &format!("/containers/{id}/wait"), None);
+            }
+            _ => {}
+        }
+        assert_eq!(get("/tmp/f"), one("f", "big\n"), "{state}");
+        assert_eq!(get("/v/in-volume"), one("in-volume", "data\n"), "{state}");
+        let (st, files) = get("/tmp");
+        let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(st, 200);
+        for n in ["tmp/", "tmp/f", "tmp/link", "tmp/pipe"] {
+            assert!(names.contains(&n), "{names:?}");
+        }
+        let (st, _, m) = put("/tmp", &tar_of(&[(state, b"sent")]));
+        assert_eq!(st, 200, "{state}: {}", String::from_utf8_lossy(&m));
+        assert_eq!(get(&format!("/tmp/{state}")), one(state, "sent"));
+        assert_eq!(put("/v", &tar_of(&[(state, b"sent")])).0, 200, "{state}");
+        assert_eq!(get("/tmp/nosuch").0, 404);
+        assert_eq!(put("/tmp/nosuch", &tar_of(&[("x", b"")])).0, 404);
+        // a paused container's bind mounts are out of reach, and must not look empty
+        if state == "paused" {
+            assert_eq!(get("/b/host.txt").0, 500);
+        } else {
+            assert_eq!(
+                get("/b/host.txt"),
+                one("host.txt", "from the host"),
+                "{state}"
+            );
+            assert_eq!(put("/b", &tar_of(&[(state, b"out")])).0, 200, "{state}");
+            assert_eq!(std::fs::read(bind.join(state)).unwrap(), b"out");
+            assert_eq!(put("/ro", &tar_of(&[("x", b"")])).0, 403, "{state}");
+        }
+    }
+    let (st, _, m) = put("/", &tar_of(&[("tmp", b"")]));
+    let m = String::from_utf8_lossy(&m);
+    assert!(
+        st == 500 && m.contains("cannot overwrite directory"),
+        "{st} {m}"
+    );
+    d.req("DELETE", &format!("/containers/{id}?force=1"), None);
+    let _ = std::fs::remove_dir_all(&bind);
+}

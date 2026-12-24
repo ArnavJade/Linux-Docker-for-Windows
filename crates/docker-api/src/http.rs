@@ -282,7 +282,9 @@ pub fn read_req(conn: &mut dyn Duplex, buf: &mut Vec<u8>) -> io::Result<Option<R
     let mut body = Vec::new();
     let mut spool = None;
     let big = ["/images/load", "/images/create", "/build"];
-    if method == "POST" && big.iter().any(|p| path.ends_with(p)) {
+    if method == "POST" && big.iter().any(|p| path.ends_with(p))
+        || method == "PUT" && path.ends_with("/archive")
+    {
         spool = Some(Spool::create()?);
     }
     let mut take = |b: &[u8]| match &mut spool {
@@ -436,7 +438,17 @@ pub fn respond_json(
 
 /// Headers of a response whose body is streamed and ends when the connection closes.
 pub fn stream_head(c: &mut dyn Write, status: u16, ctype: &str) -> io::Result<()> {
-    c.write_all(head(status, ctype, "Connection: close\r\n").as_bytes())
+    stream_head_with(c, status, ctype, "")
+}
+
+pub fn stream_head_with(
+    c: &mut dyn Write,
+    status: u16,
+    ctype: &str,
+    extra: &str,
+) -> io::Result<()> {
+    let extra = format!("{extra}Connection: close\r\n");
+    c.write_all(head(status, ctype, &extra).as_bytes())
 }
 
 /// The exact reply docker sends before it switches a connection to a raw stream.

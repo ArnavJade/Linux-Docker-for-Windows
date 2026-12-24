@@ -127,6 +127,9 @@ enum Cmd {
         /// Internal (winlinux-dockerd): force the container id / hostname
         #[arg(long, hide = true)]
         cid: Option<String>,
+        /// `docker cp` of a stopped container, as for exec
+        #[arg(long, hide = true)]
+        archive: Option<String>,
         /// The image, then the command: everything after the image belongs to it
         #[arg(trailing_var_arg = true, required = true, value_names = ["IMAGE", "COMMAND"])]
         image: Vec<String>,
@@ -154,6 +157,12 @@ enum Cmd {
         /// Every capability
         #[arg(long)]
         privileged: bool,
+        /// `docker cp`: stat, get or put the path given as the command
+        #[arg(long, hide = true)]
+        archive: Option<String>,
+        /// Not in the container's job (it is frozen)
+        #[arg(long, hide = true, requires = "archive")]
+        apart: bool,
         /// The container id (its hostname), then the command
         #[arg(trailing_var_arg = true, num_args = 2.., required = true, value_names = ["CONTAINER", "COMMAND"])]
         container: Vec<String>,
@@ -204,8 +213,9 @@ fn open_mount(store: &Store, spec: &str) -> Result<Mount, String> {
         return Ok(Mount::Volume(v.guest, ov, v.ro));
     }
     let (host, file) = if boxed {
-        // resolved by the supervisor, which alone can reach it
-        let n = engine_vfs::hostfs::stat(&v.host).map_err(|e| format!("{spec}: errno {e}"))?;
+        // resolved by the supervisor, which alone can reach it. Its broker refuses a helper
+        // outside the container's job (`exec --apart`): the mount then fails on use
+        let n = engine_vfs::hostfs::stat(&v.host).unwrap_or_default();
         (v.host, n.is_some_and(|n| n.inode.is_reg()))
     } else {
         let host = std::fs::canonicalize(&v.host).map_err(|e| format!("{spec}: {e}"))?;
@@ -672,11 +682,12 @@ fn exec_container(
     (user, privileged): (Option<String>, bool),
     tty: bool,
     strace: bool,
+    (archive, apart): (Option<String>, bool),
 ) -> Result<i32, String> {
     if sandbox::wanted() {
-        return supervise::exec(store, cid, env);
+        return supervise::exec(store, cid, env, apart);
     }
-    if !sandbox::active() && !(valid_id(cid) && join_job(cid)) {
+    if !sandbox::active() && !apart && !(valid_id(cid) && join_job(cid)) {
         return Err(format!("container {cid} is not running"));
     }
     let f = store.container_dir(cid).join("run.json");
@@ -697,10 +708,46 @@ fn exec_container(
     let mut p = Process::new(mount_from_args(&args)?, cid, strace)?;
     p.mount_args = args;
     p.pid = std::process::id();
+    if let Some(op) = &archive {
+        return Ok(copy(&p, op, &cmd[0]));
+    }
     engine_syscalls::tty::save_console();
     let (p, ctx) = launch(p, &spec, env, cmd, tty, false)
         .inspect_err(|_| engine_syscalls::tty::restore_console())?;
     Ok(finish(p, ctx))
+}
+
+/// `--archive`: the helper of `docker cp`, in place of a program. Its first line on stdout
+/// says what `path` is; `get` goes on with a tar, `put` reads one from stdin.
+fn copy(p: &Process, op: &str, path: &str) -> i32 {
+    use engine_vfs::archive::{self, Fail};
+    use std::io::Write;
+    use std::os::windows::io::AsHandle;
+    let ov = &p.vfs.ov;
+    let run = || -> Result<(), Fail> {
+        if op == "put" {
+            let stdin = std::io::stdin().as_handle().try_clone_to_owned()?;
+            let tar = engine_vfs::registry::decompress(stdin.into())?;
+            return archive::read_tar(ov, path, tar);
+        }
+        let src = archive::source(ov, path)?;
+        let s = &src.stat;
+        let line = json!({"name": String::from_utf8_lossy(&s.name), "size": s.size,
+            "mode": s.mode, "mtime": s.mtime, "link": String::from_utf8_lossy(&s.link)});
+        let mut out = std::io::BufWriter::with_capacity(1 << 18, std::io::stdout().lock());
+        writeln!(out, "{line}")?;
+        if op == "get" {
+            archive::write_tar(ov, src, &mut out)?;
+        }
+        Ok(out.flush()?)
+    };
+    run().map_or_else(
+        |e| {
+            eprintln!("winlinux: {e}");
+            e.code()
+        },
+        |()| 0,
+    )
 }
 
 /// Runs the prepared process to its end; the docker-style exit status.
@@ -745,6 +792,7 @@ fn run_container(
     cid: Option<String>,
     nw: Network,
     (caps, security): (u64, runcfg::Security),
+    archive: Option<String>,
 ) -> Result<i32, String> {
     let rec = load_image(store, image).map_err(|e| e.to_string())?;
     if !sandbox::active() {
@@ -874,10 +922,15 @@ fn run_container(
     // `winlinux exec` joins the container from this
     std::fs::write(store.container_dir(&id).join("run.json"), spec.to_string())
         .map_err(|e| format!("run.json: {e}"))?;
-    engine_syscalls::tty::save_console();
-    let (p, ctx) = launch(p, &spec, &[], &cmd, tty, true)
-        .inspect_err(|_| engine_syscalls::tty::restore_console())?;
-    let code = finish(p, ctx);
+    let code = match &archive {
+        Some(op) => copy(&p, op, &cmd[0]),
+        None => {
+            engine_syscalls::tty::save_console();
+            let (p, ctx) = launch(p, &spec, &[], &cmd, tty, true)
+                .inspect_err(|_| engine_syscalls::tty::restore_console())?;
+            finish(p, ctx)
+        }
+    };
     if let Some(o) = owner {
         drop(o); // the unshared lock file would block the delete
         if !keep {
@@ -998,6 +1051,7 @@ fn run(cli: Cli) -> Result<(), String> {
             privileged,
             security_opt,
             cid,
+            archive,
             image,
         } => {
             let (image, cmd) = (
@@ -1051,6 +1105,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 cid,
                 nw,
                 (caps, security),
+                archive,
             )
             .unwrap_or_else(fail_code);
             use std::io::Write;
@@ -1065,11 +1120,14 @@ fn run(cli: Cli) -> Result<(), String> {
             tty,
             interactive: _,
             privileged,
+            archive,
+            apart,
             container,
         } => {
             let (container, cmd) = (&container[0], &container[1..]);
             let who = (user, privileged);
-            let code = exec_container(&store, container, cmd, &env, workdir, who, tty, strace)
+            let cp = (archive, apart);
+            let code = exec_container(&store, container, cmd, &env, workdir, who, tty, strace, cp)
                 .unwrap_or_else(fail_code);
             std::process::exit(code);
         }

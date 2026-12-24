@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Console::*;
-use windows_sys::Win32::System::JobObjects::{OpenJobObjectW, TerminateJobObject};
+use windows_sys::Win32::System::JobObjects::{
+    CreateJobObjectW, OpenJobObjectW, TerminateJobObject,
+};
 use windows_sys::Win32::System::Threading::*;
 
 /// What of `run`'s options concerns the outside.
@@ -104,15 +106,27 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
     code
 }
 
-pub fn exec(store: &Store, cid: &str, env: &[String]) -> Result<i32, String> {
+/// `apart`: in a job of its own (`docker cp` while the container's is frozen).
+/// shortcut: the broker refuses it, so a paused container's bind mounts cannot be copied.
+pub fn exec(store: &Store, cid: &str, env: &[String], apart: bool) -> Result<i32, String> {
     let job = Some(cid).filter(|c| valid_id(c));
     let job = job.and_then(|c| open_job(c, JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY));
     let job = job.ok_or_else(|| format!("container {cid} is not running"))?;
     let sids = sandbox::volumes_of(&job).map_err(|e| e.to_string())?;
+    let job = if apart { own_job()? } else { job };
     let l = Launcher::new(cid, job, &sids).map_err(|e| e.to_string())?;
     let p = start(store, &l, cid, env)?;
     drop(l); // the job must close with the container's supervisor
     wait(p)
+}
+
+fn own_job() -> Result<Owned, String> {
+    // SAFETY: an unnamed job with default security; the handle is owned.
+    let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    match h.is_null() {
+        true => Err(format!("job: {}", std::io::Error::last_os_error())),
+        false => Ok(Owned(h)),
+    }
 }
 
 const JOB_OBJECT_ASSIGN_PROCESS: u32 = 1; // these are not in windows-sys

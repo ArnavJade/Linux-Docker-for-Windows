@@ -124,8 +124,10 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   stays as an untagged one; `image prune` deletes those no container uses.
   `rmi` frees little disk space by itself: file contents go with `image prune`,
   `builder prune` or `winlinux prune`, and only while no container runs.
-- docker cp: GET/PUT/HEAD `archive` run the image's `tar`/`stat` in the container (`winlinux exec` when
-  running, a one-shot `winlinux run` on the container's own writable layer and mounts when stopped).
+- docker cp: GET/PUT/HEAD `archive` need nothing in the image. The hidden `winlinux exec|run --archive
+  stat|get|put PATH` is the engine inside the container's sandbox (`engine-vfs/src/archive.rs`): it sees volumes and
+  binds, follows symlinks only within the container, and streams (`get`: a JSON stat line, then the tar; `put`: a
+  tar, also gzip/zstd, on stdin). A running container is joined, a stopped one is run on its own layer.
 - stats: CPU time / working set summed over the container's host processes (`proctab::peek` ->
   GetProcessTimes/GetProcessMemoryInfo); system CPU from GetSystemTimes; network/blkio are zeros.
 
@@ -152,11 +154,12 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - `docker load` needs docker's manifest.json (no plain OCI layouts). `docker import` reads plain, gzip and zstd tars.
 - Image id is the manifest digest for pulled images, the config digest (as in docker) for built ones. Blobs of deleted layers stay on disk.
   Untagging a tag a container was created from is refused (409), stricter than docker.
-- tmpfs is on disk; `size=` is a limit (ENOSPC). `ShmSize` is ignored: /dev/shm has no limit. `StorageOpt: {size}` works,
+- tmpfs is on disk; `size=` is a limit (ENOSPC). `StorageOpt: {size}` works,
   other storage options are ignored. `:nocopy` and volume `driver_opts` are ignored.
 - Volume contents are not readable as files on Windows; use `docker cp`.
 - `top` has fixed `ps -ef` columns (ps_args ignored); stats one-shot sleeps 250 ms between two samples.
-- docker cp needs `tar` and `stat` in the image (busybox/GNU). Archive bodies are held in memory (<= 64 MiB).
+- docker cp: no `copyUIDGID` (files keep the archive's uid/gid). A paused container is read and written by a helper
+  outside its frozen job, which the broker refuses: its bind mounts fail (500). `--storage-opt` is checked per file.
 - Whole json log read into memory on replay; log chunks are raw read chunks; non-UTF-8 output is lossy.
 - Chunked request bodies are decoded; `Expect: 100-continue` is not handled.
 - Default pipe ACL: any program of the user can drive the daemon, with `--host` any local program and container. No auth. No swarm,
