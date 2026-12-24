@@ -18,6 +18,7 @@ pub mod inotify;
 pub mod locks;
 mod memfd;
 pub mod memory;
+mod moves;
 pub mod mqueue;
 pub mod net;
 pub mod netlink;
@@ -541,8 +542,7 @@ impl Process {
         Ok(())
     }
 
-    /// chroot(2). shortcut: the root is remembered by path, so renaming the
-    /// directory afterwards detaches it, until nodes can be pinned.
+    /// chroot(2)
     pub fn set_root(&self, path: &[u8]) -> R<()> {
         match self.lookup(engine_abi::flags::AT_FDCWD, path, true)? {
             Target::Ov { comps, node } if node.inode.is_dir() => {
@@ -654,7 +654,8 @@ impl Process {
     /// Path of an open file as /proc/self/fd shows it.
     pub fn file_path(&self, f: &OpenFile) -> Vec<u8> {
         match &f.kind {
-            FileKind::Host { comps, node, .. } | FileKind::Empty { comps, node } => {
+            FileKind::Host { node, .. } | FileKind::Empty { node, .. } => {
+                let comps = &f.comps().unwrap_or_default();
                 let mut p = match memfd::name_of(comps) {
                     Some(n) => [b"/memfd:", n].concat(),
                     None => join(comps),
@@ -666,7 +667,7 @@ impl Process {
                 }
                 p
             }
-            FileKind::Dir { comps, .. } => join(comps),
+            FileKind::Dir { .. } => join(&f.comps().unwrap_or_default()),
             FileKind::Mem { path, .. } => path.clone(),
             FileKind::Dev(d) => format!("/dev/{}", format!("{d:?}").to_lowercase()).into_bytes(),
             FileKind::Stdio(_) if f.is_tty() => b"/dev/pts/0".to_vec(),
@@ -702,6 +703,7 @@ impl Process {
         if path.is_empty() {
             return Err(ENOENT);
         }
+        moves::catch_up(self);
         // a scoped walk starts at `dirfd` even for an absolute path, and may not leave it
         let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
         let base = if path[0] == b'/' && !scoped {
@@ -711,7 +713,7 @@ impl Process {
         } else {
             let f = self.fds.lock().unwrap().get(dirfd)?;
             match &f.kind {
-                FileKind::Dir { comps, .. } => comps.clone(),
+                FileKind::Dir { .. } => f.comps().unwrap_or_default(),
                 _ => return Err(ENOTDIR),
             }
         };

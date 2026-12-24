@@ -277,15 +277,14 @@ impl Process {
             return Ok((comps.clone(), live.unwrap_or_else(|| node.clone())));
         }
         match &f.kind {
-            FileKind::Host { comps, node, .. }
-            | FileKind::Empty { comps, node }
+            FileKind::Host { node, .. }
+            | FileKind::Empty { node, .. }
             | FileKind::Dir {
-                comps,
-                node: Some(node),
-                ..
+                node: Some(node), ..
             } => {
-                let live = self.vfs.ov.refresh(comps, node);
-                Ok((comps.clone(), live.unwrap_or_else(|| node.clone())))
+                let comps = f.comps().unwrap_or_default();
+                let live = self.vfs.ov.refresh(&comps, node);
+                Ok((comps, live.unwrap_or_else(|| node.clone())))
             }
             _ => Err(EPERM),
         }
@@ -1693,9 +1692,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         28 => memory::madvise(p, a[0], a[1], a[2] as i32),
-        // kcmp, as under Docker's default seccomp profile
-        // shortcut: also with --cap-add SYS_PTRACE, which would allow it there
-        312 => Err(EPERM),
+        312 => ok(crate::procask::kcmp(p, a)?),
         324 => memory::membarrier(a[0], a[1]),
         462 => memory::mseal(p, a[0], a[1], a[2]),
         32 | 33 | 292 => crate::files::dup(p, nr, a),
@@ -2138,6 +2135,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         77 => truncate(p, &*p.fd(a[0])?, a[1]),
         79 => {
+            crate::moves::catch_up(p);
             let cwd = p.cwd.lock().unwrap().clone();
             let root = p.root.lock().unwrap();
             let mut cwd = match cwd.strip_prefix(root.as_slice()) {
@@ -2162,12 +2160,14 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         81 => {
-            let comps = match &p.fd(a[0])?.kind {
-                FileKind::Dir { comps, node, .. } => {
+            crate::moves::catch_up(p);
+            let f = p.fd(a[0])?;
+            let comps = match &f.kind {
+                FileKind::Dir { node, .. } => {
                     if node.is_some() {
                         p.may(&p.fd_node(a[0])?.1.inode, MAY_EXEC)?;
                     }
-                    comps.clone()
+                    f.comps().unwrap_or_default()
                 }
                 _ => return Err(ENOTDIR),
             };
@@ -2220,6 +2220,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 crate::inotify::probe(&sp, &sn),
                 crate::inotify::probe(&dp, &dn),
             );
+            let at = |dir: &[Vec<u8>], name: &Vec<u8>| [dir, std::slice::from_ref(name)].concat();
+            let (from, to) = (at(&sp, &sn), at(&dp, &dn));
+            let is_dir = |c: &[Vec<u8>]| p.vfs.ov.walk(c).is_ok_and(|n| n.inode.is_dir());
+            let moves = is_dir(&from) || fl == 2 && is_dir(&to);
             if fl == 2 {
                 p.vfs.ov.exchange(&sp, &sn, &dp, &dn)?;
                 crate::inotify::renamed(&sp, &sn, &dp, &dn, src, None);
@@ -2227,6 +2231,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             } else {
                 p.vfs.ov.rename(&sp, &sn, &dp, &dn, fl & 1 != 0)?;
                 crate::inotify::renamed(&sp, &sn, &dp, &dn, src, dst);
+            }
+            if moves && from != to {
+                crate::moves::note(p, &from, &to, fl == 2);
             }
             ok(0)
         }
@@ -2489,7 +2496,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         164 => {
             if a[0] != 0 {
                 let tv: Timeval = read_val(m, a[0])?;
-                if !(0..=1_000_000).contains(&tv.tv_usec) || tv.tv_sec < 0 {
+                if !(0..1_000_000).contains(&tv.tv_usec) || tv.tv_sec < 0 {
                     return Err(EINVAL);
                 }
             }
@@ -3301,10 +3308,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             })?)
         }
         436 => crate::files::close_range(p, a),
-        // What Docker's seccomp profile keeps from a container without capabilities: syslog,
-        // acct, swapon/off, reboot, set{host,domain}name, iopl, ioperm, modules, quotactl,
-        // clock_settime, keys, kexec, perf, fanotify, bpf, userfaultfd, io_uring, mounts,
-        // pivot_root, setns (callers such as unshare(1) expect EPERM)
+        // What takes a capability that Docker does not grant: syslog, acct, swapon/off, reboot,
+        // set{host,domain}name, iopl, ioperm, modules, quotactl, clock_settime, kexec, perf,
+        // fanotify, bpf, userfaultfd, mounts, pivot_root, setns (callers such as unshare(1)
+        // expect EPERM). Keys and io_uring: see `seccomp::profile`.
         103
         | 155
         | 163
@@ -3315,7 +3322,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         | 179
         | 227
         | 246
-        | 248..=250
         | 298
         | 300
         | 301
@@ -3323,7 +3329,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         | 320
         | 321
         | 323
-        | 425..=433
+        | 428..=433
         | 442
         | 443 => Err(EPERM),
         _ => {

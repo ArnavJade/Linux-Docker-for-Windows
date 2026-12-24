@@ -120,6 +120,8 @@ pub struct OpenFile {
     /// [read side, write side]: bumped when the guest consumed input or found the file
     /// full, which arms EPOLLET interests again (see `edge`).
     edges: [AtomicU32; 2],
+    /// Where the file is since a directory above it was renamed (moves.rs).
+    pub(crate) moved: Mutex<Option<Comps>>,
     /// Threads waiting for a change that only this process makes.
     pub waiters: Arc<crate::waiter::Waiters>,
     /// Inode of the directory the file was opened in, once inotify asked (io_event).
@@ -157,9 +159,10 @@ impl Drop for OpenFile {
             } => (comps, n.st_ino(), true, false),
             _ => return,
         };
+        let moved = self.moved.lock().unwrap().take();
         event_at(
             if w { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE },
-            comps,
+            moved.as_ref().unwrap_or(comps),
             key,
             dir,
         );
@@ -181,6 +184,7 @@ impl OpenFile {
             flags: AtomicU32::new(flags),
             pos: crate::fpos::Pos::new(0),
             edges: Default::default(),
+            moved: Default::default(),
             waiters: Default::default(),
             parent_key: Default::default(),
             rd_shut: Default::default(),
@@ -193,6 +197,18 @@ impl OpenFile {
             privs_done: Default::default(),
             lease: Default::default(),
         })
+    }
+    /// Its path in the container, if it has one.
+    pub fn comps(&self) -> Option<Comps> {
+        match &self.kind {
+            FileKind::Host { comps, .. }
+            | FileKind::Empty { comps, .. }
+            | FileKind::Dir { comps, .. } => {
+                let moved = self.moved.lock().unwrap().clone();
+                Some(moved.unwrap_or_else(|| comps.clone()))
+            }
+            _ => None,
+        }
     }
     pub fn edges(&self) -> [u32; 2] {
         [0, 1].map(|i| self.edges[i].load(Ordering::SeqCst))
@@ -1005,7 +1021,8 @@ impl Vfs {
         if s.is_none() {
             let (mut dot, mut dotdot) = (1, 1);
             if let Some(n) = node {
-                let up = &comps[..comps.len().saturating_sub(1)];
+                let at = f.comps().unwrap_or_default();
+                let up = &at[..at.len().saturating_sub(1)];
                 dot = n.st_ino();
                 dotdot = self.ov.walk(up).map_or(dot, |n| n.st_ino());
             }

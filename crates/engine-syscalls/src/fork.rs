@@ -108,11 +108,11 @@ fn encode_file<T: Write>(
     o.u64(f.flags.load(Ordering::Relaxed) as u64)?;
     o.u64(*f.pos.lock().unwrap())?;
     match &f.kind {
-        FileKind::Host { comps, node, .. } | FileKind::Empty { comps, node } => {
+        FileKind::Host { node, .. } | FileKind::Empty { node, .. } => {
             o.u64(0)?;
             // The path is metadata only (readlink, copy-up on metadata calls); the
             // data is the duplicated handle, so unlinked/renamed files stay the same file.
-            o.bytes(&join(comps))?;
+            o.bytes(&join(&f.comps().unwrap_or_default()))?;
             o.u64(node.layer as u64)?;
             o.u64(node.ino)?;
             o.bytes(&node.inode.encode())?;
@@ -138,9 +138,9 @@ fn encode_file<T: Write>(
             o.u64(f.lock.share(child))?;
             o.u64(f.seals.as_ref().map_or(0, |s| put_h(s.handle())))?;
         }
-        FileKind::Dir { comps, .. } => {
+        FileKind::Dir { .. } => {
             o.u64(1)?;
-            o.bytes(&join(comps))?;
+            o.bytes(&join(&f.comps().unwrap_or_default()))?;
         }
         FileKind::Mem { data, path } => {
             o.u64(2)?;
@@ -674,6 +674,8 @@ fn write_snapshot<T: Write>(
     }
     o.bytes(&p.hostname)?;
     o.u64(p.pid as u64)?;
+    crate::moves::catch_up(p);
+    o.u64(crate::moves::seen())?;
     for dir in [&p.cwd, &p.root] {
         let comps = dir.lock().unwrap().clone();
         o.u64(comps.len() as u64)?;
@@ -1190,6 +1192,7 @@ pub fn child_main(
     p.mount_args = args;
     p.ppid = i.u64().map_err(e)? as u32;
     p.pid = std::process::id();
+    crate::moves::inherit(i.u64().map_err(e)?);
     for dir in [&p.cwd, &p.root] {
         for _ in 0..i.u64().map_err(e)? {
             let c = i.bytes().map_err(e)?;

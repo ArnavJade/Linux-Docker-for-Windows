@@ -122,6 +122,9 @@ const LIMIT: u32 = 1;
 /// Question: open file {fd}. The answer's kind is an errno, its bytes our Windows pid and the
 /// file as SCM_RIGHTS sends one.
 const FILE: u32 = 2;
+/// Question: which open file description is {fd}? The answer's kind is an errno, its bytes a
+/// number that no other description has.
+const WHICH: u32 = 3;
 
 /// Process `pid`'s open file `fd`, the same open file description.
 pub fn file(p: &Process, pid: u32, fd: u64) -> R<Arc<OpenFile>> {
@@ -145,6 +148,50 @@ fn answer_file(p: &Process, q: &[u8]) -> (u32, Vec<u8>) {
             (0, b)
         }
         Err(e) => (e as u32, vec![]),
+    }
+}
+
+/// kcmp(pid1, pid2, type, idx1, idx2): 0 = the same, 1 and 2 = some order.
+/// shortcut: processes share nothing but open files, whatever CLONE_* flags made them, and
+/// a thread of another process has no number here.
+pub fn kcmp(p: &Process, a: [u64; 6]) -> R<u64> {
+    const FILE: u32 = 0;
+    const SYSVSEM: u32 = 6;
+    const EPOLL_TFD: u32 = 7;
+    let find = |pid: u64| {
+        let pid = pid as u32;
+        if pid == p.pid || p.gthreads.lock().unwrap().contains_key(&pid) {
+            return Ok(p.pid);
+        }
+        let i = crate::proctab::get(pid).filter(|i| !i.zombie());
+        let i = i.ok_or(ESRCH)?;
+        crate::procself::may_access(p, &i)
+            .then_some(pid)
+            .ok_or(EPERM)
+    };
+    let (one, two) = (find(a[0])?, find(a[1])?);
+    let which = |pid: u32, fd: u64| {
+        let fd = fd as u32 as u64;
+        if pid == p.pid {
+            return Ok(p.fd(fd)?.lock.id());
+        }
+        let (e, b) = question(&p.hostname, pid, WHICH, &fd.to_le_bytes())?;
+        match (e, b.try_into()) {
+            (0, Ok(b)) => Ok(u64::from_le_bytes(b)),
+            (0, _) => Err(ESRCH),
+            _ => Err(e as i32),
+        }
+    };
+    let order = |a: u64, b: u64| match a.cmp(&b) {
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Less => 1,
+        std::cmp::Ordering::Greater => 2,
+    };
+    match a[2] as u32 {
+        FILE => Ok(order(which(one, a[3])?, which(two, a[4])?)),
+        1..=SYSVSEM => Ok(order(one.into(), two.into())),
+        EPOLL_TFD => Err(EOPNOTSUPP), // as a kernel without CONFIG_KCMP's epoll part
+        _ => Err(EINVAL),
     }
 }
 
@@ -214,6 +261,11 @@ pub fn answer(p: &Arc<Process>, id: u64) {
     let (kind, b) = match kind {
         LIMIT => answer_limit(p, &b),
         FILE => answer_file(p, &b),
+        WHICH => match <[u8; 8]>::try_from(b).map(|b| p.fd(u64::from_le_bytes(b))) {
+            Ok(Ok(f)) => (0, f.lock.id().to_le_bytes().to_vec()),
+            Ok(Err(e)) => (e as u32, vec![]),
+            Err(_) => (EINVAL as u32, vec![]),
+        },
         _ => answer_proc(p, &b),
     };
     page.put(kind, &b);
