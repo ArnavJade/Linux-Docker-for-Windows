@@ -572,8 +572,11 @@ fn main() {
     unlinked();
     openat2();
     dot_paths();
-    renamed_dirs();
-    sticky_links();
+    // tests/run_fixtures.rs has no other programs and no process table
+    if std::path::Path::new("/bin/mv").exists() {
+        renamed_dirs();
+        sticky_links();
+    }
     std::env::set_current_dir("/").unwrap();
     std::fs::remove_dir_all(d).unwrap();
     println!("fileops OK");
