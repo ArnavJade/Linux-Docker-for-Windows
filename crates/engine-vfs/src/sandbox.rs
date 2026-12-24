@@ -175,6 +175,14 @@ impl Drop for Sid {
 
 /// An owned kernel handle.
 pub struct Owned(pub HANDLE);
+
+impl Owned {
+    /// The handle, for whoever closes it.
+    pub fn into_raw(self) -> HANDLE {
+        std::mem::ManuallyDrop::new(self).0
+    }
+}
+
 // SAFETY: a kernel handle is usable from any thread.
 unsafe impl Send for Owned {}
 // SAFETY: as above.
@@ -230,13 +238,9 @@ pub fn volumes_of(job: &Owned) -> io::Result<Vec<String>> {
         QueryInformationJobObject(job.0, JobObjectBasicProcessIdList, p, size, null_mut());
         let n = (list[0] >> 32) as usize;
         for &pid in list[1..].iter().take(n) {
-            let process = Owned(OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                pid as u32,
-            ));
+            let process = crate::peer::open(pid as u32, crate::peer::LOOK);
             let mut tok = null_mut();
-            if process.0.is_null() || OpenProcessToken(process.0, TOKEN_QUERY, &mut tok) == 0 {
+            if process.is_none_or(|p| OpenProcessToken(p.0, TOKEN_QUERY, &mut tok) == 0) {
                 last_error = last("container process");
                 continue; // it has just ended
             }

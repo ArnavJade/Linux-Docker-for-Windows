@@ -55,6 +55,8 @@ net::tests::tcp_loopback_roundtrip
 netlink::tests::adapters_survive_the_broker
 netlink::tests::getlink_dump_ends_with_done_and_has_lo
 netlink::tests::unknown_request_gets_error
+peer::tests::nobody_else_opens_processes
+peer::tests::only_our_programs
 perm::tests::classes_and_caps
 plan::tests::cached_plans_are_exact_or_missing
 private_remap_keeps_unreadable_pages
@@ -62,7 +64,6 @@ procfs::tests::cpu_lists_and_masks
 procfs::tests::cpuinfo_and_stat_look_like_linux
 procfs::tests::net_tables_have_headers
 procfs::tests::sysctl_tree
-procself::tests::a_copy_stops_at_the_first_bad_page
 procself::tests::paths_and_modes
 proctab::tests::stat_line_has_52_fields
 pty::tests::canonical_editing_echo_and_eof
@@ -96,3 +97,5 @@ vdso::tests::is_a_library_with_versions
 waiter::tests::close_ends_the_wait
 waiter::tests::sockets_wake_when_ready
 waiter::tests::timers_and_wakes_are_exact
+window::tests::memory_arrives
+window::tests::rounds_fit_and_cover

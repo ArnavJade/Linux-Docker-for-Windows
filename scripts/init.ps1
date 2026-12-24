@@ -183,6 +183,8 @@ if ($Stage -ge 0) {
     # flags, errors and order of checks in open/exec/clone/futex/wait/mmap, fault siginfo
     Invoke-Expect 's3-conform-fixture' '^conform OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/conform alpine:3.20 }
     Invoke-Expect 's3-ptrace-fixture' '^ptrace OK$' { & $wl run --host-elf target/fixtures/ptrace alpine:3.20 }
+    # D159: processes reach each other's memory by asking, forks send theirs through a section
+    Invoke-Expect 's3-crossmem-fixture' '^crossmem OK$' { & $wl run --host-elf target/fixtures/crossmem alpine:3.20 }
     Invoke-Expect 's3-fdident-fixture' '^fdident OK$' { & $wl run --host-elf target/fixtures/fdident alpine:3.20 }
     Invoke-Expect 's3-inotify-fixture' '^inotify OK$' { & $wl run --host-elf target/fixtures/inotify alpine:3.20 }
     Invoke-Expect 's3-inotifyd' '^n\s/tmp/w\shello$' { & $wl run alpine:3.20 sh -c 'mkdir -p /tmp/w; inotifyd - /tmp/w:n > /tmp/out & sleep 1; touch /tmp/w/hello; sleep 1; cat /tmp/out; kill %1' }

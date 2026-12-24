@@ -8,6 +8,7 @@ use crate::signal::{self, SigInfo};
 use crate::{Exit, Process, R};
 use engine_abi::errno::*;
 use engine_vfs::named::{CreateEventW, CreateFileMappingW, OpenEventW, OpenFileMappingW};
+use engine_vfs::peer;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -266,17 +267,12 @@ pub fn post_info(host: &[u8], pid: u32, info: SigInfo) -> R<()> {
 /// robust futexes are let go of (F110). One that does not within a second is terminated.
 fn end(pid: u32) -> R<()> {
     let code = crate::fork::SIGNALED | signal::SIGKILL;
-    // SAFETY: a handle that lives for this call.
-    unsafe {
-        let ph = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
-        if ph.is_null() {
-            return Err(ESRCH);
-        }
-        let ok = WaitForSingleObject(ph, 1000) == WAIT_OBJECT_0 || TerminateProcess(ph, code) != 0;
-        CloseHandle(ph);
-        if !ok {
-            return Err(ESRCH);
-        }
+    let h = peer::open(pid, peer::END | peer::WAIT).ok_or(ESRCH)?.0;
+    // SAFETY: a live handle.
+    let ended =
+        unsafe { WaitForSingleObject(h, 1000) == WAIT_OBJECT_0 || TerminateProcess(h, code) != 0 };
+    if !ended {
+        return Err(ESRCH);
     }
     crate::proctab::set_exited(pid, code);
     Ok(())

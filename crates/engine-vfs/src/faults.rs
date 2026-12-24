@@ -104,6 +104,11 @@ unsafe extern "system" {
 /// Becomes the debugger of process `pid` (one of our container: `broker::connection`) until
 /// it ends.
 pub(crate) fn watch(pid: u32, e: Entry) -> Res<()> {
+    // for machines whose virus scanner objects to debuggers; then Go programs that recover
+    // from nil pointers can damage a stack, and no handler runs after a stack overflow
+    if std::env::var_os("WINLINUX_NO_DEBUGGER").is_some() {
+        return Ok(());
+    }
     const SET_PORT: u32 = 0x800;
     let rights = SET_PORT
         | PROCESS_VM_READ

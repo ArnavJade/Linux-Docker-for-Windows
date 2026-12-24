@@ -576,16 +576,11 @@ fn ended_within(child: &std::process::Child, ms: u32) -> bool {
 
 /// Ends the `winlinux run` process; its kill-on-close job takes the guest processes along.
 fn terminate(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-    // SAFETY: plain Win32 calls; the handle is closed here. A reused pid is excluded by
-    // callers checking the container is still "running" a moment before.
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !h.is_null() {
-            TerminateProcess(h, 137);
-            CloseHandle(h);
-        }
+    use engine_vfs::peer;
+    if let Some(h) = peer::open(pid, peer::END) {
+        // SAFETY: a live handle. A reused pid is excluded by callers checking the container
+        // is still "running" a moment before.
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(h.0, 137) };
     }
 }
 

@@ -2,10 +2,9 @@
 use crate::pipe::Handle;
 use crate::{Process, R};
 use engine_abi::errno::*;
+use engine_vfs::peer;
 use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
-};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, WaitForSingleObject};
 
 pub struct PidFd {
     pub pid: u32,
@@ -25,10 +24,8 @@ impl PidFd {
                 DuplicateHandle(me, ch.h.0, me, &mut h, 0, 0, DUPLICATE_SAME_ACCESS);
             }
         } else if let Some(i) = crate::proctab::get(pid) {
-            // SAFETY: plain OpenProcess on a winpid from the process table.
-            h = unsafe {
-                OpenProcess(0x0010_0000 | PROCESS_QUERY_LIMITED_INFORMATION, 0, i.winpid)
-            };
+            let it = peer::open(i.winpid, peer::LOOK | peer::WAIT);
+            h = it.map_or(h, |it| it.into_raw());
         }
         if h.is_null() {
             return Err(ESRCH);

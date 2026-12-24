@@ -3734,25 +3734,19 @@ pub(crate) fn xattr_node(
 /// shortcut: Linux fires when the parent *thread* that forked us exits; we
 /// watch the whole parent process (they differ only for multi-threaded parents).
 fn watch_parent_death(p: &Arc<Process>) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-    };
+    use engine_vfs::peer;
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
     let Some(parent) = crate::proctab::get(crate::proctab::ppid(p)) else {
         return;
     };
-    // SAFETY: synchronize-only handle, closed by the watcher.
-    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, parent.winpid) } as usize;
-    if h == 0 {
+    let Some(h) = peer::open(parent.winpid, peer::WAIT) else {
         return; // already gone: Linux does not signal retroactively
-    }
+    };
     let weak = Arc::downgrade(p);
     std::thread::spawn(move || {
-        // SAFETY: our handle, waited on then closed.
-        unsafe {
-            WaitForSingleObject(h as _, INFINITE);
-            CloseHandle(h as _);
-        }
+        let h = h; // all of it, not the bare handle
+        // SAFETY: a live handle.
+        unsafe { WaitForSingleObject(h.0, INFINITE) };
         if let Some(p) = weak.upgrade() {
             let sig = p.pdeathsig.load(Ordering::SeqCst);
             if sig != 0 {

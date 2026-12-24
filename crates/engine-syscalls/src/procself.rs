@@ -2,13 +2,12 @@
 //! process can write, and the memory of a process (/proc/<pid>/mem, process_vm_readv).
 use crate::proctab::{self, Info};
 use crate::vfs::{FileKind, VNode};
-use crate::{Flow, Process, R, guest};
+use crate::{Flow, Process, R, guest, procask};
 use engine_abi::Iovec;
 use engine_abi::errno::*;
 use engine_abi::flags::{O_CLOEXEC, PROT_READ, PROT_WRITE};
+use engine_vfs::peer;
 use std::sync::atomic::Ordering::SeqCst;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Threading::*;
 
 const PAGE: usize = 4096;
@@ -146,13 +145,9 @@ pub fn pagemap(p: &Process, path: &[u8], at: u64, buf: &mut [u8]) -> R<usize> {
 
 fn io(winpid: u32) -> String {
     let mut c = IO_COUNTERS::default();
-    // SAFETY: query-only handle closed before return; the out-pointer is a local.
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, winpid);
-        if !h.is_null() {
-            GetProcessIoCounters(h, &mut c);
-            CloseHandle(h);
-        }
+    if let Some(h) = peer::open(winpid, peer::LOOK) {
+        // SAFETY: a live handle; the out-pointer is a local.
+        unsafe { GetProcessIoCounters(h.0, &mut c) };
     }
     let (r, w) = (c.ReadTransferCount, c.WriteTransferCount);
     format!(
@@ -246,10 +241,28 @@ pub fn write(path: &[u8], b: &[u8], at: u64) -> R<usize> {
         return Err(EIO);
     };
     if mem_of(path).is_some() {
-        return match write_mem(&p, pid, at, b)? {
-            0 if !b.is_empty() => Err(EIO),
-            n => Ok(n),
-        };
+        let mut done = 0;
+        while done < b.len() {
+            let at = at + done as u64;
+            let n = write_mem(&p, pid, at, &b[done..])?;
+            done += n;
+            if n > 0 {
+                continue;
+            }
+            // unlike process_vm_writev this file writes to read-only pages as well
+            let n = (b.len() - done).min(4096 - (at & 0xfff) as usize);
+            let page = &b[done..done + n];
+            let ok = match pid == p.pid {
+                true => crate::ptrace::poked(&p, at, page),
+                false => procask::poke(&p.hostname, pid, at, page),
+            };
+            match ok {
+                Ok(()) => done += n,
+                Err(_) if done > 0 => break,
+                Err(_) => return Err(EIO),
+            }
+        }
+        return Ok(done);
     }
     let parts: Vec<&[u8]> = path.split(|&c| c == b'/').collect();
     let text = || -> R<i64> {
@@ -299,46 +312,14 @@ pub fn write(path: &[u8], b: &[u8], at: u64) -> R<usize> {
     Ok(b.len())
 }
 
-/// Copies `n` bytes with `one(done, len)`, page by page where the whole does not work, and
-/// says how many there were.
-fn pages(addr: u64, n: usize, mut one: impl FnMut(usize, usize) -> bool) -> usize {
-    if one(0, n) {
-        return n;
-    }
-    let mut done = 0;
-    while done < n {
-        let len = (PAGE - (addr as usize + done) % PAGE).min(n - done);
-        if !one(done, len) {
-            break;
-        }
-        done += len;
-    }
-    done
-}
-
-/// `f` with a handle of process `pid` of the container. ESRCH if it has ended, EPERM if
-/// the caller may not touch it.
-/// shortcut: the target's own table says which of its pages belong to the guest, and is not
-/// asked; until it is, a wrong address reaches the engine's memory there as well.
-pub(crate) fn with_process<T>(
-    p: &Process,
-    pid: u32,
-    access: u32,
-    f: impl FnOnce(HANDLE) -> T,
-) -> R<T> {
+/// ESRCH if process `pid` has ended, EPERM if the caller may not touch its memory.
+pub(crate) fn may_touch(p: &Process, pid: u32) -> R<()> {
     let i = proctab::get(pid).filter(|i| !i.zombie()).ok_or(ESRCH)?;
-    if !may_access(p, &i) {
-        return Err(EPERM);
+    if may_access(p, &i) {
+        Ok(())
+    } else {
+        Err(EPERM)
     }
-    // SAFETY: the handle is closed below, after its last use.
-    let h = unsafe { OpenProcess(access, 0, i.winpid) };
-    if h.is_null() {
-        return Err(ESRCH);
-    }
-    let r = f(h);
-    // SAFETY: opened above.
-    unsafe { CloseHandle(h) };
-    Ok(r)
 }
 
 /// Memory of process `pid` from `addr` on, up to its first hole.
@@ -347,22 +328,19 @@ pub fn read_mem(p: &Process, pid: u32, addr: u64, out: &mut [u8]) -> R<usize> {
         let n = guest::usable(&p.mem, addr, out.len(), PROT_READ).unwrap_or(0);
         return Ok(guest::read(&p.mem, addr, &mut out[..n]).map_or(0, |_| n));
     }
-    let n = out.len();
-    with_process(p, pid, PROCESS_VM_READ, |h| {
-        pages(addr, n, |at, len| {
-            let to = out[at..at + len].as_mut_ptr();
-            // SAFETY: `to` has room for `len` bytes; the source is checked by the OS.
-            0 != unsafe {
-                ReadProcessMemory(
-                    h,
-                    (addr + at as u64) as _,
-                    to.cast(),
-                    len,
-                    std::ptr::null_mut(),
-                )
-            }
-        })
-    })
+    may_touch(p, pid)?;
+    let mut done = 0;
+    for part in out.chunks_mut(procask::MOST) {
+        // it has ended meanwhile, or does not answer
+        let b = procask::read(&p.hostname, pid, addr + done as u64, part.len()).or(Err(ESRCH))?;
+        let n = b.len().min(part.len());
+        part[..n].copy_from_slice(&b[..n]);
+        done += n;
+        if n < part.len() {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 /// See `read_mem`.
@@ -371,22 +349,16 @@ pub fn write_mem(p: &Process, pid: u32, addr: u64, b: &[u8]) -> R<usize> {
         let n = guest::usable(&p.mem, addr, b.len(), PROT_WRITE).unwrap_or(0);
         return Ok(guest::write(&p.mem, addr, &b[..n]).map_or(0, |_| n));
     }
-    let access = PROCESS_VM_WRITE | PROCESS_VM_OPERATION;
-    with_process(p, pid, access, |h| {
-        pages(addr, b.len(), |at, len| {
-            let from = b[at..at + len].as_ptr();
-            // SAFETY: `from` has `len` bytes; the destination is checked by the OS.
-            0 != unsafe {
-                WriteProcessMemory(
-                    h,
-                    (addr + at as u64) as _,
-                    from.cast(),
-                    len,
-                    std::ptr::null_mut(),
-                )
-            }
-        })
-    })
+    may_touch(p, pid)?;
+    let mut done = 0;
+    for part in b.chunks(procask::MOST) {
+        let n = procask::write(&p.hostname, pid, addr + done as u64, part).or(Err(ESRCH))?;
+        done += n;
+        if n < part.len() {
+            break;
+        }
+    }
+    Ok(done)
 }
 
 /// process_vm_readv (310) and process_vm_writev (311).
@@ -459,12 +431,5 @@ mod tests {
         assert_eq!(super::mem_of(b"/proc/12/mem"), Some(12));
         assert_eq!(super::mode(b"/proc/12/task/13/comm"), 0o644);
         assert_eq!(super::mode(b"/proc/stat"), 0o444);
-    }
-
-    #[test]
-    fn a_copy_stops_at_the_first_bad_page() {
-        // from 0x1ff0 on, the page at 0x3000 is missing
-        let n = super::pages(0x1ff0, 0x3000, |at, len| at + len <= 0x1010);
-        assert_eq!(n, 0x1010);
     }
 }

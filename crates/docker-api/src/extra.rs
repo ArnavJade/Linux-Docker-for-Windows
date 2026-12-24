@@ -61,13 +61,11 @@ struct Sample {
 }
 
 fn sample(c: &Container) -> Sample {
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::ProcessStatus::{
         GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
-    use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, GetSystemTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, GetSystemTimes};
     let ft = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)) * 100;
     let (mut cpu, mut mem) = (0, 0);
     let procs = if lock(&c.st).status == "running" {
@@ -79,10 +77,10 @@ fn sample(c: &Container) -> Sample {
         // SAFETY: plain Win32 queries on a handle we open and close here; the structs are
         // zeroed plain data with `cb` set as the API requires.
         unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.winpid);
-            if h.is_null() {
+            let Some(process) = engine_vfs::peer::open(p.winpid, engine_vfs::peer::LOOK) else {
                 continue;
-            }
+            };
+            let h = process.0;
             let z = FILETIME {
                 dwLowDateTime: 0,
                 dwHighDateTime: 0,
@@ -96,7 +94,6 @@ fn sample(c: &Container) -> Sample {
             if GetProcessMemoryInfo(h, &mut m, m.cb) != 0 {
                 mem += m.WorkingSetSize as u64;
             }
-            CloseHandle(h);
         }
     }
     let sys_ns = {
