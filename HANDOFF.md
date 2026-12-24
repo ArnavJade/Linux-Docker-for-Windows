@@ -184,6 +184,8 @@ only the section REMAINING.md names, and check the code before you believe an "o
 
 ## 9. Next steps
 
+0. **Only a person with access to the company's Sophos Central can say what exactly triggered Creds_4a** (threat graph of 2026-12-24 07:10): the cause we removed
+   (D159, D161) is inferred. If it names another program or call, start there.
 1. `git switch claude/cool-ritchie-6u3351` (session 15, on top of `s14`; `main` is session 13), `git log --oneline -8`, `git status`. `.archify/` and
    `.harness/{sweep,ci-mem,ctr2}/` are leftovers that the last commit of `s14` added; nothing needs them. Run the quick gate, or `scripts/cross.sh clippy`, `test`, `fixtures`.
 2. Read the CI results of the last push (§10), first `gate`: it is what the Windows machine did. **Push in batches**, not to try something: every push starts
@@ -240,6 +242,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `a99fbd6` | **912**, nothing lost | containerd and all fixtures on real Linux pass; the first gate that ran to its end: all steps but three (see the archive) |
 | `d801378`, `fca2a0a` | **914**, nothing lost (`epoll_pwait03` passed only when run again) | containerd and all fixtures on real Linux pass; gate of `fca2a0a`: all steps but `s3-restart-fixture` |
 | `b5e00d6` | 912, nothing lost (`epoll_wait02`, `epoll_pwait03` only when run again) | **everything green, the gate too (ALL GREEN, first time in CI)** |
+| `3b4501d` (D161) | 912, nothing lost (three only when run again) | **everything green, the gate too**; none of our exes imports ReadProcessMemory or WriteProcessMemory |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -284,7 +287,7 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 |---|---|
 | `main`, `s12` | everything of sessions 12 and 13 |
 | `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
-| `claude/cool-ritchie-6u3351` | session 15: `s14`, the virus scanner's finding (D159), the regressions of `s14` in CI. All workflows green at `b5e00d6`; not merged into `main` |
+| `claude/cool-ritchie-6u3351` | session 15: `s14`, the virus scanner's finding (D159), the regressions of `s14` in CI. All workflows green at `3b4501d`; not merged into `main` |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with

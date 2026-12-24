@@ -515,7 +515,7 @@
    "verify_commands": [],
    "passes": false,
    "verified_commit": null,
-   "notes": "LTP 912 to 914 of 967 (fca2a0a, b5e00d6); gate ALL GREEN at b5e00d6, 888 pinned; gVisor 7200 cases pass, 2404 fail (67cd97f, before session 14); HANDOFF 10, 11"
+   "notes": "LTP 912 to 914 of 967 (fca2a0a, b5e00d6); gate ALL GREEN at 3b4501d, 888 pinned; gVisor 7200 cases pass, 2404 fail (67cd97f, before session 14); HANDOFF 10, 11"
   }
  ]
 }
