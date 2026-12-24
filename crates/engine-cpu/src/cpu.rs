@@ -701,6 +701,22 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
     }
 }
 
+/// Moves `rip` out of a rewriter stub if the thread there has only the jump back left to do.
+/// A loop whose hot path has a stub is found at that jump nearly every time: without this only
+/// 1 of 40 `interrupt`s succeeded. False if `rip` is not in guest code then.
+fn out_of_stub(rip: &mut u64) -> bool {
+    if in_stub(*rip) {
+        // SAFETY: the thread is about to run what is there, and every stub ends with a jump of
+        // these 14 bytes (`jmp_abs`): at least that much follows.
+        let b = unsafe { std::ptr::read_unaligned(*rip as *const [u8; 14]) };
+        if b[..6] == [0xFF, 0x25, 0, 0, 0, 0] {
+            *rip = u64::from_le_bytes(b[6..].try_into().unwrap());
+        }
+    }
+    // (the target may be the system call entry)
+    !in_stub(*rip) && !is_host_code(*rip)
+}
+
 /// One attempt of `interrupt`.
 /// # Safety
 /// As for `interrupt`; `ctx` is not null.
@@ -724,7 +740,7 @@ unsafe fn stop_at_guest_code(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
                 true => Kick::Retry,
                 false => Kick::InHost,
             }
-        } else if is_host_code(c.0.Rip) || in_stub(c.0.Rip) {
+        } else if !out_of_stub(&mut c.0.Rip) {
             // enter/exit asm, the VEH, an exception dispatch, or a rewriter stub that may
             // hold a guest register in the TEB scratch slot (D-G24)
             Kick::Retry

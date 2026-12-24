@@ -1576,7 +1576,7 @@ fn networks_and_volumes() {
     assert_eq!(b["IPAM"]["Config"][0]["Subnet"], "172.17.0.0/16");
     assert_eq!(d.req("DELETE", "/networks/bridge", None).0, 403);
     assert_eq!(d.json("GET", "/networks/nosuch", None).0, 404);
-    // user network: subnet 172.18, labels, duplicate name
+    // user network: the first free subnet (another daemon may have 172.18), labels, duplicate name
     let (st, n) = d.json(
         "POST",
         "/networks/create",
@@ -1590,13 +1590,11 @@ fn networks_and_volumes() {
         409
     );
     let (_, i) = d.json("GET", &format!("/networks/{}", &nid[..12]), None);
-    assert_eq!(
-        (
-            i["IPAM"]["Config"][0]["Subnet"].as_str(),
-            i["Labels"]["a"].as_str()
-        ),
-        (Some("172.18.0.0/16"), Some("b"))
-    );
+    assert_eq!(i["Labels"]["a"], "b");
+    let subnet = i["IPAM"]["Config"][0]["Subnet"].as_str().unwrap();
+    let pool = subnet.strip_suffix(".0.0/16").unwrap();
+    let nth: u8 = pool.strip_prefix("172.").unwrap().parse().unwrap();
+    assert!((18..=31).contains(&nth) && nth != 30, "{subnet}");
     let (_, l) = d.json(
         "GET",
         "/networks?filters=%7B%22label%22%3A%5B%22a%3Db%22%5D%7D",
@@ -1610,10 +1608,11 @@ fn networks_and_volumes() {
     );
     let (_, ci) = d.json("GET", &format!("/containers/{c}/json"), None);
     let ep = &ci["NetworkSettings"]["Networks"]["wlnet1"];
-    assert_eq!(ep["IPAddress"], "172.18.0.2");
+    assert_eq!(ep["IPAddress"], format!("{pool}.0.2"));
     assert!(ep["Aliases"].as_array().unwrap().iter().any(|a| a == "web"));
     let (_, i) = d.json("GET", "/networks/wlnet1", None);
-    assert_eq!(i["Containers"][c.as_str()]["IPv4Address"], "172.18.0.2/16");
+    let cidr = format!("{pool}.0.2/16");
+    assert_eq!(i["Containers"][c.as_str()]["IPv4Address"], cidr);
     assert_eq!(d.req("DELETE", "/networks/wlnet1", None).0, 403, "in use");
     assert_eq!(
         d.req(
@@ -1627,7 +1626,7 @@ fn networks_and_volumes() {
     let (_, ci) = d.json("GET", &format!("/containers/{c}/json"), None);
     assert_eq!(
         ci["NetworkSettings"]["Networks"]["bridge"]["IPAddress"],
-        "172.18.0.2", // one address per container
+        format!("{pool}.0.2"), // one address per container
     );
     assert_eq!(
         d.req(

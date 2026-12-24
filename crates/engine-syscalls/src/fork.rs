@@ -1563,6 +1563,7 @@ pub fn wait(
 ) -> R<(u32, i32)> {
     let c = &p.children;
     let _reg = c.w.join();
+    let mut asked = false;
     loop {
         crate::ptrace::adopt(p);
         let hit = |tid, tgid| match sel {
@@ -1635,8 +1636,9 @@ pub fn wait(
         }
         if !any {
             drop(m);
-            // an orphan whose notice is still on the way
-            if adopt(p) {
+            // an orphan whose notice is still on the way, or that another thread was just taking
+            if adopt(p) || !asked {
+                asked = true;
                 continue;
             }
             return Err(ECHILD);
@@ -1727,7 +1729,11 @@ fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
 /// Takes the processes reparented to us (we are a subreaper, init, or the parent of a
 /// CLONE_PARENT clone) as children. True if there were any.
 pub fn adopt(p: &Arc<Process>) -> bool {
+    // whoever comes second finds them among the children
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one = ONE.lock().unwrap();
     let rows = crate::proctab::take_orphans(p.pid);
+    let mut new = Vec::new();
     for i in &rows {
         let h = if i.zombie() {
             std::ptr::null_mut()
@@ -1746,10 +1752,13 @@ pub fn adopt(p: &Arc<Process>) -> bool {
             by: 0,
         });
         p.children.m.lock().unwrap().insert(i.pid, ch.clone());
-        if gone {
-            child_ended(p, &ch, i.status);
-        } else {
-            watch_child(p, ch);
+        new.push((ch, gone.then_some(i.status)));
+    }
+    drop(one); // `child_ended` may adopt, too
+    for (ch, ended) in new {
+        match ended {
+            Some(code) => child_ended(p, &ch, code),
+            None => watch_child(p, ch),
         }
     }
     !rows.is_empty()

@@ -62,11 +62,12 @@ fn peek(pid: i32, at: usize) -> u64 {
     v
 }
 
+#[track_caller]
 fn wait(pid: i32) -> (i32, i32) {
     let mut st = 0;
     // SAFETY: valid pointer.
     let p = unsafe { waitpid(pid, &mut st, WALL) };
-    assert!(p > 0, "wait for {pid}");
+    assert!(p > 0, "wait for {pid}: {}", std::io::Error::last_os_error());
     (p, st)
 }
 
