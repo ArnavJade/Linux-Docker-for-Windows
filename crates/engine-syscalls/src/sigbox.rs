@@ -9,6 +9,7 @@ use crate::{Exit, Process, R};
 use engine_abi::errno::*;
 use engine_vfs::named::{CreateEventW, CreateFileMappingW, OpenEventW, OpenFileMappingW};
 use engine_vfs::peer;
+use engine_vfs::sandbox::Owned;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -243,6 +244,9 @@ pub fn post_info(host: &[u8], pid: u32, info: SigInfo) -> R<()> {
         if h.is_null() {
             return Err(ESRCH);
         }
+        // opened before it hears of its end: gone afterwards, it was there and is killed
+        let kill = sig == signal::SIGKILL && pid != 1;
+        let victim = kill.then(|| peer::open(pid, peer::END | peer::WAIT));
         let r = if sig == 0 || pid == 1 && (sig == signal::SIGKILL || sig == signal::SIGSTOP) {
             Ok(()) // Linux: init ignores SIGKILL/SIGSTOP from inside its pid namespace
         } else {
@@ -255,10 +259,9 @@ pub fn post_info(host: &[u8], pid: u32, info: SigInfo) -> R<()> {
                 mb.pending.fetch_or(signal::bit(sig), Ordering::SeqCst);
                 crate::proctab::posted(pid);
             });
-            if sig == signal::SIGKILL {
-                end(pid)
-            } else {
-                put
+            match victim {
+                Some(v) => v.ok_or(ESRCH).and_then(|v| end(&v, pid)),
+                None => put,
             }
         };
         CloseHandle(h);
@@ -268,9 +271,9 @@ pub fn post_info(host: &[u8], pid: u32, info: SigInfo) -> R<()> {
 
 /// SIGKILL: the process ends itself on what `post_info` put into its mailbox, so that its
 /// robust futexes are let go of (F110). One that does not within a second is terminated.
-fn end(pid: u32) -> R<()> {
+fn end(victim: &Owned, pid: u32) -> R<()> {
     let code = crate::fork::SIGNALED | signal::SIGKILL;
-    let h = peer::open(pid, peer::END | peer::WAIT).ok_or(ESRCH)?.0;
+    let h = victim.0;
     // SAFETY: a live handle.
     let ended =
         unsafe { WaitForSingleObject(h, 1000) == WAIT_OBJECT_0 || TerminateProcess(h, code) != 0 };

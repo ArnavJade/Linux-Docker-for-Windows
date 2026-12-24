@@ -485,12 +485,15 @@ fn containers() {
     exec(&cs[0], "x3", false, ["", "", ""], sh("exec sleep 100"));
     let pids = cs[0].call("Pids", cs[0].me()).unwrap();
     assert!(Msg::parse(&pids).unwrap().all(1).count() >= 1);
-    if let Err(e) = term(&cs[0], "x2", 15) {
-        panic!("x2 ended with {}: {e:?}", cs[0].wait("x2"));
-    }
+    let end = |x: &str, sig| {
+        if let Err(e) = term(&cs[0], x, sig) {
+            panic!("{x} ended with {}: {e:?}", cs[0].wait(x));
+        }
+    };
+    end("x2", 15);
     assert_eq!(cs[0].wait("x2"), 143);
     assert_eq!(cs[0].status("x3"), 2);
-    term(&cs[0], "x3", 9).unwrap();
+    end("x3", 9);
     assert_eq!(cs[0].wait("x3"), 137);
     assert_eq!(code(cs[0].call("Delete", cs[0].me())), FAILED_PRECONDITION);
 

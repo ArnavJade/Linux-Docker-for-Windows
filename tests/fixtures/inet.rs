@@ -837,11 +837,13 @@ fn control() {
     ok(b.send(3));
     let info = [[1, 0, 0, 0], [127, 0, 0, 1], [127, 0, 0, 1]].concat();
     let int = |v: i32| v.to_ne_bytes().to_vec();
+    // Windows Server sends every datagram with 0; the gate says so where it runs on one
+    let sent = |tos| if std::env::var_os("HOST_WITHOUT_TOS").is_some() { 0 } else { tos };
     let all = |ttl, tos| {
         vec![
             (0, 8, info.clone()),
             (0, 2, int(ttl)),
-            (0, 1, vec![tos]),
+            (0, 1, vec![sent(tos) as u8]),
             (0, 20, sa(a.port()).to_vec()),
         ]
     };
@@ -907,7 +909,7 @@ fn control() {
         assert_eq!(a.poll(IN, 2000), IN);
         info[..16].fill(0);
         info[15] = 1;
-        let want = vec![(41, 50, info), (41, 52, int(42)), (41, 67, int(0x20))];
+        let want = vec![(41, 50, info), (41, 52, int(42)), (41, 67, int(sent(0x20)))];
         assert_eq!(take(&a, 200, 0), (3, 0, want));
     }
 }

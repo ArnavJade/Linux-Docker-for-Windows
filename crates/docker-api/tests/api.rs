@@ -1104,6 +1104,23 @@ fn run_sleeper(d: &Daemon, extra: Value) -> String {
     id
 }
 
+/// Waits for the "up" of a script that has set its traps: before that, a signal that pid 1
+/// has no handler for is lost, on Linux as well.
+fn is_up(d: &Daemon, id: &str) {
+    let t = Instant::now();
+    loop {
+        let (_, _, b) = d.req("GET", &format!("/containers/{id}/logs?stdout=1"), None);
+        if demux(&b).0.contains("up") {
+            return;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the script does not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1919,9 +1936,9 @@ fn restart_policy_health_stop_signal() {
     // always: restarts after a crash, but `stop` ends it for good
     let id = run_sleeper(
         &d,
-        json!({"Cmd": ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 0.1; done"], "HostConfig": {"RestartPolicy": {"Name": "always"}}}),
+        json!({"Cmd": ["sh", "-c", "trap 'exit 0' TERM; echo up; while :; do sleep 0.1; done"], "HostConfig": {"RestartPolicy": {"Name": "always"}}}),
     );
-    std::thread::sleep(Duration::from_secs(1));
+    is_up(&d, &id);
     assert_eq!(
         d.req("POST", &format!("/containers/{id}/stop?t=20"), None)
             .0,
@@ -1937,9 +1954,9 @@ fn restart_policy_health_stop_signal() {
     // StopSignal from the config: SIGUSR1 handler exits 9
     let id = run_sleeper(
         &d,
-        json!({"Cmd": ["sh", "-c", "trap 'exit 9' USR1; while :; do sleep 0.1; done"], "StopSignal": "SIGUSR1"}),
+        json!({"Cmd": ["sh", "-c", "trap 'exit 9' USR1; echo up; while :; do sleep 0.1; done"], "StopSignal": "SIGUSR1"}),
     );
-    std::thread::sleep(Duration::from_secs(1));
+    is_up(&d, &id);
     assert_eq!(
         d.req("POST", &format!("/containers/{id}/stop?t=20"), None)
             .0,

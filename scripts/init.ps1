@@ -135,7 +135,9 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-sigpipe' '^y$' { & $wl run alpine:3.20 sh -c 'yes | head -1' }
     Invoke-Expect 's3-net-fixture' '^net OK$' { & $wl run --host-elf target/fixtures/net alpine:3.20 }
     Invoke-Expect 's3-sockets-fixture' '^sockets OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/sockets alpine:3.20 }
-    Invoke-Expect 's3-inet-fixture' '^inet OK$' { & $wl run --host-elf target/fixtures/inet alpine:3.20 }
+    # Windows Server does not send the type of service that a socket asks for
+    $tos = if ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').InstallationType -like 'Server*') { '-e', 'HOST_WITHOUT_TOS=1' }
+    Invoke-Expect 's3-inet-fixture' '^inet OK$' { & $wl run @tos --host-elf target/fixtures/inet alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
     # madvise/mprotect/mincore/mlock/msync semantics (D-G3..D-G11)
