@@ -25,7 +25,7 @@ test)
   cargo test --release --target $T --workspace --exclude docker-api --exclude containerd-shim \
     --no-fail-fast "$@" 2>&1 | tr -d '\r' > $log
   grep -E '^error(\[|: could not compile)' -A8 $log && exit 1
-  sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' $log | sort > target/wine-pass.txt
+  sed -nE 's/^test (.*) \.\.\. ok(error: .*)?$/\1/p' $log | sort > target/wine-pass.txt
   [ $# -gt 0 ] && { cat target/wine-pass.txt; exit; }
   bad=$(comm -13 target/wine-pass.txt <(sort tests/wine.txt))
   echo "$(wc -l < target/wine-pass.txt) pass under Wine"
