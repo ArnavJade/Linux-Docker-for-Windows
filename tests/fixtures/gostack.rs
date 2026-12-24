@@ -117,16 +117,18 @@ fn main() {
         assert_eq!(high, mark, "upper half of ymm1 after fault {i}");
     }
     FAULTS.store(0, SeqCst);
-    for i in 0..ROUNDS {
+    let mut i = 0;
+    // on a busy machine the kicker may not have run yet
+    while i < ROUNDS || KICKS.load(SeqCst) == 0 {
         let mark = 0x1234_5678_0000 + ((i as u64) << 4);
         assert_eq!(fault_at(sp, mark), std::array::from_fn(|n| mark + n as u64), "round {i}");
         // SAFETY: reads our own buffer, which the compiler does not know to have a stack in it.
         let changed = near.iter().filter(|b| unsafe { std::ptr::read_volatile(*b) } != 0xa5).count();
         assert_eq!(changed, 0, "bytes below the stack pointer changed in round {i}");
+        i += 1;
     }
     DONE.store(true, SeqCst);
     kicker.join().unwrap();
-    assert_eq!(FAULTS.load(SeqCst), ROUNDS);
-    assert!(KICKS.load(SeqCst) > 0);
+    assert_eq!(FAULTS.load(SeqCst), i);
     println!("gostack OK");
 }

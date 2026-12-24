@@ -46,8 +46,9 @@ const _: () = assert!(std::mem::offset_of!(Fault, context) == 160);
 #[repr(C)]
 struct Place {
     fault: Fault,
-    /// Right behind the fault (engine-cpu, `debugged`): 1 from when it is filled until the
-    /// thread has copied it.
+    /// Right behind the fault (engine-cpu, `debugged`): the id of the thread it is for, until
+    /// that has copied it. A signal can move the thread elsewhere before it comes to that:
+    /// so its next fault takes the same place, and its end frees it.
     taken: AtomicU64,
 }
 
@@ -84,6 +85,15 @@ impl View {
         // SAFETY: the result is checked; it fails if the section is smaller.
         let v = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size_of::<Board>()) };
         (!v.Value.is_null()).then_some(View(v.Value as _))
+    }
+
+    /// Place `i`, and whose it is.
+    fn place(&self, i: usize) -> (*const Place, &AtomicU64) {
+        // SAFETY: the view is there as long as `self`; `i` is checked by the index.
+        unsafe {
+            let p = &raw const (*self.0).places[i];
+            (p, &(*p).taken)
+        }
     }
 }
 
@@ -190,6 +200,15 @@ fn events(p: &Owned, d: &Owned, e: &Entry, b: &View) {
             return;
         }
         let mut status = DBG_CONTINUE;
+        if ev.state == 4 {
+            // the end of a thread
+            for i in 0..32 {
+                _ = b
+                    .place(i)
+                    .1
+                    .compare_exchange(ev.thread[1] as u64, 0, SeqCst, SeqCst);
+            }
+        }
         // the handles of the process, thread or file that come with an event are ours
         let handles: &[usize] = match ev.state {
             2 | 9 => &[0],
@@ -263,12 +282,13 @@ fn redirect(p: &Owned, tid: usize, r: &EXCEPTION_RECORD, e: &Entry, b: &View) ->
     // (all are taken only when 32 threads have not come to run since their faults)
     // SAFETY: mapped as long as `b`; `taken` is atomic, and who sets it has the place.
     unsafe {
-        let places = (&raw const (*b.0).places).cast::<Place>();
+        let me = tid as u64;
         let free = |i: &usize| {
-            let taken = &(*places.add(*i)).taken;
-            taken.compare_exchange(0, 1, SeqCst, SeqCst).is_ok()
+            let taken = b.place(*i).1;
+            taken.compare_exchange(0, me, SeqCst, SeqCst).is_ok()
         };
-        let place = places.add((0..32).find(free)?);
+        let own = (0..32).find(|i| b.place(*i).1.load(SeqCst) == me);
+        let place = b.place(own.or_else(|| (0..32).find(free))?).0;
         (&raw const (*place).fault).cast_mut().write_volatile(f);
         let mut c = f.context;
         (c.Rip, c.Rcx, c.Rdx) = (e.code, place as u64 - b.0 as u64, e.slot);

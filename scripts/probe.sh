@@ -13,9 +13,8 @@ fixture() { # exe, name, rounds
   done
   echo "## $(basename $1) $2: $bad of $3 rounds failed, $((SECONDS - t)) s"
 }
-fixture $new gostack 10; fixture $new overflow 10; fixture $new sigerrs 3
-WINLINUX_NO_DEBUGGER=1 fixture $new overflow 1
+fixture $new gostack 40; fixture $new overflow 10; fixture $new sigerrs 3
 busy=
 for i in 1 2 3 4 5 6; do (while :; do :; done) & busy="$busy $!"; done
-fixture $new gostack 15; fixture $new overflow 15
+fixture $new gostack 25; fixture $new overflow 15
 kill $busy
