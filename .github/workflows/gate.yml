@@ -9,6 +9,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: gate-${{ github.ref }}
   cancel-in-progress: true
@@ -60,6 +61,24 @@ jobs:
             [ $i -lt 18 ] || break
             say $(echo notice warning | cut -d' ' -f$((i / 9 + 1))) "why $(basename $f)" < $f; i=$((i + 1))
           done
+      # for comparison: the last build before session 15 (its run keeps it until 2026-12-31)
+      - uses: actions/download-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: winlinux
+          path: old
+          run-id: 51533863683
+          github-token: ${{ github.token }}
+      - name: Speed
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          old=old/winlinux.exe; [ -e $old ] || old=
+          bash scripts/bench.sh $old target/release/winlinux.exe 2> bench.err > bench.txt || true
+          echo "::notice title=microseconds::$(cat bench.txt <(tail -3 bench.err) | tr -d '\r' | awk '{printf "%s%%0A", $0}')"
       - name: Who opened lsass.exe
         if: always()
         shell: pwsh
@@ -68,9 +87,9 @@ jobs:
           Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4656, 4663 } -ErrorAction SilentlyContinue | ForEach-Object {
             $d = @{}; ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $d[$_.Name] = $_.'#text' }
             if ($d.ObjectName -notlike '*lsass.exe') { return }
-            $who = Split-Path -Leaf $d.ProcessName
+            $who = $d.ProcessName -replace '.*\\([^\\]+\\[^\\]+)$', '$1'
             $n["$who $($d.AccessMask)"]++
-            if ($d.ProcessName -match 'winlinux|\\target\\') { $ours += $who }
+            if ($d.ProcessName -match 'winlinux|\\target\\' -and $d.ProcessName -notlike '*\old\*') { $ours += $who }
           }
           $text = ($n.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join '%0A'
           $first = (Get-WinEvent -LogName Security -Oldest -MaxEvents 1).TimeCreated
