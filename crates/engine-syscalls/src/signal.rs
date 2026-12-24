@@ -251,8 +251,8 @@ pub enum Delivery {
 pub type Queue = std::collections::BTreeMap<u32, std::collections::VecDeque<SigInfo>>;
 
 /// Makes `info` pending. A standard signal that already is stays as it was; a timer whose
-/// signal is still pending counts an overrun in it (true).
-fn enqueue(q: &std::sync::Mutex<Queue>, pending: &AtomicU64, info: SigInfo) -> bool {
+/// signal is still pending counts an overrun in it.
+fn enqueue(q: &std::sync::Mutex<Queue>, pending: &AtomicU64, info: SigInfo) {
     let sig = info.signo as u32;
     let mut q = q.lock().unwrap();
     let list = q.entry(sig).or_default();
@@ -262,13 +262,12 @@ fn enqueue(q: &std::sync::Mutex<Queue>, pending: &AtomicU64, info: SigInfo) -> b
         && let Some(i) = (list.iter_mut()).find(|i| i.code == info.code && i.pid == info.pid)
     {
         i.status = i.status.saturating_add(info.status).saturating_add(1);
-        return true;
+        return;
     } else if sig < 32 || list.len() as u64 >= crate::rlimit::sigpending() {
-        return false;
+        return;
     }
     list.push_back(info);
     pending.fetch_or(bit(sig), Ordering::SeqCst);
-    false
 }
 
 /// Takes one pending `sig`: None = there is none, Some(None) = nothing is known about it.
@@ -373,26 +372,24 @@ impl Process {
         self.raise_timer(info, None);
     }
 
-    /// The signal of a timer, to thread `tid` or the process; true = it was still pending
-    /// from the last time.
-    pub fn raise_timer(&self, info: SigInfo, tid: Option<u32>) -> bool {
+    /// The signal of a timer, to thread `tid` or the process.
+    pub fn raise_timer(&self, info: SigInfo, tid: Option<u32>) {
         let sig = info.signo as u32;
         self.job_generate(sig);
         if self.discards(sig, tid) {
-            return false;
+            return;
         }
-        let again = match tid {
+        match tid {
             None => {
                 self.reserve_for_leader(sig);
-                enqueue(&self.sig_info, &self.sig_pending, info)
+                enqueue(&self.sig_info, &self.sig_pending, info);
             }
             Some(t) => match self.gthreads.lock().unwrap().get(&t) {
                 Some(g) => enqueue(&g.sig.queued, &g.sig.pending, info),
-                None => return false,
+                None => return,
             },
-        };
+        }
         self.kick(sig, tid);
-        again
     }
 
     /// tgkill/tkill to thread `tid` of this process.
@@ -414,7 +411,7 @@ impl Process {
         }
         if tid == crate::current_tid() {
             match info {
-                Some(i) => _ = TSIG.with(|t| enqueue(&t.queued, &t.pending, i)),
+                Some(i) => TSIG.with(|t| enqueue(&t.queued, &t.pending, i)),
                 None => raise_thread(sig),
             }
             return Ok(());
@@ -422,7 +419,7 @@ impl Process {
         let g = self.gthreads.lock().unwrap();
         let t = g.get(&tid).ok_or(engine_abi::errno::ESRCH)?;
         match info {
-            Some(i) => _ = enqueue(&t.sig.queued, &t.sig.pending, i),
+            Some(i) => enqueue(&t.sig.queued, &t.sig.pending, i),
             None => _ = t.sig.pending.fetch_or(bit(sig), Ordering::SeqCst),
         }
         drop(g);
@@ -688,17 +685,25 @@ impl Process {
         if taken.is_some() {
             self.sig_reserved.fetch_and(!bit(sig), Ordering::SeqCst);
         }
+        self.count_overrun(taken.flatten());
         taken
+    }
+
+    /// The program gets the signal `i`, maybe a timer's.
+    fn count_overrun(&self, i: Option<SigInfo>) {
+        if let Some(i) = i.filter(|i| i.code == crate::timer::SI_TIMER) {
+            self.timers.delivered(i.pid as i32, i.status);
+        }
     }
 
     /// Takes thread signal `sig`: what was queued, else a tkill.
     fn take_thread(&self, sig: u32) -> SigInfo {
-        TSIG.with(|t| dequeue(&t.queued, &t.pending, sig))
-            .flatten()
-            .unwrap_or_else(|| SigInfo {
-                uid: self.cred.lock().unwrap().uid[0],
-                ..SigInfo::tkill(sig, self.pid)
-            })
+        let taken = TSIG.with(|t| dequeue(&t.queued, &t.pending, sig)).flatten();
+        self.count_overrun(taken);
+        taken.unwrap_or_else(|| SigInfo {
+            uid: self.cred.lock().unwrap().uid[0],
+            ..SigInfo::tkill(sig, self.pid)
+        })
     }
 
     /// Claims a pending signal in `set` without running its handler (sigtimedwait).
