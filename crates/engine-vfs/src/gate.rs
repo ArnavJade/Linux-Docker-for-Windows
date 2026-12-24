@@ -83,6 +83,15 @@ impl Gate {
         self.2
     }
 
+    /// `enter` if nobody else is inside within `ms` milliseconds.
+    pub(crate) fn try_enter(&self, ms: u32) -> Option<GateGuard<'_>> {
+        // SAFETY: valid mutex handle owned by self.
+        match unsafe { WaitForSingleObject(self.0, ms) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Some(GateGuard(self)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn enter(&self) -> io::Result<GateGuard<'_>> {
         // SAFETY: valid mutex handle owned by self.
         match unsafe { WaitForSingleObject(self.0, INFINITE) } {

@@ -2019,3 +2019,350 @@ fn serves_only_its_pipe_by_default() {
     assert_eq!(&b, b"HTTP/1.1 200 OK");
     assert_eq!(line.trim(), format!("listening npipe:////./pipe/{name}"));
 }
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn pause_freezes_the_container() {
+    let d = Daemon::start();
+    // pid 1 counts and writes to its layer all the time: SIGSTOP would not stop it
+    let script = "trap 'echo usr' USR1; trap 'echo got; exit 7' TERM
+                  while :; do echo x >> /f; wc -l < /f; sleep 0.02; done";
+    let id = d.create(json!({"Image": IMG, "Cmd": ["sh", "-c", script]}));
+    let post = |p: &str| d.req("POST", &format!("/containers/{id}/{p}"), None).0;
+    let out = || {
+        let (_, _, b) = d.req("GET", &format!("/containers/{id}/logs?stdout=1"), None);
+        demux(&b).0
+    };
+    let paused = || {
+        let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+        c["State"]["Paused"].as_bool().unwrap()
+    };
+    let grows = || {
+        let before = out().len();
+        let t = Instant::now();
+        while out().len() <= before {
+            assert!(t.elapsed() < Duration::from_secs(20), "no more output");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    assert_eq!(post("start"), 204);
+    grows();
+    // frozen: nothing runs; a layer is never left locked (`changes` reads it)
+    for _ in 0..10 {
+        assert_eq!(post("pause"), 204);
+        std::thread::sleep(Duration::from_millis(200)); // output on its way
+        let before = out();
+        let (st, c) = d.json("GET", &format!("/containers/{id}/changes"), None);
+        assert_eq!(st, 200, "{c}");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(before, out());
+        assert_eq!(post("unpause"), 204);
+        grows();
+    }
+    assert_eq!(post("pause"), 204);
+    let (st, m) = d.json(
+        "POST",
+        &format!("/containers/{id}/exec"),
+        Some(&json!({"Cmd": ["true"]})),
+    );
+    assert_eq!(st, 409);
+    assert!(m["message"].as_str().unwrap().contains("is paused"), "{m}");
+    assert_eq!(d.req("DELETE", &format!("/containers/{id}"), None).0, 409);
+    // without a StopSignal of its own, any signal thaws (moby's killWithSignal)
+    assert_eq!(post("kill?signal=USR1"), 204);
+    assert!(!paused());
+    grows();
+    assert!(out().contains("usr"));
+    // stop: thawed, so that the trap runs
+    assert_eq!(post("pause"), 204);
+    assert_eq!(post("stop?t=30"), 204);
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    assert_eq!(c["State"]["ExitCode"].as_i64(), Some(7), "{c}");
+    assert!(out().contains("got"));
+    // kill and forced removal of a frozen container
+    assert_eq!(post("start"), 204);
+    grows();
+    assert_eq!(post("pause"), 204);
+    assert_eq!(post("kill"), 204);
+    let (_, w) = d.json("POST", &format!("/containers/{id}/wait"), None);
+    assert_eq!(w["StatusCode"].as_i64(), Some(137));
+    assert_eq!(post("start"), 204);
+    grows();
+    assert_eq!(post("pause"), 204);
+    let rm = d.req("DELETE", &format!("/containers/{id}?force=1"), None);
+    assert_eq!(rm.0, 204);
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn oom_killed_is_reported() {
+    let d = Daemon::start();
+    // dd needs 500 MB for its buffer; the shell lives on and reads the counters
+    let script = "dd if=/dev/zero of=/dev/null bs=500M count=1; echo $?;
+                  grep -E '^oom' /sys/fs/cgroup/memory.events";
+    let since = unix_now();
+    let id = d.create(json!({"Image": IMG, "Cmd": ["sh", "-c", script],
+        "HostConfig": {"Memory": 134217728}}));
+    let run = |id: &str| {
+        assert_eq!(
+            d.req("POST", &format!("/containers/{id}/start"), None).0,
+            204
+        );
+        d.json("POST", &format!("/containers/{id}/wait"), None);
+        d.json("GET", &format!("/containers/{id}/json"), None).1
+    };
+    let c = run(&id);
+    assert_eq!(c["State"]["OOMKilled"].as_bool(), Some(true), "{c}");
+    assert_eq!(c["State"]["ExitCode"].as_i64(), Some(0), "{c}");
+    let (_, _, logs) = d.req("GET", &format!("/containers/{id}/logs?stdout=1"), None);
+    assert_eq!(demux(&logs).0, "137\noom 1\noom_kill 1\noom_group_kill 0\n");
+    let until = unix_now() + 1;
+    let filter = "filters=%7B%22event%22%3A%5B%22oom%22%5D%7D";
+    let (_, _, events) = d.req(
+        "GET",
+        &format!("/events?since={since}&until={until}&{filter}"),
+        None,
+    );
+    assert!(String::from_utf8_lossy(&events).contains(&id));
+    let c = run(&d.create(json!({"Image": IMG, "Cmd": ["true"]})));
+    assert_eq!(c["State"]["OOMKilled"].as_bool(), Some(false), "{c}");
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn seccomp_profiles() {
+    let d = Daemon::start();
+    let create = |opt: &str| {
+        json!({"Image": IMG, "Cmd": ["sh", "-c", "mkdir /x && echo made"],
+            "HostConfig": {"SecurityOpt": [opt]}})
+    };
+    // what the docker CLI sends for `--security-opt seccomp=FILE`
+    let profile = r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW","syscalls":
+        [{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO","errnoRet":13}]}"#;
+    let id = d.create(create(profile));
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/start"), None).0,
+        204
+    );
+    let (_, w) = d.json("POST", &format!("/containers/{id}/wait"), None);
+    assert_eq!(w["StatusCode"].as_i64(), Some(1));
+    let (_, _, logs) = d.req("GET", &format!("/containers/{id}/logs?stderr=1"), None);
+    assert!(demux(&logs).1.contains("Permission denied"));
+    let id = d.create(create(
+        r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW","sys":[]}"#,
+    ));
+    let (st, m) = d.json("POST", &format!("/containers/{id}/start"), None);
+    assert_eq!(st, 500);
+    let m = m["message"].as_str().unwrap();
+    assert!(
+        m.starts_with("Decoding seccomp profile failed: unknown key"),
+        "{m}"
+    );
+    let (st, _) = d.json("POST", "/containers/create", Some(&create("what=ever")));
+    assert_eq!(st, 400);
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn exec_privileged_and_no_new_privileges() {
+    let d = Daemon::start();
+    let id = d.create(json!({"Image": IMG, "Cmd": ["sleep", "60"],
+        "HostConfig": {"SecurityOpt": ["no-new-privileges"]}}));
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/start"), None).0,
+        204
+    );
+    let status = |extra: Value| {
+        let mut b = json!({"AttachStdout": true,
+            "Cmd": ["grep", "-E", "^(CapEff|CapBnd|NoNewPrivs|Seccomp):", "/proc/self/status"]});
+        b.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (_, x) = d.json("POST", &format!("/containers/{id}/exec"), Some(&b));
+        let x = x["Id"].as_str().unwrap().to_string();
+        let (_, _, out) = d.req("POST", &format!("/exec/{x}/start"), Some(&json!({})));
+        demux(&out).0.replace('\t', " ")
+    };
+    let docker = "00000000a80425fb";
+    let all = "000001ffffffffff";
+    let want =
+        |eff: &str, bnd: &str| format!("CapEff: {eff}\nCapBnd: {bnd}\nNoNewPrivs: 1\nSeccomp: 2\n");
+    assert_eq!(status(json!({})), want(docker, docker));
+    assert_eq!(
+        status(json!({"User": "1000"})),
+        want("0000000000000000", docker)
+    );
+    assert_eq!(status(json!({"Privileged": true})), want(all, all));
+    d.req("DELETE", &format!("/containers/{id}?force=1"), None);
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn shm_size() {
+    let d = Daemon::start();
+    let script = "df -k /dev/shm | awk 'END{print $2}'; grep -c ' /dev/shm ' /proc/mounts
+                  dd if=/dev/zero of=/dev/shm/x bs=64k count=20; stat -c %s /dev/shm/x";
+    let run = |hc: Value| {
+        let id = d.create(json!({"Image": IMG, "Cmd": ["sh", "-c", script], "HostConfig": hc}));
+        d.req("POST", &format!("/containers/{id}/start"), None);
+        d.req("POST", &format!("/containers/{id}/wait"), None);
+        let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+        let (_, _, b) = d.req(
+            "GET",
+            &format!("/containers/{id}/logs?stdout=1&stderr=1"),
+            None,
+        );
+        (demux(&b), c["HostConfig"]["ShmSize"].as_u64().unwrap())
+    };
+    let ((out, e), shm) = run(json!({"ShmSize": 1 << 20}));
+    assert_eq!((out.as_str(), shm), ("1024\n1\n1048576\n", 1 << 20), "{e}");
+    assert!(e.contains("No space left"), "{e}");
+    // what the docker CLI sends without --shm-size
+    let ((out, e), shm) = run(json!({"ShmSize": 0}));
+    assert!(out.ends_with("\n1\n1310720\n"), "{out} {e}");
+    assert_eq!(shm, 64 << 20);
+    let body = json!({"Image": IMG, "HostConfig": {"ShmSize": -1}});
+    assert_eq!(d.json("POST", "/containers/create", Some(&body)).0, 400);
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn cp_needs_no_tar_in_the_image() {
+    let d = Daemon::start();
+    let bind = std::env::temp_dir().join(format!("wl-cp-{}", std::process::id()));
+    std::fs::create_dir_all(&bind).unwrap();
+    std::fs::write(bind.join("host.txt"), "from the host").unwrap();
+    // busybox is gone before anything is copied: no tar, no stat, no shell
+    let script = "echo data > /v/in-volume; echo big > /tmp/f; ln -s f /tmp/link; mknod /tmp/pipe p
+                  cp /bin/busybox /bin/sleep.copy; ln -sf sleep.copy /bin/sleep
+                  rm /bin/busybox; exec /bin/sleep 60";
+    let id = d.create(json!({"Image": IMG, "Volumes": {"/v": {}}, "Cmd": ["sh", "-c", script],
+        "HostConfig": {"Binds": [format!("{}:/b", bind.display()), format!("{}:/ro:ro", bind.display())]}}));
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/start"), None).0,
+        204
+    );
+    let get = |path: &str| {
+        let (st, head, b) = d.req(
+            "GET",
+            &format!("/containers/{id}/archive?path={path}"),
+            None,
+        );
+        let mut files = Vec::new();
+        if st == 200 {
+            assert!(head.contains("X-Docker-Container-Path-Stat: "), "{head}");
+            for e in tar::Archive::new(b.as_slice()).entries().unwrap() {
+                let mut e = e.unwrap();
+                let name = String::from_utf8_lossy(&e.path_bytes()).into_owned();
+                let mut s = Vec::new();
+                e.read_to_end(&mut s).unwrap();
+                files.push((name, String::from_utf8_lossy(&s).into_owned()));
+            }
+        }
+        (st, files)
+    };
+    let put =
+        |path: &str, t: &[u8]| d.send("PUT", &format!("/containers/{id}/archive?path={path}"), t);
+    let t = Instant::now();
+    while get("/bin/busybox").0 != 404 {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "busybox is still there"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let one = |name: &str, s: &str| (200, vec![(name.to_string(), s.to_string())]);
+    for state in ["running", "paused", "stopped"] {
+        match state {
+            "paused" => assert_eq!(
+                d.req("POST", &format!("/containers/{id}/pause"), None).0,
+                204
+            ),
+            "stopped" => {
+                assert_eq!(
+                    d.req("POST", &format!("/containers/{id}/unpause"), None).0,
+                    204
+                );
+                d.req("POST", &format!("/containers/{id}/kill"), None);
+                d.json("POST", &format!("/containers/{id}/wait"), None);
+            }
+            _ => {}
+        }
+        assert_eq!(get("/tmp/f"), one("f", "big\n"), "{state}");
+        assert_eq!(get("/v/in-volume"), one("in-volume", "data\n"), "{state}");
+        let (st, files) = get("/tmp");
+        let names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+        assert_eq!(st, 200);
+        for n in ["tmp/", "tmp/f", "tmp/link", "tmp/pipe"] {
+            assert!(names.contains(&n), "{names:?}");
+        }
+        let (st, _, m) = put("/tmp", &tar_of(&[(state, b"sent")]));
+        assert_eq!(st, 200, "{state}: {}", String::from_utf8_lossy(&m));
+        assert_eq!(get(&format!("/tmp/{state}")), one(state, "sent"));
+        assert_eq!(put("/v", &tar_of(&[(state, b"sent")])).0, 200, "{state}");
+        assert_eq!(get("/tmp/nosuch").0, 404);
+        assert_eq!(put("/tmp/nosuch", &tar_of(&[("x", b"")])).0, 404);
+        // a paused container's bind mounts are out of reach, and must not look empty
+        if state == "paused" {
+            assert_eq!(get("/b/host.txt").0, 500);
+        } else {
+            assert_eq!(
+                get("/b/host.txt"),
+                one("host.txt", "from the host"),
+                "{state}"
+            );
+            assert_eq!(put("/b", &tar_of(&[(state, b"out")])).0, 200, "{state}");
+            assert_eq!(std::fs::read(bind.join(state)).unwrap(), b"out");
+            assert_eq!(put("/ro", &tar_of(&[("x", b"")])).0, 403, "{state}");
+        }
+    }
+    let (st, _, m) = put("/", &tar_of(&[("tmp", b"")]));
+    let m = String::from_utf8_lossy(&m);
+    assert!(
+        st == 500 && m.contains("cannot overwrite directory"),
+        "{st} {m}"
+    );
+    // v: the anonymous volume is in the store every test daemon shares
+    d.req("DELETE", &format!("/containers/{id}?force=1&v=1"), None);
+    let _ = std::fs::remove_dir_all(&bind);
+}
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn log_rotation() {
+    let d = Daemon::start();
+    let opts = |o: Value| {
+        json!({"Image": IMG, "Cmd": ["sh", "-c", "i=0; while [ $i -lt 400 ]; do echo line $i; i=$((i+1)); done"],
+            "HostConfig": {"LogConfig": {"Type": "json-file", "Config": o}}})
+    };
+    let id = d.create(opts(json!({"max-size": "2k", "max-file": "3"})));
+    d.req("POST", &format!("/containers/{id}/start"), None);
+    d.req("POST", &format!("/containers/{id}/wait"), None);
+    let logs = |q: &str| {
+        let (_, _, b) = d.req("GET", &format!("/containers/{id}/logs?stdout=1{q}"), None);
+        demux(&b).0
+    };
+    let all = logs("");
+    let lines: Vec<&str> = all.lines().collect();
+    assert!(lines.len() > 20 && lines.len() < 200, "{}", lines.len());
+    assert_eq!(*lines.last().unwrap(), "line 399");
+    let first: usize = lines[0][5..].parse().unwrap();
+    assert_eq!(first + lines.len(), 400, "a gap");
+    assert_eq!(logs("&tail=3"), "line 397\nline 398\nline 399\n");
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    let log = c["LogPath"].as_str().unwrap().to_string();
+    for (n, there) in [(1, true), (2, true), (3, false)] {
+        assert_eq!(
+            std::path::Path::new(&format!("{log}.{n}")).exists(),
+            there,
+            "{n}"
+        );
+    }
+    assert_eq!(c["HostConfig"]["LogConfig"]["Config"]["max-file"], "3");
+    let bad = opts(json!({"max-file": "0"}));
+    let (st, m) = d.json("POST", "/containers/create", Some(&bad));
+    assert_eq!(
+        (st, m["message"].as_str().unwrap()),
+        (400, "max-file cannot be less than 1")
+    );
+}

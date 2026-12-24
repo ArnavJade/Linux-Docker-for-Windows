@@ -3,6 +3,9 @@
 //! (CreateDaemonEnvironment + ReplaceOrAppendEnvValues) and runc's
 //! GetExecUser (`User` / `--user` against the image's /etc/passwd and /etc/group).
 
+use engine_syscalls::CAP_NAMES as CAPS;
+use engine_syscalls::seccomp_profile::security_opts;
+
 pub const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// argv of the container's first process. `user_ep` is `--entrypoint` (one word, not
@@ -22,51 +25,6 @@ pub fn merge_cmd(
         None => [img_ep, user_cmd].concat(),
     }
 }
-
-/// CAP_n by number.
-const CAPS: [&str; 41] = [
-    "CHOWN",
-    "DAC_OVERRIDE",
-    "DAC_READ_SEARCH",
-    "FOWNER",
-    "FSETID",
-    "KILL",
-    "SETGID",
-    "SETUID",
-    "SETPCAP",
-    "LINUX_IMMUTABLE",
-    "NET_BIND_SERVICE",
-    "NET_BROADCAST",
-    "NET_ADMIN",
-    "NET_RAW",
-    "IPC_LOCK",
-    "IPC_OWNER",
-    "SYS_MODULE",
-    "SYS_RAWIO",
-    "SYS_CHROOT",
-    "SYS_PTRACE",
-    "SYS_PACCT",
-    "SYS_ADMIN",
-    "SYS_BOOT",
-    "SYS_NICE",
-    "SYS_RESOURCE",
-    "SYS_TIME",
-    "SYS_TTY_CONFIG",
-    "MKNOD",
-    "LEASE",
-    "AUDIT_WRITE",
-    "AUDIT_CONTROL",
-    "SETFCAP",
-    "MAC_OVERRIDE",
-    "MAC_ADMIN",
-    "SYSLOG",
-    "WAKE_ALARM",
-    "BLOCK_SUSPEND",
-    "AUDIT_READ",
-    "PERFMON",
-    "BPF",
-    "CHECKPOINT_RESTORE",
-];
 
 /// The container's capability set from `--cap-add`, `--cap-drop` and `--privileged`, as
 /// Docker computes it (moby's TweakCapabilities).
@@ -96,18 +54,30 @@ pub fn cap_set(add: &[String], drop: &[String], privileged: bool) -> Result<u64,
     })
 }
 
-/// False with `--security-opt seccomp=unconfined`. Other options of Docker's are not acted on.
-pub fn confined(security_opt: &[String]) -> Result<bool, String> {
-    let mut confined = true;
-    for o in security_opt {
-        match o.split_once(['=', ':']) {
-            Some(("seccomp", "unconfined")) => confined = false,
-            Some(("seccomp", "builtin")) => confined = true,
-            Some(("seccomp", _)) => return Err("custom seccomp profiles are not supported".into()),
-            _ => {}
-        }
-    }
-    Ok(confined)
+/// The process's confinement, from `--security-opt` and `--privileged`.
+#[derive(Debug, Default, PartialEq)]
+pub struct Security {
+    /// Docker's default seccomp profile.
+    pub confined: bool,
+    /// The file of a custom one.
+    pub profile: Option<String>,
+    /// execve gives nothing: no set-user-ID.
+    pub no_new_privileges: bool,
+}
+
+pub fn security(opts: &[String], privileged: bool) -> Result<Security, String> {
+    let o = security_opts(opts.iter().map(String::as_str))?;
+    Ok(Security {
+        confined: match o.seccomp {
+            Some(s) => s == "builtin",
+            None => !privileged,
+        },
+        profile: o
+            .seccomp
+            .filter(|s| !matches!(*s, "builtin" | "unconfined"))
+            .map(String::from),
+        no_new_privileges: o.no_new_privileges,
+    })
 }
 
 fn key(e: &str) -> &str {
@@ -280,11 +250,23 @@ mod tests {
     }
 
     #[test]
-    fn security_opt_lifts_the_seccomp_profile() {
-        let of = |o: &[&str]| confined(&v(o));
-        assert_eq!(of(&["no-new-privileges"]), Ok(true));
-        assert_eq!(of(&["seccomp:unconfined"]), Ok(false));
-        assert!(of(&["seccomp=profile.json"]).is_err());
+    fn security_opt_and_privileged_choose_the_profile() {
+        let of = |o: &[&str], p| security(&v(o), p).unwrap();
+        let is = |confined, profile: Option<&str>| Security {
+            confined,
+            profile: profile.map(String::from),
+            no_new_privileges: false,
+        };
+        assert_eq!(of(&[], false), is(true, None));
+        assert_eq!(of(&["seccomp:unconfined"], false), is(false, None));
+        assert_eq!(of(&[], true), is(false, None));
+        assert_eq!(of(&["seccomp=builtin"], true), is(true, None));
+        assert_eq!(
+            of(&[r"seccomp=C:\p.json"], true),
+            is(false, Some(r"C:\p.json"))
+        );
+        assert!(of(&["no-new-privileges"], false).no_new_privileges);
+        assert!(security(&v(&["seccomp"]), false).is_err());
     }
 
     #[test]

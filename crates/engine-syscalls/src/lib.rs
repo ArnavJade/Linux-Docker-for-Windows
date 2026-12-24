@@ -38,6 +38,7 @@ pub mod rlimit;
 pub mod rusage;
 mod sched;
 pub mod seccomp;
+pub mod seccomp_profile;
 pub mod shm;
 pub mod sigbox;
 pub mod signal;
@@ -78,6 +79,50 @@ pub type R<T> = Result<T, i32>;
 
 /// Docker's default capability set (bit n = CAP_n).
 pub const DOCKER_CAPS: u64 = 0xa80425fb;
+/// The names of the capabilities, by number.
+pub const CAP_NAMES: [&str; 41] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "SETPCAP",
+    "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE",
+    "NET_BROADCAST",
+    "NET_ADMIN",
+    "NET_RAW",
+    "IPC_LOCK",
+    "IPC_OWNER",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_CHROOT",
+    "SYS_PTRACE",
+    "SYS_PACCT",
+    "SYS_ADMIN",
+    "SYS_BOOT",
+    "SYS_NICE",
+    "SYS_RESOURCE",
+    "SYS_TIME",
+    "SYS_TTY_CONFIG",
+    "MKNOD",
+    "LEASE",
+    "AUDIT_WRITE",
+    "AUDIT_CONTROL",
+    "SETFCAP",
+    "MAC_OVERRIDE",
+    "MAC_ADMIN",
+    "SYSLOG",
+    "WAKE_ALARM",
+    "BLOCK_SUSPEND",
+    "AUDIT_READ",
+    "PERFMON",
+    "BPF",
+    "CHECKPOINT_RESTORE",
+];
 /// CAP_LAST_CAP (CAP_CHECKPOINT_RESTORE) on current kernels.
 pub const CAP_LAST: u64 = 40;
 pub const CAP_SETPCAP: u64 = 1 << 8;
@@ -371,6 +416,7 @@ impl Process {
             fds.insert(OpenFile::new(FileKind::Stdio(s), flags), false)
                 .unwrap();
         }
+        cgroup::set_oom_file(ov.store.container_dir(hostname).join(cgroup::OOM_FILE));
         Ok(Process {
             mem: Arc::new(GuestMemory::new()?),
             cpu: Box::new(NativeRewriterBackend),
@@ -1233,6 +1279,7 @@ impl Process {
             }
             if engine_cpu::mem::STARVED.load(Ordering::Relaxed) {
                 eprintln!("winlinux: out of memory, process {} killed", self.pid);
+                cgroup::count_oom();
                 return ThreadEnd::Group(Exit::Signal(signal::SIGKILL as i32));
             }
             self.trace_step(ctx);

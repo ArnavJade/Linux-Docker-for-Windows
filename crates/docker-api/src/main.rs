@@ -9,6 +9,7 @@ mod exec;
 mod extra;
 mod http;
 mod images;
+mod logfile;
 mod netvol;
 mod state;
 

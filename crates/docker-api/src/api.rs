@@ -1,8 +1,10 @@
 //! Docker Engine API routes (v1.24 .. v1.45 shapes).
 use crate::http::*;
 use crate::images::{self, find_image, has_label};
+use crate::logfile::{Limits, Past};
 use crate::state::*;
 use crate::{build, buildkit, events, exec, extra, netvol};
+use engine_syscalls::seccomp_profile::security_opts;
 use engine_vfs::creds::Auth;
 use engine_vfs::registry::on_platform;
 use serde_json::{Value, json};
@@ -417,6 +419,16 @@ fn create(d: &Arc<Daemon>, req: &Req) -> io::Result<Resp> {
     let pin = engine_vfs::pin_image(&d.store, &rec)?;
     b.insert("_ImageRef".into(), json!(pin));
     b.entry("HostConfig").or_insert(json!({}));
+    let opts = strs(&b["HostConfig"]["SecurityOpt"]);
+    if let Err(e) = security_opts(opts.iter().map(String::as_str)) {
+        return err(400, e);
+    }
+    if let Err(e) = Limits::parse(&b["HostConfig"]["LogConfig"]) {
+        return err(400, e);
+    }
+    if b["HostConfig"]["ShmSize"].as_i64().is_some_and(|n| n < 0) {
+        return err(400, "SHM size can not be less than 0");
+    }
     let c = match d.create(
         name,
         &image,
@@ -625,8 +637,16 @@ fn inspect(d: &Daemon, c: &Container) -> Value {
         hc["NetworkMode"] = json!("default");
     }
     hc["AutoRemove"] = json!(hc["AutoRemove"].as_bool().unwrap_or(false));
+    // the default daemon value; only a size the user gave is a limit here
+    let shm = hc["ShmSize"].as_u64().filter(|n| *n > 0);
+    hc["ShmSize"] = json!(shm.unwrap_or(64 << 20));
     hc["RestartPolicy"] = st.policy.clone();
-    hc["LogConfig"] = json!({"Type": "json-file", "Config": {}});
+    if !matches!(hc["LogConfig"]["Type"].as_str(), Some("json-file")) {
+        hc["LogConfig"] = json!({"Type": "json-file", "Config": hc["LogConfig"]["Config"]});
+    }
+    if !hc["LogConfig"]["Config"].is_object() {
+        hc["LogConfig"]["Config"] = json!({});
+    }
     if cfg["Hostname"].as_str().is_none_or(str::is_empty) {
         cfg["Hostname"] = json!(c.cid());
     }
@@ -649,7 +669,7 @@ fn inspect(d: &Daemon, c: &Container) -> Value {
         .map(|e| e.id.clone())
         .collect();
     let mut state = json!({"Status": st.state_name(), "Running": st.status == "running", "Paused": st.paused,
-        "Restarting": st.restarting, "OOMKilled": false, "Dead": false, "Pid": st.pid, "ExitCode": st.code, "Error": "",
+        "Restarting": st.restarting, "OOMKilled": st.oom_killed, "Dead": false, "Pid": st.pid, "ExitCode": st.code, "Error": "",
         "StartedAt": st.started, "FinishedAt": st.finished});
     if !st.health.is_null() {
         state["Health"] = st.health.clone();
@@ -701,6 +721,7 @@ fn container_op(
             };
             match c.signal(sig) {
                 Ok(()) => {
+                    extra::thaw_for(d, c, sig);
                     d.cevent(c, "kill", json!({"signal": sig.to_string()}));
                     Ok(Empty(204))
                 }
@@ -768,6 +789,15 @@ fn container_op(
         ("DELETE", []) => {
             if lock(&c.st).status == "running" {
                 if !req.flag("force") {
+                    if lock(&c.st).paused {
+                        return err(
+                            409,
+                            format!(
+                                "cannot remove container \"/{}\": container is paused and must be unpaused first",
+                                c.name()
+                            ),
+                        );
+                    }
                     return err(
                         409,
                         format!(
@@ -810,6 +840,7 @@ fn stop(d: &Daemon, c: &Container, req: &Req) -> Resp {
         .unwrap_or(15);
     lock(&c.st).manual_stop = true;
     if c.signal(sig).is_ok() {
+        extra::thaw_for(d, c, sig);
         d.cevent(c, "kill", json!({"signal": sig.to_string()}));
     }
     if !c.wait_stopped(Duration::from_secs(t)) {
@@ -844,6 +875,32 @@ fn pieces(tty: bool, ch: &Chunk, ts: bool, out: &mut Vec<u8>) {
     }
 }
 
+/// The past output of the wanted streams, without its first `skip` lines, in pieces.
+fn replay(
+    past: &Past,
+    want: impl Fn(u8) -> bool,
+    mut skip: usize,
+    (tty, ts): (bool, bool),
+    conn: &mut Conn,
+) -> io::Result<()> {
+    let mut buf = Vec::new();
+    for mut ch in past.chunks().filter(|c| want(c.0)) {
+        while skip > 0 && !ch.1.is_empty() {
+            let end = ch.1.iter().position(|b| *b == b'\n');
+            ch.1.drain(..end.map_or(ch.1.len(), |at| at + 1));
+            skip -= 1;
+        }
+        if !ch.1.is_empty() {
+            pieces(tty, &ch, ts, &mut buf);
+        }
+        if buf.len() >= 1 << 16 {
+            conn.write_all(&buf)?;
+            buf.clear();
+        }
+    }
+    conn.write_all(&buf)
+}
+
 fn logs(c: &Container, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
     let (so, se) = (req.flag("stdout"), req.flag("stderr"));
     if !so && !se {
@@ -851,36 +908,22 @@ fn logs(c: &Container, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
     }
     let (ts, tty) = (req.flag("timestamps"), c.tty());
     let follow = req.flag("follow");
-    let (mut old, rx) = c.subscribe(true, follow);
-    old.retain(|ch| if ch.0 == 1 { so } else { se });
+    let (old, rx) = c.subscribe(true, follow);
+    let want = |s| if s == 1 { so } else { se };
+    let mut skip = 0;
     if let Some(n) = req.query.get("tail").and_then(|t| t.parse::<usize>().ok()) {
-        let lines: usize = old
-            .iter()
+        // shortcut: a line that arrived in two pieces counts as two.
+        let lines: usize = (old.chunks().filter(|c| want(c.0)))
             .map(|c| c.1.split_inclusive(|b| *b == b'\n').count())
             .sum();
-        // shortcut: tail counts log chunks' lines only approximately for partial lines.
-        let mut skip = lines.saturating_sub(n);
-        for ch in old.iter_mut() {
-            let mut keep = Vec::new();
-            for l in ch.1.split_inclusive(|b| *b == b'\n') {
-                if skip > 0 {
-                    skip -= 1;
-                } else {
-                    keep.extend_from_slice(l);
-                }
-            }
-            ch.1 = keep;
-        }
+        skip = lines.saturating_sub(n);
     }
     stream_head(conn.as_mut(), 200, "application/vnd.docker.raw-stream")?;
-    let mut buf = Vec::new();
-    for ch in old.iter().filter(|c| !c.1.is_empty()) {
-        pieces(tty, ch, ts, &mut buf);
-    }
-    conn.write_all(&buf)?;
+    replay(&old, want, skip, (tty, ts), conn)?;
     if let Some(rx) = rx {
+        let mut buf = Vec::new();
         for ch in rx {
-            if (ch.0 == 1 && !so) || (ch.0 == 2 && !se) {
+            if !want(ch.0) {
                 continue;
             }
             buf.clear();
@@ -895,6 +938,15 @@ fn logs(c: &Container, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
 fn attach(c: &Arc<Container>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp> {
     let (sin, so, se) = (req.flag("stdin"), req.flag("stdout"), req.flag("stderr"));
     let tty = c.tty();
+    if lock(&c.st).paused {
+        return err(
+            409,
+            format!(
+                "container {} is paused, unpause the container before attach",
+                c.id
+            ),
+        );
+    }
     let upgrade = req.header("upgrade").eq_ignore_ascii_case("tcp");
     let (old, rx) = c.subscribe(req.flag("logs"), req.flag("stream"));
     if upgrade {
@@ -917,12 +969,15 @@ fn attach(c: &Arc<Container>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
             c.close_stdin();
         });
     }
-    let mut buf = Vec::new();
-    for ch in old.iter().filter(|ch| if ch.0 == 1 { so } else { se }) {
-        pieces(tty, ch, false, &mut buf);
-    }
-    conn.write_all(&buf)?;
+    replay(
+        &old,
+        |s| if s == 1 { so } else { se },
+        0,
+        (tty, false),
+        conn,
+    )?;
     if let Some(rx) = rx {
+        let mut buf = Vec::new();
         for ch in rx {
             if (ch.0 == 1 && !so) || (ch.0 == 2 && !se) {
                 continue;

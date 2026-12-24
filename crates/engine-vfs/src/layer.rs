@@ -35,6 +35,17 @@ pub(crate) fn dberr(e: impl std::error::Error + Send + Sync + 'static) -> io::Er
 enum Db {
     Ro(ReadOnlyDatabase),
     Rw(Database),
+    /// Only while the layer is dropped.
+    Closed,
+}
+
+/// Closing takes redb's file locks and writes, like a transaction: a process frozen there
+/// (`docker pause`) outside the gate would block all others who open the file.
+impl Drop for Layer {
+    fn drop(&mut self) {
+        let _g = self.gate.as_ref().and_then(|g| g.enter().ok());
+        self.db = Db::Closed;
+    }
 }
 
 pub struct Layer {
@@ -184,6 +195,7 @@ impl Layer {
         match &self.db {
             Db::Ro(d) => d.begin_read(),
             Db::Rw(d) => d.begin_read(),
+            Db::Closed => unreachable!(),
         }
         .map_err(dberr)
     }

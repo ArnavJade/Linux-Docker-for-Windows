@@ -6,10 +6,14 @@
 //! SECCOMP_FILTER_FLAG_TSYNC), KILL_THREAD kills the whole process, and there is no
 //! tracer or user-notify listener (RET_TRACE returns ENOSYS as with no tracer;
 //! NEW_LISTENER is EINVAL). Upgrade when a workload installs per-thread filters.
+//!
+//! The container's own profile is Docker's default one (`profile`), or a custom one
+//! (`seccomp_profile.rs`), which counts as one more filter.
 use crate::R;
+use crate::seccomp_profile::Profile;
 use engine_abi::errno::*;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
@@ -39,11 +43,23 @@ static FILTERS: RwLock<Vec<Arc<Vec<Insn>>>> = RwLock::new(Vec::new());
 /// The capability set of a container under Docker's default profile, or `UNCONFINED`.
 static PROFILE: AtomicU64 = AtomicU64::new(UNCONFINED);
 const UNCONFINED: u64 = u64::MAX;
+/// `--security-opt seccomp=FILE`: its text (for fork) and table, and the container's caps.
+static CUSTOM: OnceLock<(u64, String, Profile)> = OnceLock::new();
 
 /// Puts the process, and its children, under Docker's default profile. `caps` is the set the
 /// container was made with: Docker writes the profile for it, whatever a thread drops later.
 pub fn confine(caps: u64) {
     PROFILE.store(caps, Ordering::Relaxed);
+}
+
+/// `confine` with a profile of the user's; an empty one leaves the process unconfined.
+pub fn confine_custom(json: &str, caps: u64) -> Result<(), String> {
+    let p =
+        Profile::parse(json, caps).map_err(|e| format!("Decoding seccomp profile failed: {e}"))?;
+    if let Some(p) = p {
+        let _ = CUSTOM.set((caps, json.to_string(), p));
+    }
+    Ok(())
 }
 
 /// The error Docker's default profile (moby: seccomp/default.json) has for a call, only for
@@ -94,8 +110,11 @@ pub enum Verdict {
     Kill(i32),
 }
 
+/// PR_GET_SECCOMP and /proc's `Seccomp:`.
 pub fn mode() -> u8 {
-    MODE.load(Ordering::Relaxed)
+    let own = MODE.load(Ordering::Relaxed);
+    let confined = PROFILE.load(Ordering::Relaxed) != UNCONFINED || CUSTOM.get().is_some();
+    if own == 0 && confined { 2 } else { own }
 }
 
 /// `nr` is the number the program used (arm64 has its own), `x86` the same call's.
@@ -106,10 +125,11 @@ pub fn check(arm: bool, nr: u64, x86: u64, ip: u64, args: &[u64; 6]) -> Verdict 
     }
 }
 
-/// What the program's own strict mode or filters say.
+/// What the program's own strict mode or filters say, and a custom profile.
 fn own(arm: bool, nr: u64, x86: u64, ip: u64, args: &[u64; 6]) -> Verdict {
-    match mode() {
-        0 => return Verdict::Allow,
+    let custom = CUSTOM.get().map(|c| c.2.ret(x86, args));
+    let filtered = match MODE.load(Ordering::Relaxed) {
+        0 => false,
         1 => {
             return if matches!(x86, 0 | 1 | 15 | 60) {
                 Verdict::Allow
@@ -117,26 +137,28 @@ fn own(arm: bool, nr: u64, x86: u64, ip: u64, args: &[u64; 6]) -> Verdict {
                 Verdict::Kill(9)
             };
         }
-        _ => {}
-    }
-    let mut data = [0u8; 64];
-    data[0..4].copy_from_slice(&(nr as u32).to_le_bytes());
-    let arch = if arm {
-        AUDIT_ARCH_AARCH64
-    } else {
-        AUDIT_ARCH_X86_64
+        _ => true,
     };
-    data[4..8].copy_from_slice(&arch.to_le_bytes());
-    data[8..16].copy_from_slice(&ip.to_le_bytes());
-    for (k, a) in args.iter().enumerate() {
-        data[16 + 8 * k..24 + 8 * k].copy_from_slice(&a.to_le_bytes());
-    }
     // The most restrictive action of all filters wins (signed compare, as Linux).
-    let mut ret = RET_ALLOW;
-    for f in FILTERS.read().unwrap().iter() {
-        let r = run(f, &data);
-        if ((r & ACTION) as i32) < ((ret & ACTION) as i32) {
-            ret = r;
+    let mut ret = custom.unwrap_or(RET_ALLOW);
+    if filtered {
+        let mut data = [0u8; 64];
+        data[0..4].copy_from_slice(&(nr as u32).to_le_bytes());
+        let arch = if arm {
+            AUDIT_ARCH_AARCH64
+        } else {
+            AUDIT_ARCH_X86_64
+        };
+        data[4..8].copy_from_slice(&arch.to_le_bytes());
+        data[8..16].copy_from_slice(&ip.to_le_bytes());
+        for (k, a) in args.iter().enumerate() {
+            data[16 + 8 * k..24 + 8 * k].copy_from_slice(&a.to_le_bytes());
+        }
+        for f in FILTERS.read().unwrap().iter() {
+            let r = run(f, &data);
+            if ((r & ACTION) as i32) < ((ret & ACTION) as i32) {
+                ret = r;
+            }
         }
     }
     let d = (ret & 0xffff) as u16;
@@ -260,7 +282,7 @@ fn parse(b: &[u8]) -> Vec<Insn> {
 /// SECCOMP_SET_MODE_FILTER with the raw sock_filter array `prog`.
 pub fn install(prog: &[u8]) -> R<()> {
     let p = parse(prog);
-    if !validate(&p) || mode() == 1 {
+    if !validate(&p) || MODE.load(Ordering::SeqCst) == 1 {
         return Err(EINVAL);
     }
     let mut f = FILTERS.write().unwrap();
@@ -288,10 +310,14 @@ pub fn action_avail(act: u32) -> R<()> {
     }
 }
 
-/// Fork snapshot: mode, then each filter as (len, sock_filter bytes).
+/// Fork snapshot: mode, the profile, then each filter as (len, sock_filter bytes).
 pub fn save() -> Vec<u8> {
-    let mut o = vec![mode()];
+    let mut o = vec![MODE.load(Ordering::Relaxed)];
     o.extend(PROFILE.load(Ordering::Relaxed).to_le_bytes());
+    let (caps, json) = CUSTOM.get().map_or((0, ""), |c| (c.0, c.1.as_str()));
+    o.extend(caps.to_le_bytes());
+    o.extend((json.len() as u32).to_le_bytes());
+    o.extend(json.as_bytes());
     for f in FILTERS.read().unwrap().iter() {
         o.extend((f.len() as u32).to_le_bytes());
         for i in f.iter() {
@@ -307,10 +333,23 @@ pub fn load(b: &[u8]) {
     let Some((&m, rest)) = b.split_first() else {
         return;
     };
-    let Some((caps, mut rest)) = rest.split_first_chunk() else {
+    let Some((caps, rest)) = rest.split_first_chunk() else {
         return;
     };
     confine(u64::from_le_bytes(*caps));
+    let Some((caps, rest)) = rest.split_first_chunk() else {
+        return;
+    };
+    let Some((len, rest)) = rest.split_first_chunk() else {
+        return;
+    };
+    let Some((json, mut rest)) = rest.split_at_checked(u32::from_le_bytes(*len) as usize) else {
+        return;
+    };
+    if !json.is_empty() {
+        // parsed before, by the parent
+        let _ = confine_custom(&String::from_utf8_lossy(json), u64::from_le_bytes(*caps));
+    }
     let mut f = FILTERS.write().unwrap();
     while rest.len() >= 4 {
         let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize * 8;
