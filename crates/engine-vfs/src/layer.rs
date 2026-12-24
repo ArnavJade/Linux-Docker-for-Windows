@@ -130,7 +130,9 @@ impl Layer {
             && db.get().is_none()
         {
             // a second thread may do the same now: the file is only read, and one of the two goes
-            let file = Unchanging(FileBackend::new(std::fs::File::open(path)?));
+            // (a layer that is not there is not "no such file" for the one who looks for a file)
+            let file = std::fs::File::open(path).map_err(dberr)?;
+            let file = Unchanging(FileBackend::new(file));
             let new = Builder::new().open_read_only_with_backend(file);
             let _ = db.set(new.map_err(dberr)?);
         }

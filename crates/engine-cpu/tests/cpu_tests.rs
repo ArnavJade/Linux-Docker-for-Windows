@@ -333,6 +333,12 @@ fn interrupt_never_stops_inside_fs_stub() {
         Ok(())
     });
     assert_eq!(st.fs_patched, 1);
+    // next to busy programs both threads would get a turn only a few times a second
+    // SAFETY: the pseudo handle of this process.
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    }
     let mut t = thread(entry);
     t.regs.fs_base = tls;
     let tp = &mut *t as *mut ThreadCtx as usize;
@@ -340,10 +346,6 @@ fn interrupt_never_stops_inside_fs_stub() {
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let d2 = done.clone();
     let h = std::thread::spawn(move || {
-        use windows_sys::Win32::System::Threading::*;
-        // else it gets a turn a few times a second next to busy programs (Windows Server)
-        // SAFETY: the pseudo handle of this thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         while !d2.load(std::sync::atomic::Ordering::Relaxed) {
             // SAFETY: `me` runs `tp` until `done`; the test joins before dropping it.
             let _ = unsafe { engine_cpu::cpu::interrupt(me as _, tp as *mut ThreadCtx) };

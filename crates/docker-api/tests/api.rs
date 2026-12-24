@@ -536,7 +536,13 @@ fn restart_policies_after_a_daemon_restart() {
     std::thread::sleep(Duration::from_secs(3));
     for (k, (id, want)) in ids.iter().enumerate() {
         let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
-        assert_eq!(c["State"]["Status"], *want, "container {k}");
+        let logs = format!("/containers/{id}/logs?stdout=1&stderr=1");
+        let said = demux(&d.req("GET", &logs, None).2);
+        let (n, code) = (&c["RestartCount"], &c["State"]["ExitCode"]);
+        assert_eq!(
+            c["State"]["Status"], *want,
+            "container {k}: restarts {n}, exit {code}, {said:?}"
+        );
     }
 }
 

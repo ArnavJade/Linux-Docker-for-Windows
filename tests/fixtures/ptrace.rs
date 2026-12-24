@@ -443,7 +443,8 @@ fn orphans() {
             // where Yama (ptrace_scope 1) lets only ancestors trace: anybody may trace this one
             // SAFETY: prctl with numbers only; EINVAL without Yama.
             unsafe { syscall(157, 0x59616d61i64, -1i64, 0i64, 0i64, 0i64) };
-            std::thread::sleep(ms(700));
+            // long enough for a slow machine, where the tracer is to end it
+            std::thread::sleep(ms(if options == 0 { 700 } else { 30_000 }));
             0
         });
         let tracer = child(|| {
