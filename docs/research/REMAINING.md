@@ -118,8 +118,8 @@ Baseline for progress: 10 `dpkg` calls in bash 0.67 s, 15 commands in sh 0.58 s.
 
 ## 5. Conformance runs (S6-03)
 
-**State:** LTP and gVisor run in CI, numbers per round in `HANDOFF.md` §10. The failures of the second gVisor round were worked on in
-session 14; a third round is due. LTP: 812 tests pinned. How to read CI results: `HANDOFF.md` §10.
+**State:** LTP and gVisor run in CI, numbers per round in `HANDOFF.md` §10. Third gVisor round: 11,090 cases pass, 7184 are
+pinned, groups of failures in `HANDOFF.md` §11. LTP: 888 tests pinned. How to read CI results: `HANDOFF.md` §10.
 
 Purpose: find wrong behaviour that images do not show. The CI already compares our fixtures with real
 Linux; the `linux-reference` artifact holds their strace logs.
@@ -181,10 +181,9 @@ Read: `D-memory-cpu.md`, the part named in each line.
 libraries (libjvm, libLLVM, torch) are still copied (`map_file` could use `rewrite::prepare` and `untouched` as `elf.rs` does); Go's 64 MiB arenas and MAP_SHARED
 memory are committed at once; SIGBUS beyond the end of a private file mapping.
 
-**D3, decoding (2.2).** The rewriter decodes linearly, only over executable sections (D98), which already
-broke a library once (F67). Better: start from known function starts (`.eh_frame_hdr`, Go's `pclntab`,
-symbols, relocations) and follow the code; patch only what was reached. `plan.rs` caches the result; its key
-contains the source, so old plans expire by themselves.
+**D3, decoding (2.2): DONE as far as data goes** (D162): functions of `.eh_frame` count as code, elsewhere the
+instructions around a place decide. Left: the sweep between two known functions can start wrong after data and miss
+a real system call (none in 9240 files); Go's `pclntab` would give the starts in programs without `.eh_frame`.
 
 **B4, faults on the guest stack: DONE** (D144). Every process with a SIGSEGV or SIGBUS handler with SA_ONSTACK, or a
 MAP_GROWSDOWN mapping, is watched (`watch_faults`): Go, Rust programs, CPython's faulthandler; not HotSpot. Costs

@@ -995,6 +995,17 @@ fn multicast() {
     ] {
         assert_eq!(opt(&s, 32, &v), e);
     }
+    // IP_MULTICAST_TTL (-1: the default) and _LOOP, on an IPv6 socket too; SO_LINGER
+    let six = has_v6().then(|| Fd(ok(unsafe { socket(10, DGRAM, 0) })));
+    for s in [Some(Fd::new(DGRAM)), six].iter().flatten() {
+        for (name, v, back) in [(33, 0, 0), (33, 255, 255), (33, -1, 1), (34, 0, 0), (34, 1, 1)] {
+            assert_eq!((s.set(0, name, v), s.get(0, name)), (0, back), "{name}: {v}");
+        }
+        let (on, mut got, mut l) = ([1i32, 5], [0i32; 2], 8u32);
+        ok(unsafe { setsockopt(s.0, 1, 13, on.as_ptr().cast(), 8) });
+        ok(unsafe { getsockopt(s.0, 1, 13, got.as_mut_ptr().cast(), &mut l) });
+        assert_eq!(got, on);
+    }
     // joining and leaving: per interface
     assert_eq!(opt(&s, 36, &mreqn(LO, 0)), -99);
     assert_eq!(opt(&s, 35, &mreqn([255, 255, 0, 255], 0)), -19); // ENODEV

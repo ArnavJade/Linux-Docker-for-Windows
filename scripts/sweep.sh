@@ -105,7 +105,7 @@ kibana|240|<title>Elastic|kibana:8.15.0||@5601 /status
 envoy|60|^LIVE|envoyproxy/envoy:v1.32-latest||@9901 /ready --config-yaml {"admin":{"address":{"socket_address":{"address":"0.0.0.0","port_value":9901}}}}
 kong|120|"message"|kong:3.8|-e KONG_DATABASE=off|@8000 /
 squid|60|^HTTP/1.1 400|ubuntu/squid:latest||@3128 /
-unbound|60|^[0-9.]+$|alpine:3.20||apk add -q unbound bind-tools && printf 'server:\n username: ""\n chroot: ""\n use-syslog: no\n local-data: "a.test. A 10.1.2.3"\n' >/tmp/u.conf && (unbound -d -c /tmp/u.conf >/tmp/l 2>&1 &) && sleep 2 && dig +short @127.0.0.1 a.test
+unbound|60|^[0-9.]+$|alpine:3.20||apk add -q unbound bind-tools && printf 'server:\n username: ""\n chroot: ""\n use-syslog: no\n local-data: "a.test. A 10.1.2.3"\n' >/tmp/u.conf && (unbound -d -c /tmp/u.conf >/tmp/l 2>&1 &) && sleep 2 && dig +short @127.0.0.1 a.test; dig @127.0.0.1 a.test | head -12; tail -5 /tmp/l
 mailpit|40|<title>Mailpit|axllent/mailpit:v1.21||@8025 /
 vaultwarden|60|^HTTP/1.1 200|vaultwarden/server:1.32.7|-e I_REALLY_WANT_VOLATILE_STORAGE=true|@80 /alive
 uptimekuma|120|<title>Uptime Kuma|louislam/uptime-kuma:1||@3001 /setup
@@ -122,7 +122,7 @@ jupyter|120|<title>|quay.io/jupyter/minimal-notebook:python-3.12||@8888 /login
 codeserver|90|<title>|codercom/code-server:4.95.3||@8080 /login
 nodered|90|<title>Node-RED|nodered/node-red:4.0||@1880 /
 maven|250|^mvn-ok|maven:3.9-eclipse-temurin-21||cd /tmp && mvn -q -B archetype:generate -DgroupId=a -DartifactId=b -DarchetypeArtifactId=maven-archetype-quickstart -DarchetypeVersion=1.5 >/dev/null 2>/tmp/e; cd b && mvn -q -B package >/tmp/l 2>&1 && java -cp target/b-1.0-SNAPSHOT.jar a.App && echo mvn-ok; tail -5 /tmp/l
-gradle|300|^BUILD SUCCESSFUL|gradle:8-jdk21-alpine||cd /tmp && gradle init --type java-application --dsl kotlin --test-framework junit-jupiter --package a --project-name b --no-split-project --java-version 21 --use-defaults >/dev/null 2>&1; gradle build 2>&1 | tail -12
+gradle|300|^BUILD SUCCESSFUL|gradle:8-jdk21-alpine||mkdir -p /tmp/g/src/main/java && cd /tmp/g && echo 'plugins { id "java" }' >build.gradle && touch settings.gradle && echo 'class A { }' >src/main/java/A.java && gradle build --offline 2>&1 | tail -12
 javac|120|^java-3$|eclipse-temurin:21-jdk||cd /tmp && printf 'public class A{public static void main(String[] a){System.out.println("java-"+java.util.stream.IntStream.of(1,2).parallel().sum());}}' >A.java && javac A.java && java A
 dotnetsdk|400|^Hello, World|mcr.microsoft.com/dotnet/sdk:8.0||cd /tmp && dotnet new console -o a >/dev/null && cd a && dotnet run
 aspnet|60|^HTTP/1.1 200|mcr.microsoft.com/dotnet/samples:aspnetapp||@8080 /healthz

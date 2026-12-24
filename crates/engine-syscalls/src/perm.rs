@@ -151,6 +151,13 @@ impl Process {
         Ok(())
     }
 
+    /// May the caller change the owner (`owner`) or the mode of what is not its own?
+    pub fn may_change_any(&self, owner: bool) -> R<()> {
+        let c = self.creds();
+        let may = c.cap(if owner { CAP_CHOWN } else { CAP_FOWNER });
+        may.then_some(()).ok_or(EPERM)
+    }
+
     /// chmod and explicit utimes: the owner or CAP_FOWNER (EPERM).
     pub fn may_own(&self, i: &Inode) -> R<()> {
         let c = self.creds();

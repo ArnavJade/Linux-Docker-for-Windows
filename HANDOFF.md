@@ -103,6 +103,7 @@ engine-abi       errno, flags, structs, syscall names
 engine-vfs       store, registry, layer, inode, overlay, gate, pack (save/build), gc, hostfs (-v),
                  sandbox (token, ACLs), broker
 engine-cpu       mem (VMAs, arena), elf, cpu (enter/exit guest, VEH), rewrite, plan (cache),
+                 functions + judge (code or data?),
                  backend (CpuBackend trait)
 engine-syscalls  lib (Process, exec, run loop), sys (dispatch, most syscalls), vfs (fds, /dev),
                  procfs, cgroup, perm, seccomp, rlimit, rusage
@@ -162,7 +163,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 
 **Correctness, larger**
 - Large shared libraries with code (libjvm, libLLVM) are copied by each process; programs are not any more [9]
-- D3 linear decoding can patch data inside `.text` [9]
+- D3 decoding: data inside `.text` is told from code since D162; a sweep that starts wrong can still miss a system call [9]
 - C16 cause of the redb hang between processes unknown, avoided by the gate [10]
 
 
@@ -192,7 +193,7 @@ only the section REMAINING.md names, and check the code before you believe an "o
    some 15 runners, and we do not want to be blocked for abuse. What fails in `linux-reference` is a fault of the fixture, not of the engine.
 3. After each merge of a branch: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 6`.
    Change `main` only when the user says so.
-4. Pin tests that passed in two rounds: gVisor in `tests/conformance/gvisor.txt` (still empty). LTP is pinned up to `9519b1c`.
+4. Pin tests that passed in two rounds: 7184 cases of gVisor are in `tests/conformance/gvisor.txt` (`67cd97f` and `6de103a`). LTP is pinned up to `9519b1c`.
 5. Then the largest groups of failures (§11, "Work left by group") and §7.
 
 **Several agents at once** (worked in session 12): rules in `.harness/notes/agent-brief.md`; give each one its own area and
@@ -243,6 +244,8 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `d801378`, `fca2a0a` | **914**, nothing lost (`epoll_pwait03` passed only when run again) | containerd and all fixtures on real Linux pass; gate of `fca2a0a`: all steps but `s3-restart-fixture` |
 | `b5e00d6` | 912, nothing lost (`epoll_wait02`, `epoll_pwait03` only when run again) | **everything green, the gate too (ALL GREEN, first time in CI)** |
 | `3b4501d` (D161) | 912, nothing lost (three only when run again) | **everything green, the gate too**; none of our exes imports ReadProcessMemory or WriteProcessMemory |
+| `40b7b2a` | 912, nothing lost | everything green, the gate too; **sweep of 149 images: 148 pass in Docker on Linux, 135 of those here**; reasons of the 13 in the archive (F134 to F136) |
+| `6de103a` (gVisor only) | | **11,090 pass**, 859 fail, 33 hang, 1 crash, 784 skip, 644 not run |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -275,6 +278,7 @@ if the annotations do not hold the reason. Never ask for a token or a password.
 | `probe` | push that changes `scripts/probe.sh`, on `claude/**` | builds, fetches the exe of `56a00f7` and runs that script on Windows: for single questions (write them there); lines with `##` are in the annotation; 10 to 20 min |
 | `containerd` | push to `main`, `claude/**`, `wip/containerd` | `scripts/containerd-test.sh` with two versions of containerd, about 5 min |
 | `gvisor` | push to `wip/gvisor`, or by hand | gVisor's syscall tests, 1 to 3 hours |
+| `sweep` | push that changes `sweep.yml` or `scripts/sweep.sh`, on `claude/**` | `scripts/sweep.sh`: 149 real images, first in Docker on Linux, then here on 5 runners, about 30 min |
 
 **To look at a few failed steps only**, end the commit message with `[gate: s3-inet|s5-.*-tests]` (a regex of step names): the gate then builds, pulls and runs only those (about 15 instead of 45 minutes), and LTP's ten runners stay off.
 The next push without it runs everything.
@@ -293,8 +297,8 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with
 different layouts of the shared sections must not run in one container.
 
-**The list of gVisor's failures** is `.harness/ltp-gvisor2/results.tsv`, of an engine before session 14: most of its groups were worked on since, so
-wait for a new round before you use it. In it, 51 cases are one start error (F112).
+**gVisor's failures** by group (round 3, `6de103a`): ports that are bound twice (SO_REUSEPORT, IPv4 next to IPv6), POSIX ACLs on tmpfs, `/proc`, ptrace and seccomp per thread,
+keys, packet sockets, multicast, IP_RECVERR, tty jobs, aio's ring.
 
 **Work left by group**: LTP (15 left): setns/clone of namespaces, ptrace08 to 10, epoll01 and inotify09 (hang), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02; clocks of other processes; Shared_Dirty in smaps; SIGBUS beyond the end
 of a private file mapping. Sockets: see REMAINING [10].

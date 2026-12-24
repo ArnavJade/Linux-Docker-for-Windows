@@ -149,13 +149,26 @@ pub fn open(path: &[u8], write: bool) -> Res<File> {
     Ok(unsafe { File::from_raw_handle(handle_value(&r, 0)? as _) })
 }
 
-/// The patch plan of `code`, or of `part`, with these entry points (engine-cpu, plan.rs `ASK`).
-pub fn plan(targets: &[u8], code: &[u8], part: &[u8]) -> Option<Vec<u8>> {
-    call(&[b"plan", targets, code, part]).ok()?.pop()
+/// The patch plan of `code`, or of `part`, with these entry points and functions (engine-cpu,
+/// plan.rs `ASK`).
+pub fn plan(targets: &[u8], code: &[u8], part: &[u8], known: &[u8]) -> Option<Vec<u8>> {
+    call(&[b"plan", targets, code, part, known]).ok()?.pop()
 }
 
-/// The bytes of `part` (engine-cpu, plan.rs `Part`) from the store.
-fn read_part(part: &[u8]) -> Option<Vec<u8>> {
+/// `out` from `at` in `f`; false if it ends before.
+fn read_at(f: &File, at: u64, out: &mut [u8]) -> bool {
+    let mut done = 0;
+    while done < out.len() {
+        match f.seek_read(&mut out[done..], at + done as u64) {
+            Ok(k @ 1..) => done += k,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The bytes of `part` (engine-cpu, plan.rs `Part`) from the store, and the file.
+fn read_part(part: &[u8]) -> Option<(Vec<u8>, File)> {
     let part: &[u8; 48] = part.try_into().ok()?;
     let (hash, at) = part.split_first_chunk::<32>()?;
     let n = |i: usize| u64::from_le_bytes(at[i..i + 8].try_into().unwrap());
@@ -165,14 +178,7 @@ fn read_part(part: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut b = vec![0; len as usize];
-    let mut done = 0;
-    while done < b.len() {
-        match f.seek_read(&mut b[done..], n(0) + done as u64).ok()? {
-            0 => return None,
-            k => done += k,
-        }
-    }
-    Some(b)
+    read_at(&f, n(0), &mut b).then_some((b, f))
 }
 
 /// `spares::start` by the supervisor, or one of its spares. The child has the standard
@@ -202,8 +208,9 @@ pub fn settings() -> Res<serde_json::Value> {
     serde_json::from_slice(r.first().ok_or(EIO)?).map_err(|_| EIO)
 }
 
-/// engine-cpu, plan.rs `serve`: entry points, code, where it is from.
-pub type Plan = fn(&[u8], &[u8], &[u8]) -> Option<Vec<u8>>;
+/// engine-cpu, plan.rs `serve`: entry points, code, where it is from, functions; reads the
+/// file it is from.
+pub type Plan = fn(&[u8], &[u8], &[u8], &[u8], &dyn Fn(u64, &mut [u8]) -> bool) -> Option<Vec<u8>>;
 
 /// The supervisor's side.
 pub struct Broker {
@@ -362,7 +369,7 @@ fn answer(b: &Arc<Broker>, client: &Owned, m: &Msg) -> Res<Msg> {
             Ok(vec![])
         }
         b"plan" => {
-            let [_, t, code, part] = &m[..] else {
+            let [_, t, code, part, known] = &m[..] else {
                 return Err(EINVAL);
             };
             // one at a time: a short request makes us hold a whole program
@@ -370,9 +377,13 @@ fn answer(b: &Arc<Broker>, client: &Owned, m: &Msg) -> Res<Msg> {
             let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
             let read = (!part.is_empty()).then(|| read_part(part).ok_or(EINVAL));
             let read = read.transpose()?;
-            Ok(vec![
-                (b.plan)(t, read.as_ref().unwrap_or(code), part).ok_or(EINVAL)?,
-            ])
+            let (code, file) = match &read {
+                Some((b, f)) => (b, Some(f)),
+                None => (code, None),
+            };
+            let read = |at: u64, out: &mut [u8]| file.is_some_and(|f| read_at(f, at, out));
+            let p = (b.plan)(t, code, part, known, &read);
+            Ok(vec![p.ok_or(EINVAL)?])
         }
         b"settings" => Ok(vec![b.settings.clone().into_bytes()]),
         _ => hostfs::serve(&b.mounts, m),

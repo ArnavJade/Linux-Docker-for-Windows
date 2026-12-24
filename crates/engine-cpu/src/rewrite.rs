@@ -20,12 +20,14 @@
 //!   neighbouring goroutine stacks in Go programs (F27). Unpatched fs: sites
 //!   still fall back to the VEH repair.
 //!
-//! shortcut: linear-sweep decoding. Data embedded in .text that happens to decode
-//! as `syscall` would be patched (corrupting the data), and a real syscall hidden
-//! by a misaligned sweep would run unpatched. The Stage 6 DBT backend closes this.
+//! Data in .text can decode as `syscall` or `fs:`, and a patch would corrupt it. Certain
+//! is what lies in a function that the file's unwind table tells of (functions.rs);
+//! elsewhere the instructions around it decide (judge.rs, F134).
+//! shortcut: linear-sweep decoding from the start of each function or gap. A real syscall
+//! hidden by a misaligned sweep would run unpatched.
 use crate::cpu;
 use crate::mem::{GuestMemory, PAGE, page_down};
-use crate::plan::Part;
+use crate::plan::{Known, Part};
 use crate::prepared::Extra;
 use engine_abi::flags::*;
 use iced_x86::{
@@ -291,10 +293,16 @@ impl Patches {
 }
 
 /// Rewrites all syscalls in [start, start+len). The range must currently be writable.
-pub fn rewrite_region(mem: &GuestMemory, start: u64, len: u64) -> Result<RewriteStats, String> {
+/// `known`: the functions there, as offsets.
+pub fn rewrite_region(
+    mem: &GuestMemory,
+    start: u64,
+    len: u64,
+    known: &[(u32, u32)],
+) -> Result<RewriteStats, String> {
     // SAFETY: caller guarantees [start, start+len) is mapped and readable.
     let code = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) };
-    let st = prepare(mem, code, start, &HashSet::new(), None)?.apply();
+    let st = prepare(mem, code, start, &HashSet::new(), &|| known.to_vec(), None)?.apply();
     // SAFETY: flushing our own process's instruction cache for a range we wrote.
     unsafe { FlushInstructionCache(GetCurrentProcess(), start as _, len as usize) };
     Ok(st)
@@ -302,12 +310,14 @@ pub fn rewrite_region(mem: &GuestMemory, start: u64, len: u64) -> Result<Rewrite
 
 /// Makes the stubs for `code`, which is or will be at `start`.
 /// `extra_targets`: known entry points (e.g. ELF symbols) that must stay patch boundaries.
+/// `known`: tells where functions are for certain.
 /// `from`: which part of a blob the code is; most of it is not read then.
 pub fn prepare(
     mem: &GuestMemory,
     code: &[u8],
     start: u64,
     extra_targets: &HashSet<u64>,
+    known: Known,
     from: Option<Part>,
 ) -> Result<Patches, String> {
     let len = code.len() as u64;
@@ -318,7 +328,7 @@ pub fn prepare(
     if len > u32::MAX as u64 {
         return Err(format!("code region of {len:#x} bytes"));
     }
-    let plan = crate::plan::plan(code, start, extra_targets, from);
+    let plan = crate::plan::plan(code, start, extra_targets, known, from);
     st.syscalls = plan.syscalls as usize;
     st.fs_sites = plan.fs_sites as usize;
     if plan.patches.is_empty() {

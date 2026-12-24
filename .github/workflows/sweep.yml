@@ -1,11 +1,11 @@
 # scripts/sweep.sh on Windows: about 150 real images, one container each, split over several
 # runners. Docker on Linux says which of the tests are right (`reference`): only a test that
-# passes there and fails here counts. Runs when this file changes, or by hand. Results: annotations.
+# passes there and fails here counts. Runs when this file or the script changes, or by hand. Results: annotations.
 name: sweep
 on:
   push:
     branches: ["claude/**"]
-    paths: [".github/workflows/sweep.yml"]
+    paths: [".github/workflows/sweep.yml", "scripts/sweep.sh"]
   workflow_dispatch:
 permissions:
   contents: read

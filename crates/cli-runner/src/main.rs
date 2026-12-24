@@ -861,6 +861,17 @@ fn run_container(
     p.mount_args.extend(volumes.iter().chain(&tmpfs).cloned());
     add_volumes(&mut p, &volumes, true)?;
     add_volumes(&mut p, &tmpfs, false)?;
+    // The daemon gives each `VOLUME` of the image a volume; without it they are in the container
+    // itself, where the image may have no such directory.
+    for at in cfg["Volumes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|v| v.keys())
+    {
+        let comps = at.split('/').filter(|c| !c.is_empty()).map(str::as_bytes);
+        p.ensure_dir(&comps.collect::<Vec<_>>(), 0o755)
+            .map_err(|e| format!("volume {at}: mkdir: errno {e}"))?;
+    }
     if let Some(h) = &host_elf {
         let data = std::fs::read(h).map_err(|e| format!("{}: {e}", h.display()))?;
         let name = h.file_name().unwrap().to_string_lossy().into_owned();

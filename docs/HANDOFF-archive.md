@@ -2560,3 +2560,15 @@ A place belongs to a thread until it has read it: a signal (`interrupt`) can mov
 The page probe in mem.rs (`readable`) uses `copy_guest`. None of our programs imports ReadProcessMemory or WriteProcessMemory any more; the gate looks for the names in the exes.
 A fault of host code outside of every image (a trampoline that a virus scanner puts into ntdll, say) would now end the process at the `ud2` of the entry; before, it took its usual way. None was ever seen.
 The debugger's thread runs at the highest priority: each thread that starts, ends or faults in a watched process waits for it. gostack beside six busy loops: over 60 s (exe before session 15, three times), 57 to over 60 s (D161), 57, 35 and 22 s (with the priority).
+
+### Session 15: 149 real images in CI
+
+The `sweep` workflow runs `scripts/sweep.sh` in Docker on Linux and here. At `40b7b2a` 148 pass there and 135 of those here. What the 13 were:
+**F134** The rewriter changed data. A linear sweep of `.text` takes tables for code where they happen to decode as `fs:` or `syscall`: 48 places in each libcrypto of OpenSSL 3 (its P-256 table: kong's "ee key too small"), GHC's info tables (haskell, pandoc), and .NET's DLLs, which are PE files and are mapped executable: 146,000 places in PowerShell's image alone
+(jellyfin "Bad method token", powershell, dotnet sdk, aspnet). Studied with 31 images, 9240 ELF files.
+**D162** What lies in a function of the file's `.eh_frame` is code (`functions.rs`): nothing contradicted it in any file. FUNC symbols are no proof, GHC's span data. Elsewhere `judge.rs` wants evidence: ordinary instructions around the place, and one that loads the number of the call or the offset of the variable. It takes all 15,656 system calls of known functions.
+PE files are not looked at. For a file from the store the supervisor reads the functions itself: a container must not decide what others get from the cache. `tests/corpus.rs` (ignored; needs unpacked images) checks that no system call is missed: 5 of 18,964 "missed", all of them data that looks like one.
+**F135** etcd hung: it maps 10 GB of a file of 16 KB with MAP_POPULATE, and we touched every page behind the end, a fault each. Linux stops at the first page that is not there.
+**F136** `winlinux run` made no directory for a `VOLUME` of the image that the image does not contain (uptime-kuma, syncthing); dockerd does. `chown user /dev/stdout` was EPERM (envoy); now it is accepted and forgotten, like fchown of a pipe before.
+* Not known yet: scylla ("fork snapshot: failed to fill whole buffer", then 240 s of nothing) and unbound (answers without an address). Both tests now print their logs.
+* gVisor, round 3: 11,090 cases pass (7200 before session 14). Small ones fixed with this: sizes of signal masks (ppoll, pselect6, epoll_pwait), PR_SET_MM, SO_LINGER on UDP, IP_MULTICAST_TTL and _LOOP on IPv6 sockets, -1 for the default, process_vm_readv with the number of a thread of our own.

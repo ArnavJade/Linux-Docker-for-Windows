@@ -198,7 +198,9 @@ pub fn load_elf(
             let code = bytes(offset, b - a);
             let from = src.blob;
             let from = from.map(|blob| crate::plan::part(blob, offset, code.len() as u64));
-            let r = crate::rewrite::prepare(mem, code, bias + a, &funcs, from);
+            let read = |at: u64, out: &mut [u8]| read_from(data, at, out);
+            let known = || crate::functions::functions(&read, offset, code.len() as u64);
+            let r = crate::rewrite::prepare(mem, code, bias + a, &funcs, &known, from);
             let r = r.map_err(|e| {
                 eprintln!("winlinux: rewrite failed: {e}");
                 ENOEXEC
@@ -334,6 +336,12 @@ pub fn load_elf(
     })
 }
 
+/// Fills `out` from `data`; false if it ends before.
+fn read_from(data: &[u8], at: u64, out: &mut [u8]) -> bool {
+    let from = data.get(at as usize..).and_then(|d| d.get(..out.len()));
+    from.map(|d| out.copy_from_slice(d)).is_some()
+}
+
 /// A file of the image that is mapped as a library.
 pub struct Library<'a> {
     pub name: &'a str,
@@ -357,10 +365,7 @@ pub fn map_library(
     let len = page_up(len);
     let b = l.data.get(offset as usize..)?;
     let b = &b[..b.len().min(len as usize)];
-    let read = |at: u64, out: &mut [u8]| {
-        let from = l.data.get(at as usize..).and_then(|d| d.get(..out.len()));
-        from.map(|d| out.copy_from_slice(d)).is_some()
-    };
+    let read = |at: u64, out: &mut [u8]| read_from(l.data, at, out);
     let interpreted = is_arm64(l.data);
     // the stubs have to be near, so the place must be known first
     let start = match at {
@@ -385,7 +390,10 @@ pub fn map_library(
             let code = &b[lo as usize..hi as usize];
             let from = crate::plan::part(l.blob, offset + lo, hi - lo);
             let none = HashSet::new();
-            patches.push(crate::rewrite::prepare(mem, code, start + lo, &none, Some(from)).ok()?);
+            let known = || crate::functions::functions(&read, offset + lo, hi - lo);
+            let from = Some(from);
+            let p = crate::rewrite::prepare(mem, code, start + lo, &none, &known, from);
+            patches.push(p.ok()?);
         }
         let mut touched: Vec<u64> = patches.iter().flat_map(|p| p.pages()).collect();
         touched.sort_unstable();
@@ -436,14 +444,22 @@ pub fn map_library(
 /// Code (SHF_EXECINSTR) parts of a file mapping [off, off+len), as offsets into the
 /// mapping, read from the file's section headers via `read(file_off, buf)` (true =
 /// filled). None = not ELF64 or no section headers: sweep the whole mapping. Data
-/// in an executable segment must not be swept (see `load_elf`).
+/// in an executable segment must not be swept (see `load_elf`). A PE file, as .NET maps
+/// its DLLs, has no Linux code at all.
 pub fn code_ranges(
     read: &dyn Fn(u64, &mut [u8]) -> bool,
     off: u64,
     len: u64,
 ) -> Option<Vec<(u64, u64)>> {
     let mut eh = [0u8; 64];
-    if !read(0, &mut eh) || eh[..5] != *b"\x7fELF\x02" {
+    if !read(0, &mut eh) {
+        return None;
+    }
+    if eh[..2] == *b"MZ" {
+        let (at, mut sign) = (u32::from_le_bytes(eh[60..].try_into().unwrap()), [0; 4]);
+        return (read(at.into(), &mut sign) && sign == *b"PE\0\0").then(Vec::new);
+    }
+    if eh[..5] != *b"\x7fELF\x02" {
         return None;
     }
     let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as u64;
@@ -663,6 +679,15 @@ mod code_ranges_tests {
         );
         assert_eq!(super::code_ranges(&read, 0, 0x1000), Some(vec![]));
         assert_eq!(super::code_ranges(&|_, _| false, 0, 0x1000), None);
+        // a .NET DLL has nothing for us, a file that only begins like one may have
+        let (mut f, nothing) = (vec![0u8; 0x400], Some(vec![]));
+        f[..2].copy_from_slice(b"MZ");
+        f[0x3c] = 0x80;
+        for (sign, want) in [(b"PE\0\0", nothing), (b"PX\0\0", None)] {
+            f[0x80..0x84].copy_from_slice(sign);
+            let read = |at: u64, b: &mut [u8]| super::read_from(&f, at, b);
+            assert_eq!(super::code_ranges(&read, 0x200, 0x200), want);
+        }
     }
 }
 

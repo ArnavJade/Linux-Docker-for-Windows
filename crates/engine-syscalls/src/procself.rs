@@ -376,6 +376,9 @@ pub fn vm_rw(p: &Process, a: [u64; 6], to_remote: bool) -> R<Flow> {
     if total(&remote) == 0 {
         return Ok(Flow::Ret(0));
     }
+    // a thread's number will do. shortcut: not that of another process's
+    let ours = p.gthreads.lock().unwrap().contains_key(&(pid as u32));
+    let pid = if ours { p.pid as u64 } else { pid };
     proctab::get(pid as u32)
         .filter(|i| !i.zombie())
         .ok_or(ESRCH)?;

@@ -563,6 +563,14 @@ fn paths() {
     check!(sys!(73, p[1] as i64, 2i64 | 4), 0);
     check!(sys!(93, p[0] as i64, 0i64, 0i64), 0); // fchown of a pipe
     check!(sys!(93, p[0] as i64, -1i64, -1i64), 0);
+    // by name, as `chown nobody /dev/stdout` does, and a device
+    for name in [format!("/proc/self/fd/{}\0", p[1]), "/dev/null\0".into()] {
+        let name = name.as_ptr();
+        check!(sys!(92, name, 0i64, 0i64), 0);
+        check!(sys!(260, -100i64, name, 0i64, 0i64, 0i64), 0);
+        check!(sys!(90, name, 0o666i64), 0);
+        check!(sys!(268, -100i64, name, 0o666i64), 0);
+    }
     let path = open("/tmp/fsem-p", O_PATH);
     check!(sys!(73, path, 1i64 | 4), EBADF);
     close(path);

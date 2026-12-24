@@ -458,6 +458,14 @@ fn behind_the_file() {
     let b = sys(9, [0, 10, R, PRIVATE, fd as i64, 0]);
     assert_eq!(get(b + 4000), 7);
     assert_eq!((munmap(a, 6), munmap(b, 1)), (0, 0));
+    // etcd's database: MAP_POPULATE goes only as far as the file does, which then grows
+    let big = 10 << 18;
+    let since = std::time::Instant::now();
+    let a = mmap(0, big, R, SHARED | 0x8000, fd, 0);
+    assert!(a > 0 && since.elapsed().as_secs() < 5, "{a} {:?}", since.elapsed());
+    assert_eq!((madvise(a, big, 1), get(a), get(a + 3 * PG)), (0, 7, 8));
+    f.write_all_at(&[6; PG as usize], 50 * PG as u64).unwrap();
+    assert_eq!((get(a + 50 * PG), munmap(a, big)), (6, 0));
 }
 
 fn main() {

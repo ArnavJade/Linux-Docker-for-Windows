@@ -30,7 +30,7 @@ fn code(
     f(&mut a).unwrap();
     let bytes = a.assemble(addr).unwrap();
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
-    let st = rewrite_region(m, addr, bytes.len() as u64).unwrap();
+    let st = rewrite_region(m, addr, bytes.len() as u64, &[(0, bytes.len() as u32)]).unwrap();
     m.protect(addr, 0x10000, PROT_READ | PROT_EXEC).unwrap();
     (addr, st)
 }

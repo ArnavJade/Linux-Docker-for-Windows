@@ -365,7 +365,7 @@ mod tests {
             }],
             settings: "7".into(),
             net: Vec::new,
-            plan: |_, _, _| Some(b"plan".to_vec()),
+            plan: |_, _, _, _, _| Some(b"plan".to_vec()),
             spares: Default::default(),
             kept: Default::default(),
         };
@@ -419,8 +419,8 @@ mod tests {
         std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         // a request larger than a pipe's buffer; one that lies about its length
         let code = vec![0x90; 5 << 20];
-        assert_eq!(broker::plan(&[], &code, &[]).unwrap(), b"plan");
-        assert_eq!(broker::plan(&[], &[], &[1; 48]), None, "no such blob");
+        assert_eq!(broker::plan(&[], &code, &[], &[]).unwrap(), b"plan");
+        assert_eq!(broker::plan(&[], &[], &[1; 48], &[]), None, "no such blob");
         let mut liar = std::fs::File::options();
         let liar = liar.read(true).write(true);
         let mut liar = liar.open(r"\\.\pipe\winlinux-broker-box1").unwrap();

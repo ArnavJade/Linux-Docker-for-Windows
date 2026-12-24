@@ -325,6 +325,31 @@ impl Process {
         }
     }
 
+    /// Is this a chmod or chown by path of something that keeps no owner and no mode here,
+    /// though Linux lets one change them: a device of /dev, or a pipe or stdio stream
+    /// (`/dev/stdout`)?
+    fn ownerless(&self, nr: u64, a: &[u64; 6]) -> bool {
+        let (dir, path, fl) = match nr {
+            90 | 92 => (AT_FDCWD as u64, a[0], 0),
+            268 => (a[0], a[1], 0),
+            452 => (a[0], a[1], a[3]),
+            260 => (a[0], a[1], a[4]),
+            _ => return false,
+        };
+        let follow = fl as u32 & AT_SYMLINK_NOFOLLOW == 0;
+        let found = self
+            .path_arg(path)
+            .and_then(|path| self.lookup(dir as i32, &path, follow));
+        let Ok(Target::Virt { node, .. }) = found else {
+            return false;
+        };
+        match node {
+            VNode::FdLink(fd, _) if follow => self.link_file(fd).is_ok_and(|f| no_owner(&f.kind)),
+            VNode::Dev(_) | VNode::Ptmx | VNode::Pts(_) => true,
+            _ => false,
+        }
+    }
+
     /// (parent, name) of a path whose last component must be in the overlay.
     fn parent_of(&self, dirfd: u64, pathp: u64) -> R<(Vec<Vec<u8>>, Vec<u8>, bool)> {
         let path = self.path_arg(pathp)?;
@@ -1393,7 +1418,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         7 | 271 => {
             let since = std::time::Instant::now();
-            let old = if nr == 271 { swap_mask(p, a[3])? } else { None };
+            let old = if nr == 271 {
+                swap_mask(p, a[3], a[4])?
+            } else {
+                None
+            };
             let r = (|| -> R<Flow> {
                 let timeout = if nr == 7 {
                     (a[2] as i32 >= 0).then(|| Duration::from_millis(a[2] as i32 as u64))
@@ -1604,12 +1633,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         23 | 270 => {
             let since = std::time::Instant::now();
-            let ss = if nr == 270 && a[5] != 0 {
-                read_val::<[u64; 2]>(m, a[5])?[0]
+            let [set, size] = if nr == 270 && a[5] != 0 {
+                read_val(m, a[5])?
             } else {
-                0
+                [0; 2]
             };
-            let old = swap_mask(p, ss)?;
+            let old = swap_mask(p, set, size)?;
             let r = (|| -> R<Flow> {
                 if (a[0] as i32) < 0 {
                     return Err(EINVAL);
@@ -2408,6 +2437,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         89 => p.readlinkat(AT_FDCWD as u64, a[0], a[1], a[2]),
         267 => p.readlinkat(a[0], a[1], a[2], a[3]),
+        // shortcut: what has no owner here forgets a new one, and a new mode
+        90 | 92 | 260 | 268 | 452 if p.ownerless(nr, &a) => p
+            .may_change_any(matches!(nr, 92 | 260))
+            .map(|_| Flow::Ret(0)),
+        91 if !p.fd(a[0])?.is_path() && no_owner(&p.fd(a[0])?.kind) => ok(0),
         90 | 91 | 268 | 452 => {
             let fl = if nr == 452 { a[3] as u32 } else { 0 };
             if fl & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
@@ -2455,13 +2489,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 ),
                 93 if p.fd(a[0])?.is_path() => return Err(EBADF),
                 // shortcut: a pipe, socket or stdio stream stores no owner
-                93 if matches!(
-                    p.fd(a[0])?.kind,
-                    FileKind::Pipe(_)
-                        | FileKind::Socket(_)
-                        | FileKind::Unix(_)
-                        | FileKind::Stdio(_)
-                ) =>
+                93 if matches!(p.fd(a[0])?.kind, FileKind::Socket(_) | FileKind::Unix(_))
+                    || no_owner(&p.fd(a[0])?.kind) =>
                 {
                     return ok(0);
                 }
@@ -2831,6 +2860,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 p.attrs.dumpable.store(a[1] == 1, Ordering::SeqCst);
                 ok(0)
             }
+            35 if a[3..5] == [0; 2] => Err(EPERM), // SET_MM takes CAP_SYS_RESOURCE
             36 => {
                 crate::proctab::set_state(crate::proctab::SUBREAPER, a[1] != 0);
                 ok(0)
@@ -3154,7 +3184,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         233 => crate::events::ctl(p, a),
         232 | 281 | 441 => {
-            let old = if nr == 232 { None } else { swap_mask(p, a[4])? };
+            let old = if nr == 232 {
+                None
+            } else {
+                swap_mask(p, a[4], a[5])?
+            };
             let r = (|| -> R<Flow> {
                 let (evs, max) = (a[1], a[2] as i32);
                 // the timeout and the count are checked before the fd, as Linux
@@ -3403,7 +3437,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         | 442
         | 443 => Err(EPERM),
         _ => {
-            if p.strace || std::env::var_os("WINLINUX_WARN").is_some() {
+            // libc does without rseq
+            if p.strace || nr != 334 && std::env::var_os("WINLINUX_WARN").is_some() {
                 eprintln!(
                     "winlinux: unimplemented syscall {} ({nr})",
                     engine_abi::sysno::name(nr).unwrap_or("?")
@@ -3905,14 +3940,23 @@ fn watch_parent_death(p: &Arc<Process>) {
 
 /// ppoll/pselect6/epoll_pwait: installs the caller's temporary signal mask
 /// (`ptr` = guest sigset, 0 = none) for the duration of the wait.
-pub(crate) fn swap_mask(p: &Process, ptr: u64) -> R<Option<u64>> {
+pub(crate) fn swap_mask(p: &Process, ptr: u64, size: u64) -> R<Option<u64>> {
     if ptr == 0 {
         return Ok(None);
+    }
+    if size != 8 {
+        return Err(EINVAL);
     }
     let tmp: u64 = read_val(&p.mem, ptr)?;
     let old = crate::signal::mask();
     crate::signal::set_mask(tmp);
     Ok(Some(old))
+}
+
+/// Files of the kernel that keep no owner and no mode here.
+fn no_owner(k: &FileKind) -> bool {
+    use FileKind::*;
+    matches!(k, Pipe(_) | Stdio(_) | Dev(_) | Pty(_))
 }
 
 /// Undoes `swap_mask`. On EINTR the temporary mask stays in force until the
