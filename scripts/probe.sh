@@ -3,28 +3,26 @@
 export MSYS_NO_PATHCONV=1
 new=$PWD/target/release/winlinux.exe
 export WINLINUX_EXE=$(cygpath -w $new)
-for i in alpine:3.20 postgres:16-alpine; do timeout 200 $new pull $i > /dev/null 2>&1; done
+timeout 200 $new pull alpine:3.20 > /dev/null 2>&1
+ls "/c/Program Files (x86)/Windows Kits/10/Debuggers/x64/cdb.exe"
 
-echo "== tests that failed in the gate, next to six busy loops"
-timeout 900 cargo test --no-run -p docker-api -p engine-cpu 2>&1 | tail -3
-busy=
-for i in 1 2 3 4 5 6; do (while :; do :; done) & busy="$busy $!"; done
-one() { # label, time limit, command
-  local n=$1 s=$2 t=${EPOCHREALTIME/./} rc; shift 2
-  timeout $s "$@" > t.txt 2>&1; rc=$?
-  t=$(((${EPOCHREALTIME/./} - t) / 1000))
-  echo "## $n: rc $rc, $t ms $(tr -d '\r' < t.txt | grep -A3 panicked | tr '\n' ' ' | cut -c1-420)"
-  [ $rc = 0 ] || tr -d '\r' < t.txt | tail -40 | cut -c1-700
+echo "== three tests of dockerd fail in the gate, where they run side by side, and pass alone"
+timeout 900 cargo test --no-run -p docker-api 2>&1 | tail -3
+one() { # label, seconds until the stacks are taken, arguments
+  local n=$1 s=$2 rc t=$SECONDS; shift 2
+  timeout 200 cargo test -p docker-api --test api -- --ignored --test-threads=2 "$@" > t.txt 2>&1 &
+  local p=$!
+  while kill -0 $p 2> /dev/null && [ $((SECONDS - t)) -lt $s ]; do sleep 1; done
+  if kill -0 $p 2> /dev/null; then
+    echo "===== stacks, $n after $((SECONDS - t)) s"
+    timeout 300 python scripts/stacks.py $new 2>&1 | head -1500
+  fi
+  wait $p; rc=$?
+  echo "## $n: rc $rc, $((SECONDS - t)) s $(tr -d '\r' < t.txt | grep -A3 panicked | tr '\n' ' ' | cut -c1-300)"
+  tr -d '\r' < t.txt | grep '^test ' | cut -c1-200
+  taskkill /F /IM winlinux-dockerd.exe > /dev/null 2>&1
+  taskkill /F /IM winlinux.exe > /dev/null 2>&1
 }
-for i in 1 2 3; do
-  one "fs stub" 120 cargo test -p engine-cpu --test cpu_tests interrupt_never
-  for t in restart_policies_after restart_policy_health pause_freezes; do
-    one $t 200 cargo test -p docker-api --test api -- --ignored $t
-    taskkill /F /IM winlinux-dockerd.exe > /dev/null 2>&1
-    taskkill /F /IM winlinux.exe > /dev/null 2>&1
-  done
-done
-# until a server in postgres' image answers; it had 30 s
-one "postgres start" 200 $new run -e POSTGRES_PASSWORD=x postgres:16-alpine sh -c 'date +%s; docker-entrypoint.sh postgres & until pg_isready -qh 127.0.0.1 -U postgres; do sleep 0.5; done; date +%s; kill $!; wait'
-grep -aE '^[0-9]{10}' t.txt | tr -d '\r' | tr '\n' ' ' | sed 's/^/## postgres from to: /'; echo
-kill $busy
+one "pause + restart" 35 pause_freezes restart_polic
+one "pause + restart" 35 pause_freezes restart_polic
+one "oom to seccomp" 60 oom_killed pause_freezes ping_version pull_present push_and restart_polic seccomp

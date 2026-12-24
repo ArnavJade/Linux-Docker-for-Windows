@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D160, F126.
+> `docs/HANDOFF-archive.md`. Next free numbers: D160, F129.
 
 ## 1. Goal
 
@@ -89,7 +89,7 @@ arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch
   while you sleep: it delays the close.
 - **Never open another process for its memory** (D159): ask it (`procask.rs`), or share a section (`window.rs`). Handles of other
   processes only through `engine_vfs::peer::open`; a test in peer.rs looks for everything else. Never touch lsass, SAM, the registry's
-  security hives, other users' files or browsers' data. The exception is the debugger of `faults.rs`, for processes of our own container (`WINLINUX_NO_DEBUGGER=1`: without).
+  security hives, other users' files or browsers' data. No script asks WMI for `Win32_Process`: Windows then opens every process with the right to read its memory, lsass.exe too (F126). The exception is the debugger of `faults.rs`, for processes of our own container (`WINLINUX_NO_DEBUGGER=1`: without).
 - A helper thread must not keep an `Arc<Process>` (F24).
 - A passing fixture only shows that engine and test agree. Linux is the reference: read the CI
   result after each push (F78).
@@ -158,7 +158,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - Files over 16 KiB, or written more than twice by one descriptor, still cost 1 to 1.5 ms each to create or open (NTFS, virus scanner); the rest is a commit of 0.3 ms per change (D149).
 - B1 fork + exec about 28 ms, 0.12 s with 300 MB of memory (D139) [4]; B14 `fs:` stubs 2.8 times slower [9]
 - Next for exec: tell the parent of the exit before Windows takes the process apart (5 to 8 ms) [4]
-- D159 costs a second copy of the memory in a large fork: not measured on Windows yet
+- D159 costs (CI, against `56a00f7`): 0.7 to 1.2 ms per fork of 5 to 8 ms, and 27 to 47 ms more for a fork with 300 MB (39 -> 65, 45 -> 80, 76 -> 122 ms)
 
 **Correctness, larger**
 - Large shared libraries with code (libjvm, libLLVM) are copied by each process; programs are not any more [9]
@@ -237,6 +237,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `651f3b9` (`s12`, last of session 13) | 811 | after it the 214 tests that passed in both rounds were pinned (812 in all) |
 | `9519b1c` (session 15, `s14` with D159) | **906**, nothing lost; those that passed here and at `56a00f7` were pinned (888) | containerd passes; gate: four steps failed, all fixed after it; nobody of ours opened lsass.exe |
 | `3a56564` | **911**, 16 fail, 2 hang, 38 skip | containerd and all fixtures on real Linux pass |
+| `a99fbd6` | **912**, nothing lost | containerd and all fixtures on real Linux pass; the first gate that ran to its end: all steps but three (see the archive) |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -266,6 +267,7 @@ if the annotations do not hold the reason. Never ask for a token or a password.
 | `linux-reference` | every push | all fixtures on real Linux (Docker), about 2 min |
 | `arm64-reference` | every push | the arm64 fixtures on a real arm64 Linux |
 | `conformance` | push that touches `crates/`, `tests/conformance/` or itself; not on `wip/**` | LTP on Linux (cached), then in winlinux on 10 runners, about 12 min. A pinned test that fails runs once more, alone; the warning `passed only when run again` names those |
+| `probe` | push that changes `scripts/probe.sh`, on `claude/**` | builds, fetches the exe of `56a00f7` and runs that script on Windows: for single questions (write them there); lines with `##` are in the annotation; 10 to 20 min |
 | `containerd` | push to `main`, `claude/**`, `wip/containerd` | `scripts/containerd-test.sh` with two versions of containerd, about 5 min |
 | `gvisor` | push to `wip/gvisor`, or by hand | gVisor's syscall tests, 1 to 3 hours |
 
