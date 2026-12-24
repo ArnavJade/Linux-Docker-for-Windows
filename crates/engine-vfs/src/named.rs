@@ -53,6 +53,7 @@ pub(crate) fn section_size(h: HANDLE) -> Option<u64> {
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
+    fn NtCreateDirectoryObject(h: *mut HANDLE, access: u32, oa: Oa) -> i32;
     fn NtCreateMutant(h: *mut HANDLE, access: u32, oa: Oa, owner: u8) -> i32;
     fn NtOpenMutant(h: *mut HANDLE, access: u32, oa: Oa) -> i32;
     fn NtCreateEvent(h: *mut HANDLE, access: u32, oa: Oa, kind: i32, set: u8) -> i32;
@@ -87,7 +88,50 @@ pub fn directory() -> io::Result<HANDLE> {
     Ok(*dir as HANDLE)
 }
 
+/// Are we under Wine? Only the engine's own tests are (`scripts/cross.sh`).
+pub fn wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    let ntdll = crate::sandbox::wide("ntdll.dll");
+    // SAFETY: NUL-terminated names; ntdll is always loaded.
+    unsafe {
+        GetProcAddress(
+            GetModuleHandleW(ntdll.as_ptr()),
+            c"wine_get_version".as_ptr().cast(),
+        )
+    }
+    .is_some()
+}
+
+/// Wine has no private namespaces: a plain directory there. It has no sandbox either.
+fn plain_directory() -> io::Result<HANDLE> {
+    const OBJ_OPENIF: u32 = 0x80;
+    const DIRECTORY_ALL_ACCESS: u32 = 0xF000F;
+    let path: Vec<u16> = r"\BaseNamedObjects\winlinux".encode_utf16().collect();
+    let name = UnicodeString {
+        len: path.len() as u16 * 2,
+        max: path.len() as u16 * 2,
+        buf: path.as_ptr(),
+    };
+    let oa = ObjectAttributes {
+        len: size_of::<ObjectAttributes>() as u32,
+        root: null_mut(),
+        name: &name,
+        attributes: OBJ_OPENIF,
+        sd: null(),
+        qos: null(),
+    };
+    let mut h = null_mut();
+    // SAFETY: all of it outlives the call.
+    match unsafe { NtCreateDirectoryObject(&mut h, DIRECTORY_ALL_ACCESS, &oa) } {
+        0.. => Ok(h),
+        e => Err(io::Error::other(format!("object directory: {e:#x}"))),
+    }
+}
+
 fn open_directory() -> io::Result<HANDLE> {
+    if !crate::sandbox::wanted() && wine() {
+        return plain_directory();
+    }
     let name = crate::sandbox::wide("winlinux");
     // Containers may make and open objects, not list or change the directory.
     let sddl = format!(
