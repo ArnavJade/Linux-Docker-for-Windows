@@ -1,12 +1,13 @@
 //! Container table: one `winlinux run` child per running container, its json-file log
 //! and the exit/wait/kill/remove state machine.
 use crate::http::now;
+use crate::logfile::{Limits, LogFile, Past};
 use engine_syscalls::seccomp_profile::{Profile, security_opts};
 use engine_vfs::Store;
 use engine_vfs::store::{hex, sha256_bytes};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
@@ -87,7 +88,7 @@ impl St {
 }
 
 struct Out {
-    file: Option<File>,
+    log: LogFile,
     subs: Vec<Sender<Chunk>>,
     /// No run is producing output: subscribers would never be closed.
     closed: bool,
@@ -134,10 +135,10 @@ impl Container {
         st: St,
     ) -> std::io::Result<Arc<Container>> {
         fs::create_dir_all(&dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(format!("{id}-json.log")))?;
+        // checked at create
+        let limits = Limits::parse(&cfg["HostConfig"]["LogConfig"]);
+        let limits = limits.map_err(std::io::Error::other)?;
+        let log = LogFile::open(dir.join(format!("{id}-json.log")), limits)?;
         let c = Arc::new(Container {
             id,
             name: Mutex::new(name),
@@ -149,7 +150,7 @@ impl Container {
             st: Mutex::new(st),
             cv: Condvar::new(),
             out: Mutex::new(Out {
-                file: Some(file),
+                log,
                 subs: Vec::new(),
                 closed: false,
             }),
@@ -186,36 +187,21 @@ impl Container {
     }
 
     fn emit(&self, stream: u8, data: &[u8]) {
-        let t = now();
+        let chunk = (stream, data.to_vec(), now());
         let mut o = lock(&self.out);
-        if let Some(f) = o.file.as_mut() {
-            let line = json!({"log": String::from_utf8_lossy(data), "stream": if stream == 1 { "stdout" } else { "stderr" }, "time": t});
-            let _ = writeln!(f, "{line}");
-        }
-        o.subs
-            .retain(|s| s.send((stream, data.to_vec(), t.clone())).is_ok());
+        o.log.write(&chunk);
+        o.subs.retain(|s| s.send(chunk.clone()).is_ok());
     }
 
     /// Past output (when `replay`) and, while a run may still produce output and
     /// `follow` is set, a channel that ends when the run does. Atomic w.r.t. `emit`.
-    pub fn subscribe(&self, replay: bool, follow: bool) -> (Vec<Chunk>, Option<Receiver<Chunk>>) {
+    pub fn subscribe(&self, replay: bool, follow: bool) -> (Past, Option<Receiver<Chunk>>) {
         let mut o = lock(&self.out);
-        let mut old = Vec::new();
-        if replay {
-            // shortcut: whole log read into memory; page it if logs get huge.
-            let text = fs::read_to_string(self.dir.join(format!("{}-json.log", self.id)))
-                .unwrap_or_default();
-            for l in text.lines() {
-                if let Ok(v) = serde_json::from_str::<Value>(l) {
-                    let s = if v["stream"] == "stderr" { 2 } else { 1 };
-                    old.push((
-                        s,
-                        v["log"].as_str().unwrap_or("").as_bytes().to_vec(),
-                        v["time"].as_str().unwrap_or("").to_string(),
-                    ));
-                }
-            }
-        }
+        let old = if replay {
+            o.log.past()
+        } else {
+            Past::default()
+        };
         let rx = (follow && !o.closed).then(|| {
             let (tx, rx) = channel();
             o.subs.push(tx);
@@ -814,7 +800,7 @@ impl Daemon {
 
     /// Deletes an exited (or never started) container and its writable layer.
     pub fn remove(&self, c: &Arc<Container>) {
-        lock(&c.out).file = None;
+        lock(&c.out).log.close();
         let store_dir = self.store.container_dir(c.cid());
         for _ in 0..50 {
             // owner.lock is released a moment after the run process exits.

@@ -160,7 +160,9 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - `top` has fixed `ps -ef` columns (ps_args ignored); stats one-shot sleeps 250 ms between two samples.
 - docker cp: no `copyUIDGID` (files keep the archive's uid/gid). A paused container is read and written by a helper
   outside its frozen job, which the broker refuses: its bind mounts fail (500). `--storage-opt` is checked per file.
-- Whole json log read into memory on replay; log chunks are raw read chunks; non-UTF-8 output is lossy.
+- json-file log (`logfile.rs`): one entry per line, `max-size` / `max-file` rotation, replay reads line by line.
+  `compress` is accepted and does nothing; other log drivers are written as json-file. A line that arrived in two
+  reads is two entries; non-UTF-8 output is lossy. `logs --since/--until` are ignored.
 - Chunked request bodies are decoded; `Expect: 100-continue` is not handled.
 - Default pipe ACL: any program of the user can drive the daemon, with `--host` any local program and container. No auth. No swarm,
   plugins or secrets.

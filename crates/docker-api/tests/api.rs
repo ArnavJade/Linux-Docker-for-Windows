@@ -2325,3 +2325,43 @@ fn cp_needs_no_tar_in_the_image() {
     d.req("DELETE", &format!("/containers/{id}?force=1"), None);
     let _ = std::fs::remove_dir_all(&bind);
 }
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn log_rotation() {
+    let d = Daemon::start();
+    let opts = |o: Value| {
+        json!({"Image": IMG, "Cmd": ["sh", "-c", "i=0; while [ $i -lt 400 ]; do echo line $i; i=$((i+1)); done"],
+            "HostConfig": {"LogConfig": {"Type": "json-file", "Config": o}}})
+    };
+    let id = d.create(opts(json!({"max-size": "2k", "max-file": "3"})));
+    d.req("POST", &format!("/containers/{id}/start"), None);
+    d.req("POST", &format!("/containers/{id}/wait"), None);
+    let logs = |q: &str| {
+        let (_, _, b) = d.req("GET", &format!("/containers/{id}/logs?stdout=1{q}"), None);
+        demux(&b).0
+    };
+    let all = logs("");
+    let lines: Vec<&str> = all.lines().collect();
+    assert!(lines.len() > 20 && lines.len() < 200, "{}", lines.len());
+    assert_eq!(*lines.last().unwrap(), "line 399");
+    let first: usize = lines[0][5..].parse().unwrap();
+    assert_eq!(first + lines.len(), 400, "a gap");
+    assert_eq!(logs("&tail=3"), "line 397\nline 398\nline 399\n");
+    let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
+    let log = c["LogPath"].as_str().unwrap().to_string();
+    for (n, there) in [(1, true), (2, true), (3, false)] {
+        assert_eq!(
+            std::path::Path::new(&format!("{log}.{n}")).exists(),
+            there,
+            "{n}"
+        );
+    }
+    assert_eq!(c["HostConfig"]["LogConfig"]["Config"]["max-file"], "3");
+    let bad = opts(json!({"max-file": "0"}));
+    let (st, m) = d.json("POST", "/containers/create", Some(&bad));
+    assert_eq!(
+        (st, m["message"].as_str().unwrap()),
+        (400, "max-file cannot be less than 1")
+    );
+}
