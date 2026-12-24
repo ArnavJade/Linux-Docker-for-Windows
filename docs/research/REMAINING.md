@@ -105,6 +105,15 @@ of busybox 40 ms. One warm spare process per forking process hides the start: be
 - D8: other threads are not stopped during the snapshot, so it can be torn.
 - `-m 64m` fails for a shell pipeline: measure the commit of each process here too.
 
+**Tell of an exit early** (not begun; saves the 5 to 8 ms that Windows takes to end a process; only with `stress.sh` on Windows at hand):
+1. `exit_now`, after files, robust futexes and locks are let go, calls `proctab::set_exited` and then sets an event of that child.
+2. The parent's watcher waits for the event or the process, and takes the status from the table.
+3. Before that these must be gone: mutexes of file locks, `winlinux-use-*` events, sockets and ports, pipe ends held by blocked threads, the layer database.
+4. `Child::dead`, pidfds and `Tracee::dead` need the same signal; the child must publish its final times for rusage; `--pids-limit` still counts it.
+5. A crash or SIGKILL: the process handle, as now. The main risk is a thread blocked in `recv` that keeps a file open.
+
+Done in session 15: a fork child opens the image's layers when it first needs them, a spare while it waits; kinds of spares share the places.
+
 Baseline for progress: 10 `dpkg` calls in bash 0.67 s, 15 commands in sh 0.58 s.
 
 ## 5. Conformance runs (S6-03)
@@ -210,11 +219,14 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 **Processes, signals** (`B-process-signals.md`)
 - MAP_GROWSDOWN grows on a fault of guest code only: a system call buffer below the mapping is EFAULT.
 - setitimer(ITIMER_PROF) with many busy threads gives at most about 500 signals a second (Go uses per-thread
-  timers, which are right). kcmp is EPERM, also with --cap-add SYS_PTRACE.
+  timers, which are right). kcmp: inherited pipes, sockets and directories count as different.
+- futex_cmp_requeue01, fork14, fork09 and fcntl14 of LTP need forks below 5 ms. prctl10 needs CR4.TSD.
+- O_ASYNC on sockets does not tell of new data on top of unread data.
+- An orphan of a vfork can be reported to init before its parent is.
 - Robust futexes of a process whose engine crashed stay locked. Root can list /proc/PID/fd, maps and environ of other users without SYS_PTRACE.
 - B12 ptrace: done (D142), only on x86-64, without: hardware breakpoints (debug registers; gdb needs `set can-use-hw-watchpoints 0`), PTRACE_O_TRACESECCOMP,
   SYSEMU, per-thread tracers, Yama's PR_SET_PTRACER. PEEK of code shows our patched bytes; a step over `mov eax, N; syscall` is one step.
-- seccomp: filters apply to all threads, no TRACE or USER_NOTIF; no custom profiles; PR_GET_SECCOMP and `Seccomp:` say 0 under Docker's profile (D154).
+- seccomp: filters apply to all threads, no TRACE or USER_NOTIF.
 - D2 mprotect over several mappings is not atomic.
 - RLIMIT_STACK, MEMLOCK and RSS are only stored.
 
@@ -229,6 +241,8 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - sync/syncfs do nothing; behaviour at power loss was never tested (needs real hardware, D64).
 - No file capabilities. statx btime = mtime. Bind mounts have no xattrs.
 - Bind mounts: no symlinks, FIFOs, sockets or exec bit per file.
+- Renamed directories are followed by every process (`moves.rs`), but not renames on the host's side of a bind mount, nor more than 32 between two looks.
+- `winlinux run TAG`: forks load the image by its tag, so after a new pull of the tag during the run they see other layers. dockerd passes the id.
 - `plans/` and leftovers of crashes in `tmp/` are never deleted.
 
 **Terminal, capabilities, registry** (`E-F-tty-containment.md`)
@@ -236,7 +250,6 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
   end with the pty's line discipline used for the console (note 2.1.5).
 - pty: no flow control (TCOOFF), no ONOCR, BOTHER speeds read as 38400.
 - F3 capabilities: done but for CAP_NET_ADMIN's calls and a few others (table in note 2.3.3); every port is for everybody, as Docker sets it.
-  `no-new-privileges` and `docker exec --privileged` are not acted on.
 - F5 registry: done (D130). Left: a partial blob is not kept for the next pull; push sends layers of the same registry again.
 
 **dockerd:** list in `docs/S5-docker-api.md`, "Shortcuts".
