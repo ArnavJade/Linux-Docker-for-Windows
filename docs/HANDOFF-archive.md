@@ -2531,3 +2531,4 @@ earlier since D159 and the gate hit it. The queue's section now travels with the
 * LTP of `9519b1c`: 906, `3a56564`: 911 of 967. Agents' work of this session: renamed directories of the host (`moves.rs`), futexes shared by processes, start of signals and threads, O_ASYNC on pipes, timer overruns, kcmp, termio, remap_file_pages, protected_symlinks, exact CPU times (cycle counts), layers opened when needed,
   spares that share places, a double close of a standard handle.
 * clock_gettime04 (5 ms) and epoll_pwait03 are limits of time that a shared runner with three containers breaks now and then.
+* The two LTP tests that "hang" do not: `inotify09` is written to race for 150 s and `conformance.sh` ends every test at 60 s; `epoll01` forks once per combination, thousands of times, and a fork takes 25 ms here. Likewise fork14, fcntl14 and futex_cmp_requeue01 (1000 processes): only a faster fork helps [REMAINING 4].
