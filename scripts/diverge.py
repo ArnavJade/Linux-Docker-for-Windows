@@ -3,6 +3,7 @@
 
     scripts/diverge.py LINUX OURS [-n N] [-v]
     scripts/diverge.py --condense LINUX > FILE      what a comparison needs of it, some KB
+    scripts/diverge.py --files tests/record/*.gz    the files of /proc and /sys that they found
 
 LINUX: tests/record/NAME.gz of scripts/record.sh, or a trace (strace -f -X raw -y); OURS: another one, or the output of
 `winlinux run --strace` (it may hold the program's own output, too). In the order of our run:
@@ -199,7 +200,18 @@ def reference(path):
     return outcomes(A), [(chain(a), a.execs, a.end) for a in A]
 
 
+def files(paths):
+    seen = set()
+    for path in paths:
+        for (name, names, *_), known in reference(path)[0].items():
+            if "ok" in known and re.match("open|new|stat|access|faccess|readlink", name):
+                seen |= {n.rstrip("/") for n in names[:1] if re.match("/(proc|sys)/", n)}
+    print("\n".join(sorted(seen)))
+
+
 def main():
+    if sys.argv[1:2] == ["--files"]:
+        return files(sys.argv[2:])
     if sys.argv[1:2] == ["--condense"]:
         return condense(sys.argv[2])
     ap = argparse.ArgumentParser()

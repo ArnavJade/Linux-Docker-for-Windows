@@ -174,7 +174,11 @@ fn sysctl(key: &str, hostname: &[u8]) -> Option<String> {
             "net/ipv4/ip_unprivileged_port_start" => "0".into(),
             "net/ipv4/ping_group_range" => "0\t2147483647".into(),
             "net/ipv4/ip_forward" => "1".into(),
-            "net/ipv4/tcp_syncookies" => "1".into(),
+            "net/ipv4/tcp_syncookies" | "net/ipv4/tcp_timestamps" => "1".into(),
+            "net/ipv4/tcp_fastopen" => "1".into(),
+            "net/ipv4/conf/all/forwarding" | "net/ipv4/conf/default/forwarding" => "1".into(),
+            "net/ipv4/conf/eth0/forwarding" | "net/ipv4/conf/lo/forwarding" => "1".into(),
+            "kernel/task_delayacct" | "vm/zone_reclaim_mode" => "0".into(),
             "net/ipv4/tcp_fin_timeout" => "60".into(),
             "net/ipv4/tcp_keepalive_time" => "7200".into(),
             "net/ipv6/conf/all/disable_ipv6" => "0".into(),
@@ -185,6 +189,7 @@ fn sysctl(key: &str, hostname: &[u8]) -> Option<String> {
             "fs/pipe-user-pages-soft" => "16384".into(),
             "fs/pipe-user-pages-hard" => "0".into(),
             "fs/aio-max-nr" => "65536".into(),
+            "fs/aio-nr" => "0".into(), // shortcut: not counted
             "fs/mqueue/msg_max" | "fs/mqueue/msg_default" => "10".into(),
             "fs/mqueue/msgsize_max" | "fs/mqueue/msgsize_default" => "8192".into(),
             "fs/mqueue/queues_max" => "256".into(),
@@ -258,6 +263,14 @@ const SYSCTL_KEYS: &[&str] = &[
     "net/ipv4/ping_group_range",
     "net/ipv4/ip_forward",
     "net/ipv4/tcp_syncookies",
+    "net/ipv4/tcp_timestamps",
+    "net/ipv4/tcp_fastopen",
+    "net/ipv4/conf/all/forwarding",
+    "net/ipv4/conf/default/forwarding",
+    "net/ipv4/conf/eth0/forwarding",
+    "net/ipv4/conf/lo/forwarding",
+    "kernel/task_delayacct",
+    "vm/zone_reclaim_mode",
     "net/ipv4/tcp_fin_timeout",
     "net/ipv4/tcp_keepalive_time",
     "net/ipv6/conf/all/disable_ipv6",
@@ -273,6 +286,7 @@ const SYSCTL_KEYS: &[&str] = &[
     "fs/pipe-user-pages-soft",
     "fs/pipe-user-pages-hard",
     "fs/aio-max-nr",
+    "fs/aio-nr",
     "fs/inotify/max_user_watches",
     "fs/inotify/max_user_instances",
     "fs/inotify/max_queued_events",
@@ -422,8 +436,18 @@ pub fn sysfs(rest: &[&[u8]]) -> Option<VNode> {
     ] {
         add(format!("{node}/node0/{k}"), v);
     }
+    for at in ["kernel/mm".to_string(), format!("{node}/node0")] {
+        for (size, k) in [2048, 1048576].iter().flat_map(|s| HUGE.map(|k| (s, k))) {
+            add(format!("{at}/hugepages/hugepages-{size}kB/{k}"), "0\n");
+        }
+    }
+    let clock = "devices/system/clocksource/clocksource0";
+    add(format!("{clock}/current_clocksource"), "tsc\n");
+    add(format!("{clock}/available_clocksource"), "tsc\n");
     for dir in [
         "block/",
+        "bus/dax/devices/",
+        "bus/pci/devices/",
         "class/block/",
         "dev/block/",
         "dev/char/",
@@ -436,6 +460,10 @@ pub fn sysfs(rest: &[&[u8]]) -> Option<VNode> {
         ("enabled", "always madvise [never]\n"),
         ("defrag", "always defer defer+madvise madvise [never]\n"),
         ("hpage_pmd_size", "2097152\n"),
+        (
+            "shmem_enabled",
+            "always within_size advise [never] deny force\n",
+        ),
     ] {
         add(format!("{huge}/{k}"), v);
     }
@@ -465,6 +493,19 @@ pub fn sysfs(rest: &[&[u8]]) -> Option<VNode> {
     listing(&key, f.iter().map(|(k, _)| k.as_str()))
 }
 
+/// What there is of huge pages of each size: none.
+const HUGE: [&str; 5] = [
+    "nr_hugepages",
+    "free_hugepages",
+    "resv_hugepages",
+    "surplus_hugepages",
+    "nr_overcommit_hugepages",
+];
+
+/// Nobody ever waits here. shortcut: true of nothing, but a monitor is content.
+pub const PRESSURE: &str = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
+full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+
 /// Files of /proc itself that never change here.
 pub fn fixed(name: &[u8]) -> Option<&'static str> {
     Some(match name {
@@ -473,7 +514,9 @@ pub fn fixed(name: &[u8]) -> Option<&'static str> {
             "Character devices:\n  1 mem\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n\
              136 pts\n\nBlock devices:\n  8 sd\n"
         }
-        b"diskstats" | b"locks" | b"misc" | b"modules" => "",
+        // the last three as Docker masks them
+        b"diskstats" | b"locks" | b"misc" | b"modules" | b"interrupts" | b"keys"
+        | b"timer_list" => "",
         b"partitions" => "major minor  #blocks  name\n\n",
         b"swaps" => "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n",
         b"vmstat" => {
@@ -887,6 +930,26 @@ mod tests {
         assert!((btime - (now_secs() - uptime_secs() as i64)).abs() <= 1);
         let user: u64 = s.split_whitespace().nth(1).unwrap().parse().unwrap();
         assert!(user > 0);
+    }
+
+    /// The files of the kernel that images open on Linux are there (scylla ends without
+    /// fs/aio-nr). Lines with a `-` are of what we know to be missing.
+    #[test]
+    fn what_images_open() {
+        let list = include_str!("../../../tests/kernel-files.txt");
+        let lines = list.lines().filter(|l| !l.starts_with(['#', '-']));
+        let gone: Vec<&str> = lines
+            .filter(|path| {
+                let names: Vec<&[u8]> = path.split('/').skip(1).map(str::as_bytes).collect();
+                match names[..] {
+                    [b"proc", b"sys", ref r @ ..] => sys(r, b"h").is_none(),
+                    [b"sys", ref r @ ..] => sysfs(r).is_none(),
+                    [b"proc", name] => fixed(name).is_none(),
+                    _ => true,
+                }
+            })
+            .collect();
+        assert!(gone.is_empty(), "missing: {gone:#?}");
     }
 
     #[test]

@@ -70,6 +70,7 @@ procfs::tests::cpu_lists_and_masks
 procfs::tests::cpuinfo_and_stat_look_like_linux
 procfs::tests::net_tables_have_headers
 procfs::tests::sysctl_tree
+procfs::tests::what_images_open
 procself::tests::paths_and_modes
 proctab::tests::stat_line_has_52_fields
 pty::tests::canonical_editing_echo_and_eof

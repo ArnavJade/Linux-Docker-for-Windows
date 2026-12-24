@@ -108,7 +108,11 @@ pub fn call(p: &Process, nr: u64, a: &[u64; 6]) -> String {
 
 /// One write for each line: else those of several processes mix.
 pub fn line(p: &Process, text: &str) {
-    let line = format!("[strace {} {}] {text}\n", p.pid, crate::current_tid());
+    line_of(p, crate::current_tid(), text);
+}
+
+pub fn line_of(p: &Process, tid: u32, text: &str) {
+    let line = format!("[strace {} {tid}] {text}\n", p.pid);
     let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
 }
 

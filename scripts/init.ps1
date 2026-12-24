@@ -370,6 +370,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       Invoke-Expect 's5-curl-version' '"ApiVersion":"1.45"' { curl.exe -s --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:23750/v1.45/version }
       # PS 5.1 strips embedded double quotes from native args: send the JSON from a file
       $body = Join-Path $root '.harness/tmp/s5-create.json'
+      New-Item -ItemType Directory -Force .harness/tmp | Out-Null # with GATE_ONLY nobody else made it
       Set-Content -Path $body -Encoding ascii -Value '{"Image":"alpine:3.20","Cmd":["echo","curl-hi"]}'
       $cid = (curl.exe -s --retry 20 --retry-delay 1 --retry-connrefused -X POST -H 'Content-Type: application/json' --data-binary "@$body" http://127.0.0.1:23750/containers/create | ConvertFrom-Json).Id
       Invoke-Expect 's5-curl-run' 'curl-hi' { curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/start"; curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/wait"; curl.exe -s "http://127.0.0.1:23750/containers/$cid/logs?stdout=1" | Out-String }

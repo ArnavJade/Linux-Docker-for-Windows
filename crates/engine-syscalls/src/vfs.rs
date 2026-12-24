@@ -1362,6 +1362,10 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                         ("cmdline", 8),
                         ("devices", 8),
                         ("diskstats", 8),
+                        ("interrupts", 8),
+                        ("keys", 8),
+                        ("pressure", 4),
+                        ("timer_list", 8),
                         ("locks", 8),
                         ("misc", 8),
                         ("modules", 8),
@@ -1485,6 +1489,10 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"cgroups"] => VNode::File(crate::procfs::CGROUPS.as_bytes().to_vec()),
                 [b"sys", tail @ ..] => crate::procfs::sys(tail, &pi.hostname).ok_or(ENOENT)?,
                 [b"meminfo"] => VNode::File(meminfo()),
+                [b"pressure"] => dir(&[("cpu", 8), ("io", 8), ("memory", 8)]),
+                [b"pressure", b"cpu" | b"io" | b"memory"] => {
+                    VNode::File(crate::procfs::PRESSURE.into())
+                }
                 [b"uptime"] => VNode::File(crate::procfs::uptime()),
                 [b"version"] => {
                     VNode::File(b"Linux version 6.6.0-winlinux (winlinux) #1 SMP\n".to_vec())

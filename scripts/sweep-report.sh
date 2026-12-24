@@ -12,7 +12,7 @@ grep -v '^PASS' sweep-summary.txt | while read -r r n rest; do
   echo "## $r $n $rest"
   l=sweep-$n.log; [ "$r" = PULL-FAIL ] && l=sweep-$n.pull.log
   # where the calls first differ from those on Linux
-  [ ! -s sweep-$n.why ] || clean < sweep-$n.why | head -24
+  [ ! -s sweep-$n.why ] || clean < sweep-$n.why | head -60
   # what we do not implement, then what went wrong, then the end
   clean < "$l" | grep -E 'winlinux|not implemented|panicked' | sort | uniq -c | sort -rn | head -6
   clean < "$l" | grep -iE 'error|fatal|exception|cannot|denied|unsupported' | grep -v winlinux | head -6

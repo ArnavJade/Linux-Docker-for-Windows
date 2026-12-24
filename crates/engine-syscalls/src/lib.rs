@@ -824,7 +824,8 @@ impl Process {
         if self.strace {
             // the first program: no call of a guest's starts it
             let path = String::from_utf8_lossy(path);
-            strace::line(self, &format!("execve({path:?}) = 0 (exec)"));
+            // its first thread has the process's number, and is not this one yet
+            strace::line_of(self, self.pid, &format!("execve({path:?}) = 0 (exec)"));
         }
         self.execveat(engine_abi::flags::AT_FDCWD, path, argv, envp, 0)
     }
