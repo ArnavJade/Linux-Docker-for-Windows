@@ -692,7 +692,8 @@ fn families() {
     }
     for (family, proto) in [(2, 1), (17, 0x300)] {
         let raw = r(unsafe { socket(family, 3, proto) });
-        assert!(raw >= 0 || raw == -1, "raw socket: {raw}"); // EPERM
+        // EPERM, or a kernel without packet sockets
+        assert!(raw >= 0 || raw == -1 || family == 17 && raw == NOFAMILY, "raw socket: {raw}");
     }
     let any = Fd::new(DGRAM);
     ok(bind(&any, &[0; 16])); // AF_UNSPEC for 0.0.0.0

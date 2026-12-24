@@ -350,7 +350,7 @@ impl Block<'_> {
             convert(&mut self.a, RAX);
         }
         if fbits != 0 {
-            let scale = float_bits((2.0f64).powi(-(fbits as i32)), d);
+            let scale = float_bits(fp::pow2(-(fbits as i32)), d);
             self.a.imm(RCX, scale);
             self.a.movd_in(d, XMM1, RCX);
             self.a.sse(p, false, &[0x0F, 0x59], XMM0, XMM1);
@@ -391,11 +391,7 @@ impl Block<'_> {
             self.a.alu_imm(i.sf, CMP, RAX, 1);
             self.slow_if(OVERFLOW);
         } else {
-            let below = if i.sf {
-                (2.0f64).powi(63)
-            } else {
-                (2.0f64).powi(32)
-            };
+            let below = if i.sf { fp::pow2(63) } else { fp::pow2(32) };
             for (bound, cc) in [(-1.0, BE), (below, AE)] {
                 self.a.imm(RAX, float_bits(bound, d));
                 self.a.movd_in(d, XMM1, RAX);
