@@ -23,6 +23,10 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::ProcessStatus::{
+    K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 pub(crate) use mem::fixup;
 
@@ -560,18 +564,32 @@ impl Cache {
     }
 }
 
+const EXECUTABLE: u32 =
+    PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+/// May the page at `addr` be executed? VirtualQuery also measures how far its answer
+/// holds, page by page: most of a millisecond inside a large program. The working set
+/// answers for one page, which has to be in it.
 fn executable(addr: u64) -> bool {
-    // SAFETY: VirtualQuery reads the address map into a local.
+    if mem::load8(addr).is_err() {
+        return false;
+    }
+    // SAFETY: both calls only fill the local they get.
     unsafe {
+        let mut w: PSAPI_WORKING_SET_EX_INFORMATION = std::mem::zeroed();
+        w.VirtualAddress = addr as _;
+        let size = size_of_val(&w) as u32;
+        let asked = K32QueryWorkingSetEx(GetCurrentProcess(), (&raw mut w).cast(), size);
+        let flags = w.VirtualAttributes.Flags as u64;
+        // bit 0: the page is there; bits 4..15: its protection
+        if asked != 0 && flags & 1 != 0 {
+            return (flags >> 4) as u32 & 0x7ff & EXECUTABLE != 0;
+        }
+        // trimmed again, or a kind the working set does not list
         let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
         VirtualQuery(addr as _, &mut m, size_of_val(&m)) != 0
             && m.State == MEM_COMMIT
-            && m.Protect
-                & (PAGE_EXECUTE
-                    | PAGE_EXECUTE_READ
-                    | PAGE_EXECUTE_READWRITE
-                    | PAGE_EXECUTE_WRITECOPY)
-                != 0
+            && m.Protect & EXECUTABLE != 0
     }
 }
 

@@ -1181,6 +1181,33 @@ fn compiled_loops_can_be_interrupted() {
     }
 }
 
+#[test]
+fn only_executable_pages_are_run() {
+    super::activate();
+    crate::cpu::install_handler();
+    let mut page = Pages::new(4096, PAGE_READWRITE);
+    let protect = |to: u32| {
+        let mut old = 0;
+        // SAFETY: the page of this test.
+        assert!(unsafe { VirtualProtect(page.at as _, 4096, to, &mut old) } != 0);
+    };
+    for (how, may) in [
+        (PAGE_READWRITE, false),
+        (PAGE_EXECUTE_READ, true),
+        (PAGE_READONLY, false),
+        (PAGE_EXECUTE_READWRITE, true),
+        (PAGE_NOACCESS, false),
+    ] {
+        protect(how);
+        assert_eq!(super::executable(page.at + 8), may, "{how:#x}");
+    }
+    // and a page nobody has touched
+    protect(PAGE_READWRITE);
+    page.bytes()[0] = 0;
+    let fresh = Pages::new(4096, PAGE_EXECUTE_READ);
+    assert!(super::executable(fresh.at));
+}
+
 /// One thread changes a function over and over while another calls it: after ISB the caller
 /// runs code at least as new as the number it read before, and the blocks of the loop around
 /// the call, on the same page, stay.
