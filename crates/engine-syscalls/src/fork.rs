@@ -858,7 +858,7 @@ fn snapshot_memory<T: Write>(
             );
         }
         let flags = [v.write, v.exec, v.image].map(u64::from);
-        for x in [h as u64, v.ino, v.size].into_iter().chain(flags) {
+        for x in [h as u64, v.ino, v.id, v.size].into_iter().chain(flags) {
             o.u64(x)?;
         }
     }
@@ -1343,17 +1343,18 @@ pub fn child_main(
     let n = i.u64().map_err(e)?;
     let mut objs = Vec::new();
     for _ in 0..n {
-        let mut x = [0u64; 6];
+        let mut x = [0u64; 7];
         for v in x.iter_mut() {
             *v = i.u64().map_err(e)?;
         }
         objs.push(Arc::new(Object {
             handle: x[0] as usize,
             ino: x[1],
-            size: x[2],
-            write: x[3] != 0,
-            exec: x[4] != 0,
-            image: x[5] != 0,
+            id: x[2],
+            size: x[3],
+            write: x[4] != 0,
+            exec: x[5] != 0,
+            image: x[6] != 0,
         }));
     }
     let n = i.u64().map_err(e)?;
@@ -1707,7 +1708,7 @@ fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
 /// A child ended: hands its children on, records the status, wakes waiters, auto-reaps
 /// when SIGCHLD is SIG_IGN or SA_NOCLDWAIT, and raises SIGCHLD.
 fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
-    let uid = crate::proctab::get(ch.pid).map_or(0, |i| i.ruid);
+    let (uid, winpid) = crate::proctab::get(ch.pid).map_or((0, 0), |i| (i.ruid, i.winpid));
     if let Some(g) = crate::proctab::pgid_of(ch.pid) {
         ch.pgid.store(g, Ordering::Relaxed);
     }
@@ -1724,7 +1725,7 @@ fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
         let a = p.sig.lock().unwrap().actions[crate::signal::SIGCHLD as usize];
         ch.exit_sig == crate::signal::SIGCHLD && (a.handler == 1 || a.flags & SA_NOCLDWAIT != 0)
     };
-    crate::futex_shared::died(&p.hostname);
+    crate::futex_shared::died(&p.hostname, winpid);
     crate::sysvipc::gone(p, ch.pid);
     {
         let mut m = p.children.m.lock().unwrap();

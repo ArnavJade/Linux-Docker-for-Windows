@@ -1222,7 +1222,7 @@ impl Process {
         self.robust_exit();
         let ct = CLEAR_TID.get();
         if ct != 0 && guest::write_val(&self.mem, ct, &0u32).is_ok() {
-            let _ = self.futex.wake(ct, 1, !0);
+            sys::futex_wake(self, ct);
         }
         self.cred.gone(TID.get());
         self.threads.fetch_sub(1, Ordering::SeqCst);

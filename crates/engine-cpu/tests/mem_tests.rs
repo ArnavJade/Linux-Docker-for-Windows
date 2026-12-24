@@ -153,6 +153,7 @@ fn section(size: u64) -> Arc<Object> {
     Arc::new(Object {
         handle: h as usize,
         ino: 0,
+        id: 0,
         size,
         write: true,
         exec: false,
@@ -477,7 +478,7 @@ fn image_is_shown_until_written() {
     assert_eq!(all(at), [2, 3, 0, 5, 6, 7, 8]);
     m.protect(at, 7 * PAGE, PROT_READ | PROT_EXEC).unwrap();
     assert!(m.check(at, 7 * PAGE, PROT_READ) && !m.check(at, 1, PROT_WRITE));
-    assert_eq!(m.shared_offset(at), None);
+    assert!(m.shared_at(at).is_none());
     assert_eq!(m.vma_at(at).unwrap().1.end, at + 7 * PAGE, "one mapping");
     // writing takes the pages out of the file, and no others
     m.protect(at + 4 * PAGE, 2 * PAGE, RW).unwrap();

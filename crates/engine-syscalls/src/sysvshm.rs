@@ -272,6 +272,7 @@ pub fn shmat(p: &Process, id: i32, addr: u64, flags: u64) -> R<u64> {
     let obj = std::sync::Arc::new(engine_cpu::section::Object {
         handle: h as usize,
         ino: 0,
+        id: id as u64, // in every process, and no `new_id` is that small
         size,
         write: !ro,
         exec: true,

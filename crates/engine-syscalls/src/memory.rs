@@ -141,6 +141,7 @@ fn map_zero(p: &Process, at: At, len: u64, prot: u32, write: bool, name: &str) -
     let obj = Arc::new(Object {
         handle: crate::shm::anon_section(size)?,
         ino: 0,
+        id: engine_cpu::section::new_id(),
         size,
         write,
         exec: true,

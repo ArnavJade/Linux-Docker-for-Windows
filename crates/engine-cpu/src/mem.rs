@@ -1189,12 +1189,12 @@ impl GuestMemory {
         m.touch(addr, hi).is_ok()
     }
 
-    /// Offset of `addr` in its section, if it is MAP_SHARED memory. The same place has the
-    /// same offset in every process.
-    pub fn shared_offset(&self, addr: u64) -> Option<u64> {
+    /// What `addr` shows if it is MAP_SHARED memory, and the offset in it: the same for the
+    /// same place in every process.
+    pub fn shared_at(&self, addr: u64) -> Option<(Arc<Object>, u64)> {
         let m = self.inner.lock().unwrap();
         let (base, v) = m.view_at(addr).filter(|(_, v)| !v.obj.image)?;
-        Some(v.offset + (addr - base))
+        Some((v.obj.clone(), v.offset + (addr - base)))
     }
 
     pub fn vma_at(&self, addr: u64) -> Option<(u64, Vma)> {

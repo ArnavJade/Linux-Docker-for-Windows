@@ -3440,7 +3440,7 @@ fn clone3(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<Flow> {
 /// with FUTEX_OWNER_DIED and wakes a waiter of each (Linux: exit_robust_list).
 /// shortcut: not after SIGKILL from outside (TerminateProcess) and not on exec.
 pub fn robust_exit(p: &Process, tid: u32, head: u64) {
-    use crate::futex::{FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS};
+    use crate::futex::{Cross, FUTEX_OWNER_DIED, FUTEX_TID_MASK, FUTEX_WAITERS};
     let Ok([first, offset, pending]) = read_val::<[u64; 3]>(&p.mem, head) else {
         return;
     };
@@ -3459,7 +3459,11 @@ pub fn robust_exit(p: &Process, tid: u32, head: u64) {
             match word.compare_exchange(v, new, SeqCst, SeqCst) {
                 Ok(_) if v & FUTEX_WAITERS != 0 => {
                     p.futex.owner_died(addr);
-                    let _ = futex(p, [addr, 1, 1, 0, 0, 0]); // and in other processes
+                    if entry & 1 != 0 {
+                        Cross::wake_pi(cross(p, addr));
+                    } else {
+                        futex_wake(p, addr); // and in other processes
+                    }
                     return Ok(());
                 }
                 Ok(_) => return Ok(()),
@@ -3469,7 +3473,7 @@ pub fn robust_exit(p: &Process, tid: u32, head: u64) {
         // it had released the lock but not woken anybody yet
         if pending && entry & 1 == 0 && v == 0 {
             p.futex.owner_died(addr);
-            let _ = futex(p, [addr, 1, 1, 0, 0, 0]);
+            futex_wake(p, addr);
         }
         Ok(())
     };
@@ -3488,6 +3492,25 @@ pub fn robust_exit(p: &Process, tid: u32, head: u64) {
     if pending != 0 {
         let _ = died(pending, true);
     }
+}
+
+/// The word at `addr` as other processes see it, if it is in shared memory.
+fn cross(p: &Process, addr: u64) -> Option<crate::futex::Cross> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let (o, offset) = p.mem.shared_at(addr)?;
+    let mut h = DefaultHasher::new(); // the same in every process
+    (o.ino, o.id, offset).hash(&mut h);
+    Some(crate::futex::Cross {
+        table: crate::futex_shared::table(&p.hostname),
+        // the table's other users have keys without the top bit
+        key: 1 << 63 | h.finish() >> 2,
+        outside: o.ino != 0,
+    })
+}
+
+/// FUTEX_WAKE for one waiter of `addr`.
+pub fn futex_wake(p: &Process, addr: u64) {
+    let _ = futex(p, [addr, 1, 1, 0, 0, 0]);
 }
 
 fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
@@ -3524,11 +3547,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         Ok(Some(std::time::Instant::now() + t.saturating_sub(now)))
     };
     // Shared mapping without FUTEX_PRIVATE_FLAG: waiters and wakers in other processes.
-    let shared = |addr: u64| -> Option<Cross> {
-        let offset = p.mem.shared_offset(addr).filter(|_| !private)?;
-        let table = crate::futex_shared::table(&p.hostname);
-        Some(Cross { table, offset })
-    };
+    let shared = |addr: u64| cross(p, addr).filter(|_| !private);
     // Second futex word at a[4] (requeue, wake_op, requeue_pi), checked writable.
     let word2 = || -> R<&AtomicU32> {
         if a[4] & 3 != 0 {
@@ -3578,7 +3597,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
                 return Err(EINVAL);
             }
             let n = p.futex.wake(queue(addr), val, bitset)?;
-            ok(Cross::wake_more(shared(addr), n, val.max(1)))
+            ok(Cross::wake_more(shared(addr), n, val.max(1), bitset))
         }
         3 | 4 => {
             word2()?;
@@ -3593,9 +3612,10 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         5 => {
             let n2 = a[3] as u32;
             let (q, q2) = (queue(addr), queue(a[4]));
-            let n = (p.futex).wake_op(q, val, q2, word2()?, n2, a[5] as u32)?;
-            let n = Cross::wake_more(shared(addr), n, val.saturating_add(n2));
-            ok(Cross::wake_more(shared(a[4]), n, val.saturating_add(n2)))
+            let (n, more) = (p.futex).wake_op(q, val, q2, word2()?, n2, a[5] as u32)?;
+            let n = Cross::wake_more(shared(addr), n, val.max(1), !0);
+            let more = more.map(|m| Cross::wake_more(shared(a[4]), m, n2.max(1), !0));
+            ok(n + more.unwrap_or(0))
         }
         // LOCK_PI (absolute CLOCK_REALTIME timeout), TRYLOCK_PI, LOCK_PI2 (clock per flag)
         6 | 8 | 13 => {
@@ -3614,7 +3634,7 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         }
         7 => {
             p.futex.unlock_pi(queue(addr), word)?;
-            Cross::wake_more(shared(addr), 0, 1);
+            Cross::wake_pi(shared(addr));
             ok(0)
         }
         // FUTEX_WAIT_REQUEUE_PI: wait on the condvar word, then take the PI mutex.
@@ -3648,7 +3668,8 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
             word2()?;
             let n = 1u32.saturating_add(a[3] as u32);
             let cmp = Some((word, a[5] as u32));
-            ok(p.futex.requeue(queue(addr), cmp, n, queue(a[4]), 0)?)
+            let woke = p.futex.requeue(queue(addr), cmp, n, queue(a[4]), 0)?;
+            ok(Cross::wake_more(shared(addr), woke, n, !0))
         }
         _ => Err(ENOSYS),
     }
