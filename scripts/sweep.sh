@@ -177,12 +177,16 @@ tarantool|40|^t-3$|tarantool/tarantool:3||echo 'print("t-" .. (1+2)) os.exit(0)'
 flink|120|"taskmanagers"|flink:1.20||@8081 /overview jobmanager
 spark|180|^Pi is roughly 3|apache/spark:3.5.3||/opt/spark/bin/run-example SparkPi 2
 tensorflow|180|^tf-6$|tensorflow/tensorflow:2.18.0||python -c 'import tensorflow as tf; print("tf-%d" % tf.reduce_sum(tf.ones([2,3])))'
-mssql|240|^ *3 *$|mcr.microsoft.com/mssql/server:2022-latest|-e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Passw0rd_x1|(/opt/mssql/bin/sqlservr >/tmp/l 2>&1 &); for i in $(seq 100); do sleep 2; /opt/mssql-tools18/bin/sqlcmd -C -S 127.0.0.1 -U sa -P Passw0rd_x1 -h -1 -Q 'set nocount on; select 1+2' && break; done; tail -5 /tmp/l
+mssql|240|^ *3 *$|mcr.microsoft.com/mssql/server:2022-latest|-e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Passw0rd_x1|/opt/mssql/bin/sqlservr >/tmp/l 2>&1 & for i in $(seq 100); do sleep 2; kill -0 $! 2>/dev/null || break; /opt/mssql-tools18/bin/sqlcmd -C -l 2 -S 127.0.0.1 -U sa -P Passw0rd_x1 -h -1 -Q "set nocount on; select 1+2" && break; done; tail -5 /tmp/l
 activemq|90|^HTTP/1.1 [24]0[01]|apache/activemq-classic:6.1.4||@8161 /
 nocodb|150|^HTTP/1.1 200|nocodb/nocodb:0.258.0||@8080 /api/v1/health
 trino|240|"starting":false|trinodb/trino:467||@8080 /v1/info
 adguard|40|AdGuard Home|adguard/adguardhome:v0.107.55||@3000 /install.html
 rstudio|90|RStudio|rocker/rstudio:4.4.2|-e DISABLE_AUTH=true|@8787 /
+jfwx|150|^HTTP/1.1 200|jellyfin/jellyfin:10.10.3|-e DOTNET_EnableWriteXorExecute=0|@8096 /health
+jftc|150|^HTTP/1.1 200|jellyfin/jellyfin:10.10.3|-e DOTNET_TieredCompilation=0|@8096 /health
+jfgc|150|^HTTP/1.1 200|jellyfin/jellyfin:10.10.3|-e DOTNET_gcConcurrent=0|@8096 /health
+jfrtr|150|^HTTP/1.1 200|jellyfin/jellyfin:10.10.3|-e DOTNET_ReadyToRun=0|@8096 /health
 T
 }
 

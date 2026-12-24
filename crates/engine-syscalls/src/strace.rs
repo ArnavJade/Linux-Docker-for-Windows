@@ -52,7 +52,25 @@ fn count(nr: u64) -> usize {
 }
 
 fn quoted(p: &Process, at: u64) -> Option<String> {
-    let mut b = guest::cstr(&p.mem, at, 4096).ok()?;
+    Some(quote(guest::cstr(&p.mem, at, 4096).ok()?))
+}
+
+/// What a program says on its stdout or stderr: its reason to end is often there.
+fn said(p: &Process, nr: u64, a: &[u64; 6]) -> Option<String> {
+    let (at, len) = match nr {
+        1 if a[0] <= 2 => (a[1], a[2]),
+        // writev: the first part that is not empty
+        20 if a[0] <= 2 => (0..a[2].min(8))
+            .filter_map(|i| guest::read_val::<(u64, u64)>(&p.mem, a[1] + i * 16).ok())
+            .find(|v| v.1 > 0)?,
+        _ => return None,
+    };
+    let mut b = vec![0; len.min(MAX as u64 + 1) as usize];
+    guest::read(&p.mem, at, &mut b).ok()?;
+    Some(quote(b))
+}
+
+fn quote(mut b: Vec<u8>) -> String {
     let more = b.len() > MAX;
     b.truncate(MAX);
     let mut s = String::from("\"");
@@ -64,7 +82,7 @@ fn quoted(p: &Process, at: u64) -> Option<String> {
         }
     }
     s.push_str(if more { "\"..." } else { "\"" });
-    Some(s)
+    s
 }
 
 /// May this process trace another call? `WINLINUX_STRACE_MAX`: so many each, for programs that
@@ -88,6 +106,10 @@ pub fn call(p: &Process, nr: u64, a: &[u64; 6]) -> String {
         s.push_str(if i > 0 { ", " } else { "" });
         if paths(nr).contains(&i)
             && let Some(q) = quoted(p, *v)
+        {
+            s.push_str(&q);
+        } else if i == 1
+            && let Some(q) = said(p, nr, a)
         {
             s.push_str(&q);
         } else if i == 0 && has_fd(nr) {

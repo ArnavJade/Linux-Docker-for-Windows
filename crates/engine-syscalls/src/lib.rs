@@ -1512,16 +1512,7 @@ impl Process {
                         continue; // guest handler (SIGSEGV-based runtimes: JVM, Go, wasm)
                     }
 
-                    let vma = |a: u64| {
-                        self.mem
-                            .vma_at(a)
-                            .map(|(s, v)| {
-                                // offset in the file, so that it can be looked up there
-                                let off = v.backing.as_ref().map_or(0, |b| b.offset);
-                                format!("{} +{:#x}", v.name, a - s + off)
-                            })
-                            .unwrap_or_else(|| "unmapped".into())
-                    };
+                    let vma = |a| self.place_of(a).unwrap_or_else(|| "unmapped".into());
                     if engine_cpu::a64::active()
                         && code == 0xC000_001D
                         && let Ok(i) = guest::read_val::<u32>(&self.mem, rip)
@@ -1538,10 +1529,59 @@ impl Process {
                         vma(rip),
                         TID.get()
                     );
+                    if std::env::var_os("WINLINUX_WARN").is_some() {
+                        eprint!("{}", self.post_mortem(ctx));
+                    }
                     return ThreadEnd::Group(Exit::Signal(sig as i32));
                 }
             }
         }
+    }
+}
+
+impl Process {
+    /// `FILE +OFFSET`, with the offset in the file (not the address that objdump shows).
+    fn place_of(&self, a: u64) -> Option<String> {
+        let (s, v) = self.mem.vma_at(a)?;
+        let off = v.backing.as_ref().map_or(0, |b| b.offset);
+        Some(format!("{} +{:#x}", v.name, a - s + off))
+    }
+
+    /// What a debugger would show first of a thread that is about to end with its process:
+    /// its registers, and who called.
+    fn post_mortem(&self, ctx: &ThreadCtx) -> String {
+        use std::fmt::Write;
+        let r = &ctx.regs;
+        let mut s = format!(
+            "winlinux:   rax {:x} rbx {:x} rcx {:x} rdx {:x} rsi {:x} rdi {:x} rbp {:x} rsp {:x}\n\
+             winlinux:   r8 {:x} r9 {:x} r10 {:x} r11 {:x} r12 {:x} r13 {:x} r14 {:x} r15 {:x}\n",
+            r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp, //
+            r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15
+        );
+        let word = |a: u64| guest::read_val::<u64>(&self.mem, a).ok();
+        let mut by_frame = Vec::new();
+        let mut fp = r.rbp;
+        while by_frame.len() < 32
+            && fp >= r.rsp
+            && let (Some(up), Some(ret)) = (word(fp), word(fp.wrapping_add(8)))
+        {
+            by_frame.push(ret);
+            if up <= fp {
+                break;
+            }
+            fp = up;
+        }
+        // code without frame pointers: what on the stack looks like a way back
+        let code = |a: u64| self.mem.vma_at(a).is_some_and(|(_, v)| v.prot & PROT_EXEC != 0);
+        let on_stack = (0..512).filter_map(|i| word(r.rsp.wrapping_add(i * 8)));
+        let on_stack: Vec<u64> = on_stack.filter(|&a| code(a)).take(24).collect();
+        for (what, list) in [("called from", by_frame), ("on the stack", on_stack)] {
+            for a in list {
+                let place = self.place_of(a).unwrap_or_else(|| "unmapped".into());
+                _ = writeln!(s, "winlinux:   {what} {a:#x} [{place}]");
+            }
+        }
+        s
     }
 }
 
