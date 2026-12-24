@@ -1,7 +1,7 @@
 //! One table per instruction group: an instruction word (from the assembler), the inputs
 //! and what the Arm ARM says comes out.
 use super::decode::{self, Insn, Op, ZR, decode, mode};
-use super::{Cache, Regs, State, exec, jit};
+use super::{Cache, Regs, State, exec, fp, jit};
 use crate::backend::CpuStopReason;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -868,7 +868,7 @@ const COMPILED: &[Op] = &[
     Op::LoadLit,
     Op::SubsImmB,
     Op::SubsRegB,
-    // and these go through `exec` from compiled code
+    // and these leave it, or go through `exec`
     Op::Svc,
     Op::Brk,
     Op::Undef,
@@ -1181,6 +1181,80 @@ fn compiled_loops_can_be_interrupted() {
     }
 }
 
+#[test]
+fn only_executable_pages_are_run() {
+    super::activate();
+    crate::cpu::install_handler();
+    let mut page = Pages::new(4096, PAGE_READWRITE);
+    let protect = |to: u32| {
+        let mut old = 0;
+        // SAFETY: the page of this test.
+        assert!(unsafe { VirtualProtect(page.at as _, 4096, to, &mut old) } != 0);
+    };
+    for (how, may) in [
+        (PAGE_READWRITE, false),
+        (PAGE_EXECUTE_READ, true),
+        (PAGE_READONLY, false),
+        (PAGE_EXECUTE_READWRITE, true),
+        (PAGE_NOACCESS, false),
+    ] {
+        protect(how);
+        assert_eq!(super::executable(page.at + 8), may, "{how:#x}");
+    }
+    // and a page nobody has touched
+    protect(PAGE_READWRITE);
+    page.bytes()[0] = 0;
+    let fresh = Pages::new(4096, PAGE_EXECUTE_READ);
+    assert!(super::executable(fresh.at));
+}
+
+/// One thread changes a function over and over while another calls it: after ISB the caller
+/// runs code at least as new as the number it read before, and the blocks of the loop around
+/// the call, on the same page, stay.
+#[test]
+fn code_changed_by_another_thread() {
+    const LAST: u32 = 2000;
+    let mut words = vec![
+        0x88df_fca6, // ldar w6, [x5]
+        0xd503_3fdf, // isb
+        0x9400_000e, // bl f
+        0x6b06_001f, // cmp w0, w6
+        0x5400_0083, // b.lo fail
+        0x6b07_00df, // cmp w6, w7
+        0x54ff_ff41, // b.ne loop
+        0xd400_0001, // svc #0
+        0x9280_0000, // fail: mov x0, #-1
+        0xd400_0001, // svc #0
+    ];
+    words.resize(16, 0);
+    words.extend([0x5280_0000, 0xd65f_03c0]); // f: mov w0, #0; ret
+    for compile in [false, true] {
+        let flag = std::sync::atomic::AtomicU32::new(0);
+        let (code, mut s, mut cache) = program(&words, &[(7, LAST as u64)], compile);
+        s.regs.x[5] = flag.as_ptr() as u64;
+        let f = code.at + 0x40;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for k in 1..=LAST {
+                    // SAFETY: the first word of f, in the page of `code`.
+                    let insn = unsafe { &*(f as *const std::sync::atomic::AtomicU32) };
+                    insn.store(0x5280_0000 | k << 5, Ordering::SeqCst); // mov w0, #k
+                    super::invalidate(f, 64);
+                    flag.store(k, Ordering::SeqCst);
+                    for _ in 0..1000 {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            let stop = super::blocks(&mut s, &mut cache);
+            assert!(matches!(stop, CpuStopReason::Syscall { .. }), "{stop:?}");
+        });
+        assert_eq!(s.regs.x[0], LAST as u64, "compile {compile}");
+        let around = cache.map[&code.at];
+        assert_eq!(cache.blocks[around as usize].code != 0, compile);
+    }
+}
+
 /// A full buffer says so, and is as good as new after `clear`.
 #[test]
 fn compiled_code_is_thrown_away_when_full() {
@@ -1200,4 +1274,316 @@ fn compiled_code_is_thrown_away_when_full() {
         None
     );
     assert_eq!((r.x[0], r.pc), (64, pc + 0x100));
+}
+
+/// Registers and their fields, to vary in a form.
+const RD_RN: u32 = 0x3ff;
+const RD_RN_RM: u32 = 0x001f_03ff;
+const Q: u32 = 1 << 30;
+const U: u32 = 1 << 29;
+const SF: u32 = 1 << 31;
+/// ptype of scalar FP: single or double.
+const D: u32 = 1 << 22;
+const SIZE: u32 = 3 << 22;
+const VEC: u32 = Q | SIZE | RD_RN_RM;
+
+/// Every instruction that jit/*.rs has a form for: a word and the bits to vary in it.
+#[rustfmt::skip]
+const FORMS: &[(&str, u32, u32)] = &[
+    ("fmul", 0x1e20_0800, D | RD_RN_RM), ("fdiv", 0x1e20_1800, D | RD_RN_RM),
+    ("fadd", 0x1e20_2800, D | RD_RN_RM), ("fsub", 0x1e20_3800, D | RD_RN_RM),
+    ("fmax", 0x1e20_4800, D | RD_RN_RM), ("fmin", 0x1e20_5800, D | RD_RN_RM),
+    ("fmaxnm", 0x1e20_6800, D | RD_RN_RM), ("fminnm", 0x1e20_7800, D | RD_RN_RM),
+    ("fnmul", 0x1e20_8800, D | RD_RN_RM),
+    ("fmov", 0x1e20_4000, D | RD_RN), ("fabs", 0x1e20_c000, D | RD_RN),
+    ("fneg", 0x1e21_4000, D | RD_RN), ("fsqrt", 0x1e21_c000, D | RD_RN),
+    ("fcvt s,d", 0x1e62_4000, RD_RN), ("fcvt d,s", 0x1e22_c000, RD_RN),
+    ("frintn", 0x1e24_4000, D | RD_RN), ("frintp", 0x1e24_c000, D | RD_RN),
+    ("frintm", 0x1e25_4000, D | RD_RN), ("frintz", 0x1e25_c000, D | RD_RN),
+    ("frintx", 0x1e27_4000, D | RD_RN), ("frinti", 0x1e27_c000, D | RD_RN),
+    ("fcsel", 0x1e20_0c00, D | RD_RN_RM | 0xf000),
+    ("fccmp", 0x1e20_0400, D | 0x001f_03e0 | 0xf01f),
+    ("fcmp", 0x1e20_2000, D | 0x001f_03e0 | 0x10), ("fcmp #0", 0x1e20_2008, D | 0x3e0 | 0x10),
+    ("fmov #", 0x1e20_1000, D | 0x001f_e01f),
+    ("fmadd", 0x1f00_0000, D | 0x003f_ffff),
+    ("scvtf", 0x1e22_0000, SF | D | RD_RN), ("ucvtf", 0x1e23_0000, SF | D | RD_RN),
+    ("cvtf fixed", 0x1e02_0000, SF | D | 0x0001_fc00 | RD_RN),
+    ("fcvtns", 0x1e20_0000, SF | D | RD_RN), ("fcvtnu", 0x1e21_0000, SF | D | RD_RN),
+    ("fcvtps", 0x1e28_0000, SF | D | RD_RN), ("fcvtpu", 0x1e29_0000, SF | D | RD_RN),
+    ("fcvtms", 0x1e30_0000, SF | D | RD_RN), ("fcvtmu", 0x1e31_0000, SF | D | RD_RN),
+    ("fcvtzs", 0x1e38_0000, SF | D | RD_RN), ("fcvtzu", 0x1e39_0000, SF | D | RD_RN),
+    ("fmov w,s", 0x1e26_0000, RD_RN), ("fmov s,w", 0x1e27_0000, RD_RN),
+    ("fmov x,d", 0x9e66_0000, RD_RN), ("fmov d,x", 0x9e67_0000, RD_RN),
+    ("fmov x,v1", 0x9eae_0000, RD_RN), ("fmov v1,x", 0x9eaf_0000, RD_RN),
+    ("udiv", 0x1ac0_0800, SF | RD_RN_RM), ("sdiv", 0x1ac0_0c00, SF | RD_RN_RM),
+    ("rbit", 0x5ac0_0000, SF | RD_RN), ("rev16", 0x5ac0_0400, SF | RD_RN),
+    ("rev32", 0x5ac0_0800, SF | RD_RN), ("rev64", 0xdac0_0c00, RD_RN),
+    ("clz", 0x5ac0_1000, SF | RD_RN),
+    ("dc zva", 0xd50b_7420, 0x1f), ("clrex", 0xd503_3f5f, 0),
+    ("ldar", 0x08df_fc00, 3 << 30 | RD_RN), ("stlr", 0x089f_fc00, 3 << 30 | RD_RN),
+    ("ldxr", 0x085f_7c00, 3 << 30 | 0x8000 | RD_RN),
+    ("stxr", 0x0800_7c00, 3 << 30 | 0x8000 | RD_RN_RM),
+    ("logical", 0x0e20_1c00, VEC | U), ("cmgt", 0x0e20_3400, VEC | U),
+    ("cmge", 0x0e20_3c00, VEC | U), ("add sub", 0x0e20_8400, VEC | U),
+    ("cmtst cmeq", 0x0e20_8c00, VEC | U), ("max", 0x0e20_6400, VEC | U),
+    ("min", 0x0e20_6c00, VEC | U), ("mul", 0x0e20_9c00, VEC),
+    ("maxp", 0x0e20_a400, VEC | U), ("minp", 0x0e20_ac00, VEC | U),
+    ("addp", 0x0e20_bc00, VEC),
+    ("add sub d", 0x5ee0_8400, U | RD_RN_RM), ("cmeq d", 0x5ee0_8c00, U | RD_RN_RM),
+    ("cmgt d", 0x5ee0_3400, U | RD_RN_RM), ("cmge d", 0x5ee0_3c00, U | RD_RN_RM),
+    ("rev64 v", 0x0e20_0800, Q | SIZE | U | RD_RN), ("rev16 v", 0x0e20_1800, Q | SIZE | RD_RN),
+    ("not", 0x2e20_5800, Q | RD_RN),
+    ("cmgt0 cmge0", 0x0e20_8800, Q | SIZE | U | RD_RN),
+    ("cmeq0 cmle0", 0x0e20_9800, Q | SIZE | U | RD_RN),
+    ("cmlt0", 0x0e20_a800, Q | SIZE | RD_RN), ("abs neg", 0x0e20_b800, Q | SIZE | U | RD_RN),
+    ("cmp0 d", 0x5ee0_9800, U | RD_RN), ("abs neg d", 0x5ee0_b800, U | RD_RN),
+    ("xtn", 0x0e21_2800, Q | SIZE | RD_RN),
+    ("dup element", 0x0e00_0400, Q | 0x001f_0000 | RD_RN),
+    ("dup general", 0x0e00_0c00, Q | 0x001f_0000 | RD_RN),
+    ("ins general", 0x4e00_1c00, 0x001f_0000 | RD_RN),
+    ("ins element", 0x6e00_0400, 0x001f_7800 | RD_RN),
+    ("smov", 0x0e00_2c00, Q | 0x001f_0000 | RD_RN), ("umov", 0x0e00_3c00, Q | 0x001f_0000 | RD_RN),
+    ("dup scalar", 0x5e00_0400, 0x001f_0000 | RD_RN),
+    ("uzp1", 0x0e00_1800, VEC), ("uzp2", 0x0e00_5800, VEC),
+    ("zip1", 0x0e00_3800, VEC), ("zip2", 0x0e00_7800, VEC),
+    ("ext", 0x2e00_0000, Q | RD_RN_RM | 0x7800), ("tbl", 0x0e00_0000, Q | RD_RN_RM),
+    ("movi", 0x0f00_0400, Q | U | 0x0007_f3ff),
+    ("sshr", 0x0f00_0400, Q | U | 0x007f_0000 | RD_RN),
+    ("ssra", 0x0f00_1400, Q | U | 0x007f_0000 | RD_RN),
+    ("shl", 0x0f00_5400, Q | 0x007f_0000 | RD_RN),
+    ("shrn", 0x0f00_8400, Q | 0x007f_0000 | RD_RN),
+    ("sshll", 0x0f00_a400, Q | U | 0x007f_0000 | RD_RN),
+    ("shr d", 0x5f40_0400, U | 0x003f_0000 | RD_RN), ("shl d", 0x5f40_5400, 0x003f_0000 | RD_RN),
+    ("ld1 st1", 0x0c00_0000, Q | 0x0040_fc00 | RD_RN),
+    ("ld1 st1 post", 0x0c80_0000, Q | 0x005f_fc00 | RD_RN),
+    ("ld1 lane", 0x0d00_0000, Q | 0x0060_fc00 | RD_RN),
+    ("ld1 lane post", 0x0d80_0000, Q | 0x007f_fc00 | RD_RN),
+];
+
+/// Bits that floating point treats apart, and whole numbers near the ends of the integers.
+fn special(rng: &mut Rng, d: bool) -> u64 {
+    const NUMBERS: [f64; 22] = [
+        0.0,
+        1.0,
+        0.5,
+        1.5,
+        2.5,
+        3.0,
+        7.25,
+        100.0,
+        1e10,
+        1e300,
+        1e-300,
+        2147483647.0,
+        2147483647.5,
+        2147483648.0,
+        2147483648.5,
+        4294967295.5,
+        4294967296.0,
+        9223372036854775807.0,
+        18446744073709551615.0,
+        2147483649.0,
+        1e-40,
+        f64::INFINITY,
+    ];
+    let sign = (rng.next() & 1) << if d { 63 } else { 31 };
+    let pick = rng.next();
+    let v = match pick % 6 {
+        0 => {
+            let n = NUMBERS[rng.next() as usize % NUMBERS.len()];
+            if d {
+                n.to_bits()
+            } else {
+                (n as f32).to_bits() as u64
+            }
+        }
+        // NaNs, quiet and signalling, with a payload
+        1 if d => 0x7ff0_0000_0000_0000 | (rng.next() & 0x000f_ffff_ffff_ffff) | 1,
+        1 => 0x7f80_0000 | (rng.next() & 0x007f_ffff) | 1,
+        // denormals
+        2 if d => rng.next() & 0x000f_ffff_ffff_ffff,
+        2 => rng.next() & 0x007f_ffff,
+        3 => {
+            let n = (rng.next() % 64) as f64 / 8.0;
+            if d {
+                n.to_bits()
+            } else {
+                (n as f32).to_bits() as u64
+            }
+        }
+        _ => rng.next() & if d { !0 } else { 0xffff_ffff },
+    };
+    if pick % 6 < 4 { v ^ sign } else { v }
+}
+
+#[test]
+fn compiled_forms_do_what_the_interpreter_does() {
+    super::activate();
+    crate::cpu::install_handler();
+    let host = super::mxcsr_get();
+    let mut pages = Pages::new(1 << 13, PAGE_READWRITE);
+    let mut jit = jit::Jit::new().unwrap();
+    let kick = AtomicBool::new(false);
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut bad = Vec::new();
+    for &(name, base, vary) in FORMS {
+        let mut native = 0;
+        for _ in 0..if vary == 0 { 100 } else { 3000 } {
+            let word = base | (rng.next() as u32 & vary);
+            let insn = decode::decode(word);
+            if insn.op == Op::Undef {
+                continue;
+            }
+            let block = [insn];
+            let mut r = Regs::default();
+            for k in (0..32).chain([33]) {
+                r.x[k] = match rng.next() % 4 {
+                    0 => special(&mut rng, true),
+                    1 => special(&mut rng, false),
+                    _ => rng.value(),
+                };
+            }
+            for v in &mut r.v {
+                let lane = |rng: &mut Rng| match rng.next() % 4 {
+                    0 => special(rng, true),
+                    1 => special(rng, false) | special(rng, false) << 32,
+                    2 => rng.value(),
+                    // bytes that are often equal or at an end
+                    _ => (0..8).fold(0, |a, k| {
+                        a | [0, 1, 0x7f, 0x80, 0xff, 0x10][rng.next() as usize % 6] << (8 * k)
+                    }),
+                };
+                *v = lane(&mut rng) as u128 | (lane(&mut rng) as u128) << 64;
+            }
+            // often equal operands, for the comparisons and the zeros of min and max
+            if rng.next().is_multiple_of(8) {
+                r.v[(word >> 16 & 31) as usize] = r.v[(word >> 5 & 31) as usize];
+            }
+            r.nzcv = rng.next() as u32 & 15;
+            // rounding mode, default NaN, flush to zero
+            r.fpcr = (rng.next() as u32 & 0x1f) << 22 & 0x07c0_0000;
+            let pc = 0x40_0000 + (rng.next() % 0x1000) * 4;
+            // an address for what reaches memory, some near the end of a page or of all
+            let mut at = pages.at + 64 + rng.next() % (pages.len as u64 - 256);
+            if rng.next().is_multiple_of(4) {
+                let end = [4096, pages.len as u64][rng.next() as usize % 2];
+                at = pages.at + end - rng.next() % 80;
+            }
+            if rng.next().is_multiple_of(2) {
+                at &= !15;
+            }
+            let memory = matches!(
+                insn.op,
+                Op::Ldar | Op::Stlr | Op::Ldxr | Op::Stxr | Op::SimdMulti | Op::SimdSingle
+            );
+            if memory || insn.op == Op::DcZva {
+                r.x[(if insn.op == Op::DcZva {
+                    word & 31
+                } else {
+                    word >> 5 & 31
+                }) as usize] = at;
+            }
+            for b in pages.bytes().chunks_mut(8) {
+                b.copy_from_slice(&rng.next().to_le_bytes());
+            }
+            // a monitor that is open, or set on this address or another
+            if insn.op == Op::Stxr && !rng.next().is_multiple_of(4) {
+                r.excl_addr = at + if rng.next().is_multiple_of(8) { 8 } else { 0 };
+                r.excl_len = if rng.next().is_multiple_of(8) {
+                    4
+                } else {
+                    insn.size as u32
+                };
+                let off = (at - pages.at) as usize;
+                if off + 8 <= pages.len && !rng.next().is_multiple_of(4) {
+                    let mut b = [0; 8];
+                    b[..insn.size as usize]
+                        .copy_from_slice(&pages.bytes()[off..off + insn.size as usize]);
+                    r.excl_val = u64::from_le_bytes(b) as u128;
+                }
+            }
+            let before = pages.bytes().to_vec();
+            let fpcr = r.fpcr;
+            let flags = |r: &mut Regs| {
+                r.fpsr |= fp::flags_of(super::mxcsr_get());
+                super::mxcsr_set(host);
+            };
+
+            let mut one = r.clone();
+            super::mxcsr_set(fp::mxcsr(fpcr));
+            let stop_one = super::one_block(&mut one, &block, pc);
+            flags(&mut one);
+            let after = pages.bytes().to_vec();
+            pages.bytes().copy_from_slice(&before);
+
+            jit.clear();
+            let helped = jit::HELPED.get();
+            let code = jit.compile(&block, pc).unwrap();
+            native += (jit::HELPED.get() == helped) as u32;
+            let mut two = r.clone();
+            super::mxcsr_set(fp::mxcsr(fpcr));
+            let changes = super::CHANGES.load(Ordering::SeqCst);
+            let stop_two = jit.run(&mut two, &kick, changes, pc, code);
+            flags(&mut two);
+
+            let same = stop_one == stop_two
+                && one.save() == two.save()
+                && (one.excl_addr, one.excl_len, one.excl_val)
+                    == (two.excl_addr, two.excl_len, two.excl_val)
+                && after == pages.bytes();
+            if !same {
+                let (rn, rm, rd) = (word >> 5 & 31, word >> 16 & 31, word & 31);
+                let regs = |r: &Regs| {
+                    let k = rd as usize;
+                    format!(
+                        "v{:032x} x{:x} nzcv {} fpsr {:x}",
+                        r.v[k], r.x[k], r.nzcv, r.fpsr
+                    )
+                };
+                bad.push(format!(
+                    "{name} {word:#010x} fpcr {fpcr:#x}\n  n {:032x} x {:x}\n  m {:032x} x {:x}\n  \
+                     d {:032x}\n  want {} {stop_one:?}\n  got  {} {stop_two:?}",
+                    r.v[rn as usize],
+                    r.x[rn as usize],
+                    r.v[rm as usize],
+                    r.x[rm as usize],
+                    r.v[rd as usize],
+                    regs(&one),
+                    regs(&two),
+                ));
+                break;
+            }
+        }
+        // FMA needs the host's, the rest what every CPU that Windows 11 runs on has
+        if native < 100 {
+            bad.push(format!("{name}: only {native} cases compiled"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Flags that only the guest's operation raises, and an unsigned zero that is positive.
+#[test]
+fn no_flags_from_the_host_s_own_instructions() {
+    let host = super::mxcsr_get();
+    let run = |word: u32, fpcr: u32, x1: u64, d1: u64| {
+        let mut r = Regs {
+            fpcr,
+            ..Default::default()
+        };
+        r.x[1] = x1;
+        (r.v[1], r.v[2]) = (d1 as u128, d1 as u128);
+        super::mxcsr_set(fp::mxcsr(fpcr));
+        step(&mut r, word);
+        let flags = fp::flags_of(super::mxcsr_get()) | r.fpsr;
+        super::mxcsr_set(host);
+        (r.x[0], r.v[0] as u64, flags)
+    };
+    // fmul d0, d1, d2 of doubles whose low halves look like signalling NaNs
+    let d = 0x3ff0_0000_7f80_0001;
+    assert_eq!(run(0x1e62_0820, 0, 0, d).2 & fp::IOC, 0);
+    // fcvtzu x0, d1 of 1.0 is exact
+    assert_eq!(run(0x9e79_0020, 0, 0, 1.0f64.to_bits()), (1, 0, 0));
+    // ucvtf d0, x1 of zero, rounding down
+    assert_eq!(run(0x9e63_0020, 2 << 22, 0, 0).1, 0);
 }

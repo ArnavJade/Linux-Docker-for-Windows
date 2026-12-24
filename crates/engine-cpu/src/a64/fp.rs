@@ -31,11 +31,13 @@ pub fn default_nan(d: bool) -> u64 {
     if d { 0x7ff8 << 48 } else { 0x7fc0_0000 }
 }
 
+// Where both precisions are behind one `d`, the host instructions of the other one must not
+// run: LLVM computes both arms ahead if it may, and they would set flags of their own.
 pub fn is_nan(v: u64, d: bool) -> bool {
     if d {
-        f64::from_bits(v).is_nan()
+        v << 1 > 0x7ff0_0000_0000_0000 << 1
     } else {
-        f32::from_bits(v as u32).is_nan()
+        (v as u32) << 1 > 0x7f80_0000 << 1
     }
 }
 
@@ -48,7 +50,7 @@ pub fn value(v: u64, d: bool) -> f64 {
     if d {
         f64::from_bits(v)
     } else {
-        f32::from_bits(v as u32) as f64
+        black_box(f32::from_bits(v as u32)) as f64
     }
 }
 
@@ -253,20 +255,35 @@ pub fn rint(c: &mut Regs, a: u64, d: bool, mode: u8, exact: bool) -> u64 {
     if let Some(n) = nans(c, &[a], d) {
         return n;
     }
-    let x = value(a, d);
-    let r = if x.is_finite() { integral(x, mode) } else { x };
-    if exact && r != x {
-        c.fpsr |= IXC;
-    }
-    if d {
-        r.to_bits()
-    } else {
-        (r as f32).to_bits() as u64
-    }
+    own_flags(|| {
+        let x = value(black_box(a), d);
+        let r = if x.is_finite() { integral(x, mode) } else { x };
+        if exact && r != x {
+            c.fpsr |= IXC;
+        }
+        if d {
+            r.to_bits()
+        } else {
+            (r as f32).to_bits() as u64
+        }
+    })
+}
+
+/// Runs `f`, which says itself what flags it raises: what its host instructions set (LLVM
+/// converts to u64 with a subtraction that is inexact for nothing) does not count.
+fn own_flags<T>(f: impl FnOnce() -> T) -> T {
+    let before = super::mxcsr_get();
+    let r = black_box(f());
+    super::mxcsr_set(before);
+    r
 }
 
 /// FCVT*S / FCVT*U with `fbits` of fraction, saturating.
 pub fn to_int(c: &mut Regs, a: u64, d: bool, signed: bool, bits: u32, mode: u8, fbits: u32) -> u64 {
+    own_flags(|| to_int_of(c, black_box(a), d, signed, bits, mode, fbits))
+}
+
+fn to_int_of(c: &mut Regs, a: u64, d: bool, signed: bool, bits: u32, mode: u8, fbits: u32) -> u64 {
     let x = value(a, d);
     if x.is_nan() {
         c.fpsr |= IOC;
@@ -299,23 +316,25 @@ pub fn to_int(c: &mut Regs, a: u64, d: bool, signed: bool, bits: u32, mode: u8, 
 /// SCVTF / UCVTF from a `bits` wide integer with `fbits` of fraction.
 pub fn from_int(v: u64, signed: bool, bits: u32, d: bool, fbits: u32) -> u64 {
     let scale = (2.0f64).powi(-(fbits as i32));
-    let v = black_box(v);
     if d {
+        let v = black_box(v);
         let x = match (signed, bits) {
             (true, 64) => v as i64 as f64,
             (false, 64) => v as f64,
             (true, _) => v as i32 as f64,
             (false, _) => v as u32 as f64,
         };
-        (x * scale).to_bits()
+        // an unsigned zero is +0.0; the conversion of u64 makes -0.0 when rounding down
+        (x * scale).to_bits() & !((!signed as u64) << 63)
     } else {
+        let v = black_box(v);
         let x = match (signed, bits) {
             (true, 64) => v as i64 as f32,
             (false, 64) => v as f32,
             (true, _) => v as i32 as f32,
             (false, _) => v as u32 as f32,
         };
-        (x * scale as f32).to_bits() as u64
+        (x * scale as f32).to_bits() as u64 & !((!signed as u64) << 31)
     }
 }
 
