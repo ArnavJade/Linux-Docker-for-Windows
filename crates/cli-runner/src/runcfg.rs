@@ -61,6 +61,8 @@ pub struct Security {
     pub confined: bool,
     /// The file of a custom one.
     pub profile: Option<String>,
+    /// execve gives nothing: no set-user-ID.
+    pub no_new_privileges: bool,
 }
 
 pub fn security(opts: &[String], privileged: bool) -> Result<Security, String> {
@@ -74,6 +76,7 @@ pub fn security(opts: &[String], privileged: bool) -> Result<Security, String> {
             .seccomp
             .filter(|s| !matches!(*s, "builtin" | "unconfined"))
             .map(String::from),
+        no_new_privileges: o.no_new_privileges,
     })
 }
 
@@ -252,6 +255,7 @@ mod tests {
         let is = |confined, profile: Option<&str>| Security {
             confined,
             profile: profile.map(String::from),
+            no_new_privileges: false,
         };
         assert_eq!(of(&[], false), is(true, None));
         assert_eq!(of(&["seccomp:unconfined"], false), is(false, None));
@@ -261,6 +265,7 @@ mod tests {
             of(&[r"seccomp=C:\p.json"], true),
             is(false, Some(r"C:\p.json"))
         );
+        assert!(of(&["no-new-privileges"], false).no_new_privileges);
         assert!(security(&v(&["seccomp"]), false).is_err());
     }
 

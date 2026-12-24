@@ -62,6 +62,10 @@ pub(crate) const SLEEPING: u32 = 4;
 const ORPHAN: u32 = 8;
 /// Has done execve (setpgid by the parent is then EACCES).
 pub const EXECED: u32 = 16;
+/// For `NoNewPrivs:` and `Seccomp:` in status.
+const NNP: u32 = 32;
+const FILTERED: u32 = 64;
+const STRICT: u32 = 128;
 /// `sched` of a new process: nice 0, SCHED_OTHER.
 const SCHED0: u32 = 20;
 /// `coredump` of a new process: what Linux dumps by default.
@@ -539,6 +543,14 @@ fn fill(s: &Slot, p: &Process) {
     put_bytes(&s.comm, &c16);
     let n = put_bytes(&s.cmdline, &p.cmdline.lock().unwrap());
     s.cmdline_len.store(n as u32, SeqCst);
+    let seccomp = match crate::seccomp::mode() {
+        1 => STRICT,
+        2 => FILTERED,
+        _ => 0,
+    };
+    s.state.fetch_and(!(NNP | FILTERED | STRICT), SeqCst);
+    s.state
+        .fetch_or(seccomp | if c.caps.nnp { NNP } else { 0 }, SeqCst);
 }
 
 /// oom_score_adj of a process (its children start with it).
@@ -747,6 +759,12 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
     };
     let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
     let kb = |b: u64| b / 1024;
+    // another process: its published bits (the caller's own `state` is its thread's)
+    let (nnp, seccomp) = match i.winpid == std::process::id() {
+        true => (k.nnp, crate::seccomp::mode()),
+        false if i.state & FILTERED != 0 => (i.state & NNP != 0, 2),
+        false => (i.state & NNP != 0, (i.state & STRICT != 0) as u8),
+    };
     format!(
         "Name:\t{}\nUmask:\t0022\nState:\t{} ({})\nTgid:\t{tgid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
          TracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n\
@@ -757,7 +775,7 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
          Threads:\t{}\nSigQ:\t0/63438\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n\
          SigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n\
          CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\n\
-         NoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed_list:\t0-{}\n\
+         NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t0-{}\n\
          voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
         String::from_utf8_lossy(&i.comm)
             .replace('\\', "\\\\")
@@ -790,7 +808,10 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
         k.eff,
         k.bnd,
         k.amb,
-        k.nnp as u8,
+        nnp as u8,
+        seccomp,
+        // shortcut: not the count of the program's own filters, until something reads it
+        (seccomp == 2) as u8,
         std::thread::available_parallelism().map_or(0, |n| n.get() - 1),
         pid = i.pid,
         tgid = if i.tgid == 0 { i.pid } else { i.tgid },

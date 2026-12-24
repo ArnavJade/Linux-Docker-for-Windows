@@ -1,6 +1,7 @@
 // seccomp fixture (D99): filter needs no_new_privs, ERRNO/TRAP (SIGSYS siginfo)/
 // KILL_PROCESS actions, filters inherited by fork, PR_GET_SECCOMP, strict mode.
-// Run with `winlinux run --host-elf target/fixtures/seccomp alpine:3.20`.
+// Run with `winlinux run --security-opt seccomp=unconfined --host-elf target/fixtures/seccomp
+// alpine:3.20` (under a profile strict mode is EINVAL, as in Linux).
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 unsafe extern "C" {
@@ -69,6 +70,16 @@ fn install(fl: &[Filter]) -> i64 {
     unsafe { syscall(317, 1i64, 0i64, &p as *const Prog) }
 }
 
+/// (NoNewPrivs, Seccomp) as /proc/PID/status says.
+fn proc_status(pid: &str) -> (String, String) {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let get = |k: &str| {
+        let v = s.lines().find_map(|l| l.strip_prefix(k));
+        v.unwrap().trim().to_string()
+    };
+    (get("NoNewPrivs:"), get("Seccomp:"))
+}
+
 fn main() {
     // SAFETY: raw syscalls and libc calls on locals; children only _exit().
     unsafe {
@@ -123,6 +134,17 @@ fn main() {
         assert_eq!(SYS_ARCH.load(Ordering::SeqCst), ARCH, "si_arch");
         assert_eq!(SYS_ERRNO.load(Ordering::SeqCst), 7, "si_errno = RET_DATA");
         assert_eq!(SYS_CODE.load(Ordering::SeqCst), 1, "SYS_SECCOMP");
+
+        // as /proc says, of this process and to another one
+        let on = ("1".to_string(), "2".to_string());
+        assert_eq!(proc_status("self"), on);
+        let me = std::process::id().to_string();
+        let pid = fork();
+        if pid == 0 {
+            _exit((proc_status(&me) != on) as i32);
+        }
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(st, 0, "/proc/{me}/status of another process");
 
         // inherited by fork; a stacked KILL_PROCESS filter wins over ALLOW
         let pid = fork();

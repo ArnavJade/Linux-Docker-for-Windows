@@ -101,7 +101,10 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   passed on; a custom profile (the CLI sends the file's text) is checked and written to `seccomp.json` for
   `winlinux run --security-opt seccomp=FILE` (`seccomp_profile.rs`: moby's format, a table by syscall number, applied
   instead of the default profile, to privileged containers too). Unlike moby, unknown keys are refused. `label=` and
-  `apparmor=` are ignored.
+  `apparmor=` are ignored. `no-new-privileges` is passed on (no set-user-ID, `NoNewPrivs: 1`, inherited by exec).
+- Exec `Privileged` -> `winlinux exec --privileged`: every capability; the container's seccomp profile stays (as
+  moby). A non-root exec user has no effective capabilities after execve, only the bounding set. `Seccomp:` in
+  /proc/PID/status and PR_GET_SECCOMP are 2 under any profile; `Seccomp_filters:` is not a count of the program's own.
 - Build (`build.rs`, `dockerfile.rs`): `docker build`, `docker compose build` and buildx with its docker driver work without
   settings. `buildkit.rs` speaks BuildKit's protocol (gRPC over `POST /grpc` and `POST /session`, D140) and lets the
   same builder do the work as the classic API (`POST /build`, `DOCKER_BUILDKIT=0`). All instructions, multi-stage, `--target`, build args, ONBUILD, `ADD` of tar files. The

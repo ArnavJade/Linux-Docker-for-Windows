@@ -307,6 +307,9 @@ impl Container {
             }
             a.extend(["--security-opt".into(), format!("seccomp={seccomp}")]);
         }
+        if opts.no_new_privileges {
+            a.extend(["--security-opt".into(), "no-new-privileges".into()]);
+        }
         if hc["Privileged"].as_bool() == Some(true) {
             a.push("--privileged".into());
         }

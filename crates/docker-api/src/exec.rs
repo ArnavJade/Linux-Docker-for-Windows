@@ -17,6 +17,7 @@ pub struct Exec {
     pub env: Vec<String>,
     pub workdir: String,
     pub user: String,
+    pub privileged: bool,
     pub tty: bool,
     pub attach: (bool, bool, bool),
     pub st: Mutex<ExSt>,
@@ -74,6 +75,9 @@ fn command(d: &Daemon, ex: &Exec) -> Command {
             cmd.args([f, v]);
         }
     }
+    if ex.privileged {
+        cmd.arg("--privileged");
+    }
     cmd.arg(&ex.cid[..12]).args(&ex.argv);
     cmd
 }
@@ -116,6 +120,7 @@ pub fn create(d: &Arc<Daemon>, c: &Container, req: &Req) -> io::Result<Resp> {
         env: strs(&b["Env"]),
         workdir: s("WorkingDir"),
         user: s("User"),
+        privileged: flag("Privileged"),
         tty: flag("Tty"),
         attach: (
             flag("AttachStdin"),
@@ -157,7 +162,7 @@ pub fn inspect(d: &Daemon, id: &str) -> io::Result<Resp> {
     Ok(Json(
         200,
         json!({"ID": ex.id, "Running": st.running, "ExitCode": st.code, "ProcessConfig": {"tty": ex.tty,
-            "entrypoint": ex.argv[0], "arguments": &ex.argv[1..], "privileged": false, "user": ex.user},
+            "entrypoint": ex.argv[0], "arguments": &ex.argv[1..], "privileged": ex.privileged, "user": ex.user},
             "OpenStdin": ex.attach.0, "OpenStderr": ex.attach.2, "OpenStdout": ex.attach.1, "CanRemove": !st.running,
             "ContainerID": ex.cid, "DetachKeys": "", "Pid": st.pid}),
     ))
@@ -379,6 +384,7 @@ pub fn health_loop(c: &Arc<Container>, d: &Arc<Daemon>, run: u64) {
             env: vec![],
             workdir: String::new(),
             user: String::new(),
+            privileged: false,
             tty: false,
             attach: (false, true, true),
             st: Mutex::default(),

@@ -148,6 +148,9 @@ enum Cmd {
         /// Keep STDIN open (accepted; stdin is always connected)
         #[arg(short, long)]
         interactive: bool,
+        /// Every capability
+        #[arg(long)]
+        privileged: bool,
         /// The container id (its hostname), then the command
         #[arg(trailing_var_arg = true, num_args = 2.., required = true, value_names = ["CONTAINER", "COMMAND"])]
         container: Vec<String>,
@@ -603,7 +606,13 @@ fn launch(
         c.groups = xu.groups;
         let caps = spec["caps"].as_u64();
         let caps = caps.unwrap_or(engine_syscalls::DOCKER_CAPS);
-        c.caps = engine_syscalls::Caps::of(caps);
+        // `exec --privileged`: every capability, under the container's seccomp profile
+        let own = match spec["privileged"] == true {
+            true => runcfg::cap_set(&[], &[], true)?,
+            false => caps,
+        };
+        c.caps = engine_syscalls::Caps::of(own);
+        c.caps.nnp = spec["nnp"] == true;
         match spec["seccomp"].as_str() {
             Some(profile) => engine_syscalls::seccomp::confine_custom(profile, caps)?,
             None if spec["confined"] != false => engine_syscalls::seccomp::confine(caps),
@@ -657,7 +666,7 @@ fn exec_container(
     cmd: &[String],
     env: &[String],
     workdir: Option<String>,
-    user: Option<String>,
+    (user, privileged): (Option<String>, bool),
     tty: bool,
     strace: bool,
 ) -> Result<i32, String> {
@@ -676,6 +685,7 @@ fn exec_container(
             spec[k] = v.into();
         }
     }
+    spec["privileged"] = privileged.into();
     if let Some(n) = spec["net"].as_str() {
         engine_syscalls::bridge::configure(n)?;
     }
@@ -856,6 +866,7 @@ fn run_container(
         "caps": caps,
         "confined": security.confined,
         "seccomp": profile_text(&given, security.profile.as_deref())?,
+        "nnp": security.no_new_privileges,
     });
     // `winlinux exec` joins the container from this
     std::fs::write(store.container_dir(&id).join("run.json"), spec.to_string())
@@ -1041,10 +1052,12 @@ fn run(cli: Cli) -> Result<(), String> {
             user,
             tty,
             interactive: _,
+            privileged,
             container,
         } => {
             let (container, cmd) = (&container[0], &container[1..]);
-            let code = exec_container(&store, container, cmd, &env, workdir, user, tty, strace)
+            let who = (user, privileged);
+            let code = exec_container(&store, container, cmd, &env, workdir, who, tty, strace)
                 .unwrap_or_else(fail_code);
             std::process::exit(code);
         }

@@ -2161,3 +2161,37 @@ fn seccomp_profiles() {
     let (st, _) = d.json("POST", "/containers/create", Some(&create("what=ever")));
     assert_eq!(st, 400);
 }
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn exec_privileged_and_no_new_privileges() {
+    let d = Daemon::start();
+    let id = d.create(json!({"Image": IMG, "Cmd": ["sleep", "60"],
+        "HostConfig": {"SecurityOpt": ["no-new-privileges"]}}));
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/start"), None).0,
+        204
+    );
+    let status = |extra: Value| {
+        let mut b = json!({"AttachStdout": true,
+            "Cmd": ["grep", "-E", "^(CapEff|CapBnd|NoNewPrivs|Seccomp):", "/proc/self/status"]});
+        b.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (_, x) = d.json("POST", &format!("/containers/{id}/exec"), Some(&b));
+        let x = x["Id"].as_str().unwrap().to_string();
+        let (_, _, out) = d.req("POST", &format!("/exec/{x}/start"), Some(&json!({})));
+        demux(&out).0.replace('\t', " ")
+    };
+    let docker = "00000000a80425fb";
+    let all = "000001ffffffffff";
+    let want =
+        |eff: &str, bnd: &str| format!("CapEff: {eff}\nCapBnd: {bnd}\nNoNewPrivs: 1\nSeccomp: 2\n");
+    assert_eq!(status(json!({})), want(docker, docker));
+    assert_eq!(
+        status(json!({"User": "1000"})),
+        want("0000000000000000", docker)
+    );
+    assert_eq!(status(json!({"Privileged": true})), want(all, all));
+    d.req("DELETE", &format!("/containers/{id}?force=1"), None);
+}

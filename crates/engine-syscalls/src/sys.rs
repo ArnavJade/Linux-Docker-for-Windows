@@ -2833,12 +2833,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             38 if a[1] == 1 && a[2..5] == [0; 3] => {
                 p.cred.lock().unwrap().caps.nnp = true; // one-way, kept over fork/exec
+                crate::proctab::update(p);
                 ok(0)
             }
             39 if a[1..5] == [0; 4] => ok(p.cred.lock().unwrap().caps.nnp as u64),
             21 => ok(crate::seccomp::mode() as u64),
             22 => match a[1] {
-                1 => crate::seccomp::strict().map(|_| Flow::Ret(0)),
+                1 => seccomp_strict(p),
                 2 => seccomp_filter(p, 0, a[2]),
                 _ => Err(EINVAL),
             },
@@ -3281,7 +3282,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         // seccomp(op, flags, args): strict, filter, GET_ACTION_AVAIL, GET_NOTIF_SIZES
         317 => match a[0] {
             0 if a[1] != 0 || a[2] != 0 => Err(EINVAL),
-            0 => crate::seccomp::strict().map(|_| Flow::Ret(0)),
+            0 => seccomp_strict(p),
             1 => seccomp_filter(p, a[1], a[2]),
             2 if a[1] != 0 => Err(EINVAL),
             2 => crate::seccomp::action_avail(read_val::<u32>(m, a[2])?).map(|_| Flow::Ret(0)),
@@ -3806,5 +3807,13 @@ fn seccomp_filter(p: &Process, flags: u64, uprog: u64) -> R<Flow> {
     }
     let prog = crate::guest::copy(m, ptr, len * 8)?;
     crate::seccomp::install(&prog)?;
+    crate::proctab::update(p);
+    ok(0)
+}
+
+/// Strict mode allows no call that would read `Seccomp:` back, but others may.
+fn seccomp_strict(p: &Process) -> R<Flow> {
+    crate::seccomp::strict()?;
+    crate::proctab::update(p);
     ok(0)
 }
