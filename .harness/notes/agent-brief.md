@@ -45,3 +45,13 @@ Windows without a VM. You are in your own git worktree. The lead merges your bra
   branch and commits; what works now; design decisions and findings the next developer must know (with numbers you measured);
   what is left or not checked; which LTP tests should pass now. Say plainly what failed.
 - If you find a bug outside your task, report it, do not fix it.
+
+# Without a Windows machine (session 15 on)
+
+The user's Windows machine is not available: its virus scanner removed the checkout. Work on Linux instead:
+`scripts/cross.sh build | clippy | test | fixtures [NAME]`. What that cannot show (running the engine) is checked in batches by GitHub
+Actions, which the lead starts: **agents never push**. Rules on top of those above:
+- `scripts/cross.sh clippy` and `scripts/cross.sh test` must pass; run every fixture you touch with `scripts/cross.sh fixtures NAME`.
+  `procs`, `rlimits`, `sockets`, `unix` fail in the cloud container for reasons of its kernel and pass in CI.
+- You cannot run the engine: read the code twice, trace the failing test's calls through it by hand, and say in your answer what is not verified.
+- Open other processes only through `engine_vfs::peer` with the least rights that work.
