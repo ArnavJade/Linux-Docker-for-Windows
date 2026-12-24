@@ -3009,6 +3009,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(t)
         }
         202 => futex(p, a),
+        449 => futex_waitv(p, a),
         78 | 217 => p.getdents(a[0], a[1], a[2], nr == 78),
         218 => {
             crate::set_clear_tid(a[0]);
@@ -3748,6 +3749,56 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
         }
         _ => Err(ENOSYS),
     }
+}
+
+/// futex_waitv(waiters, how many, 0, absolute timeout, its clock).
+fn futex_waitv(p: &Process, a: [u64; 6]) -> R<Flow> {
+    use std::sync::atomic::AtomicU32;
+    const SIZE_U32: u32 = 2;
+    const PRIVATE: u32 = 128;
+    let (list, n) = (a[0], a[1] as u32 as u64);
+    if a[2] as u32 != 0 || list == 0 || !(1..=128).contains(&n) {
+        return Err(EINVAL);
+    }
+    let deadline = match a[4] as u32 {
+        _ if a[3] == 0 => None,
+        clock @ 0..=1 => {
+            let t = read_ts(p, a[3])?;
+            let now = if clock == 0 {
+                now()
+            } else {
+                crate::timer::mono()
+            };
+            Some(std::time::Instant::now() + t.saturating_sub(now))
+        }
+        _ => return Err(EINVAL),
+    };
+    let mut wants = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let at = list.checked_add(i * 24).ok_or(EFAULT)?;
+        // value, address, flags with the reserved word above them
+        let [val, addr, flags] = read_val::<[u64; 3]>(&p.mem, at)?;
+        if flags & !u64::from(SIZE_U32 | PRIVATE) != 0 || flags as u32 & SIZE_U32 == 0 {
+            return Err(EINVAL);
+        }
+        wants.push((addr, val as u32, flags as u32 & PRIVATE != 0));
+    }
+    let want = |&(addr, val, private): &(u64, u32, bool)| {
+        if addr & 3 != 0 {
+            return Err(EINVAL);
+        }
+        slice(&p.mem, addr, 4)?;
+        Ok(crate::futex::Want {
+            key: crate::futex::key(addr, private),
+            // SAFETY: aligned and mapped (checked above), accessed atomically.
+            word: unsafe { AtomicU32::from_ptr(addr as *mut u32) },
+            val,
+            cross: cross(p, addr).filter(|_| !private),
+        })
+    };
+    let wants = wants.iter().map(want).collect::<R<Vec<_>>>()?;
+    let i = (p.futex).wait_any(&wants, deadline, &|| p.signal_pending())?;
+    ok(i as u64)
 }
 
 /// Not a Linux errno: the file was replaced while it was opened (`openat`).

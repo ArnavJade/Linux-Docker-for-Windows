@@ -530,8 +530,99 @@ fn killed() {
     assert_eq!(unsafe { waitpid(c, std::ptr::null_mut(), 0) }, c);
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Waitv {
+    val: u64,
+    addr: u64,
+    flags: u32,
+    reserved: u32,
+}
+
+/// futex_waitv(2), with an absolute timeout on `clock`.
+fn waitv(w: &[Waitv], flags: u32, ts: *const Ts, clock: i32) -> Result<i64, i32> {
+    // SAFETY: a live array; every other argument is what the call expects or must refuse.
+    let r = unsafe { syscall(449, w.as_ptr(), w.len() as u32, flags, ts, clock) };
+    // SAFETY: musl thread-local errno.
+    if r < 0 { Err(unsafe { *__errno_location() }) } else { Ok(r) }
+}
+
+/// One of several futexes: private ones, shared ones of other processes, and both at once.
+fn wait_any() {
+    const EINVAL: i32 = 22;
+    const EFAULT: i32 = 14;
+    const ANY: i32 = 0x20 | 1; // MAP_ANONYMOUS | MAP_SHARED
+    let private = |w: &AtomicU32, val: u64| Waitv { val, addr: w.as_ptr() as u64, flags: 2 | 128, reserved: 0 };
+    let shared = |w: &AtomicU32, val: u64| Waitv { val, addr: w.as_ptr() as u64, flags: 2, reserved: 0 };
+    let words: &'static [AtomicU32; 128] = leak(std::array::from_fn(|_| AtomicU32::new(0)));
+    let all: Vec<_> = words.iter().map(|w| private(w, 0)).collect();
+    // what it refuses
+    let one = all[0];
+    assert_eq!(waitv(&[], 0, NT, 1), Err(EINVAL));
+    assert_eq!(waitv(&[one; 129], 0, NT, 1), Err(EINVAL));
+    assert_eq!(waitv(&[one], 1, NT, 1), Err(EINVAL));
+    for bad in [
+        Waitv { flags: 128, ..one },
+        Waitv { flags: 2 | 1 << 10, ..one },
+        Waitv { reserved: 1, ..one },
+        Waitv { addr: one.addr + 1, ..one },
+    ] {
+        assert_eq!(waitv(&[one, bad], 0, NT, 1), Err(EINVAL));
+    }
+    assert_eq!(waitv(&[one, Waitv { addr: 0, ..one }], 0, NT, 1), Err(EFAULT));
+    assert_eq!(waitv(&[one], 0, &Ts { sec: 1, nsec: 0 }, 7), Err(EINVAL));
+    assert_eq!(waitv(&[one], 0, &Ts { sec: 1, nsec: -1 }, 1), Err(EINVAL));
+    // another value, and nobody is left waiting for the first word
+    assert_eq!(waitv(&[one, private(&words[1], 5)], 0, NT, 1), Err(EAGAIN));
+    assert_eq!(futex(&words[0], WAKE, 9, NT, NW, 0), Ok(0));
+    for clock in [0, 1] {
+        assert_eq!(waitv(&all, 0, &Ts { sec: 1, nsec: 0 }, clock), Err(ETIMEDOUT));
+    }
+    for i in [0, 77, 127] {
+        let list = all.clone();
+        let t = std::thread::spawn(move || waitv(&list, 0, NT, 0));
+        until(|| futex(&words[i], WAKE, 1, NT, NW, 0) == Ok(1));
+        assert_eq!(t.join().unwrap(), Ok(i as i64));
+        assert_eq!(futex(&words[5], WAKE, 9, NT, NW, 0), Ok(0), "left behind");
+    }
+    // a child wakes one of 100 shared words, among private ones; then we wake the child
+    // SAFETY: a fresh mapping of zeroes.
+    let far: &'static [AtomicU32; 101] = unsafe {
+        let m = mmap(std::ptr::null_mut(), 4096, 3, ANY, -1, 0);
+        assert!(m as isize > 0);
+        &*m.cast()
+    };
+    let wake = |w: &AtomicU32| {
+        // SAFETY: raw futex syscall on a live word, without FUTEX_PRIVATE_FLAG.
+        unsafe { syscall(SYS_FUTEX, w.as_ptr(), WAKE, 1, NT, NW, 0) == 1 }
+    };
+    // SAFETY: the child uses system calls and the shared words only.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        for (n, i) in [3, 70, 99].into_iter().enumerate() {
+            until(|| wake(&far[i]));
+            until(|| far[100].load(SeqCst) == n as u32 + 1); // two at once count as the last
+        }
+        let r = waitv(&[shared(&far[1], 0), shared(&far[2], 0)], 0, NT, 1);
+        // SAFETY: ends the child.
+        unsafe { _exit(r.unwrap_or(99) as i32) };
+    }
+    let mut list = vec![private(&words[0], 0)];
+    list.extend(far[..100].iter().map(|w| shared(w, 0)));
+    for i in [3, 70, 99] {
+        assert_eq!(waitv(&list, 0, NT, 1), Ok(i + 1), "woken by another process");
+        far[100].fetch_add(1, SeqCst);
+    }
+    until(|| wake(&far[2]));
+    let mut st = 0;
+    // SAFETY: our child and a valid pointer.
+    assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+    assert_eq!(st, 1 << 8);
+}
+
 fn main() {
     requeue_timeout();
+    wait_any();
     between_processes();
     exact_counts();
     wake_op();

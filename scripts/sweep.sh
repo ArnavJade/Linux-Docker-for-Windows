@@ -2,10 +2,13 @@
 # Real-image compatibility sweep. Usage (Git Bash): scripts/sweep.sh [-j N] [NAME...]
 # Every test is one container on the bridge network; PASS = its output matches the
 # pattern. Logs: .harness/logs/sweep-NAME.log. A test whose command starts with
-# `@PORT PATH` leaves the image's own command running and fetches that URL through -p.
+# `@PORT PATH [ARGS]` leaves the image's own command running and fetches that URL through -p.
+# SHARD=I/N runs every N-th test from the I-th. CLEAN=1 gives each test an own store and deletes
+# it. W=docker runs them in Docker on Linux, to see whether a test is right.
 export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")/.." || exit 1
-W=target/release/winlinux.exe L=.harness/logs J=3
+W=${W:-target/release/winlinux.exe} L=.harness/logs J=3 # W=docker: the reference
+[ $W = docker ] && L=$L/docker
 mkdir -p $L
 [ "$1" = -j ] && { J=$2; shift 2; }
 
@@ -77,6 +80,89 @@ cockroach|120|^ *42$|cockroachdb/cockroach:v24.3.1||cd /cockroach; (./cockroach 
 n8n|200|<title>n8n|n8nio/n8n||@5678 /
 numpy|250|^np-ok$|python:3.12-slim||pip install -q --no-cache-dir numpy pandas scipy && python -c 'import numpy as n,pandas as p,scipy.linalg as l;a=n.random.rand(400,400);u,s,v=l.svd(a);assert n.allclose(u*s@v,a);print(p.DataFrame(a).describe().shape);print("np-ok")'
 wordpress|90|<title>WordPress|wordpress:php8.3-apache||@80 /wp-admin/setup-config.php
+mariadb|150|^42$|mariadb:11|-e MARIADB_ROOT_PASSWORD=pw|(docker-entrypoint.sh mariadbd >/tmp/l 2>&1 &); for i in $(seq 90); do grep -q 'port: 3306' /tmp/l && break; sleep 1; done; mariadb -h127.0.0.1 -uroot -ppw -N -e 'select 6*7'; tail -4 /tmp/l
+percona|200|^42$|percona:8.0|-e MYSQL_ROOT_PASSWORD=pw|(/docker-entrypoint.sh mysqld >/tmp/l 2>&1 &); for i in $(seq 120); do grep -q 'port: 3306' /tmp/l && break; sleep 1; done; mysql -h127.0.0.1 -uroot -ppw -N -e 'select 6*7'; tail -4 /tmp/l
+pgvector|120|^5$|pgvector/pgvector:pg17|-e POSTGRES_PASSWORD=pw|(docker-entrypoint.sh postgres >/tmp/l 2>&1 &); for i in $(seq 60); do [ $(grep -c 'ready to accept' /tmp/l) = 2 ] && break; sleep 1; done; PGPASSWORD=pw psql -q -h 127.0.0.1 -U postgres -Atc 'create extension vector' -c "select '[1,2]'::vector <-> '[4,6]'"; tail -3 /tmp/l
+timescale|150|^t$|timescale/timescaledb:2.17.2-pg16|-e POSTGRES_PASSWORD=pw|(docker-entrypoint.sh postgres >/tmp/l 2>&1 &); for i in $(seq 90); do [ $(grep -c 'ready to accept' /tmp/l) = 2 ] && break; sleep 1; done; PGPASSWORD=pw psql -h 127.0.0.1 -U postgres -Atc "select count(*)>0 from timescaledb_information.jobs"; tail -3 /tmp/l
+redisstack|90|^"?v1|redis/redis-stack-server:7.4.0-v1||(/entrypoint.sh >/tmp/l 2>&1 &); for i in $(seq 40); do redis-cli ping >/dev/null 2>&1 && break; sleep 1; done; redis-cli json.set a '$' '{"k":"v1"}'; redis-cli json.get a k; tail -3 /tmp/l
+opensearch|240|"cluster_name"|opensearchproject/opensearch:2.18.0|-e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true -e DISABLE_INSTALL_DEMO_CONFIG=true -e _JAVA_OPTIONS=-Xms512m -e OPENSEARCH_JAVA_OPTS=-Xmx1g|@9200 /
+solr|150|"status":0|solr:9-slim||@8983 /solr/admin/info/system?wt=json&indent=off
+zookeeper|90|^zk-ok$|zookeeper:3.9||(/docker-entrypoint.sh zkServer.sh start-foreground >/tmp/l 2>&1 &); sleep 8; zkCli.sh create /a zk-ok >/dev/null 2>&1; zkCli.sh get /a 2>/dev/null | grep zk; tail -3 /tmp/l
+surreal|60|^HTTP/1.1 200|surrealdb/surrealdb:v2.1.4||@8000 /health start --user root --pass root memory
+questdb|90|<title>|questdb/questdb:8.2.1||@9000 /
+arango|120|"version"|arangodb:3.12|-e ARANGO_NO_AUTH=1|@8529 /_api/version
+rethink|60|<title>RethinkDB|rethinkdb:2.4||@8080 /
+scylla|240|^ *42|scylladb/scylla:6.2||(/docker-entrypoint.py --smp 1 --memory 750M --overprovisioned 1 --developer-mode 1 >/tmp/l 2>&1 &); for i in $(seq 150); do cqlsh -e 'describe cluster' >/dev/null 2>&1 && break; sleep 1; done; cqlsh -e "create keyspace k with replication={'class':'SimpleStrategy','replication_factor':1}; create table k.t(a int primary key); insert into k.t(a) values(42); select a from k.t"; tail -5 /tmp/l | cut -c1-300
+typesense|60|"ok":true|typesense/typesense:27.1||@8108 /health --data-dir /tmp --api-key=x
+weaviate|60|^HTTP/1.1 200|semitechnologies/weaviate:1.27.5|-e PERSISTENCE_DATA_PATH=/tmp/w -e CLUSTER_HOSTNAME=n1 -e AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true|@8080 /v1/.well-known/ready
+chroma|90|heartbeat|chromadb/chroma:0.5.23||@8000 /api/v1/heartbeat
+keycloak|240|"issuer"|quay.io/keycloak/keycloak:26.0||@8080 /realms/master/.well-known/openid-configuration start-dev
+logstash|240|^ls-ok|logstash:8.15.0|-e LS_JAVA_OPTS=-Xmx1g -e XPACK_MONITORING_ENABLED=false|logstash -e 'input { generator { count => 1 message => "ls-ok" } } output { stdout { codec => line { format => "%{message}" } } }' 2>&1 | tail -20
+jaeger|60|<title>|jaegertracing/all-in-one:1.63.0||@16686 /
+zipkin|90|"status" *: *"UP"|openzipkin/zipkin:3||@9411 /health
+otel|60|^HTTP/1.1 200|otel/opentelemetry-collector-contrib:0.115.1||@8888 /metrics --config=/etc/otelcol-contrib/config.yaml --set=service::telemetry::metrics::address=0.0.0.0:8888
+kibana|240|<title>Elastic|kibana:8.15.0||@5601 /status
+envoy|60|^LIVE|envoyproxy/envoy:v1.32-latest||@9901 /ready --config-yaml {"admin":{"address":{"socket_address":{"address":"0.0.0.0","port_value":9901}}}}
+kong|120|"message"|kong:3.8|-e KONG_DATABASE=off|@8000 /
+squid|60|^HTTP/1.1 400|ubuntu/squid:latest||@3128 /
+unbound|60|^[0-9.]+$|alpine:3.20||apk add -q unbound bind-tools && printf 'server:\n username: ""\n chroot: ""\n use-syslog: no\n local-data: "a.test. A 10.1.2.3"\n' >/tmp/u.conf && (unbound -d -c /tmp/u.conf >/tmp/l 2>&1 &) && sleep 2 && dig +short @127.0.0.1 a.test
+mailpit|40|<title>Mailpit|axllent/mailpit:v1.21||@8025 /
+vaultwarden|60|^HTTP/1.1 200|vaultwarden/server:1.32.7|-e I_REALLY_WANT_VOLATILE_STORAGE=true|@80 /alive
+uptimekuma|120|<title>Uptime Kuma|louislam/uptime-kuma:1||@3001 /setup
+portainer|60|<title>Portainer|portainer/portainer-ce:2.21.5||@9000 /
+homeassistant|240|<title>Home Assistant|homeassistant/home-assistant:2024.12||@8123 /onboarding.html
+jellyfin|150|^HTTP/1.1 200|jellyfin/jellyfin:10.10.3||@8096 /health
+adminer|60|<title>Login - Adminer|adminer:4||@8080 /
+phpmyadmin|60|phpMyAdmin|phpmyadmin:5||@80 /
+mediawiki|90|MediaWiki|mediawiki:1.42||@80 /
+redmine|200|<title>Redmine|redmine:6-alpine|-e REDMINE_DB_SQLITE=/tmp/r.db -e SECRET_KEY_BASE=x|@3000 /
+nexus|360|Sonatype Nexus|sonatype/nexus3:3.75.1|-e INSTALL4J_ADD_VM_PARAMS=-Xmx900m|@8081 /
+sonarqube|360|"status":"[US]|sonarqube:10-community|-e SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=true|@9000 /api/system/status
+jupyter|120|<title>|quay.io/jupyter/minimal-notebook:python-3.12||@8888 /login
+codeserver|90|<title>|codercom/code-server:4.95.3||@8080 /login
+nodered|90|<title>Node-RED|nodered/node-red:4.0||@1880 /
+maven|250|^mvn-ok|maven:3.9-eclipse-temurin-21||cd /tmp && mvn -q -B archetype:generate -DgroupId=a -DartifactId=b -DarchetypeArtifactId=maven-archetype-quickstart -DarchetypeVersion=1.5 >/dev/null 2>/tmp/e; cd b && mvn -q -B package >/tmp/l 2>&1 && java -cp target/b-1.0-SNAPSHOT.jar a.App && echo mvn-ok; tail -5 /tmp/l
+gradle|300|^BUILD SUCCESSFUL|gradle:8-jdk21-alpine||cd /tmp && gradle init --type java-application --dsl kotlin --test-framework junit-jupiter --package a --project-name b --no-split-project --java-version 21 --use-defaults >/dev/null 2>&1; gradle build 2>&1 | tail -12
+javac|120|^java-3$|eclipse-temurin:21-jdk||cd /tmp && printf 'public class A{public static void main(String[] a){System.out.println("java-"+java.util.stream.IntStream.of(1,2).parallel().sum());}}' >A.java && javac A.java && java A
+dotnetsdk|400|^Hello, World|mcr.microsoft.com/dotnet/sdk:8.0||cd /tmp && dotnet new console -o a >/dev/null && cd a && dotnet run
+aspnet|60|^HTTP/1.1 200|mcr.microsoft.com/dotnet/samples:aspnetapp||@8080 /healthz
+powershell|60|^ps-3$|mcr.microsoft.com/powershell:latest||pwsh -NoProfile -c '"ps-$(1+2)"'
+swift|250|^sw-3$|swift:6.0||cd /tmp && echo 'print("sw-\(1+2)")' >a.swift && swiftc a.swift -o a && ./a
+haskell|300|^hs-3$|haskell:9.10-slim-bookworm||cd /tmp && echo 'main = putStrLn ("hs-" ++ show (1+2))' >a.hs && ghc -v0 a.hs -o a && ./a
+erlang|60|^erl-3$|erlang:27-alpine||erl -noshell -eval 'io:format("erl-~p~n",[1+2]),halt().'
+ocaml|150|^ml-3$|ocaml/opam:alpine-3.20-ocaml-5.2||cd /tmp && echo 'let () = Printf.printf "ml-%d\n" (1+2)' >a.ml && opam exec -- ocamlfind ocamlopt -package str a.ml -o a 2>/dev/null || opam exec -- ocamlopt a.ml -o a; ./a
+clojure|150|^clj-3$|clojure:temurin-21-tools-deps-alpine||clojure -M -e '(println (str "clj-" (+ 1 2)))'
+rbase|90|^\[1\] 5\.5|r-base:4.4.2||Rscript -e 'print(mean(1:10)); m<-lm(dist~speed,cars); print(coef(m))'
+pypy|60|^pypy-3|pypy:3.10-slim||pypy3 -c 'import sys;print(sys.implementation.name+"-"+str(sum([1,2])))'
+crystal|200|^cr-3$|crystallang/crystal:1.14-alpine||cd /tmp && echo 'c=Channel(Int32).new; spawn{c.send 3}; puts "cr-#{c.receive}"' >a.cr && crystal run a.cr
+nim|200|^nim-3$|nimlang/nim:2.2.0-alpine||cd /tmp && echo 'echo "nim-", 1+2' >a.nim && nim c -r --hints:off a.nim
+composer|200|^composer-ok|composer:2||cd /tmp && composer -q require monolog/monolog 2>&1 | tail -5; php -r 'require "vendor/autoload.php"; new Monolog\Logger("a"); echo "composer-ok\n";'
+rails|400|^rails-ok|ruby:3.3||gem install -q --no-document rails >/dev/null && cd /tmp && rails new a --minimal -q >/tmp/l 2>&1; cd a && bin/rails runner 'puts "rails-ok"'; tail -3 /tmp/l
+django|200|^django-200|python:3.12-slim||pip install -q --no-cache-dir django 2>/dev/null && cd /tmp && django-admin startproject a && cd a && python manage.py migrate -v0 && (python manage.py runserver 8000 >/tmp/l 2>&1 &) && sleep 5 && python -c 'import urllib.request as u;print("django-%d"%u.urlopen("http://127.0.0.1:8000/").status)'
+torch|600|^torch-ok|python:3.12-slim||pip install -q --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch 2>/dev/null; python -c 'import torch as t;x=t.rand(300,300);l=t.nn.Linear(300,1);l(x).sum().backward();print("torch-ok",t.linalg.det(t.eye(3)).item())'
+nextjs|400|^HTTP/1.1 200|node:22||cd /tmp && npx --yes create-next-app@15 a --js --no-eslint --no-tailwind --no-src-dir --app --no-turbopack --import-alias '@/*' --use-npm >/tmp/l 2>&1; cd a && npx next build >>/tmp/l 2>&1; (npx next start >>/tmp/l 2>&1 &); sleep 8; curl -si http://127.0.0.1:3000/ | head -1; tail -5 /tmp/l
+chrome|200|<title>Example Domain|zenika/alpine-chrome:124||chromium-browser --headless --no-sandbox --disable-gpu --dump-dom https://example.com 2>/tmp/l | head -8; tail -5 /tmp/l | cut -c1-300
+selenium|150|"ready": *true|selenium/standalone-chrome:131.0|--shm-size 512m|@4444 /status
+playwright|200|^pw-Example Domain|mcr.microsoft.com/playwright/python:v1.49.0-noble||pip install -q playwright==1.49.0 2>/dev/null; python3 -c 'from playwright.sync_api import sync_playwright as s;p=s().start();b=p.firefox.launch();g=b.new_page();g.goto("https://example.com");print("pw-"+g.title());b.close();p.stop()'
+libreoffice|250|^%PDF|debian:12-slim||apt-get update -qq && apt-get install -yqq --no-install-recommends libreoffice-writer-nogui >/dev/null 2>&1; echo hi >/tmp/a.txt; cd /tmp && soffice --headless --convert-to pdf a.txt >/dev/null 2>&1; head -c 8 a.pdf; echo
+ffmpeg|90|^ff-ok|linuxserver/ffmpeg:7.1-cli-ls14||ffmpeg -v error -f lavfi -i testsrc=d=2:s=640x360 -c:v libx264 -y /tmp/a.mp4 && ffmpeg -v error -i /tmp/a.mp4 -f null - && echo ff-ok
+imagemagick|60|^64x64|dpokidov/imagemagick:7.1.1-41||magick -size 640x640 plasma: -resize 64x64 /tmp/a.png && magick identify -format '%wx%h\n' /tmp/a.png
+pandoc|60|<h1 id="hi">|pandoc/core:3.6||echo '# hi' | pandoc -t html
+terraform|120|^tf-ok|hashicorp/terraform:1.10||cd /tmp && printf 'terraform {\n required_providers {\n  random = { source = "hashicorp/random" }\n }\n}\nresource "random_id" "a" { byte_length = 4 }\n' >a.tf && terraform init -no-color >/tmp/l 2>&1 && terraform apply -auto-approve -no-color | tail -3 && echo tf-ok; tail -4 /tmp/l
+ansible|150|"ping": "pong"|alpine/ansible:2.18.1||ansible localhost -m ping
+awscli|60|^aws-cli/2|amazon/aws-cli:2.22.12||aws --version
+trivy|60|^Version|aquasec/trivy:0.58.0||trivy --version
+kubectl|40|gitVersion|alpine/k8s:1.31.3||kubectl version --client -o yaml
+git|60|^commit |alpine/git:v2.47.1||git clone -q --depth 1 https://github.com/octocat/Hello-World /tmp/a && git -C /tmp/a log -1
+nix|250|^nix-ok|nixos/nix:2.24.10||nix-shell -p hello --run 'hello >/dev/null && echo nix-ok' 2>&1 | tail -5
+rocky|200|bin/which|rockylinux:9||dnf -yq install which >/dev/null; which which
+ubi|60|^VERSION_ID="?9|registry.access.redhat.com/ubi9/ubi-minimal||cat /etc/os-release
+void|200|bin/file|ghcr.io/void-linux/void-glibc-busybox:latest||xbps-install -Syu xbps >/dev/null 2>&1; xbps-install -Sy file >/dev/null 2>&1; which file
+gentoo|90|^Portage|gentoo/stage3:latest||emerge --version
+kali|200|bin/nmap|kalilinux/kali-rolling||apt-get update -qq && apt-get install -yqq nmap >/dev/null 2>&1; nmap -sT -p 9 127.0.0.1 >/dev/null && which nmap
+minecraft|200|^mc-ok|eclipse-temurin:21-jre||cd /tmp && curl -sLo s.jar https://piston-data.mojang.com/v1/objects/4707d00eb834b446575d89a61a11b5d548d8c001/server.jar; echo eula=true >eula.txt; (sleep 90; echo stop) | timeout 150 java -Xmx900m -jar s.jar nogui >/tmp/l 2>&1; grep -q 'Done (' /tmp/l && echo mc-ok; tail -3 /tmp/l
+ollama|60|Ollama is running|ollama/ollama:0.5.4||@11434 /
+syncthing|60|<title|syncthing/syncthing:1.28||@8384 /
 T
 }
 
@@ -84,34 +170,44 @@ one() {
   IFS='|' read -r n to pat img opts cmd <<<"$1"
   log=$L/sweep-$n.log
   # an image on disk is used as it is: every pull counts against Docker Hub's rate limit
-  $W images | tr -d '\r' | grep -q "\(^\|/\)$img\$" || timeout 900 $W pull "$img" >$L/sweep-$n.pull.log 2>&1 || { echo "PULL-FAIL $n"; return; }
+  if [ -n "$CLEAN" ]; then
+    export WINLINUX_ROOT=$PWD/.harness/sweep/$n
+    [ $W = docker ] || trap 'rm -rf "$WINLINUX_ROOT"' EXIT
+  fi
+  { [ $W = docker ] && docker image inspect "$img" >/dev/null 2>&1; } ||
+    $W images | tr -d '\r' | grep -q "\(^\|/\)$img\$" || timeout 900 $W pull "$img" >$L/sweep-$n.pull.log 2>&1 || { echo "PULL-FAIL $n"; return; }
   s=$(date +%s)
   export WINLINUX_WARN=1
+  NAME=; [ $W != docker ] || { NAME="--rm --name sweep-$n $DOCKER_OPTS"; docker rm -f sweep-$n >/dev/null 2>&1; }
   if [[ $cmd == @* ]]; then
     read -r port path args <<<"${cmd#@}"
     hp=$((30000 + $(cksum <<<"$n" | cut -d' ' -f1) % 9000))
-    $W run --network bridge -p "127.0.0.1:$hp:$port" $opts "$img" $args >"$log" 2>&1 &
+    $W run $NAME --network bridge -p "127.0.0.1:$hp:$port" $opts "$img" $args >"$log" 2>&1 &
     pid=$!
     while kill -0 $pid 2>/dev/null && [ $(($(date +%s) - s)) -lt "$to" ]; do
       curl -siL -m 5 "http://127.0.0.1:$hp$path" >$log.http 2>/dev/null
       grep -qE "$pat" $log.http && break
       sleep 1
     done
+    [ -z "$NAME" ] || docker rm -f sweep-$n >/dev/null 2>&1
     kill $pid 2>/dev/null; wait $pid 2>/dev/null; rc=-
     cat $log.http >>"$log" 2>/dev/null; rm -f $log.http
   elif [ -n "$cmd" ]; then
-    timeout "$to" $W run --network bridge $opts --entrypoint sh "$img" -c "$cmd" >"$log" 2>&1 </dev/null; rc=$?
+    timeout "$to" $W run $NAME --network bridge $opts --entrypoint sh "$img" -c "$cmd" >"$log" 2>&1 </dev/null; rc=$?
   else
-    timeout "$to" $W run --network bridge $opts "$img" >"$log" 2>&1 </dev/null; rc=$?
+    timeout "$to" $W run $NAME --network bridge $opts "$img" >"$log" 2>&1 </dev/null; rc=$?
   fi
+  [ -z "$NAME" ] || { docker rm -f sweep-$n >/dev/null 2>&1; [ -z "$CLEAN" ] || docker rmi -f "$img" >/dev/null 2>&1; }
   r=FAIL; tr -d '\r' <"$log" | grep -qE "$pat" && r=PASS
   echo "$r $n rc=$rc $(($(date +%s) - s))s"
 }
-export -f one; export W L
+export -f one; export W L CLEAN DOCKER_OPTS
 
 want=" $* "
+at=${SHARD%/*} of=${SHARD#*/} i=0
 tests | while IFS= read -r line; do
   n=${line%%|*}
   [ "$want" = "  " ] || [[ $want == *" $n "* ]] || continue
+  i=$((i + 1)); [ -z "$SHARD" ] || [ $((i % of)) = "$at" ] || continue
   printf '%s\0' "$line"
 done | xargs -0 -P "$J" -I{} bash -c 'one "$1"' _ {} | tee $L/sweep-summary.txt

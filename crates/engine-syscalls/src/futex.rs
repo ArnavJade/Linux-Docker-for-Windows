@@ -132,6 +132,30 @@ fn wait_cross(
     Ok(())
 }
 
+/// One of the futexes that `wait_any` waits for.
+pub struct Want<'a> {
+    pub key: u64,
+    /// Points at the (checked, mapped) word.
+    pub word: &'a AtomicU32,
+    pub val: u32,
+    pub cross: Option<Cross>,
+}
+
+/// Where a `Want` is waited for.
+enum At {
+    Here(Arc<Waiter>),
+    Table(crate::futex_shared::Entry),
+}
+
+impl At {
+    fn woken(&self) -> bool {
+        match self {
+            At::Here(w) => w.woken.load(Ordering::SeqCst),
+            At::Table(s) => s.woken(),
+        }
+    }
+}
+
 type Queues = HashMap<u64, VecDeque<Arc<Waiter>>>;
 
 #[derive(Default)]
@@ -232,18 +256,100 @@ impl Futexes {
         if w.woken.load(Ordering::SeqCst) {
             return Ok(true);
         }
+        match self.leave(w) {
+            false => Ok(true), // a waker dequeued us before we got the lock
+            true if why == 0 => Ok(false),
+            true => Err(why),
+        }
+    }
+
+    /// Takes `w` out of the queue it sits in now; false if a waker was faster.
+    fn leave(&self, w: &Arc<Waiter>) -> bool {
         let mut q = self.q.lock().unwrap();
         let key = w.key.load(Ordering::Relaxed);
-        if let Some(v) = q.get_mut(&key)
-            && let Some(i) = v.iter().position(|x| Arc::ptr_eq(x, w))
-        {
-            v.remove(i);
-            if v.is_empty() {
-                q.remove(&key);
-            }
-            return if why == 0 { Ok(false) } else { Err(why) };
+        let Some(v) = q.get_mut(&key) else {
+            return false;
+        };
+        let Some(i) = v.iter().position(|x| Arc::ptr_eq(x, w)) else {
+            return false;
+        };
+        v.remove(i);
+        if v.is_empty() {
+            q.remove(&key);
         }
-        Ok(true) // a waker dequeued us before we got the lock
+        true
+    }
+
+    /// futex_waitv: sleeps until one of `wants` is woken and says which one, the last if there
+    /// are several. Errors as `wait`.
+    pub fn wait_any(
+        &self,
+        wants: &[Want],
+        deadline: Option<Instant>,
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<usize, i32> {
+        let changed = |w: &Want| w.word.load(Ordering::SeqCst) != w.val;
+        let mut at = Vec::with_capacity(wants.len());
+        let mut end = None;
+        for w in wants {
+            // whoever changes the word from here on finds us
+            let slot = w.cross.and_then(|c| c.table?.enter_futex(c.key, !0));
+            let new = if let Some(s) = slot {
+                at.push(At::Table(s));
+                changed(w)
+            } else {
+                let mut q = self.q.lock().unwrap();
+                let new = changed(w);
+                if !new {
+                    at.push(At::Here(enqueue(&mut q, w.key, !0, false)));
+                }
+                new
+            };
+            if new {
+                end = Some(Err(EAGAIN));
+                break;
+            }
+        }
+        let events = at.iter().filter_map(|a| match a {
+            At::Table(s) => Some(s.event()),
+            At::Here(_) => None,
+        });
+        let events: Vec<_> = events.collect();
+        // Words that others change unseen, and events that one sleep has no room for.
+        let unseen = |w: &Want| w.cross.is_some_and(|c| c.outside || c.table.is_none());
+        let look = if events.len() > crate::waiter::ROOM {
+            Some(Duration::from_millis(2))
+        } else if wants.iter().any(unseen) {
+            Some(OUTSIDE)
+        } else {
+            (!events.is_empty()).then_some(crate::waiter::LOOK)
+        };
+        let mut seen = false;
+        while end.is_none() && !at.iter().any(At::woken) {
+            let now = Instant::now();
+            let new = wants.iter().position(|w| unseen(w) && changed(w));
+            end = match new {
+                _ if deadline.is_some_and(|d| now >= d) => Some(Err(ETIMEDOUT)),
+                _ if interrupted() => Some(Err(EINTR)),
+                Some(i) if seen => Some(Ok(i)), // a permitted spurious wakeup
+                _ => None,
+            };
+            if end.is_none() {
+                seen = new.is_some();
+                crate::waiter::sleep_or_look(&events, deadline, look.map(|l| now + l));
+            }
+        }
+        let mut woken = None;
+        for (i, a) in at.iter().enumerate() {
+            let left = match a {
+                At::Here(w) => self.leave(w),
+                At::Table(s) => s.leave(),
+            };
+            if !left {
+                woken = Some(i);
+            }
+        }
+        woken.map_or_else(|| end.unwrap_or(Err(EAGAIN)), Ok)
     }
 
     /// FUTEX_WAIT[_BITSET]. `word` must point at the (checked, mapped) futex word.

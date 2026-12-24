@@ -154,6 +154,8 @@ pub const LOOK: Duration = Duration::from_millis(500);
 
 /// Limit of WaitForMultipleObjects.
 const MAX_HANDLES: usize = 64;
+/// So many handles of its caller `sleep` waits for, besides its own two.
+pub const ROOM: usize = MAX_HANDLES - 2;
 
 /// A timer goes off on a tick of the system clock, up to half a millisecond late: it is set
 /// this much early and the rest is spun away.
@@ -384,7 +386,6 @@ impl WaitSet {
             hs.push(r.ev.0);
             reads.push((h, r));
         }
-        const ROOM: usize = MAX_HANDLES - 2;
         let rest = (hs.len() > ROOM).then(|| Rest::new(&hs.split_off(ROOM - 1)));
         hs.extend(rest.as_ref().map(|r| r.ev.0));
         let hit = sleep_or_look(&hs, self.until, self.look).is_some();

@@ -1,0 +1,56 @@
+# scripts/sweep.sh on Windows: about 150 real images, one container each, split over several
+# runners. Docker on Linux says which of the tests are right (`reference`): only a test that
+# passes there and fails here counts. Runs when this file changes, or by hand. Results: annotations.
+name: sweep
+on:
+  push:
+    branches: ["claude/**"]
+    paths: [".github/workflows/sweep.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: sweep-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - run: W=docker CLEAN=1 SHARD=${{ matrix.shard }}/2 bash scripts/sweep.sh -j 3
+      - name: Report
+        if: always()
+        run: bash scripts/sweep-report.sh .harness/logs/docker
+  sweep:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target x86_64-unknown-linux-musl
+          cargo build --release -p cli-runner
+      - name: Sweep
+        timeout-minutes: 95
+        run: CLEAN=1 SHARD=${{ matrix.shard }}/5 bash scripts/sweep.sh -j 2
+      - name: Report
+        if: always()
+        run: bash scripts/sweep-report.sh .harness/logs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sweep-${{ matrix.shard }}
+          path: .harness/logs/
+          retention-days: 7
