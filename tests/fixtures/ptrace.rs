@@ -438,13 +438,25 @@ extern "C" fn getpid_plus(x: i64) -> i64 {
 /// A tracer that ends leaves its tracees alone, or takes them with it (EXITKILL).
 fn orphans() {
     for (options, ends) in [(0usize, 0), (1 << 20, 9)] {
+        let ms = std::time::Duration::from_millis;
         let pid = child(|| {
-            std::thread::sleep(std::time::Duration::from_millis(700));
+            // where Yama (ptrace_scope 1) lets only ancestors trace: anybody may trace this one
+            // SAFETY: prctl with numbers only; EINVAL without Yama.
+            unsafe { syscall(157, 0x59616d61i64, -1i64, 0i64, 0i64, 0i64) };
+            std::thread::sleep(ms(700));
             0
         });
         let tracer = child(|| {
-            pt(SEIZE, pid, 0, options).unwrap();
-            0
+            for _ in 0..30 {
+                match pt(SEIZE, pid, 0, options) {
+                    Err(1) => std::thread::sleep(ms(10)), // it has not said so yet
+                    r => {
+                        r.unwrap();
+                        return 0;
+                    }
+                }
+            }
+            1
         });
         assert_eq!(wait(tracer), (tracer, 0));
         assert_eq!(wait(pid), (pid, ends));
