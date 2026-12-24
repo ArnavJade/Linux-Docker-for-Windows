@@ -287,9 +287,9 @@ impl Sock {
 
     pub(crate) fn state_bits(&self, st: u8) -> Option<u32> {
         match st {
-            NEW => Some(4 | 0x10 | self.conn.failed() as u32 * 8),
+            NEW => Some(4 | 0x10 | (self.conn.failed() as u32 * 8)),
             DIALING => Some(0),
-            DEAD | REFUSED => Some(1 | 4 | 0x10 | 0x2000 | self.conn.failed() as u32 * 8),
+            DEAD | REFUSED => Some(1 | 4 | 0x10 | 0x2000 | (self.conn.failed() as u32 * 8)),
             _ => None,
         }
     }
