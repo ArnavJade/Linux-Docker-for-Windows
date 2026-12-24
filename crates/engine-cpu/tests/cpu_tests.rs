@@ -349,7 +349,9 @@ fn interrupt_never_stops_inside_fs_stub() {
         while !d2.load(std::sync::atomic::Ordering::Relaxed) {
             // SAFETY: `me` runs `tp` until `done`; the test joins before dropping it.
             let _ = unsafe { engine_cpu::cpu::interrupt(me as _, tp as *mut ThreadCtx) };
-            std::thread::yield_now();
+            // As those who send signals. Without it the thread is often suspended again before
+            // it has run at all: a few stops a second on a busy machine.
+            std::thread::sleep(std::time::Duration::from_micros(100));
         }
     });
     let disp = engine_cpu::cpu::scratch_slot_disp() as u64;

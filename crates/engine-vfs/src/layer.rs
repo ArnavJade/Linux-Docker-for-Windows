@@ -98,6 +98,16 @@ fn open_db(
     crate::sandbox::open_in(dir, name.as_ref(), options, !scratch)
 }
 
+/// Was the process killed that made this database? redb writes the magic number last, when all
+/// else is on the disk, and refuses a file without it: the container would never start again.
+/// Nothing can have been stored in it yet. (Other wrong contents stay an error.)
+fn unfinished(db: &std::fs::File) -> io::Result<bool> {
+    use std::os::windows::fs::FileExt;
+    let mut magic = [0; 9];
+    let n = db.seek_read(&mut magic, 0)?;
+    Ok(n > 0 && magic == [0; 9])
+}
+
 fn quota_of(db: &Path, files: Option<&PathBuf>) -> io::Result<Option<Arc<Quota>>> {
     let (Some(dir), Some(files)) = (db.parent(), files) else {
         return Ok(None);
@@ -185,6 +195,9 @@ impl Layer {
                 let rw = std::fs::OpenOptions::new().read(true).write(true).clone();
                 open_db(path, &rw, scratch)?
             };
+            if unfinished(&file)? {
+                file.set_len(0)?;
+            }
             b.create_with_backend(WriteThrough(FileBackend::new(file)))
         } else {
             b.create(path) // image import: one big commit, synced once

@@ -23,5 +23,5 @@ done
 echo "== interrupts of a busy thread, next to six busy loops"
 busy=
 for i in 1 2 3 4 5 6; do (while :; do :; done) & busy="$busy $!"; done
-for i in 1 2 3; do one "fs stub" 120 cargo test -p engine-cpu --test cpu_tests interrupt_never; done
+for i in 1 2 3 4 5; do one "fs stub" 120 cargo test -p engine-cpu --test cpu_tests interrupt_never; done
 kill $busy

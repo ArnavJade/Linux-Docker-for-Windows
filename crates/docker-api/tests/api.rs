@@ -1021,12 +1021,13 @@ fn containers_die_with_the_daemon() {
     d.req("POST", &format!("/containers/{id}/start"), None);
     let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
     let pid = c["State"]["Pid"].as_u64().unwrap();
+    // (not tasklist: it asks WMI, which opens every process to read its memory)
     let alive = || {
-        let filter = format!("PID eq {pid}");
-        let o = Command::new("tasklist")
-            .args(["/NH", "/FI", &filter])
-            .output();
-        String::from_utf8_lossy(&o.unwrap().stdout).contains("winlinux")
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let h = engine_vfs::peer::open(pid as u32, engine_vfs::peer::WAIT);
+        // SAFETY: a live handle.
+        h.is_some_and(|h| unsafe { WaitForSingleObject(h.0, 0) } == WAIT_TIMEOUT)
     };
     assert!(alive());
     d.child.kill().unwrap(); // as a crash: no chance to clean up

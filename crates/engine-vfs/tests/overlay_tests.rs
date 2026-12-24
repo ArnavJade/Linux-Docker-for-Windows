@@ -1251,3 +1251,24 @@ fn image_layers_are_read_without_locks() {
     drop(f);
     std::fs::remove_file(&db).unwrap();
 }
+
+/// A container that was killed while its layer was being made starts again; a layer with
+/// other contents is not thrown away.
+#[test]
+fn unfinished_layer_is_made_again() {
+    let s = tmp_store();
+    let (db, dir) = (s.tmp_path("half.redb"), s.tmp_path("half"));
+    let open = || Layer::open_rw(&db, Some(dir.clone()));
+    for size in [5, 1 << 20] {
+        std::fs::write(&db, vec![0u8; size]).unwrap();
+        let l = open().unwrap();
+        assert!(l.inode(engine_vfs::layer::ROOT_INO).unwrap().is_some());
+        l.write(|w| w.put_inode(7, &engine_vfs::inode::Inode::dir(0o700)))
+            .unwrap();
+        drop(l);
+        assert!(open().unwrap().inode(7).unwrap().is_some(), "kept");
+    }
+    std::fs::write(&db, vec![b'x'; 1 << 20]).unwrap();
+    assert!(open().is_err());
+    assert_eq!(std::fs::metadata(&db).unwrap().len(), 1 << 20);
+}
