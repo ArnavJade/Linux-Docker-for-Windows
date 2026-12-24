@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D160, F123.
+> `docs/HANDOFF-archive.md`. Next free numbers: D160, F126.
 
 ## 1. Goal
 
@@ -157,7 +157,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - Still looked at every 10 ms: pipes that are full, ptys, inotify, the console (D124)
 - Files over 16 KiB, or written more than twice by one descriptor, still cost 1 to 1.5 ms each to create or open (NTFS, virus scanner); the rest is a commit of 0.3 ms per change (D149).
 - B1 fork + exec about 28 ms, 0.12 s with 300 MB of memory (D139) [4]; B14 `fs:` stubs 2.8 times slower [9]
-- Next for exec: tell the parent of the exit before Windows takes the process apart (5 to 8 ms), open image layers when first used (12 of 19 ms of a mount) (D157)
+- Next for exec: tell the parent of the exit before Windows takes the process apart (5 to 8 ms) [4]
 - D159 costs a second copy of the memory in a large fork: not measured on Windows yet
 
 **Correctness, larger**
@@ -190,7 +190,7 @@ only the section REMAINING.md names, and check the code before you believe an "o
    some 15 runners, and we do not want to be blocked for abuse. What fails in `linux-reference` is a fault of the fixture, not of the engine.
 3. After each merge of a branch: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 6`.
    Change `main` only when the user says so.
-4. Pin tests that passed in two rounds: gVisor in `tests/conformance/gvisor.txt` (still empty). LTP is pinned up to `651f3b9`.
+4. Pin tests that passed in two rounds: gVisor in `tests/conformance/gvisor.txt` (still empty). LTP is pinned up to `9519b1c`.
 5. Then the largest groups of failures (§11, "Work left by group") and §7.
 
 **Several agents at once** (worked in session 12): rules in `.harness/notes/agent-brief.md`; give each one its own area and
@@ -235,6 +235,8 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `8cc7387`, `96015aa` (`wip/s13-lead`) | not run (`wip/**`) | all fixtures pass on real Linux |
 | `67cd97f` (`s12`, all of session 13) | **812**, nothing lost; 575 + 23 pinned | containerd passes; gVisor **7200 pass**, 2404 fail, 145 hang, 202 crash, 2876 not run; fixtures: only `inotify` failed (F111, fixed after it) |
 | `651f3b9` (`s12`, last of session 13) | 811 | after it the 214 tests that passed in both rounds were pinned (812 in all) |
+| `9519b1c` (session 15, `s14` with D159) | **906**, nothing lost; those that passed here and at `56a00f7` were pinned (888) | containerd passes; gate: four steps failed, all fixed after it; nobody of ours opened lsass.exe |
+| `3a56564` | **911**, 16 fail, 2 hang, 38 skip | containerd and all fixtures on real Linux pass |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -249,7 +251,10 @@ comm -3 .harness/ltp/pass.txt .harness/ltp-NAME/pass.txt
 A test that changes between two rounds on the same code is a real finding, not noise: this is how F96 and F97 were found.
 gVisor results are packed: `bash scripts/gvisor.sh unpack DIR > DIR/results.tsv` makes a table of them.
 
-**Full logs** need a login: the user can open https://github.com/ArnavJade/Linux-Docker-for-Windows/actions, choose the run and
+**In a cloud session** `gh api` has a login. Logs of a finished job: `gh api repos/arnavjade/linux-docker-for-windows/actions/jobs/JOB/logs` (ids: `.../actions/runs/RUN/jobs`).
+Artifacts cannot be downloaded there (another host).
+
+**Full logs** elsewhere need a login: the user can open https://github.com/ArnavJade/Linux-Docker-for-Windows/actions, choose the run and
 the job, and paste the part you name, or download the artifact `winlinux-results-N` (one log per failed test). Ask for that only
 if the annotations do not hold the reason. Never ask for a token or a password.
 
@@ -257,10 +262,10 @@ if the annotations do not hold the reason. Never ask for a token or a password.
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `gate` | push that touches `crates/`, fixtures or `init.ps1`, to `main` or `claude/**` | `init.ps1 -Stage 6` on Windows with `GATE_KEEP_GOING=1` (all failures in one run); who opened lsass.exe (Windows' audit log: must not be us); Defender on our exes |
+| `gate` | push that touches `crates/`, fixtures or `init.ps1`, to `main` or `claude/**` | `init.ps1 -Stage 6` on Windows with `GATE_KEEP_GOING=1` (all failures in one run); who opened lsass.exe (Windows' audit log: must not be us); Defender on our exes; `scripts/bench.sh` against an older exe; `gate-watch.ps1` ends a step after 7 min and writes what hung |
 | `linux-reference` | every push | all fixtures on real Linux (Docker), about 2 min |
 | `arm64-reference` | every push | the arm64 fixtures on a real arm64 Linux |
-| `conformance` | push that touches `crates/`, `tests/conformance/` or itself; not on `wip/**` | LTP on Linux (cached), then in winlinux on 10 runners, about 12 min |
+| `conformance` | push that touches `crates/`, `tests/conformance/` or itself; not on `wip/**` | LTP on Linux (cached), then in winlinux on 10 runners, about 12 min. A pinned test that fails runs once more, alone; the warning `passed only when run again` names those |
 | `containerd` | push to `main`, `claude/**`, `wip/containerd` | `scripts/containerd-test.sh` with two versions of containerd, about 5 min |
 | `gvisor` | push to `wip/gvisor`, or by hand | gVisor's syscall tests, 1 to 3 hours |
 
@@ -281,5 +286,5 @@ different layouts of the shared sections must not run in one container.
 **The list of gVisor's failures** is `.harness/ltp-gvisor2/results.tsv`, of an engine before session 14: most of its groups were worked on since, so
 wait for a new round before you use it. In it, 51 cases are one start error (F112).
 
-**Work left by group**: LTP clone302, clone05, ioctl_ns*, remap_file_pages, getrusage04; clocks of other processes; Shared_Dirty in smaps; SIGBUS beyond the end
+**Work left by group**: LTP (18 left): setns/clone of namespaces, ptrace08 to 10, epoll01 and inotify09 (hang), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02; clocks of other processes; Shared_Dirty in smaps; SIGBUS beyond the end
 of a private file mapping. Sockets: see REMAINING [10].

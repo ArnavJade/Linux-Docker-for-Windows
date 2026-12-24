@@ -515,7 +515,7 @@
    "verify_commands": [],
    "passes": false,
    "verified_commit": null,
-   "notes": "LTP 812 of 967, gVisor 7200 cases pass, 2404 fail (67cd97f); HANDOFF 10, 11"
+   "notes": "LTP 911 of 967 (3a56564), 888 pinned; gVisor 7200 cases pass, 2404 fail (67cd97f, before session 14); HANDOFF 10, 11"
   }
  ]
 }

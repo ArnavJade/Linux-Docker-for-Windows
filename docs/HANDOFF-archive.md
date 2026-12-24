@@ -2524,3 +2524,10 @@ so the cause is an inference, not a proof. winlinux never opened lsass, SAM or a
 - Nobody can promise that no scanner ever complains: the exe is not signed, loads foreign machine code and starts many processes. A signature and an exclusion by the machine's administrators are the honest way; do not try to look different to a scanner.
 **F122** Linux writes through `/proc/PID/mem` to read-only pages as well, ours gave EIO. The new fixture `crossmem` checks this, partial transfers at holes, a stopped owner and forks of 200 MB.
 * Without a Windows machine: `scripts/cross.sh` (mingw, Wine, Docker). Wine 9 has no private namespaces, so containers do not run there; 102 unit tests do (`tests/wine.txt`). The rest is the `gate` workflow: `init.ps1` now goes on after a failure with `GATE_KEEP_GOING=1`.
+**F123** A listening AF_UNIX socket that a fork hands to the child was refused for a moment (`handed_on` in the unix fixture): the parent closed it before the child served it, and with the last handle the shared queue went away, which `connect` takes for the word that somebody listens. An old gap; fork returns
+earlier since D159 and the gate hit it. The queue's section now travels with the socket.
+**F124** 2^n for arm64's fixed-point conversions came from the C library (`powi` -> `pow`), which raises "inexact" on some processors and not on others: interpreter and JIT differed on a CI machine only. `fp::pow2` builds the number.
+**F125** The order of checks in the kernel shows: `setns` looks at the descriptor and the kind of namespace, `clock_settime` and `settimeofday` at the time, before they ask for the right.
+* LTP of `9519b1c`: 906, `3a56564`: 911 of 967. Agents' work of this session: renamed directories of the host (`moves.rs`), futexes shared by processes, start of signals and threads, O_ASYNC on pipes, timer overruns, kcmp, termio, remap_file_pages, protected_symlinks, exact CPU times (cycle counts), layers opened when needed,
+  spares that share places, a double close of a standard handle.
+* clock_gettime04 (5 ms) and epoll_pwait03 are limits of time that a shared runner with three containers breaks now and then.
