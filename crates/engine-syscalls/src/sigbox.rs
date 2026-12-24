@@ -116,6 +116,7 @@ pub fn listen(p: &Arc<Process>) {
                     }
                     t.store(0, Ordering::SeqCst);
                 }
+                let posts = crate::proctab::posts();
                 let mut bits = mb.pending.swap(0, Ordering::SeqCst);
                 while bits != 0 {
                     let sig = bits.trailing_zeros() + 1;
@@ -129,6 +130,7 @@ pub fn listen(p: &Arc<Process>) {
                     };
                     receive(&p, info);
                 }
+                crate::proctab::took(posts);
             }
         });
     });
@@ -251,6 +253,7 @@ pub fn post_info(host: &[u8], pid: u32, info: SigInfo) -> R<()> {
                 mb.uid[i].store(info.uid, Ordering::SeqCst);
                 mb.value[i].store(info.value, Ordering::SeqCst);
                 mb.pending.fetch_or(signal::bit(sig), Ordering::SeqCst);
+                crate::proctab::posted(pid);
             });
             if sig == signal::SIGKILL {
                 end(pid)

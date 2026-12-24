@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::*;
 
 const SLOTS: usize = 1024;
-const CMDLINE: usize = 408;
+const CMDLINE: usize = 400;
 
 #[repr(C)]
 struct Slot {
@@ -52,6 +52,9 @@ struct Slot {
     /// oom_score_adj (an i32).
     oom: AtomicU32,
     coredump: AtomicU32,
+    /// Signals put into the process's mailbox, and those its listener has handed on.
+    posted: AtomicU32,
+    taken: AtomicU32,
 }
 
 /// The process has exited.
@@ -129,6 +132,7 @@ struct Table {
     slots: &'static [Slot],
     extra: &'static [Extra],
     tids: &'static AtomicU32,
+    moves: &'static crate::moves::Moves,
     /// This process's slot.
     mine: AtomicU32,
 }
@@ -137,6 +141,10 @@ static TABLE: OnceLock<Option<Table>> = OnceLock::new();
 
 fn table() -> Option<&'static Table> {
     TABLE.get()?.as_ref()
+}
+
+pub(crate) fn moves() -> Option<&'static crate::moves::Moves> {
+    table().map(|t| t.moves)
 }
 
 fn put_bytes(dst: &[AtomicU8], src: &[u8]) -> usize {
@@ -158,6 +166,9 @@ impl Slot {
         let get = |a: &[AtomicU8], n: usize| a[..n].iter().map(|b| b.load(SeqCst)).collect();
         let comm: Vec<u8> = get(&self.comm, 16);
         let clen = (self.cmdline_len.load(SeqCst) as usize).min(CMDLINE);
+        // kill() makes a sleeping process runnable at once, before its listener has looked
+        let woken = self.posted.load(SeqCst) != self.taken.load(SeqCst);
+        let hide = if woken { SLEEPING } else { 0 };
         Info {
             pid: self.pid.load(SeqCst),
             winpid: self.winpid.load(SeqCst),
@@ -173,7 +184,7 @@ impl Slot {
             job: self.job.load(SeqCst),
             ruid: self.ruid.load(SeqCst),
             suid: self.suid.load(SeqCst),
-            state: self.state.load(SeqCst),
+            state: self.state.load(SeqCst) & !hide,
             status: self.status.load(SeqCst),
             sched: self.sched.load(SeqCst),
             affinity: self.affinity.load(SeqCst),
@@ -248,7 +259,8 @@ pub fn peek(host: &[u8]) -> Vec<Info> {
 pub fn register(p: &Process) {
     let t = TABLE.get_or_init(|| {
         let name = section_name(&p.hostname);
-        let size = SLOTS * (size_of::<Slot>() + size_of::<Extra>()) + size_of::<AtomicU32>();
+        let rows = SLOTS * (size_of::<Slot>() + size_of::<Extra>());
+        let size = rows + size_of::<AtomicU32>() + size_of::<crate::moves::Moves>();
         // SAFETY: pagefile-backed named section, mapped for the life of the process;
         // all fields are atomics, so concurrent access from other processes is fine.
         unsafe {
@@ -276,6 +288,10 @@ pub fn register(p: &Process) {
                 extra,
                 // and the counter of `new_tid` follows that
                 tids: &*(extra.as_ptr().add(SLOTS) as *const AtomicU32),
+                // and `moves.rs`'s log that
+                moves: &*(v.Value as *const u8)
+                    .add(rows + size_of::<AtomicU32>())
+                    .cast(),
                 mine: AtomicU32::new(u32::MAX),
             })
         }
@@ -400,6 +416,25 @@ pub fn set_state(bit: u32, on: bool) {
     }
 }
 
+/// A signal is in the mailbox of `pid`: not asleep until `took`.
+pub(crate) fn posted(pid: u32) {
+    if let Some(s) = slot(pid) {
+        s.posted.fetch_add(1, SeqCst);
+    }
+}
+
+/// How many signals were posted to this process; read before its mailbox is emptied.
+pub(crate) fn posts() -> u32 {
+    my_slot().map_or(0, |s| s.posted.load(SeqCst))
+}
+
+/// The first `n` of them have woken whom they had to.
+pub(crate) fn took(n: u32) {
+    if let Some(s) = my_slot() {
+        s.taken.store(n, SeqCst);
+    }
+}
+
 /// Around every blocking wait: /proc shows S for the thread, and for the process while its
 /// main thread is in one.
 pub fn sleeping(on: bool) {
@@ -446,6 +481,8 @@ fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): 
             s.job.store(0, SeqCst);
             s.state.store(0, SeqCst);
             s.status.store(0, SeqCst);
+            s.posted.store(0, SeqCst);
+            s.taken.store(0, SeqCst);
             s.sched.store(inherit.0, SeqCst);
             s.affinity.store(inherit.1, SeqCst);
             s.ioprio.store(inherit.2, SeqCst);

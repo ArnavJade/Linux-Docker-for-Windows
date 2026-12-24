@@ -578,6 +578,16 @@ impl Process {
                 .all(|t| t.sig.mask.load(Ordering::SeqCst) & bit(sig) != 0)
     }
 
+    /// Wakes thread `tid`, which is no longer shown as asleep from here on: whoever sees S after
+    /// a kill() may count on the signal having been taken.
+    fn rouse(&self, tid: u32, t: &ThreadSig) {
+        t.asleep.store(false, Ordering::SeqCst);
+        if tid == self.pid {
+            crate::proctab::set_state(crate::proctab::SLEEPING, false);
+        }
+        t.wake.set();
+    }
+
     /// Async injection: stops a thread that can take pending `sig` (`tid` or any)
     /// at its next guest instruction so the run loop delivers it. Threads inside a
     /// syscall deliver on return by themselves. Never targets the calling thread.
@@ -591,7 +601,7 @@ impl Process {
         }
         for (t, e) in self.gthreads.lock().unwrap().iter() {
             if tid.is_none_or(|x| x == *t) {
-                e.sig.wake.set();
+                self.rouse(*t, &e.sig);
             }
         }
         for _ in 0..50 {
@@ -664,7 +674,7 @@ impl Process {
         for _ in 0..20 {
             match self.gthreads.lock().unwrap().get(&self.pid) {
                 Some(m) if m.sig.mask.load(Ordering::SeqCst) & bit(sig) == 0 => {
-                    m.sig.wake.set();
+                    self.rouse(self.pid, &m.sig);
                     // SAFETY: entries are removed (under this lock) before their thread
                     // exits or frees its ctx, so handle and ctx are live.
                     armed = armed

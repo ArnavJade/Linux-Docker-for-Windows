@@ -77,10 +77,12 @@ fn profile(x86: u64, args: &[u64; 6]) -> Option<i32> {
         // uselib ustat sysfs _sysctl create_module get_kernel_syms query_module nfsservctl
         // getpmsg putpmsg afs_syscall tuxcall security vserver migrate_pages move_pages
         134 | 136 | 139 | 156 | 174 | 177 | 178 | 180..=185 | 236 | 256 | 279 => true,
+        // add_key request_key keyctl, io_uring: without the profile, as a kernel built without them
+        248..=250 | 425..=427 => true,
         // mbind set_mempolicy get_mempolicy set_mempolicy_home_node
         237..=239 | 450 => lacks(CAP_SYS_NICE),
-        // pidfd_getfd process_madvise
-        438 | 440 => lacks(CAP_SYS_PTRACE),
+        // kcmp pidfd_getfd process_madvise
+        312 | 438 | 440 => lacks(CAP_SYS_PTRACE),
         // lookup_dcookie unshare lsm_get_self_attr lsm_set_self_attr lsm_list_modules
         212 | 272 | 459..=461 => lacks(CAP_SYS_ADMIN),
         // clone with a new namespace
