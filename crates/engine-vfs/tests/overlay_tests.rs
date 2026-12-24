@@ -1055,6 +1055,53 @@ fn old_layers_get_small_files() {
     assert_eq!(b.small(<[u8]>::to_vec).unwrap().unwrap(), b"abc");
 }
 
+/// The layers of a fork child: opened when they are needed, or when there is time.
+#[test]
+fn layers_opened_later() {
+    let s = tmp_store();
+    let tars = [
+        tar_bytes(&[E::Dir("d"), E::File("d/a", b"below"), E::File("d/b", b"b")]),
+        tar_bytes(&[E::Dir("d"), E::File("d/a", b"above")]),
+    ];
+    let dbs = [s.layer_db_path("later0"), s.layer_db_path("later1")];
+    for (t, db) in tars.iter().zip(&dbs) {
+        extract_tar(&s, &t[..], db).unwrap();
+    }
+    let mount = |name: &str| {
+        let up = Layer::open_rw(&s.tmp_path(name), Some(s.tmp_path(&format!("{name}-d"))));
+        let lower = dbs.iter().rev().map(|db| Layer::open_later(db)).collect();
+        Overlay::new(s.clone(), up.unwrap(), lower)
+    };
+    let o = mount("u1");
+    let both = |o: &Overlay| {
+        std::thread::scope(|t| {
+            for _ in 0..4 {
+                t.spawn(|| {
+                    assert_eq!(
+                        (read(o, "/d/a"), read(o, "/d/b")),
+                        (b"above".into(), b"b".into())
+                    )
+                });
+            }
+        })
+    };
+    both(&o);
+    // a layer that cannot be opened is an error of the calls that need it, not "no such file"
+    let (idle, late) = (mount("u2"), mount("u3"));
+    idle.open_layers(|| false);
+    drop(o);
+    let away = s.tmp_path("away");
+    std::fs::rename(&dbs[0], &away).unwrap();
+    late.open_layers(|| true);
+    for o in [&idle, &late] {
+        assert_eq!(res(o, "/d/b").err(), Some(5)); // EIO
+    }
+    std::fs::rename(&away, &dbs[0]).unwrap();
+    both(&idle);
+    both(&late);
+    assert!(Layer::open_ro(&away).is_err());
+}
+
 /// An unlinked file that is still open keeps its record and data until `release`.
 #[test]
 fn unlinked_open_file_stays_until_its_last_close() {

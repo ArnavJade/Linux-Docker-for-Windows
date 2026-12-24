@@ -17,7 +17,7 @@ use crate::gate::{Gate, GateGuard};
 use crate::quota::Quota;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const INODES: TableDefinition<u64, &[u8]> = TableDefinition::new("inodes");
 /// (parent ino, raw name bytes) -> child ino; WHITEOUT marks an overlay tombstone.
@@ -34,6 +34,8 @@ pub(crate) fn dberr(e: impl std::error::Error + Send + Sync + 'static) -> io::Er
 
 enum Db {
     Ro(ReadOnlyDatabase),
+    /// An image layer, opened when it is first read.
+    Later(PathBuf, OnceLock<ReadOnlyDatabase>),
     Rw(Database),
     /// Only while the layer is dropped.
     Closed,
@@ -105,13 +107,32 @@ fn quota_of(db: &Path, files: Option<&PathBuf>) -> io::Result<Option<Arc<Quota>>
 
 impl Layer {
     pub fn open_ro(path: &Path) -> io::Result<Layer> {
-        Ok(Layer {
-            db: Db::Ro(ReadOnlyDatabase::open(path).map_err(dberr)?),
+        let l = Self::open_later(path);
+        l.open()?;
+        Ok(l)
+    }
+
+    /// `open_ro` that opens the file when it is needed; what then goes wrong is the error of
+    /// that call, and the next one tries again.
+    pub fn open_later(path: &Path) -> Layer {
+        Layer {
+            db: Db::Later(path.to_path_buf(), OnceLock::new()),
             upper_dir: None,
             gate: None, // immutable: no writer to exclude
             quota: None,
             cache: Default::default(),
-        })
+        }
+    }
+
+    /// Opens a layer of `open_later`, if it is not open yet.
+    pub(crate) fn open(&self) -> io::Result<()> {
+        if let Db::Later(path, db) = &self.db
+            && db.get().is_none()
+        {
+            // a second thread may do the same now: the file is only read, and one of the two goes
+            let _ = db.set(ReadOnlyDatabase::open(path).map_err(dberr)?);
+        }
+        Ok(())
     }
 
     /// Opens a layer that others may be writing to, for reading.
@@ -196,8 +217,10 @@ impl Layer {
     }
 
     fn rtx(&self) -> io::Result<ReadTransaction> {
+        self.open()?;
         match &self.db {
             Db::Ro(d) => d.begin_read(),
+            Db::Later(_, d) => d.get().expect("just opened").begin_read(),
             Db::Rw(d) => d.begin_read(),
             Db::Closed => unreachable!(),
         }
@@ -214,7 +237,7 @@ impl Layer {
     ) -> io::Result<T> {
         let commits = self.gate.as_ref().map(Gate::commits);
         // a writable layer without a gate is one that is being imported
-        let cached = commits.is_some() || matches!(self.db, Db::Ro(_));
+        let cached = commits.is_some() || matches!(self.db, Db::Ro(_) | Db::Later(..));
         let n = commits.map_or(0, |c| c.load(SeqCst));
         if cached && n.is_multiple_of(2) {
             let c = self.cache.lock().unwrap();

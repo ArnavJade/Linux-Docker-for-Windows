@@ -173,6 +173,14 @@ impl Overlay {
         }
     }
 
+    /// Opens the image layers of `Layer::open_later` that nobody has needed yet, as long as
+    /// `idle`. An error is told to whoever needs that layer.
+    pub fn open_layers(&self, idle: impl Fn() -> bool) {
+        for l in self.layers.iter().take_while(|_| idle()) {
+            let _ = l.open();
+        }
+    }
+
     pub fn root(&self) -> Res<Node> {
         let mut dirs = Vec::new();
         for l in 0..self.layers.len() {
