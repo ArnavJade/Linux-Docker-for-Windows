@@ -23,7 +23,9 @@ while (Get-Process -Id $Parent) {
   if ($now -ne $seen) { $seen = $now; $since = Get-Date; continue }
   $limit = if ($now -match '^(clippy|build-|unit-tests)') { 1500 } elseif ($now -like '*-tests') { 900 } else { 300 }
   if (-not $now -or ((Get-Date) - $since).TotalSeconds -lt $limit) { continue }
-  $kids = @($all | Where-Object { $mine.ContainsKey([int]$_.IDProcess) })
+  # ours, or programs of ours whose parent ended before we saw them: they keep the step's log open
+  $kids = @($all | Where-Object {
+      $mine.ContainsKey([int]$_.IDProcess) -or ($_.Name -like '*winlinux*' -and -not $alive[[int]$_.CreatingProcessID]) })
   if ($told -ne $now) {
     # a hint of where it hung: who is there, how much processor time each has used
     $told = $now
