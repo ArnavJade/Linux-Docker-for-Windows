@@ -11,6 +11,12 @@ unsafe extern "C" {
     fn read(fd: i32, b: *mut u8, n: usize) -> isize;
     fn write(fd: i32, b: *const u8, n: usize) -> isize;
     fn close(fd: i32) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn socketpair(domain: i32, ty: i32, proto: i32, fds: *mut i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
+    fn signal(sig: i32, handler: usize) -> usize;
+    fn getrlimit(res: i32, lim: *mut u64) -> i32;
+    fn setrlimit(res: i32, lim: *const u64) -> i32;
 }
 
 const SPLICE: i64 = 275;
@@ -43,7 +49,97 @@ fn wr(fd: i32, b: &[u8]) {
     assert_eq!(unsafe { write(fd, b.as_ptr(), b.len()) }, b.len() as isize);
 }
 
+/// Only what the output takes leaves the input pipe.
+fn nothing_is_dropped(file: i64) {
+    let e = |r: i64| if r == -1 { errno() } else { 0 };
+    let bytes: Vec<u8> = (0..32768u32).map(|i| (i % 251) as u8).collect();
+    let splice = |from: i32, to: i64, n: i64, fl: i64| unsafe {
+        syscall(SPLICE, from as i64, 0i64, to, 0i64, n, fl)
+    };
+
+    // a nearly full output pipe takes what fits, without blocking for the rest
+    let (ar, aw) = mkpipe();
+    let (br, bw) = mkpipe();
+    assert_eq!(unsafe { fcntl(bw, 1031, 8192) }, 8192); // F_SETPIPE_SZ
+    wr(aw, &bytes[..8192]);
+    wr(bw, &bytes[..4096]);
+    assert_eq!(splice(ar, bw as i64, 8192, 0), 4096);
+    assert_eq!(e(splice(ar, bw as i64, 8192, 2)), 11); // full, NONBLOCK
+    assert_eq!(e(unsafe { syscall(TEE, ar as i64, bw as i64, 100i64, 2i64) }), 11);
+    rd(br, 4096);
+    assert_eq!(unsafe { syscall(TEE, ar as i64, bw as i64, 8192i64, 0i64) }, 4096);
+    assert_eq!(rd(br, 8192), &bytes[..8192]);
+    assert_eq!(rd(ar, 4096), &bytes[4096..8192]);
+    assert_eq!(splice(ar, bw as i64, 0, 0), 0); // nothing asked, nothing waited for
+
+    // a socket that takes a part, then none
+    let mut s = [0i32; 2];
+    assert_eq!(unsafe { socketpair(1, 1 | 0o4000, 0, s.as_mut_ptr()) }, 0); // AF_UNIX, nonblock
+    let small = 4096i32;
+    assert_eq!(unsafe { setsockopt(s[0], 1, 7, &small, 4) }, 0); // SO_SNDBUF
+    let mut sent = 0;
+    loop {
+        wr(aw, &bytes);
+        let n = splice(ar, s[0] as i64, bytes.len() as i64, 0);
+        let taken = n.max(0) as usize;
+        assert_eq!(rd(ar, bytes.len() - taken), &bytes[taken..]);
+        if n < 0 {
+            assert_eq!(errno(), 11);
+            break;
+        }
+        sent += taken;
+        assert!(sent < 1 << 24, "the socket never fills");
+    }
+    assert!(sent > 0);
+
+    // a file that may not grow
+    wr(aw, b"kept");
+    let at = i64::MAX - 1;
+    let mut p = at;
+    let r = unsafe { syscall(SPLICE, ar as i64, 0i64, file, &mut p as *mut i64, 3i64, 0i64) };
+    assert_eq!(e(r), 22);
+    unsafe { signal(25, 1) }; // SIGXFSZ ignored
+    let mut old = [0u64; 2];
+    assert_eq!(unsafe { getrlimit(1, old.as_mut_ptr()) }, 0);
+    assert_eq!(unsafe { setrlimit(1, [1, old[1]].as_ptr()) }, 0);
+    let mut p: i64 = 100;
+    let r = unsafe { syscall(SPLICE, ar as i64, 0i64, file, &mut p as *mut i64, 4i64, 0i64) };
+    assert_eq!(e(r), 27); // EFBIG
+    assert_eq!(unsafe { setrlimit(1, old.as_ptr()) }, 0);
+    assert_eq!(rd(ar, 4), b"kept");
+}
+
+/// A socket gives up only what the pipe takes.
+fn socket_keeps_its_data() {
+    let splice = |from: i32, to: i32| unsafe {
+        syscall(SPLICE, from as i64, 0i64, to as i64, 0i64, 100i64, 0i64)
+    };
+    let tcp = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        (c, l.accept().unwrap().0)
+    };
+    let unix = std::os::unix::net::UnixStream::pair().unwrap();
+    for (from, to) in [
+        (tcp.0.as_raw_fd(), tcp.1.as_raw_fd()),
+        (unix.0.as_raw_fd(), unix.1.as_raw_fd()),
+    ] {
+        wr(from, b"from a socket");
+        let (r, w) = mkpipe();
+        unsafe { close(r) };
+        assert_eq!((splice(to, w), errno()), (-1, 32)); // EPIPE: nobody reads the pipe
+        unsafe { close(w) };
+        let (r, w) = mkpipe();
+        let n = splice(to, w);
+        assert!(n > 0, "splice from a socket: {n}");
+        assert_eq!(rd(r, n as usize), &b"from a socket"[..n as usize]);
+        assert_eq!(rd(to, 13 - n as usize), &b"from a socket"[n as usize..]);
+        unsafe { (close(r), close(w)) };
+    }
+}
+
 fn main() {
+    socket_keeps_its_data();
     let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
     std::fs::write("/tmp/sp-a", &data).unwrap();
     let a = File::open("/tmp/sp-a").unwrap();
@@ -145,6 +241,8 @@ fn main() {
     assert_eq!(e(r), 11); // SPLICE_F_NONBLOCK on an empty pipe: EAGAIN
     let r = unsafe { syscall(TEE, pr as i64, qw as i64, 10i64, 2i64) };
     assert_eq!(e(r), 11);
+
+    nothing_is_dropped(fb);
 
     // EOF: writer closed, splice returns 0.
     unsafe { close(pw) };

@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "f409cf81-ec1a-4978-bd4b-1a8b8543e715",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "D:\\Linux Docker Container to Windows\\.archify\\architecture-translation-layer-20261221-120000\\candidate.json",
+  "output": "D:\\Linux Docker Container to Windows\\.archify\\architecture-translation-layer-20261221-120000\\architecture-translation-layer.html",
+  "specification": {
+    "sha256": "d6ef0079b80e9314dc69e2a4cf9242a8ffbad3cdcf33a473ef798da0a068eb15",
+    "bytes": 9845
+  },
+  "artifact": {
+    "sha256": "484b451d79c730106a102eee8870c1034e884421bc482e15bbf227d216569ac3",
+    "bytes": 978549
+  }
+}

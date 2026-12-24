@@ -2,10 +2,13 @@
 // a watched dir, IN_ISDIR, a forked child's change seen by the parent's watch,
 // IN_ONESHOT, rm_watch -> IN_IGNORED, EAGAIN, EINVAL for a short buffer, FIONREAD,
 // epoll readiness, a blocking read woken by a child, and a watched file's
-// ATTRIB/MODIFY/DELETE_SELF + IGNORED. Prints "inotify OK".
+// ATTRIB/MODIFY/DELETE_SELF + IGNORED, the watch in fdinfo, and an overflow as the last
+// event of a queue. fcntl F_NOTIFY: a signal for a change in a directory, once or with
+// DN_MULTISHOT each time. Prints "inotify OK".
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 
 #[repr(C)]
 struct EpollEvent {
@@ -29,6 +32,81 @@ unsafe extern "C" {
     fn __errno_location() -> *mut i32;
     fn utimensat(dir: i32, path: *const i8, times: *const [i64; 2], flags: i32) -> i32;
     fn truncate(path: *const i8, len: i64) -> i32;
+    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+}
+
+#[repr(C)]
+struct SigAction {
+    handler: usize,
+    mask: [u64; 16],
+    flags: i32,
+    restorer: usize,
+}
+
+/// Of the last F_NOTIFY signal: how many came, si_code, si_fd.
+static TOLD: AtomicU32 = AtomicU32::new(0);
+static CODE: AtomicI32 = AtomicI32::new(0);
+static FD: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_notify(_: i32, info: *const i32, _: *const u8) {
+    // SAFETY: a siginfo: si_code at byte 8, si_fd at byte 24.
+    unsafe {
+        CODE.store(*info.add(2), SeqCst);
+        FD.store(*info.add(6), SeqCst);
+    }
+    TOLD.fetch_add(1, SeqCst);
+}
+
+fn dnotify() {
+    const F_SETSIG: i32 = 10;
+    const F_NOTIFY: i32 = 1026;
+    const DN_CREATE: u32 = 4;
+    const DN_DELETE: u32 = 8;
+    const DN_MULTISHOT: u32 = 0x8000_0000;
+    let sig = 40;
+    fs::create_dir_all("/tmp/dn").unwrap();
+    let dir = fs::File::open("/tmp/dn").unwrap();
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&dir);
+    let a = SigAction {
+        handler: on_notify as *const () as usize,
+        mask: [0; 16],
+        flags: 4 | 0x1000_0000, // SA_SIGINFO | SA_RESTART
+        restorer: 0,
+    };
+    let told = |n: u32| {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while TOLD.load(SeqCst) < n && std::time::Instant::now() < end {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // and no more than that
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(TOLD.load(SeqCst), n);
+    };
+    // SAFETY: plain calls with live structures.
+    unsafe {
+        assert_eq!(sigaction(sig, &a, std::ptr::null_mut()), 0);
+        let file = fs::File::create("/tmp/dn/file").unwrap();
+        let ffd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        assert_eq!((fcntl(ffd, F_NOTIFY, DN_CREATE), errno()), (-1, 20)); // ENOTDIR
+        assert_eq!(fcntl(fd, F_SETSIG, sig), 0);
+        assert_eq!(fcntl(fd, F_NOTIFY, DN_CREATE | DN_MULTISHOT), 0);
+        fs::write("/tmp/dn/a", "").unwrap();
+        told(1);
+        assert_eq!((CODE.load(SeqCst), FD.load(SeqCst)), (3, fd)); // POLL_MSG
+        fs::write("/tmp/dn/b", "").unwrap();
+        told(2);
+        // no events: taken back
+        assert_eq!(fcntl(fd, F_NOTIFY, 0), 0);
+        fs::write("/tmp/dn/c", "").unwrap();
+        told(2);
+        // without DN_MULTISHOT once
+        assert_eq!(fcntl(fd, F_NOTIFY, DN_DELETE), 0);
+        fs::remove_file("/tmp/dn/a").unwrap();
+        told(3);
+        fs::remove_file("/tmp/dn/b").unwrap();
+        told(3);
+    }
 }
 
 const UTIME_OMIT: i64 = (1 << 30) - 2;
@@ -267,12 +345,61 @@ fn held_by_child() {
     assert_eq!(st, 0);
 }
 
+/// The watch is shown in fdinfo, and a queue that overflows ends in IN_Q_OVERFLOW.
+fn overflow_and_fdinfo() {
+    use std::io::{Read, Seek};
+    const IN_ALL: u32 = 0xfff;
+    const IN_EXCL_UNLINK: u32 = 0x0400_0000;
+    const IN_Q_OVERFLOW: u32 = 0x4000;
+    fs::write("/tmp/loud", "x").unwrap();
+    // SAFETY: plain syscall.
+    let fd = unsafe { inotify_init1(IN_NONBLOCK) };
+    let wd = watch(fd, "/tmp/loud", IN_ALL | IN_EXCL_UNLINK);
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+    let line = info.lines().find(|l| l.starts_with("inotify ")).unwrap();
+    assert!(line.starts_with(&format!("inotify wd:{wd} ino:")), "{line}");
+    let mask = line.split(' ').find_map(|f| f.strip_prefix("mask:"));
+    assert_eq!(
+        u32::from_str_radix(mask.unwrap(), 16),
+        Ok(IN_ALL | IN_EXCL_UNLINK),
+        "{line}"
+    );
+    let mut f = fs::File::options()
+        .read(true)
+        .write(true)
+        .open("/tmp/loud")
+        .unwrap();
+    let mut b = [0u8];
+    // more than max_queued_events (16384), none equal to the one before it
+    for _ in 0..9000 {
+        f.rewind().unwrap();
+        f.read_exact(&mut b).unwrap();
+        f.rewind().unwrap();
+        f.write_all(&b).unwrap();
+    }
+    let mut last = None;
+    loop {
+        let events = drain(fd);
+        let Some(e) = events.last() else { break };
+        assert!(
+            events[..events.len() - 1]
+                .iter()
+                .all(|e| e.1 != IN_Q_OVERFLOW),
+            "overflow is not the last event"
+        );
+        last = Some(e.clone());
+    }
+    assert_eq!(last, Some((-1, IN_Q_OVERFLOW, 0, String::new())));
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("exit") {
         return;
     }
     held_by_child();
+    overflow_and_fdinfo();
     more();
+    dnotify();
     fs::create_dir_all("/tmp/w").unwrap();
     // SAFETY: plain syscall.
     let fd = unsafe { inotify_init1(IN_NONBLOCK | IN_CLOEXEC) };

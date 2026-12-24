@@ -8,6 +8,7 @@
 //! its parent reaps it or ends; `orphan` moves children to the nearest subreaper.
 use crate::Process;
 use engine_vfs::named::{CreateFileMappingW, OpenFileMappingW};
+use engine_vfs::peer;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::SeqCst};
 use windows_sys::Win32::Foundation::*;
@@ -15,7 +16,7 @@ use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::*;
 
 const SLOTS: usize = 1024;
-const CMDLINE: usize = 416;
+const CMDLINE: usize = 400;
 
 #[repr(C)]
 struct Slot {
@@ -48,19 +49,31 @@ struct Slot {
     /// nice + 20 | policy << 8 (see `Info::nice`).
     sched: AtomicU32,
     ioprio: AtomicU32,
+    /// oom_score_adj (an i32).
+    oom: AtomicU32,
+    coredump: AtomicU32,
+    /// Signals put into the process's mailbox, and those its listener has handed on.
+    posted: AtomicU32,
+    taken: AtomicU32,
 }
 
 /// The process has exited.
 pub const EXITED: u32 = 1;
 pub const SUBREAPER: u32 = 2;
 /// The main thread sleeps in a blocking call.
-const SLEEPING: u32 = 4;
+pub(crate) const SLEEPING: u32 = 4;
 /// Reparented: the new parent has not taken it yet (`take_orphans`).
 const ORPHAN: u32 = 8;
 /// Has done execve (setpgid by the parent is then EACCES).
 pub const EXECED: u32 = 16;
+/// For `NoNewPrivs:` and `Seccomp:` in status.
+const NNP: u32 = 32;
+const FILTERED: u32 = 64;
+const STRICT: u32 = 128;
 /// `sched` of a new process: nice 0, SCHED_OTHER.
 const SCHED0: u32 = 20;
+/// `coredump` of a new process: what Linux dumps by default.
+const COREDUMP0: u32 = 0x33;
 const _: () = assert!(size_of::<Slot>() == 512);
 
 /// What the slot has no room for, in an array of its own: exe, cwd, root, limits
@@ -105,13 +118,21 @@ pub struct Info {
     pub sched: u32,
     pub affinity: u64,
     pub ioprio: u32,
+    pub oom: i32,
+    pub coredump: u32,
     /// Full credentials: only known for the calling process.
     pub cred: Option<crate::Cred>,
+    /// A thread's process, for its own files in task/; 0 = this is a process.
+    pub tgid: u32,
+    /// Blocked, ignored and caught signals: only known for the calling process.
+    pub sigs: [u64; 3],
 }
 
 struct Table {
     slots: &'static [Slot],
     extra: &'static [Extra],
+    tids: &'static AtomicU32,
+    moves: &'static crate::moves::Moves,
     /// This process's slot.
     mine: AtomicU32,
 }
@@ -120,6 +141,10 @@ static TABLE: OnceLock<Option<Table>> = OnceLock::new();
 
 fn table() -> Option<&'static Table> {
     TABLE.get()?.as_ref()
+}
+
+pub(crate) fn moves() -> Option<&'static crate::moves::Moves> {
+    table().map(|t| t.moves)
 }
 
 fn put_bytes(dst: &[AtomicU8], src: &[u8]) -> usize {
@@ -131,20 +156,9 @@ fn put_bytes(dst: &[AtomicU8], src: &[u8]) -> usize {
 }
 
 pub(crate) fn alive(winpid: u32) -> bool {
-    // SAFETY: query-only handle, closed before return.
-    unsafe {
-        let h = OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            0,
-            winpid,
-        );
-        if h.is_null() {
-            return false;
-        }
-        let live = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
-        CloseHandle(h);
-        live
-    }
+    let h = peer::open(winpid, peer::LOOK | peer::WAIT);
+    // SAFETY: a live handle.
+    h.is_some_and(|h| unsafe { WaitForSingleObject(h.0, 0) } == WAIT_TIMEOUT)
 }
 
 impl Slot {
@@ -152,6 +166,9 @@ impl Slot {
         let get = |a: &[AtomicU8], n: usize| a[..n].iter().map(|b| b.load(SeqCst)).collect();
         let comm: Vec<u8> = get(&self.comm, 16);
         let clen = (self.cmdline_len.load(SeqCst) as usize).min(CMDLINE);
+        // kill() makes a sleeping process runnable at once, before its listener has looked
+        let woken = self.posted.load(SeqCst) != self.taken.load(SeqCst);
+        let hide = if woken { SLEEPING } else { 0 };
         Info {
             pid: self.pid.load(SeqCst),
             winpid: self.winpid.load(SeqCst),
@@ -167,12 +184,16 @@ impl Slot {
             job: self.job.load(SeqCst),
             ruid: self.ruid.load(SeqCst),
             suid: self.suid.load(SeqCst),
-            state: self.state.load(SeqCst),
+            state: self.state.load(SeqCst) & !hide,
             status: self.status.load(SeqCst),
             sched: self.sched.load(SeqCst),
             affinity: self.affinity.load(SeqCst),
             ioprio: self.ioprio.load(SeqCst),
+            oom: self.oom.load(SeqCst) as i32,
+            coredump: self.coredump.load(SeqCst),
             cred: None,
+            tgid: 0,
+            sigs: [0; 3],
         }
     }
 
@@ -238,7 +259,8 @@ pub fn peek(host: &[u8]) -> Vec<Info> {
 pub fn register(p: &Process) {
     let t = TABLE.get_or_init(|| {
         let name = section_name(&p.hostname);
-        let size = SLOTS * (size_of::<Slot>() + size_of::<Extra>());
+        let rows = SLOTS * (size_of::<Slot>() + size_of::<Extra>());
+        let size = rows + size_of::<AtomicU32>() + size_of::<crate::moves::Moves>();
         // SAFETY: pagefile-backed named section, mapped for the life of the process;
         // all fields are atomics, so concurrent access from other processes is fine.
         unsafe {
@@ -264,6 +286,12 @@ pub fn register(p: &Process) {
             Some(Table {
                 slots,
                 extra,
+                // and the counter of `new_tid` follows that
+                tids: &*(extra.as_ptr().add(SLOTS) as *const AtomicU32),
+                // and `moves.rs`'s log that
+                moves: &*(v.Value as *const u8)
+                    .add(rows + size_of::<AtomicU32>())
+                    .cast(),
                 mine: AtomicU32::new(u32::MAX),
             })
         }
@@ -302,6 +330,13 @@ pub fn register_sibling(p: &Process, pid: u32, parent: u32) {
     let Some(t) = table() else { return };
     claim(t, p, pid, pid, parent, my_ids(p));
     set_bit(pid, ORPHAN);
+}
+
+/// A thread id that no other thread of the container has. Process ids are multiples of 4,
+/// these are not.
+pub fn new_tid() -> u32 {
+    let n = table().map_or(0, |t| t.tids.fetch_add(1, SeqCst)) % 2_250_000;
+    1_000_000 + n / 3 * 4 + n % 3 + 1
 }
 
 fn slot(pid: u32) -> Option<&'static Slot> {
@@ -381,16 +416,32 @@ pub fn set_state(bit: u32, on: bool) {
     }
 }
 
-/// Around every blocking wait: /proc shows S while the main thread is in one.
-pub fn sleeping(on: bool) {
-    if my_slot().is_some_and(|s| s.pid.load(SeqCst) == crate::current_tid()) {
-        set_state(SLEEPING, on);
+/// A signal is in the mailbox of `pid`: not asleep until `took`.
+pub(crate) fn posted(pid: u32) {
+    if let Some(s) = slot(pid) {
+        s.posted.fetch_add(1, SeqCst);
     }
 }
 
-/// The main thread of `pid` sleeps in a blocking call.
-pub fn sleeps(pid: u32) -> bool {
-    slot(pid).is_some_and(|s| s.state.load(SeqCst) & SLEEPING != 0)
+/// How many signals were posted to this process; read before its mailbox is emptied.
+pub(crate) fn posts() -> u32 {
+    my_slot().map_or(0, |s| s.posted.load(SeqCst))
+}
+
+/// The first `n` of them have woken whom they had to.
+pub(crate) fn took(n: u32) {
+    if let Some(s) = my_slot() {
+        s.taken.store(n, SeqCst);
+    }
+}
+
+/// Around every blocking wait: /proc shows S for the thread, and for the process while its
+/// main thread is in one.
+pub fn sleeping(on: bool) {
+    crate::signal::thread_sig().asleep.store(on, SeqCst);
+    if my_slot().is_some_and(|s| s.pid.load(SeqCst) == crate::current_tid()) {
+        set_state(SLEEPING, on);
+    }
 }
 
 /// The scheduling words of `pid` (0 = this process), read and written by any
@@ -405,11 +456,13 @@ pub fn sched(pid: u32) -> Option<(&'static AtomicU32, &'static AtomicU64, &'stat
 fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): (u32, u32)) {
     let me = std::process::id();
     // a fork child starts with the parent's scheduling values
-    let inherit = my_slot().map_or((SCHED0, 0, 0), |s| {
+    let inherit = my_slot().map_or((SCHED0, 0, 0, 0, COREDUMP0), |s| {
         (
             s.sched.load(SeqCst),
             s.affinity.load(SeqCst),
             s.ioprio.load(SeqCst),
+            s.oom.load(SeqCst),
+            s.coredump.load(SeqCst),
         )
     });
     for (i, s) in t.slots.iter().enumerate() {
@@ -428,9 +481,13 @@ fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): 
             s.job.store(0, SeqCst);
             s.state.store(0, SeqCst);
             s.status.store(0, SeqCst);
+            s.posted.store(0, SeqCst);
+            s.taken.store(0, SeqCst);
             s.sched.store(inherit.0, SeqCst);
             s.affinity.store(inherit.1, SeqCst);
             s.ioprio.store(inherit.2, SeqCst);
+            s.oom.store(inherit.3, SeqCst);
+            s.coredump.store(inherit.4, SeqCst);
             s.ppid.store(ppid, SeqCst);
             s.pgid.store(pgid, SeqCst);
             s.sid.store(sid, SeqCst);
@@ -500,12 +557,11 @@ pub fn files(pid: u32) -> Option<Files> {
 }
 
 fn fill(s: &Slot, p: &Process) {
-    let c = p.cred.lock().unwrap();
+    let c = p.cred.leader();
     s.uid.store(c.uid[1], SeqCst);
     s.ruid.store(c.uid[0], SeqCst);
     s.suid.store(c.uid[2], SeqCst);
     s.gid.store(c.gid[1], SeqCst);
-    drop(c);
     s.threads
         .store(p.threads.load(SeqCst).max(1) as u32, SeqCst);
     let comm = p.comm.lock().unwrap().clone();
@@ -514,6 +570,28 @@ fn fill(s: &Slot, p: &Process) {
     put_bytes(&s.comm, &c16);
     let n = put_bytes(&s.cmdline, &p.cmdline.lock().unwrap());
     s.cmdline_len.store(n as u32, SeqCst);
+    let seccomp = match crate::seccomp::mode() {
+        1 => STRICT,
+        2 => FILTERED,
+        _ => 0,
+    };
+    s.state.fetch_and(!(NNP | FILTERED | STRICT), SeqCst);
+    s.state
+        .fetch_or(seccomp | if c.caps.nnp { NNP } else { 0 }, SeqCst);
+}
+
+/// oom_score_adj of a process (its children start with it).
+pub fn set_oom(pid: u32, v: i32) {
+    if let Some(s) = slot(pid) {
+        s.oom.store(v as u32, SeqCst);
+    }
+}
+
+/// coredump_filter of a process (its children start with it).
+pub fn set_coredump(pid: u32, v: u32) {
+    if let Some(s) = slot(pid) {
+        s.coredump.store(v, SeqCst);
+    }
 }
 
 pub const JOB_STOPPED: u32 = 1;
@@ -708,21 +786,31 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
     };
     let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
     let kb = |b: u64| b / 1024;
+    // another process: its published bits (the caller's own `state` is its thread's)
+    let (nnp, seccomp) = match i.winpid == std::process::id() {
+        true => (k.nnp, crate::seccomp::mode()),
+        false if i.state & FILTERED != 0 => (i.state & NNP != 0, 2),
+        false => (i.state & NNP != 0, (i.state & STRICT != 0) as u8),
+    };
     format!(
-        "Name:\t{}\nUmask:\t0022\nState:\t{} ({})\nTgid:\t{pid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
-         TracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n\
+        "Name:\t{}\nUmask:\t0022\nState:\t{} ({})\nTgid:\t{tgid}\nNgid:\t0\nPid:\t{pid}\nPPid:\t{}\n\
+         TracerPid:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nFDSize:\t64\nGroups:\t{groups}\n\
          VmPeak:\t{:8} kB\nVmSize:\t{:8} kB\nVmLck:\t{:8} kB\nVmPin:\t       0 kB\nVmHWM:\t{:8} kB\n\
          VmRSS:\t{:8} kB\nRssAnon:\t{:8} kB\nRssFile:\t       0 kB\nRssShmem:\t       0 kB\n\
          VmData:\t{:8} kB\nVmStk:\t     132 kB\nVmExe:\t       0 kB\nVmLib:\t       0 kB\n\
          VmPTE:\t       0 kB\nVmSwap:\t       0 kB\n\
          Threads:\t{}\nSigQ:\t0/63438\nSigPnd:\t0000000000000000\nShdPnd:\t0000000000000000\n\
-         CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t0000000000000000\n\
-         NoNewPrivs:\t{}\nSeccomp:\t0\nSeccomp_filters:\t0\nCpus_allowed_list:\t0-{}\n\
+         SigBlk:\t{:016x}\nSigIgn:\t{:016x}\nSigCgt:\t{:016x}\n\
+         CapInh:\t{:016x}\nCapPrm:\t{:016x}\nCapEff:\t{:016x}\nCapBnd:\t{:016x}\nCapAmb:\t{:016x}\n\
+         NoNewPrivs:\t{}\nSeccomp:\t{}\nSeccomp_filters:\t{}\nCpus_allowed_list:\t0-{}\n\
          voluntary_ctxt_switches:\t0\nnonvoluntary_ctxt_switches:\t0\n",
-        String::from_utf8_lossy(&i.comm),
+        String::from_utf8_lossy(&i.comm)
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n"),
         i.run_state().0,
         i.run_state().1,
         i.ppid,
+        crate::ptrace::tracer_of(i.pid),
         u[0],
         u[1],
         u[2],
@@ -739,13 +827,21 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
         kb(rss),
         kb(commit),
         i.threads.max(1),
+        i.sigs[0],
+        i.sigs[1],
+        i.sigs[2],
         k.inh,
         k.perm,
         k.eff,
         k.bnd,
-        k.nnp as u8,
+        k.amb,
+        nnp as u8,
+        seccomp,
+        // shortcut: not the count of the program's own filters, until something reads it
+        (seccomp == 2) as u8,
         std::thread::available_parallelism().map_or(0, |n| n.get() - 1),
         pid = i.pid,
+        tgid = if i.tgid == 0 { i.pid } else { i.tgid },
     )
 }
 
@@ -755,15 +851,11 @@ fn cpu_ticks(winpid: u32) -> (u64, u64) {
         dwHighDateTime: 0,
     };
     let (mut c, mut e, mut k, mut u) = (z, z, z, z);
-    // SAFETY: query-only handle closed before return; out-pointers are locals.
-    unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, winpid);
-        if h.is_null() {
-            return (0, 0);
-        }
-        GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u);
-        CloseHandle(h);
-    }
+    let Some(h) = peer::open(winpid, peer::LOOK) else {
+        return (0, 0);
+    };
+    // SAFETY: a live handle; out-pointers are locals.
+    unsafe { GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u) };
     let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) / 100_000;
     (t(u), t(k))
 }

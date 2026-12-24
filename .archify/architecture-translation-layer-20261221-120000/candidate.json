@@ -1,0 +1,564 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "winlinux: Linux containers on Windows without a VM",
+  "locale": "en",
+  "output": ".archify/architecture-translation-layer-20261221-120000/architecture-translation-layer.html",
+  "quality_profile": "showcase",
+  "repository": {
+   "url": "https://github.com/ArnavJade/Linux-Docker-for-Windows.git",
+   "revision": "8ea6080487aeed3f8d23e891fb4c405976487634",
+   "link_mode": "local-only"
+  }
+ },
+ "components": [
+  {
+   "id": "dockerd",
+   "type": "backend",
+   "label": "winlinux-dockerd",
+   "sublabel": "Docker Engine API subset",
+   "pos": [
+    40,
+    40
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/docker-api/src/main.rs",
+     "line": 108,
+     "end_line": 128
+    },
+    {
+     "path": "crates/docker-api/src/state.rs",
+     "line": 189,
+     "end_line": 219
+    }
+   ]
+  },
+  {
+   "id": "client",
+   "type": "external",
+   "label": "Docker API client",
+   "sublabel": "named pipe or TCP",
+   "pos": [
+    300,
+    40
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/docker-api/src/main.rs",
+     "line": 1,
+     "end_line": 1
+    },
+    {
+     "path": "crates/docker-api/src/main.rs",
+     "line": 108,
+     "end_line": 128
+    }
+   ]
+  },
+  {
+   "id": "run",
+   "type": "backend",
+   "label": "winlinux run",
+   "sublabel": "mount image, start PID 1",
+   "pos": [
+    40,
+    210
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/cli-runner/src/main.rs",
+     "line": 289,
+     "end_line": 298
+    },
+    {
+     "path": "crates/cli-runner/src/main.rs",
+     "line": 181,
+     "end_line": 206
+    }
+   ],
+   "tag": "Windows Job Object"
+  },
+  {
+   "id": "loader",
+   "type": "backend",
+   "label": "ELF loader + rewriter",
+   "sublabel": "patch syscall sites",
+   "pos": [
+    300,
+    210
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-cpu/src/elf.rs",
+     "line": 113,
+     "end_line": 129
+    },
+    {
+     "path": "crates/engine-cpu/src/rewrite.rs",
+     "line": 1,
+     "end_line": 12
+    },
+    {
+     "path": "crates/engine-syscalls/src/lib.rs",
+     "line": 546,
+     "end_line": 551
+    }
+   ],
+   "tag": "engine-cpu"
+  },
+  {
+   "id": "guest",
+   "type": "external",
+   "label": "Linux x86-64 code",
+   "sublabel": "runs natively on the CPU",
+   "pos": [
+    560,
+    210
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-cpu/src/cpu.rs",
+     "line": 84,
+     "end_line": 99
+    },
+    {
+     "path": "crates/engine-cpu/src/mem.rs",
+     "line": 1,
+     "end_line": 7
+    }
+   ],
+   "tag": "unmodified image"
+  },
+  {
+   "id": "tramp",
+   "type": "security",
+   "label": "Trampoline + VEH",
+   "sublabel": "save/restore CPU state",
+   "pos": [
+    820,
+    210
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-cpu/src/cpu.rs",
+     "line": 115,
+     "end_line": 134
+    },
+    {
+     "path": "crates/engine-cpu/src/cpu.rs",
+     "line": 612,
+     "end_line": 628
+    }
+   ],
+   "tag": "ud2 + FS repair"
+  },
+  {
+   "id": "dispatch",
+   "type": "backend",
+   "label": "Syscall dispatcher",
+   "sublabel": "seccomp check, then match nr",
+   "pos": [
+    820,
+    360
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-syscalls/src/lib.rs",
+     "line": 750,
+     "end_line": 795
+    },
+    {
+     "path": "crates/engine-syscalls/src/sys.rs",
+     "line": 25,
+     "end_line": 44
+    },
+    {
+     "path": "crates/engine-syscalls/src/sys.rs",
+     "line": 1093,
+     "end_line": 1099
+    }
+   ],
+   "tag": "engine-syscalls"
+  },
+  {
+   "id": "vfs",
+   "type": "database",
+   "label": "Overlay VFS",
+   "sublabel": "rootfs, /proc /sys /dev",
+   "pos": [
+    300,
+    520
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-syscalls/src/vfs.rs",
+     "line": 1,
+     "end_line": 2
+    },
+    {
+     "path": "crates/engine-vfs/src/overlay.rs",
+     "line": 1,
+     "end_line": 2
+    }
+   ]
+  },
+  {
+   "id": "mem",
+   "type": "backend",
+   "label": "Guest memory",
+   "sublabel": "mmap, brk, mprotect",
+   "pos": [
+    560,
+    520
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-cpu/src/mem.rs",
+     "line": 1,
+     "end_line": 12
+    }
+   ]
+  },
+  {
+   "id": "ipc",
+   "type": "messagebus",
+   "label": "Sockets, pipes, IPC",
+   "sublabel": "inet, AF_UNIX, pipes",
+   "pos": [
+    820,
+    520
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-syscalls/src/net.rs",
+     "line": 1,
+     "end_line": 6
+    },
+    {
+     "path": "crates/engine-syscalls/src/pipe.rs",
+     "line": 1,
+     "end_line": 2
+    },
+    {
+     "path": "crates/engine-syscalls/src/unix.rs",
+     "line": 1,
+     "end_line": 5
+    }
+   ]
+  },
+  {
+   "id": "fork",
+   "type": "backend",
+   "label": "fork / clone",
+   "sublabel": "snapshot the process",
+   "pos": [
+    1070,
+    520
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-syscalls/src/fork.rs",
+     "line": 1,
+     "end_line": 7
+    },
+    {
+     "path": "crates/engine-syscalls/src/fork.rs",
+     "line": 519,
+     "end_line": 536
+    }
+   ]
+  },
+  {
+   "id": "registry",
+   "type": "external",
+   "label": "OCI registry",
+   "sublabel": "Docker Hub images",
+   "pos": [
+    40,
+    710
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-vfs/src/registry.rs",
+     "line": 1,
+     "end_line": 3
+    }
+   ]
+  },
+  {
+   "id": "store",
+   "type": "database",
+   "label": "Image store",
+   "sublabel": "SHA-256 blobs + redb layers",
+   "pos": [
+    300,
+    710
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-vfs/src/store.rs",
+     "line": 1,
+     "end_line": 7
+    }
+   ]
+  },
+  {
+   "id": "nt",
+   "type": "cloud",
+   "label": "Windows NT / Win32",
+   "sublabel": "VirtualAlloc, Winsock, pipes",
+   "pos": [
+    560,
+    710
+   ],
+   "size": [
+    430,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-cpu/src/mem.rs",
+     "line": 3,
+     "end_line": 10
+    },
+    {
+     "path": "crates/engine-syscalls/src/net.rs",
+     "line": 1,
+     "end_line": 5
+    },
+    {
+     "path": "crates/engine-syscalls/src/pipe.rs",
+     "line": 1,
+     "end_line": 2
+    }
+   ]
+  },
+  {
+   "id": "child",
+   "type": "backend",
+   "label": "Child winlinux.exe",
+   "sublabel": "same addresses, rax = 0",
+   "pos": [
+    1070,
+    710
+   ],
+   "size": [
+    170,
+    68
+   ],
+   "sources": [
+    {
+     "path": "crates/engine-syscalls/src/fork.rs",
+     "line": 3,
+     "end_line": 7
+    },
+    {
+     "path": "crates/engine-syscalls/src/fork.rs",
+     "line": 530,
+     "end_line": 536
+    }
+   ]
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "region",
+   "label": "One winlinux.exe host process per Linux process (guest and engine share its address space)",
+   "wraps": [
+    "run",
+    "loader",
+    "guest",
+    "tramp",
+    "dispatch",
+    "vfs",
+    "mem",
+    "ipc",
+    "fork"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "id": "client-dockerd",
+   "from": "client",
+   "to": "dockerd",
+   "label": "Engine API"
+  },
+  {
+   "id": "dockerd-run",
+   "from": "dockerd",
+   "to": "run",
+   "label": "spawns"
+  },
+  {
+   "id": "run-loader",
+   "from": "run",
+   "to": "loader",
+   "label": "exec",
+   "variant": "emphasis"
+  },
+  {
+   "id": "loader-guest",
+   "from": "loader",
+   "to": "guest",
+   "label": "patched",
+   "variant": "emphasis"
+  },
+  {
+   "id": "guest-tramp",
+   "from": "guest",
+   "to": "tramp",
+   "label": "jmp stub",
+   "variant": "emphasis"
+  },
+  {
+   "id": "tramp-dispatch",
+   "from": "tramp",
+   "to": "dispatch",
+   "label": "nr + args",
+   "variant": "emphasis"
+  },
+  {
+   "id": "dispatch-vfs",
+   "from": "dispatch",
+   "to": "vfs",
+   "label": "files"
+  },
+  {
+   "id": "dispatch-mem",
+   "from": "dispatch",
+   "to": "mem",
+   "label": "memory"
+  },
+  {
+   "id": "dispatch-ipc",
+   "from": "dispatch",
+   "to": "ipc",
+   "label": "I/O"
+  },
+  {
+   "id": "dispatch-fork",
+   "from": "dispatch",
+   "to": "fork",
+   "label": "fork"
+  },
+  {
+   "id": "vfs-store",
+   "from": "vfs",
+   "to": "store",
+   "label": "read/write"
+  },
+  {
+   "id": "registry-store",
+   "from": "registry",
+   "to": "store",
+   "label": "pull",
+   "variant": "dashed"
+  },
+  {
+   "id": "mem-nt",
+   "from": "mem",
+   "to": "nt",
+   "label": "VirtualAlloc"
+  },
+  {
+   "id": "ipc-nt",
+   "from": "ipc",
+   "to": "nt",
+   "label": "Win32 calls"
+  },
+  {
+   "id": "fork-child",
+   "from": "fork",
+   "to": "child",
+   "label": "snapshot pipe",
+   "variant": "dashed"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "emerald",
+   "title": "Why overhead stays low",
+   "items": [
+    "No Hyper-V, WSL2 or guest Linux kernel",
+    "Guest instructions run directly; guest address = host address",
+    "Rewritten syscall = jmp into a stub, then a function call; the result returns in rax",
+    "Image file blobs are deduplicated across images"
+   ]
+  },
+  {
+   "dot": "amber",
+   "title": "Where it still costs",
+   "items": [
+    "fork/exec starts a new Windows process: about 84 ms best case with a warm spare, 160 ms without (HANDOFF D91)",
+    "Sites with no room for a jmp trap through ud2 and the exception handler",
+    "No vDSO, so clock reads are full syscalls (D11)",
+    "No memory or CPU benchmark against WSL2 or Docker Desktop was found in HANDOFF"
+   ]
+  },
+  {
+   "dot": "rose",
+   "title": "Not isolation-equivalent to Docker",
+   "items": [
+    "Job Object gives limits and kill-on-close; no AppContainer",
+    "Uses the host network stack: no network namespace or port mapping",
+    "Guest code shares a process with the engine",
+    "Docker API is partial: no exec, no image delete"
+   ]
+  }
+ ]
+}

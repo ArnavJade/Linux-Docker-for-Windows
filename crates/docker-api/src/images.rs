@@ -19,6 +19,10 @@ pub fn find_image(d: &Daemon, key: &str) -> Option<Value> {
     if let Ok(r) = engine_vfs::load_image(&d.store, key) {
         return Some(r);
     }
+    // an id
+    if let Some(plain) = key.strip_suffix("#arm64") {
+        return find_image(d, plain).filter(|r| r["config"]["architecture"] == "arm64");
+    }
     let k = key.strip_prefix("sha256:").unwrap_or(key);
     if k.len() < 3 || !k.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

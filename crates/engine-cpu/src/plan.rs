@@ -19,9 +19,20 @@ use std::sync::{Mutex, OnceLock};
 /// Cache directory; unset = no cache.
 pub static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Set in a sandbox, where the cache is read-only: sends (entry points, code) to the
-/// supervisor's `serve` and returns its answer.
+/// supervisor's `serve` and returns its answer. The third is the `Part` or empty.
 pub static ASK: OnceLock<Ask> = OnceLock::new();
-pub type Ask = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
+pub type Ask = fn(&[u8], &[u8], &[u8]) -> Option<Vec<u8>>;
+/// Where code comes from: hash of a blob of the store, offset and length in it. Such code
+/// has a key without being read, and is not sent: the supervisor reads the blob itself.
+pub type Part = [u8; 48];
+
+pub fn part(blob: &[u8; 32], offset: u64, len: u64) -> Part {
+    let mut p = [0; 48];
+    p[..32].copy_from_slice(blob);
+    p[32..40].copy_from_slice(&offset.to_le_bytes());
+    p[40..].copy_from_slice(&len.to_le_bytes());
+    p
+}
 /// Smaller code is decoded faster than a file is opened.
 const MIN_CACHED: usize = 64 << 10;
 
@@ -34,8 +45,8 @@ pub struct Plan {
     pub patches: Vec<(u32, u8)>,
 }
 
-/// The plan for `code` at `start`, from the cache if possible.
-pub fn plan(code: &[u8], start: u64, targets: &HashSet<u64>) -> Plan {
+/// The plan for `code` at `start`, from the cache if possible. `from`: where the code is from.
+pub fn plan(code: &[u8], start: u64, targets: &HashSet<u64>, from: Option<Part>) -> Plan {
     let mut t: Vec<u32> = targets
         .iter()
         .filter_map(|t| t.checked_sub(start))
@@ -48,12 +59,13 @@ pub fn plan(code: &[u8], start: u64, targets: &HashSet<u64>) -> Plan {
         return own();
     };
     let t: Vec<u8> = t.iter().flat_map(|t| t.to_le_bytes()).collect();
-    let file = dir.join(key(code, &t));
+    let from = from.as_ref().map_or(&[][..], |p| p);
+    let file = dir.join(key(if from.is_empty() { code } else { from }, &t));
     if let Some(p) = load(&file, code) {
         return p;
     }
     if let Some(ask) = ASK.get() {
-        return ask(&t, code)
+        return ask(&t, if from.is_empty() { code } else { &[] }, from)
             .and_then(|b| decode(&b, code))
             .unwrap_or_else(own);
     }
@@ -62,9 +74,10 @@ pub fn plan(code: &[u8], start: u64, targets: &HashSet<u64>) -> Plan {
     p
 }
 
-/// The supervisor's side of `ASK`: a cache entry for `code`, which may be hostile. One at
-/// a time and with bounded memory, since this runs outside the container's limits.
-pub fn serve(targets: &[u8], code: &[u8]) -> Option<Vec<u8>> {
+/// The supervisor's side of `ASK`: a cache entry for `code`, which may be hostile; `from` is
+/// empty or the `Part` it was read from. One at a time and with bounded memory, since this
+/// runs outside the container's limits.
+pub fn serve(targets: &[u8], code: &[u8], from: &[u8]) -> Option<Vec<u8>> {
     /// Instructions around patch sites, 40 bytes each; mongod has about 2 million.
     const MAX_KEPT: usize = 8 << 20;
     /// Entries one container can add.
@@ -79,7 +92,7 @@ pub fn serve(targets: &[u8], code: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut stored = STORED.lock().unwrap_or_else(|e| e.into_inner());
-    let file = dir.join(key(code, targets));
+    let file = dir.join(key(if from.is_empty() { code } else { from }, targets));
     if let Some(p) = load(&file, code) {
         return Some(encode(&p)); // another container's
     }
@@ -200,7 +213,8 @@ fn analyse(code: &[u8], start: u64, entries: &[u32], max_kept: usize) -> Option<
     Some(p)
 }
 
-/// `targets`: the offsets of the entry points, ascending, as bytes.
+/// `targets`: the offsets of the entry points, ascending, as bytes. `code` or its `Part`,
+/// which is too short to be the code of anything cached (`MIN_CACHED`).
 fn key(code: &[u8], targets: &[u8]) -> String {
     let mut h = Sha256::new();
     // a change to the analysis makes new keys

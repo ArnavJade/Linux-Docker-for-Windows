@@ -9,7 +9,6 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
 
 pub const EPOLLIN: u32 = 0x1;
 pub const EPOLLOUT: u32 = 0x4;
@@ -108,7 +107,7 @@ impl Epoll {
             // The request for a socket still pends: nothing new, and no system call.
             if let (FileKind::Socket(s), Some(p)) = (&f.kind, &i.poll)
                 && p.quiet(s.driver_events(ev & !i.last))
-                && !f.rd_shut.load(SeqCst)
+                && s.quiet()
             {
                 return;
             }
@@ -129,9 +128,10 @@ impl Epoll {
             }
             let i = m.get_mut(k).unwrap();
             if ev & EPOLLET != 0 {
-                i.last &= r;
-                r &= !i.last;
-                i.last |= r;
+                // an edge of any bit reports all that is ready (Linux polls the file then)
+                if r & !std::mem::replace(&mut i.last, r) == 0 {
+                    r = 0;
+                }
             }
             if r != 0 {
                 out.push((r, i.data));
@@ -143,7 +143,9 @@ impl Epoll {
                 let want = ev & !i.last;
                 if let FileKind::Socket(s) = &f.kind {
                     let ev = s.driver_events(want);
-                    if ev != 0 {
+                    if let Some(d) = s.redial() {
+                        set.within(d);
+                    } else if ev != 0 {
                         i.poll = SockPoll::start(s.base(), ev, &self.wake);
                         if i.poll.is_none() {
                             set.within(Duration::from_millis(5));
@@ -176,10 +178,11 @@ impl Epoll {
 }
 
 /// What makes a new edge for EPOLLET on the read (0) and write (1) side.
-fn edges_of(f: &OpenFile) -> [u32; 2] {
+pub(crate) fn edges_of(f: &OpenFile) -> [u32; 2] {
     match &f.kind {
         FileKind::Pipe(h) => h.edges(),
         FileKind::EventFd(e) => [e.writes(), f.edges()[1]],
+        FileKind::Unix(u) => [f.edges()[0].wrapping_add(u.arrivals()), f.edges()[1]],
         _ => f.edges(),
     }
 }
@@ -208,34 +211,38 @@ fn nests(from: &OpenFile, to: &OpenFile, left: u32) -> bool {
 }
 
 /// epoll_ctl(epfd, op, fd, event). The order of the checks is Linux's.
+/// sizeof(struct epoll_event) of this process.
+pub fn event_size() -> u64 {
+    if engine_cpu::a64::active() { 16 } else { 12 }
+}
+
 pub fn ctl(p: &Process, a: [u64; 6]) -> R<Flow> {
     const ADD: u64 = 1;
     const DEL: u64 = 2;
     const MOD: u64 = 3;
     const WAKEUP: u32 = 1 << 29;
     let (op, fd) = (a[1], a[2] as i32);
-    // struct epoll_event is packed: u32 + u64
+    // struct epoll_event is packed (u32 + u64) on x86-64 only
     let ev: [u32; 3] = if op == DEL {
         [0; 3]
+    } else if engine_cpu::a64::active() {
+        let [events, _, lo, hi]: [u32; 4] = read_val(&p.mem, a[3])?;
+        [events, lo, hi]
     } else {
         read_val(&p.mem, a[3])?
     };
     let (ep, target) = (p.fd(a[0])?, p.fd(fd as u64)?);
-    // files without a poll method (regular files, dirs, /dev/null|zero|full, stdio
-    // redirected from a disk file) cannot be watched: EPERM, which libuv & co. use to pick
-    // a fallback. (/proc files stay allowed: some, like mountinfo, are pollable.)
-    let disk_stdio = matches!(&target.kind, FileKind::Stdio(s)
-        // SAFETY: GetFileType on our own std handle.
-        if unsafe { GetFileType(std_handle(*s)) } == FILE_TYPE_DISK);
-    if disk_stdio
-        || matches!(
-            target.kind,
-            FileKind::Host { .. }
-                | FileKind::Empty { .. }
-                | FileKind::Dir { .. }
-                | FileKind::Dev(Dev::Null | Dev::Zero | Dev::Full)
-        )
-    {
+    // files without a poll method (regular files, dirs, /dev/null|zero|full) cannot be
+    // watched: EPERM, which libuv & co. use to pick a fallback. (/proc files stay allowed:
+    // some, like mountinfo, are pollable. So does stdio redirected to a disk file: it is a
+    // pipe for the guest, as Docker's.)
+    if matches!(
+        target.kind,
+        FileKind::Host { .. }
+            | FileKind::Empty { .. }
+            | FileKind::Dir { .. }
+            | FileKind::Dev(Dev::Null | Dev::Zero | Dev::Full)
+    ) {
         return Err(EPERM);
     }
     let FileKind::Epoll(e) = &ep.kind else {
@@ -252,7 +259,8 @@ pub fn ctl(p: &Process, a: [u64; 6]) -> R<Flow> {
     {
         return Err(EINVAL);
     }
-    if op == ADD && nested && nests(&target, &ep, 5) {
+    // shortcut: Linux also counts the instances that `ep` is in
+    if op == ADD && nested && nests(&target, &ep, 4) {
         return Err(ELOOP);
     }
     let have = (e.interest.lock().unwrap().get(&fd))
@@ -283,11 +291,18 @@ pub fn readiness_all<'a>(
             _ => None,
         })
         .collect();
+    if let Some(set) = set.as_deref_mut() {
+        for (f, _) in files.clone() {
+            if matches!(f.kind, FileKind::Socket(_)) {
+                set.on(&f.waiters); // connect(), shutdown()
+            }
+        }
+    }
     let mut polled = crate::net::poll_many(&socks).into_iter();
     files
         .map(|(f, ev)| {
             if matches!(f.kind, FileKind::Socket(_)) {
-                return polled.next().unwrap_or(0) | shut_bits(f, ev);
+                return polled.next().unwrap_or(0);
             }
             if let Some(set) = set.as_deref_mut() {
                 match &f.kind {
@@ -325,7 +340,7 @@ pub fn arm(f: &Arc<OpenFile>, want: u32, set: &mut WaitSet) {
         FileKind::Socket(s) => s.arm(want, set),
         FileKind::Pipe(h) => h.arm(want, set),
         FileKind::Pty(t) => t.arm(want, f, set),
-        FileKind::Unix(u) => u.arm(input, set),
+        FileKind::Unix(u) => u.arm(input, want & EPOLLOUT != 0, set),
         FileKind::TimerFd(t) if input => {
             if let Some(t) = t.next() {
                 set.by(t);
@@ -367,7 +382,7 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
         FileKind::Netlink(n) => {
             (if n.readable() { events & EPOLLIN } else { 0 }) | (events & EPOLLOUT)
         }
-        FileKind::Socket(s) => s.poll_now(events) | shut_bits(f, events),
+        FileKind::Socket(s) => s.poll_now(events),
         FileKind::Mq(m) => m.poll(events),
         FileKind::Pty(t) => t.poll(events),
         FileKind::Stdio(Stdio::In) if !f.is_tty() => pipe_in(std_handle(Stdio::In)),

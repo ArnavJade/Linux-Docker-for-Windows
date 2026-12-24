@@ -20,6 +20,9 @@ pub const CAP_FSETID: u32 = 4;
 pub const CAP_SETGID: u32 = 6;
 pub const CAP_SETUID: u32 = 7;
 pub const CAP_SYS_ADMIN: u32 = 21;
+pub const CAP_MKNOD: u32 = 27;
+pub const CAP_SETFCAP: u32 = 31;
+pub const CAP_WAKE_ALARM: u32 = 35;
 pub const CAP_SYS_CHROOT: u32 = 18;
 pub const S_ISUID: u32 = 0o4000;
 pub const S_ISGID: u32 = 0o2000;
@@ -38,17 +41,17 @@ impl Cred {
     }
 
     pub fn in_group(&self, g: u32) -> bool {
-        self.gid[1] == g || self.groups.contains(&g)
+        self.fs_id(true) == g || self.groups.contains(&g)
     }
 
     pub fn owns(&self, i: &Inode) -> bool {
-        disabled() || self.uid[1] == i.uid
+        disabled() || self.fs_id(false) == i.uid
     }
 
     /// `generic_permission`: one class (owner, group, other) decides, then caps.
     pub fn may(&self, i: &Inode, mask: u32) -> R<()> {
         let mode = i.mode;
-        let bits = if self.uid[1] == i.uid {
+        let bits = if self.fs_id(false) == i.uid {
             mode >> 6
         } else if self.in_group(i.gid) {
             mode >> 3
@@ -77,9 +80,20 @@ impl Cred {
         let mut c = self.clone();
         c.uid[1] = c.uid[0];
         c.gid[1] = c.gid[0];
+        c.fs = [None; 2];
         c.caps.eff = if c.uid[0] == 0 { c.caps.perm } else { 0 };
         c
     }
+}
+
+/// fs.protected_symlinks=1: in a sticky directory that everybody may write to, only one's own
+/// links and those of the directory's owner are followed. No capability overrides this.
+pub fn may_follow(uid: u32, dir: &Inode, link: &Inode) -> R<()> {
+    const OPEN: u32 = S_ISVTX | 0o002;
+    if link.uid == uid || dir.mode & OPEN != OPEN || dir.uid == link.uid || disabled() {
+        return Ok(());
+    }
+    Err(EACCES)
 }
 
 /// Mask an open(2) needs on an existing file.
@@ -101,7 +115,7 @@ pub fn open_mask(flags: u32) -> u32 {
 }
 
 impl Process {
-    fn creds(&self) -> std::sync::MutexGuard<'_, Cred> {
+    fn creds(&self) -> crate::cred::Guard<'_> {
         self.cred.lock().unwrap()
     }
 
@@ -193,14 +207,13 @@ impl Process {
 
     /// link(2) source with fs.protected_hardlinks=1 (Docker hosts): owner,
     /// CAP_FOWNER, or a regular non-set-id file the caller can read and write.
-    pub fn may_link(&self, src: &[Vec<u8>]) -> R<()> {
-        let i = self.vfs.ov.walk(src)?.inode;
+    pub fn may_link(&self, i: &Inode) -> R<()> {
         let c = self.creds();
-        if c.owns(&i) || c.cap(CAP_FOWNER) {
+        if c.owns(i) || c.cap(CAP_FOWNER) {
             return Ok(());
         }
         let setid = i.mode & S_ISUID != 0 || i.mode & (S_ISGID | 0o010) == S_ISGID | 0o010;
-        if i.is_reg() && !setid && c.may(&i, MAY_READ | MAY_WRITE).is_ok() {
+        if i.is_reg() && !setid && c.may(i, MAY_READ | MAY_WRITE).is_ok() {
             return Ok(());
         }
         Err(EPERM)

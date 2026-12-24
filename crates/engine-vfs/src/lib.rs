@@ -1,18 +1,24 @@
 //! Container filesystem: OCI image pull, content-addressed blob store, redb layer
 //! metadata and the overlay VFS (see DESIGN.md / HANDOFF.md).
+pub mod archive;
+pub mod body;
 pub mod broker;
 pub mod creds;
+pub mod faults;
 mod gate;
 pub mod gc;
 pub mod hostfs;
 pub mod inode;
+pub mod job;
 pub mod layer;
 pub mod named;
 pub mod overlay;
 pub mod pack;
+pub mod peer;
 pub mod quota;
 pub mod registry;
 pub mod sandbox;
+pub mod spares;
 pub mod store;
 
 pub use overlay::{Node, Overlay, Res, Resolved};
@@ -26,9 +32,44 @@ use std::io;
 pub fn load_image(store: &Store, image: &str) -> io::Result<Value> {
     let name = registry::ImageRef::parse(image).name();
     let p = store.image_record_path(&name);
-    let b = patient(|| std::fs::read(&p))
-        .map_err(|e| io::Error::new(e.kind(), format!("image {name} not pulled ({e})")))?;
+    let b = match (patient(|| std::fs::read(&p)), name.strip_suffix("#arm64")) {
+        // an arm64 image that was built here is tagged without the suffix
+        (Err(_), Some(plain)) => {
+            let rec = load_image(store, plain)?;
+            return match rec["config"]["architecture"] == "arm64" {
+                true => Ok(rec),
+                false => Err(io::Error::other(format!("image {plain} is not for arm64"))),
+            };
+        }
+        (b, _) => b,
+    };
+    let b = b.map_err(|e| io::Error::new(e.kind(), format!("image {name} not pulled ({e})")))?;
     serde_json::from_slice(&b).map_err(io::Error::other)
+}
+
+/// Brings the layers of the image `rec` up to date, once; the record remembers it.
+/// Without that the image works too, only slower.
+pub fn upgrade(store: &Store, rec: &Value) {
+    if rec["small"] == true {
+        return;
+    }
+    let layers = rec["layers"].as_array().into_iter().flatten();
+    let mut done = layers.filter_map(|l| l.as_str()?.strip_prefix("sha256:"));
+    let done: io::Result<()> = done.try_for_each(|h| {
+        layer::add_small(store, &store.layer_db_path(h), |n| {
+            if n > 5000 {
+                eprintln!(
+                    "winlinux: copying {n} small files into layer {}, once",
+                    &h[..12]
+                );
+            }
+        })
+    });
+    if done.is_ok() {
+        let mut rec = rec.clone();
+        rec["small"] = Value::Bool(true);
+        let _ = write_record(store, &rec);
+    }
 }
 
 /// Repeats a file operation that Windows refuses while another process replaces or
@@ -151,6 +192,34 @@ pub fn create_volume(dir: &std::path::Path) -> io::Result<()> {
     Layer::open_rw(&dir.join(VOLUME_DB), Some(dir.join("upper"))).map(drop)
 }
 
+/// Runs `f` while no process is inside a transaction on a writable layer in `dirs` (of
+/// containers or volumes): a process that is frozen inside one blocks all others who use
+/// the layer.
+pub fn while_layers_idle<R>(dirs: &[std::path::PathBuf], f: impl FnOnce() -> R) -> io::Result<R> {
+    let dbs = dirs
+        .iter()
+        .map(|d| d.join(VOLUME_DB))
+        .filter(|d| d.exists());
+    let gates = dbs
+        .map(|d| gate::Gate::for_db(&d))
+        .collect::<io::Result<Vec<_>>>()?;
+    let t = std::time::Instant::now();
+    loop {
+        // not waiting for one while holding others: a process may hold two the other way round
+        let held: Vec<_> = gates.iter().map_while(|g| g.try_enter(50)).collect();
+        if held.len() == gates.len() {
+            return Ok(f());
+        }
+        drop(held);
+        if t.elapsed().as_secs() >= 10 {
+            return Err(io::Error::other(
+                "a file system of the container stays busy",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 /// Sets the mode of the volume's root directory.
 pub fn chmod_volume(dir: &std::path::Path, mode: u32) -> io::Result<()> {
     Layer::open_rw(&dir.join(VOLUME_DB), Some(dir.join("upper")))?.write(|w| {
@@ -183,7 +252,8 @@ pub fn open_volume(store: &Store, dir: &std::path::Path, ro: bool) -> io::Result
 pub fn mount_container(store: &Store, image: &Value, id: &str) -> io::Result<Overlay> {
     let dir = store.container_dir(id);
     std::fs::create_dir_all(&dir)?;
-    let upper = Layer::open_rw(&dir.join("upper.redb"), Some(dir.join("upper")))?;
+    let scratch = !dir.join("keep").exists(); // `claim_container`
+    let upper = Layer::open_upper(&dir.join("upper.redb"), Some(dir.join("upper")), scratch)?;
     let mut lower = Vec::new();
     for d in image["layers"]
         .as_array()

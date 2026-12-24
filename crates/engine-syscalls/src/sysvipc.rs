@@ -10,16 +10,17 @@ use engine_vfs::named::{CreateFileMappingW, CreateMutexW, OpenFileMappingW};
 
 use crate::{Cred, Process, R};
 use engine_abi::errno::*;
+use engine_vfs::peer;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::*;
 
-const SETS: usize = 128;
-const SEMS: usize = 8192;
+pub const SETS: usize = 128;
+pub const SEMS: usize = 8192;
 const UNDOS: usize = 2048;
-const QUEUES: usize = 128;
+pub const QUEUES: usize = 128;
 /// Bytes for the messages of one queue, each with a header of 16.
 const REGION: usize = 64 << 10;
 const MSGMAX: usize = 8192;
@@ -144,13 +145,11 @@ pub(crate) fn keep(h: HANDLE) -> usize {
         return 0;
     };
     let mut there: HANDLE = std::ptr::null_mut();
-    // SAFETY: duplicates our own handle into the process we open and close here.
-    unsafe {
-        let to = OpenProcess(PROCESS_DUP_HANDLE, 0, init.winpid);
-        if !to.is_null() {
+    if let Some(to) = peer::open(init.winpid, peer::HANDLES) {
+        // SAFETY: duplicates our own handle into a process we hold.
+        unsafe {
             let me = GetCurrentProcess();
-            DuplicateHandle(me, h, to, &mut there, 0, 0, DUPLICATE_SAME_ACCESS);
-            CloseHandle(to);
+            DuplicateHandle(me, h, to.0, &mut there, 0, 0, DUPLICATE_SAME_ACCESS);
         }
     }
     there as usize
@@ -161,16 +160,15 @@ pub(crate) fn unkeep(there: usize) {
     let Some(init) = crate::proctab::get(1).filter(|_| there != 0) else {
         return;
     };
+    let Some(from) = peer::open(init.winpid, peer::HANDLES) else {
+        return;
+    };
     // SAFETY: closes the handle in init that `keep` made for this object, and ours.
     unsafe {
-        let from = OpenProcess(PROCESS_DUP_HANDLE, 0, init.winpid);
-        if !from.is_null() {
-            let (me, mut h) = (GetCurrentProcess(), std::ptr::null_mut());
-            let how = DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS;
-            if DuplicateHandle(from, there as _, me, &mut h, 0, 0, how) != 0 {
-                CloseHandle(h);
-            }
-            CloseHandle(from);
+        let (me, mut h) = (GetCurrentProcess(), std::ptr::null_mut());
+        let how = DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS;
+        if DuplicateHandle(from.0, there as _, me, &mut h, 0, 0, how) != 0 {
+            CloseHandle(h);
         }
     }
 }
@@ -526,10 +524,10 @@ pub fn semget(p: &Process, key: i32, n: i32, flags: u64) -> R<u64> {
             if flags & (IPC_CREAT | IPC_EXCL) == IPC_CREAT | IPC_EXCL {
                 return Err(EEXIST);
             }
-            s.p.may(&c, asked(flags))?;
             if n as u32 > s.n {
                 return Err(EINVAL);
             }
+            s.p.may(&c, asked(flags))?;
             return Ok(s.p.id as u64);
         }
         if flags & IPC_CREAT == 0 {
@@ -614,8 +612,9 @@ pub fn semctl(p: &Process, id: i32, num: i32, cmd: u64, arg: u64) -> R<u64> {
         return Ok(g.t.sets.iter().rposition(|s| s.p.id != 0).unwrap_or(0) as u64);
     }
     let i = match cmd {
-        18 | 20 => Some(id as usize)
-            .filter(|&i| i < SETS && g.t.sets[i].p.id != 0)
+        // the index, or an id: Linux takes the index part of what it gets
+        18 | 20 => Some(id as usize % SETS)
+            .filter(|&i| id >= 0 && g.t.sets[i].p.id != 0)
             .ok_or(EINVAL)?,
         _ => g.set(id)?,
     };
@@ -645,10 +644,16 @@ pub fn semctl(p: &Process, id: i32, num: i32, cmd: u64, arg: u64) -> R<u64> {
             }
             let mut d = [0u8; 104];
             s.p.put(&mut d);
-            for (at, v) in [(48, s.otime), (64, s.ctime), (80, s.n as u64)] {
+            // x86-64 has a word of padding after each time, asm-generic (arm64) has none
+            let (at, size) = if engine_cpu::a64::active() {
+                ([48, 56, 64], 88)
+            } else {
+                ([48, 64, 80], 104)
+            };
+            for (at, v) in at.into_iter().zip([s.otime, s.ctime, s.n as u64]) {
                 d[at..at + 8].copy_from_slice(&v.to_le_bytes());
             }
-            write(m, arg, &d)?;
+            write(m, arg, &d[..size])?;
             return Ok(if cmd == 2 { 0 } else { s.p.id as u64 });
         }
         11 | 12 | 14 | 15 => {
@@ -791,7 +796,12 @@ pub fn msgsnd(p: &Process, id: i32, msg: u64, size: u64, flags: u64) -> R<u64> {
 }
 
 pub fn msgrcv(p: &Process, id: i32, msg: u64, size: u64, want: i64, flags: u64) -> R<u64> {
-    if id < 0 || size > i64::MAX as u64 || flags & 0o40000 != 0 {
+    // MSG_COPY: the `want`th message stays in the queue
+    let copy = flags & 0o40000 != 0;
+    if id < 0
+        || size > i64::MAX as u64
+        || copy && (flags & MSG_EXCEPT != 0 || flags & IPC_NOWAIT == 0)
+    {
         return Err(EINVAL);
     }
     let c = p.cred.lock().unwrap().clone();
@@ -808,10 +818,11 @@ pub fn msgrcv(p: &Process, id: i32, msg: u64, size: u64, want: i64, flags: u64) 
         let word = |r: &[u8], at: usize| i64::from_le_bytes(r[at..at + 8].try_into().unwrap());
         // (type, offset) of the message to take
         let mut best: Option<(i64, usize)> = None;
-        let mut at = 0;
+        let (mut at, mut nth) = (0, 0);
         while at < r.len() {
             let (k, n) = (word(r, at), word(r, at + 8) as usize);
             let fits = match want {
+                _ if copy => nth == want,
                 0 => true,
                 1.. if flags & MSG_EXCEPT != 0 => k != want,
                 1.. => k == want,
@@ -821,6 +832,7 @@ pub fn msgrcv(p: &Process, id: i32, msg: u64, size: u64, want: i64, flags: u64) 
                 best = Some((k, at));
             }
             at += 16 + n.next_multiple_of(8);
+            nth += 1;
         }
         let Some((k, at)) = best else {
             let nb = flags & IPC_NOWAIT != 0;
@@ -835,6 +847,9 @@ pub fn msgrcv(p: &Process, id: i32, msg: u64, size: u64, want: i64, flags: u64) 
             return Err(Err(E2BIG));
         }
         let data = r[at + 16..at + 16 + n.min(size as usize)].to_vec();
+        if copy {
+            return Ok((k, data));
+        }
         let len = 16 + n.next_multiple_of(8);
         r.copy_within(at + len.., at);
         let q = &mut g.t.queues[i];
@@ -871,8 +886,8 @@ pub fn msgctl(p: &Process, id: i32, cmd: u64, buf: u64) -> R<u64> {
         return Ok(g.t.queues.iter().rposition(|q| q.p.id != 0).unwrap_or(0) as u64);
     }
     let i = match cmd {
-        11 | 13 => Some(id as usize)
-            .filter(|&i| i < QUEUES && g.t.queues[i].p.id != 0)
+        11 | 13 => Some(id as usize % QUEUES)
+            .filter(|&i| id >= 0 && g.t.queues[i].p.id != 0)
             .ok_or(EINVAL)?,
         _ => g.queue(id)?,
     };

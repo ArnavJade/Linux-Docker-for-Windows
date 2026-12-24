@@ -10,3 +10,5 @@ CLAUDE.md
 Native Linux Containers on Windows.md
 /.harness/tmp/
 /.harness/ltp*/
+# copies of the engine: virus scanners delete them, and git keeps them for ever
+*.exe

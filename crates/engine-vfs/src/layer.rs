@@ -15,12 +15,16 @@ use std::path::{Path, PathBuf};
 
 use crate::gate::{Gate, GateGuard};
 use crate::quota::Quota;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Mutex};
 
 pub const INODES: TableDefinition<u64, &[u8]> = TableDefinition::new("inodes");
 /// (parent ino, raw name bytes) -> child ino; WHITEOUT marks an overlay tombstone.
 pub const DIRENTS: TableDefinition<(u64, &[u8]), u64> = TableDefinition::new("dirents");
 pub const META: TableDefinition<&str, u64> = TableDefinition::new("meta");
+/// Image layers: the bytes of small files again (body.rs). Layers of older versions have none.
+const SMALL_FILES: TableDefinition<u64, &[u8]> = TableDefinition::new("small");
 pub const ROOT_INO: u64 = 1;
 pub const WHITEOUT: u64 = 0;
 
@@ -31,6 +35,17 @@ pub(crate) fn dberr(e: impl std::error::Error + Send + Sync + 'static) -> io::Er
 enum Db {
     Ro(ReadOnlyDatabase),
     Rw(Database),
+    /// Only while the layer is dropped.
+    Closed,
+}
+
+/// Closing takes redb's file locks and writes, like a transaction: a process frozen there
+/// (`docker pause`) outside the gate would block all others who open the file.
+impl Drop for Layer {
+    fn drop(&mut self) {
+        let _g = self.gate.as_ref().and_then(|g| g.enter().ok());
+        self.db = Db::Closed;
+    }
 }
 
 pub struct Layer {
@@ -38,17 +53,47 @@ pub struct Layer {
     /// Upper layers only: directory holding file bytes named by inode hex.
     pub upper_dir: Option<PathBuf>,
     /// Layers somebody writes to: cross-process lock held around every transaction (F31).
-    gate: Option<Gate>,
+    pub(crate) gate: Option<Gate>,
     /// Upper layers only: the size limit, if it has one.
     pub quota: Option<Arc<Quota>>,
+    cache: Mutex<Cache>,
 }
 
-/// Opens an upper layer's database, FILE_FLAG_WRITE_THROUGH (see `WriteThrough`).
-fn open_db(path: &Path, options: &std::fs::OpenOptions) -> io::Result<std::fs::File> {
+/// What the database said when `commits` was the count of its gate. Reading it costs 40 us,
+/// and each part of a path is asked for in each layer.
+#[derive(Default)]
+struct Cache {
+    commits: u64,
+    inodes: HashMap<u64, Option<Inode>>,
+    dirents: HashMap<(u64, Vec<u8>), Option<u64>>,
+    /// Bytes of files in `inodes`.
+    bytes: usize,
+}
+
+impl Cache {
+    fn put(&mut self, ino: u64, i: &Option<Inode>) {
+        if let Some(Data::Inline(b)) = i.as_ref().map(|i| &i.data) {
+            self.bytes += b.len();
+        }
+        self.inodes.insert(ino, i.clone());
+    }
+}
+
+/// Entries that a cache holds before it starts again, and bytes of files.
+const MAX_CACHED: usize = 50_000;
+const MAX_BYTES: usize = 16 << 20;
+
+/// Opens an upper layer's database, FILE_FLAG_WRITE_THROUGH (see `WriteThrough`) unless
+/// nobody wants it after a power loss.
+fn open_db(
+    path: &Path,
+    options: &std::fs::OpenOptions,
+    scratch: bool,
+) -> io::Result<std::fs::File> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
-    crate::sandbox::open_in(dir, name.as_ref(), options)
+    crate::sandbox::open_in(dir, name.as_ref(), options, !scratch)
 }
 
 fn quota_of(db: &Path, files: Option<&PathBuf>) -> io::Result<Option<Arc<Quota>>> {
@@ -65,6 +110,7 @@ impl Layer {
             upper_dir: None,
             gate: None, // immutable: no writer to exclude
             quota: None,
+            cache: Default::default(),
         })
     }
 
@@ -74,7 +120,7 @@ impl Layer {
         let held = gate.enter()?;
         let mut b = Builder::new();
         b.set_concurrency_mode(ConcurrencyMode::MultiWriter);
-        let file = open_db(path, std::fs::OpenOptions::new().read(true))?;
+        let file = open_db(path, std::fs::OpenOptions::new().read(true), false)?;
         let db = b.open_read_only_with_backend(FileBackend::new(file));
         let db = Db::Ro(db.map_err(dberr)?);
         drop(held);
@@ -83,11 +129,17 @@ impl Layer {
             quota: quota_of(path, Some(&upper_dir))?,
             upper_dir: Some(upper_dir),
             gate: Some(gate),
+            cache: Default::default(),
         })
     }
 
     /// Creates (or opens) a writable layer DB. `upper_dir` is where Data::Upper bytes live.
     pub fn open_rw(path: &Path, upper_dir: Option<PathBuf>) -> io::Result<Layer> {
+        Self::open_upper(path, upper_dir, false)
+    }
+
+    /// `open_rw`; `scratch`: of a container that is deleted when it ends.
+    pub fn open_upper(path: &Path, upper_dir: Option<PathBuf>, scratch: bool) -> io::Result<Layer> {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -104,7 +156,10 @@ impl Layer {
         let mut b = Builder::new();
         b.set_concurrency_mode(ConcurrencyMode::MultiWriter);
         let db = if upper_dir.is_some() {
-            let file = open_db(path, std::fs::OpenOptions::new().read(true).write(true))?;
+            let file = {
+                let rw = std::fs::OpenOptions::new().read(true).write(true).clone();
+                open_db(path, &rw, scratch)?
+            };
             b.create_with_backend(WriteThrough(FileBackend::new(file)))
         } else {
             b.create(path) // image import: one big commit, synced once
@@ -118,20 +173,25 @@ impl Layer {
             quota: quota_of(path, upper_dir.as_ref())?,
             upper_dir,
             gate: None,
+            cache: Default::default(),
         };
-        l.write(|w| {
-            if w.inode(ROOT_INO)?.is_none() {
-                w.put_inode(ROOT_INO, &Inode::dir(0o755))?;
-            }
-            Ok(())
-        })?;
+        // each process of a container opens its layer, and a commit waits for the disk
+        // (an error: a new database without tables)
+        if !matches!(l.inode(ROOT_INO), Ok(Some(_))) {
+            l.write(|w| {
+                if w.inode(ROOT_INO)?.is_none() {
+                    w.put_inode(ROOT_INO, &Inode::dir(0o755))?;
+                }
+                Ok(())
+            })?;
+        }
         drop(held);
         l.gate = Some(gate);
         Ok(l)
     }
 
     /// Enters the gate (writable layers only); recursive for this thread.
-    fn gated(&self) -> io::Result<Option<GateGuard<'_>>> {
+    pub(crate) fn gated(&self) -> io::Result<Option<GateGuard<'_>>> {
         self.gate.as_ref().map(Gate::enter).transpose()
     }
 
@@ -139,15 +199,64 @@ impl Layer {
         match &self.db {
             Db::Ro(d) => d.begin_read(),
             Db::Rw(d) => d.begin_read(),
+            Db::Closed => unreachable!(),
         }
         .map_err(dberr)
     }
 
-    pub fn inode(&self, ino: u64) -> io::Result<Option<Inode>> {
+    /// Answers from the cache with `hit`, or asks the database with `load` and tells the
+    /// cache with `keep`.
+    fn read<T>(
+        &self,
+        hit: impl FnOnce(&Cache) -> Option<T>,
+        load: impl FnOnce(&ReadTransaction) -> io::Result<T>,
+        keep: impl FnOnce(&mut Cache, &T),
+    ) -> io::Result<T> {
+        let commits = self.gate.as_ref().map(Gate::commits);
+        // a writable layer without a gate is one that is being imported
+        let cached = commits.is_some() || matches!(self.db, Db::Ro(_));
+        let n = commits.map_or(0, |c| c.load(SeqCst));
+        if cached && n.is_multiple_of(2) {
+            let c = self.cache.lock().unwrap();
+            if c.commits == n
+                && let Some(t) = hit(&c)
+            {
+                return Ok(t);
+            }
+        }
         let _g = self.gated()?; // declared first: dropped after the transaction
-        let t = self.rtx()?.open_table(INODES).map_err(dberr)?;
-        let r = t.get(ino).map_err(dberr)?;
-        Ok(r.and_then(|g| Inode::decode(g.value())))
+        // odd although we have the gate: a writer was killed
+        let n = commits.map_or(0, |c| (c.fetch_add(c.load(SeqCst) % 2, SeqCst) + 1) & !1);
+        let t = load(&self.rtx()?)?;
+        if cached {
+            let mut c = self.cache.lock().unwrap();
+            let full = c.inodes.len() + c.dirents.len() > MAX_CACHED || c.bytes > MAX_BYTES;
+            if c.commits != n || full {
+                *c = Cache::default();
+                c.commits = n;
+            }
+            keep(&mut c, &t);
+        }
+        Ok(t)
+    }
+
+    pub fn inode(&self, ino: u64) -> io::Result<Option<Inode>> {
+        self.read(
+            |c| c.inodes.get(&ino).cloned(),
+            |tx| {
+                let t = tx.open_table(INODES).map_err(dberr)?;
+                let r = t.get(ino).map_err(dberr)?;
+                Ok(r.and_then(|g| Inode::decode(g.value())))
+            },
+            |c, i| c.put(ino, i),
+        )
+    }
+
+    /// The bytes of file `ino` of an image layer, if they are kept here.
+    pub(crate) fn small_file(&self, ino: u64) -> Option<Vec<u8>> {
+        let _g = self.gated().ok()?; // declared first: dropped after the transaction
+        let t = self.rtx().ok()?.open_table(SMALL_FILES).ok()?;
+        Some(t.get(ino).ok()??.value().to_vec())
     }
 
     /// Adds every blob a file here refers to; an unreadable inode is an error.
@@ -183,10 +292,17 @@ impl Layer {
     }
 
     pub fn lookup(&self, parent: u64, name: &[u8]) -> io::Result<Option<u64>> {
-        let _g = self.gated()?; // declared first: dropped after the transaction
-        let t = self.rtx()?.open_table(DIRENTS).map_err(dberr)?;
-        let r = t.get((parent, name)).map_err(dberr)?;
-        Ok(r.map(|g| g.value()))
+        self.read(
+            |c| c.dirents.get(&(parent, name.to_vec())).copied(),
+            |tx| {
+                let t = tx.open_table(DIRENTS).map_err(dberr)?;
+                let r = t.get((parent, name)).map_err(dberr)?;
+                Ok(r.map(|g| g.value()))
+            },
+            |c, d| {
+                c.dirents.insert((parent, name.to_vec()), *d);
+            },
+        )
     }
 
     /// A dirent and its child's inode from one read transaction, so a concurrent
@@ -196,18 +312,32 @@ impl Layer {
         parent: u64,
         name: &[u8],
     ) -> io::Result<Option<(u64, Option<Inode>)>> {
-        let _g = self.gated()?; // declared first: dropped after the transaction
-        let tx = self.rtx()?;
-        let d = tx.open_table(DIRENTS).map_err(dberr)?;
-        let Some(c) = d.get((parent, name)).map_err(dberr)?.map(|g| g.value()) else {
-            return Ok(None);
-        };
-        if c == WHITEOUT {
-            return Ok(Some((c, None)));
-        }
-        let t = tx.open_table(INODES).map_err(dberr)?;
-        let r = t.get(c).map_err(dberr)?;
-        Ok(Some((c, r.and_then(|g| Inode::decode(g.value())))))
+        self.read(
+            |c| match *c.dirents.get(&(parent, name.to_vec()))? {
+                None => Some(None),
+                Some(WHITEOUT) => Some(Some((WHITEOUT, None))),
+                Some(ino) => Some(Some((ino, c.inodes.get(&ino)?.clone()))),
+            },
+            |tx| {
+                let d = tx.open_table(DIRENTS).map_err(dberr)?;
+                let Some(c) = d.get((parent, name)).map_err(dberr)?.map(|g| g.value()) else {
+                    return Ok(None);
+                };
+                if c == WHITEOUT {
+                    return Ok(Some((c, None)));
+                }
+                let t = tx.open_table(INODES).map_err(dberr)?;
+                let r = t.get(c).map_err(dberr)?;
+                Ok(Some((c, r.and_then(|g| Inode::decode(g.value())))))
+            },
+            |c, r| {
+                let ino = r.as_ref().map(|r| r.0);
+                c.dirents.insert((parent, name.to_vec()), ino);
+                if let Some((ino, i)) = r.as_ref().filter(|r| r.0 != WHITEOUT) {
+                    c.put(*ino, i);
+                }
+            },
+        )
     }
 
     /// Entries of `parent` sorted by name (whiteouts included as WHITEOUT).
@@ -230,17 +360,40 @@ impl Layer {
         };
         let _g = self.gated()?;
         let tx = db.begin_write().map_err(dberr)?;
-        let (r, doomed) = {
+        let (r, (doomed, changed)) = {
             let mut w = Writer {
                 inodes: tx.open_table(INODES).map_err(dberr)?,
                 dirents: tx.open_table(DIRENTS).map_err(dberr)?,
                 meta: tx.open_table(META).map_err(dberr)?,
+                small: match self.upper_dir {
+                    None => Some(tx.open_table(SMALL_FILES).map_err(dberr)?),
+                    Some(_) => None,
+                },
                 doomed: Vec::new(),
+                changed: Cache::default(),
             };
             let r = f(&mut w)?;
-            (r, std::mem::take(&mut w.doomed))
+            (r, (std::mem::take(&mut w.doomed), w.changed))
         };
-        tx.commit().map_err(dberr)?;
+        let commits = self.gate.as_ref().map(Gate::commits);
+        let before = commits.map(|c| c.load(SeqCst));
+        if let Some(c) = commits {
+            c.fetch_or(1, SeqCst); // it is already, if a writer was killed
+        }
+        let done = tx.commit().map_err(dberr);
+        if let Some(c) = commits {
+            c.fetch_add(1, SeqCst);
+        }
+        done?;
+        if let (Some(c), Some(before)) = (commits, before) {
+            // what this process knew is still true, but for what it has just changed
+            let mut known = self.cache.lock().unwrap();
+            if known.commits == before {
+                changed.inodes.iter().for_each(|(k, i)| known.put(*k, i));
+                known.dirents.extend(changed.dirents);
+                known.commits = c.load(SeqCst);
+            }
+        }
         // Opened with FILE_SHARE_DELETE, so open FDs keep reading unlinked data.
         // A kill right here leaves orphan data files (space only); inos are never reused.
         for ino in doomed {
@@ -316,9 +469,12 @@ pub struct Writer<'t> {
     inodes: Table<'t, u64, &'static [u8]>,
     dirents: Table<'t, (u64, &'static [u8]), u64>,
     meta: Table<'t, &'static str, u64>,
+    small: Option<Table<'t, u64, &'static [u8]>>,
     /// Inodes whose upper data file goes once the transaction has committed: a
     /// kill before the commit must not leave a dirent without its data.
     pub doomed: Vec<u64>,
+    /// What this transaction has written.
+    changed: Cache,
 }
 
 impl Writer<'_> {
@@ -333,10 +489,21 @@ impl Writer<'_> {
         self.inodes
             .insert(ino, n.encode().as_slice())
             .map_err(dberr)?;
+        self.changed.put(ino, &Some(n.clone()));
+        Ok(())
+    }
+    /// Keeps the bytes of a file of an image layer, if they are few.
+    pub(crate) fn keep_small(&mut self, ino: u64, data: &[u8]) -> io::Result<()> {
+        if let Some(t) = &mut self.small
+            && (1..=crate::body::MAX).contains(&data.len())
+        {
+            t.insert(ino, data).map_err(dberr)?;
+        }
         Ok(())
     }
     pub fn remove_inode(&mut self, ino: u64) -> io::Result<()> {
         self.inodes.remove(ino).map_err(dberr)?;
+        self.changed.put(ino, &None);
         Ok(())
     }
     pub fn lookup(&self, parent: u64, name: &[u8]) -> io::Result<Option<u64>> {
@@ -348,10 +515,13 @@ impl Writer<'_> {
     }
     pub fn set_dirent(&mut self, parent: u64, name: &[u8], ino: u64) -> io::Result<()> {
         self.dirents.insert((parent, name), ino).map_err(dberr)?;
+        let key = (parent, name.to_vec());
+        self.changed.dirents.insert(key, Some(ino));
         Ok(())
     }
     pub fn remove_dirent(&mut self, parent: u64, name: &[u8]) -> io::Result<()> {
         self.dirents.remove((parent, name)).map_err(dberr)?;
+        self.changed.dirents.insert((parent, name.to_vec()), None);
         Ok(())
     }
     /// Entries of `parent` as seen by this transaction (see `Layer::list`).
@@ -454,6 +624,57 @@ pub fn extract_tar(store: &Store, stream: impl Read, db_path: &Path) -> io::Resu
     drop(layer);
     std::fs::rename(&tmp, db_path)?;
     Ok(stats)
+}
+
+/// Gives the layer `db` of an older version its copies of small files, once (1 s for 5000).
+/// `say` hears how many before.
+pub fn add_small(store: &Store, db: &Path, say: impl FnOnce(usize)) -> io::Result<()> {
+    let old = Layer::open_ro(db)?;
+    let tx = old.rtx()?;
+    if tx.open_table(SMALL_FILES).is_ok() {
+        return Ok(());
+    }
+    let _using = store.using_blobs()?;
+    let mut todo = Vec::new();
+    for r in tx
+        .open_table(INODES)
+        .map_err(dberr)?
+        .iter()
+        .map_err(dberr)?
+    {
+        let (k, v) = r.map_err(dberr)?;
+        if let Some(i) = Inode::decode(v.value()).filter(|i| i.size <= crate::body::MAX as u64)
+            && let Data::Blob(h) = i.data
+        {
+            todo.push((k.value(), h));
+        }
+    }
+    drop(tx);
+    say(todo.len());
+    // a copy: running containers have the layer open
+    let tmp = store.tmp_path("layer");
+    std::fs::copy(db, &tmp)?;
+    let r = Layer::open_rw(&tmp, None).and_then(|new| {
+        new.write(|w| {
+            std::thread::scope(|s| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(64);
+                for part in todo.chunks(todo.len().div_ceil(WRITERS).max(1)) {
+                    let tx = tx.clone();
+                    s.spawn(move || {
+                        let read =
+                            |(ino, h): &(u64, Sha256)| (*ino, std::fs::read(store.blob_path(h)));
+                        part.iter().map(read).all(|r| tx.send(r).is_ok())
+                    });
+                }
+                drop(tx);
+                rx.into_iter()
+                    .try_for_each(|(ino, b)| w.keep_small(ino, &b?))
+            })
+        })
+    });
+    drop(old);
+    r.and_then(|()| std::fs::rename(&tmp, db))
+        .inspect_err(|_| drop(std::fs::remove_file(&tmp)))
 }
 
 /// Files up to this size are written by helper threads: making a file takes longer than
@@ -564,6 +785,7 @@ fn extract_entries(
             continue;
         }
         let existing = w.lookup(parent, name)?.filter(|&i| i != WHITEOUT);
+        let mut bytes = Vec::new();
         use tar::EntryType as E;
         match et {
             E::Directory => {
@@ -586,6 +808,9 @@ fn extract_entries(
                         let mut data = Vec::with_capacity(node.size as usize);
                         ent.read_to_end(&mut data)?;
                         let (h, n) = (crate::store::sha256_bytes(&data), data.len() as u64);
+                        if data.len() <= crate::body::MAX {
+                            bytes.clone_from(&data);
+                        }
                         small.send((h, data)).map_err(io::Error::other)?;
                         (h, n)
                     } else {
@@ -617,7 +842,19 @@ fn extract_entries(
                         w.put_inode(i, &n)?;
                         w.set_dirent(parent, name, i)?;
                     }
-                    // shortcut: hardlink to a file in a lower layer is skipped; resolve against lower layers if an image needs it.
+                    // Not in this layer. Which layers are below is only known at mount
+                    // time: keep the path, the overlay looks it up (`below`).
+                    None => {
+                        let node = Inode {
+                            mode: S_IFREG,
+                            nlink: 1,
+                            data: Data::Inline(split_path(&t)?.join(&b'/')),
+                            ..Default::default()
+                        };
+                        let ino = w.alloc_ino()?;
+                        w.put_inode(ino, &node)?;
+                        w.set_dirent(parent, name, ino)?;
+                    }
                     _ => st.skipped.push(format!(
                         "hardlink {} -> {}",
                         String::from_utf8_lossy(&path),
@@ -646,7 +883,59 @@ fn extract_entries(
         }
         let ino = w.alloc_ino()?;
         w.put_inode(ino, &node)?;
+        w.keep_small(ino, &bytes)?;
         w.set_dirent(parent, name, ino)?;
     }
     Ok(st)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn a_cached_answer_ends_with_the_next_commit_of_anyone() {
+        let d = std::env::temp_dir().join(format!("wl-cache-{}", std::process::id()));
+        let open = || Layer::open_upper(&d.join("u.redb"), Some(d.join("u")), true).unwrap();
+        let (a, b) = (open(), open());
+        let put = |l: &Layer, name: &[u8], mode| {
+            let make = |w: &mut Writer| {
+                let ino = w.alloc_ino()?;
+                w.put_inode(ino, &Inode::dir(mode))?;
+                w.set_dirent(ROOT_INO, name, ino)
+            };
+            l.write(make).unwrap();
+        };
+        let mode = |l: &Layer, name| {
+            let found = l.lookup_inode(ROOT_INO, name).unwrap();
+            found.map(|(_, i)| i.unwrap().mode & 0o777)
+        };
+        for i in 0..50 {
+            assert_eq!(mode(&b, b"x"), (i > 0).then_some(0o700 + i - 1), "cached");
+            put(&a, b"x", 0o700 + i);
+            assert_eq!(mode(&b, b"x"), Some(0o700 + i));
+            assert_eq!(b.lookup(ROOT_INO, b"y").unwrap(), None);
+        }
+        // a commit of our own leaves the rest known, and says what it changed
+        put(&a, b"own", 0o755);
+        assert_eq!(mode(&a, b"x"), Some(0o700 + 49));
+        put(&a, b"own", 0o750);
+        let n = a.gate.as_ref().unwrap().commits().load(SeqCst);
+        let c = a.cache.lock().unwrap();
+        assert!(c.commits == n && c.dirents.contains_key(&(ROOT_INO, b"x".to_vec())));
+        drop(c);
+        assert_eq!(mode(&a, b"own"), Some(0o750));
+        // a writer that fails changes nothing; one that is killed leaves an odd count
+        let e = a.write(|_| Err::<(), _>(io::Error::other("no")));
+        assert!(e.is_err() && mode(&b, b"x") == Some(0o700 + 49));
+        let n = a.gate.as_ref().unwrap().commits();
+        n.fetch_add(1, SeqCst);
+        assert_eq!(mode(&b, b"x"), Some(0o700 + 49));
+        assert_eq!(n.load(SeqCst) % 2, 0);
+        n.fetch_add(1, SeqCst);
+        put(&a, b"y", 0o711);
+        assert_eq!((mode(&b, b"y"), n.load(SeqCst) % 2), (Some(0o711), 0));
+        drop((a, b));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

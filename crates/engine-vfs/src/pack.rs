@@ -138,6 +138,8 @@ fn leaf(store: &Store, b: &mut tar::Builder<impl Write>, path: &[u8], n: &Inode)
             let mut f = File::open(store.blob_path(h))?;
             entry(b, path, n, E::Regular, b"", &mut f)
         }
+        // a link to a file of a lower layer (`extract_tar`)
+        (S_IFREG, Data::Inline(t)) => entry(b, path, n, E::Link, t, none),
         (S_IFREG, _) => {
             let n = Inode {
                 size: 0,
@@ -316,10 +318,21 @@ fn container_layer(store: &Store, cid: &str, w: &mut Writer) -> io::Result<()> {
             n.origin = 0;
             if n.data == Data::Upper {
                 let rel = format!("upper/{ino:016x}").replace('/', "\\");
-                let mut f = sandbox::open_in(&dir, rel.as_ref(), File::options().read(true))?;
+                let mut f =
+                    sandbox::open_in(&dir, rel.as_ref(), File::options().read(true), false)?;
                 let (h, len) = store.put_blob(&mut f)?;
                 n.size = len;
                 n.data = if len > 0 { Data::Blob(h) } else { Data::None };
+            } else if n.is_reg()
+                && let Data::Inline(b) = &n.data
+            {
+                w.keep_small(ino, b)?;
+                let h = store.put_blob(&mut &b[..])?.0;
+                n.data = if n.size > 0 {
+                    Data::Blob(h)
+                } else {
+                    Data::None
+                };
             }
             w.put_inode(ino, &n)?;
             if !n.is_dir() {

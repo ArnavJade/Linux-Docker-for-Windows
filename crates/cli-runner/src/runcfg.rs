@@ -3,6 +3,9 @@
 //! (CreateDaemonEnvironment + ReplaceOrAppendEnvValues) and runc's
 //! GetExecUser (`User` / `--user` against the image's /etc/passwd and /etc/group).
 
+use engine_syscalls::CAP_NAMES as CAPS;
+use engine_syscalls::seccomp_profile::security_opts;
+
 pub const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 /// argv of the container's first process. `user_ep` is `--entrypoint` (one word, not
@@ -21,6 +24,60 @@ pub fn merge_cmd(
         None if user_cmd.is_empty() => [img_ep, img_cmd].concat(),
         None => [img_ep, user_cmd].concat(),
     }
+}
+
+/// The container's capability set from `--cap-add`, `--cap-drop` and `--privileged`, as
+/// Docker computes it (moby's TweakCapabilities).
+pub fn cap_set(add: &[String], drop: &[String], privileged: bool) -> Result<u64, String> {
+    const ALL: u64 = (1 << CAPS.len()) - 1;
+    let set = |names: &[String]| {
+        names.iter().try_fold((0u64, false), |(set, all), n| {
+            let n = n.to_ascii_uppercase();
+            let n = n.strip_prefix("CAP_").unwrap_or(&n);
+            if n == "ALL" {
+                return Ok((set, true));
+            }
+            let i = CAPS.iter().position(|c| *c == n);
+            let i = i.ok_or_else(|| format!("unknown capability: {n}"))?;
+            Ok::<_, String>((set | 1 << i, all))
+        })
+    };
+    let ((add, add_all), (drop, drop_all)) = (set(add)?, set(drop)?);
+    Ok(if privileged {
+        ALL
+    } else if add_all {
+        ALL & !drop
+    } else if drop_all {
+        add
+    } else {
+        engine_syscalls::DOCKER_CAPS & !drop | add
+    })
+}
+
+/// The process's confinement, from `--security-opt` and `--privileged`.
+#[derive(Debug, Default, PartialEq)]
+pub struct Security {
+    /// Docker's default seccomp profile.
+    pub confined: bool,
+    /// The file of a custom one.
+    pub profile: Option<String>,
+    /// execve gives nothing: no set-user-ID.
+    pub no_new_privileges: bool,
+}
+
+pub fn security(opts: &[String], privileged: bool) -> Result<Security, String> {
+    let o = security_opts(opts.iter().map(String::as_str))?;
+    Ok(Security {
+        confined: match o.seccomp {
+            Some(s) => s == "builtin",
+            None => !privileged,
+        },
+        profile: o
+            .seccomp
+            .filter(|s| !matches!(*s, "builtin" | "unconfined"))
+            .map(String::from),
+        no_new_privileges: o.no_new_privileges,
+    })
 }
 
 fn key(e: &str) -> &str {
@@ -175,6 +232,41 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn capability_sets_follow_docker() {
+        let set = |add: &[&str], drop: &[&str], p| cap_set(&v(add), &v(drop), p);
+        let default = engine_syscalls::DOCKER_CAPS;
+        assert_eq!(set(&[], &[], false), Ok(default));
+        assert_eq!(
+            set(&["sys_admin"], &["CAP_CHOWN"], false),
+            Ok(default & !1 | 1 << 21)
+        );
+        assert_eq!(set(&["CAP_KILL"], &["all"], false), Ok(1 << 5));
+        assert_eq!(set(&["ALL"], &["CHOWN"], false), Ok((1 << 41) - 2));
+        assert_eq!(set(&[], &["ALL"], true), Ok((1 << 41) - 1));
+        assert!(set(&["NOPE"], &[], false).is_err());
+    }
+
+    #[test]
+    fn security_opt_and_privileged_choose_the_profile() {
+        let of = |o: &[&str], p| security(&v(o), p).unwrap();
+        let is = |confined, profile: Option<&str>| Security {
+            confined,
+            profile: profile.map(String::from),
+            no_new_privileges: false,
+        };
+        assert_eq!(of(&[], false), is(true, None));
+        assert_eq!(of(&["seccomp:unconfined"], false), is(false, None));
+        assert_eq!(of(&[], true), is(false, None));
+        assert_eq!(of(&["seccomp=builtin"], true), is(true, None));
+        assert_eq!(
+            of(&[r"seccomp=C:\p.json"], true),
+            is(false, Some(r"C:\p.json"))
+        );
+        assert!(of(&["no-new-privileges"], false).no_new_privileges);
+        assert!(security(&v(&["seccomp"]), false).is_err());
     }
 
     #[test]

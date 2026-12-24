@@ -1,9 +1,10 @@
 //! The outer half of a sandboxed `run`/`exec` (engine_vfs::sandbox): this process stays
 //! outside, starts itself again (same command line) as a confined process of the container,
 //! serves that process's requests and passes on its exit status.
-use crate::{Limits, claim, create_job, job_name, network_of, new_id, valid_id};
+use crate::{Limits, claim, create_job, network_of, new_id, valid_id};
 use engine_vfs::broker::{self, Broker};
 use engine_vfs::hostfs::{HostMount, parse_volume};
+use engine_vfs::job::name as job_name;
 use engine_vfs::sandbox::{self, Launcher, Owned, To};
 use engine_vfs::{Store, open_volume};
 use serde_json::json;
@@ -12,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Console::*;
-use windows_sys::Win32::System::JobObjects::{OpenJobObjectW, TerminateJobObject};
+use windows_sys::Win32::System::JobObjects::{
+    CreateJobObjectW, OpenJobObjectW, TerminateJobObject,
+};
 use windows_sys::Win32::System::Threading::*;
 
 /// What of `run`'s options concerns the outside.
@@ -25,6 +28,8 @@ pub struct Run {
     pub limits: Limits,
     pub keep: bool,
     pub cid: Option<String>,
+    /// The file of a custom seccomp profile.
+    pub seccomp: Option<PathBuf>,
 }
 
 pub fn run(store: &Store, r: Run) -> Result<i32, String> {
@@ -65,13 +70,17 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
         // a second handle: `job` goes to the launcher, which the broker keeps
         let kill = open_job(&id, JOB_OBJECT_TERMINATE).ok_or("container job")?;
         let dns = engine_syscalls::net::host_dns(); // not visible from inside
-        let settings = json!({"volumes": volumes, "net": net, "host_elf": elf, "dns": dns});
+        let seccomp = r.seccomp.as_deref().map(crate::read_profile).transpose()?;
+        let settings = json!({"volumes": volumes, "net": net, "host_elf": elf, "dns": dns,
+            "seccomp": seccomp});
         let b = Broker {
             launcher: Launcher::new(&id, job, &sids).map_err(at("sandbox"))?,
             mounts,
             settings: settings.to_string(),
             net: engine_syscalls::netlink::wire_ifaces,
             plan: engine_cpu::plan::serve,
+            spares: Default::default(),
+            kept: Default::default(),
         };
         let b = broker::serve(&id, b).map_err(|e| format!("broker: {e}"))?;
         if let Some(max) = hard_limit(r.limits.storage, &r.tmpfs)? {
@@ -99,15 +108,27 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
     code
 }
 
-pub fn exec(store: &Store, cid: &str, env: &[String]) -> Result<i32, String> {
+/// `apart`: in a job of its own (`docker cp` while the container's is frozen).
+/// shortcut: the broker refuses it, so a paused container's bind mounts cannot be copied.
+pub fn exec(store: &Store, cid: &str, env: &[String], apart: bool) -> Result<i32, String> {
     let job = Some(cid).filter(|c| valid_id(c));
     let job = job.and_then(|c| open_job(c, JOB_OBJECT_ASSIGN_PROCESS | JOB_OBJECT_QUERY));
     let job = job.ok_or_else(|| format!("container {cid} is not running"))?;
     let sids = sandbox::volumes_of(&job).map_err(|e| e.to_string())?;
+    let job = if apart { own_job()? } else { job };
     let l = Launcher::new(cid, job, &sids).map_err(|e| e.to_string())?;
     let p = start(store, &l, cid, env)?;
     drop(l); // the job must close with the container's supervisor
     wait(p)
+}
+
+fn own_job() -> Result<Owned, String> {
+    // SAFETY: an unnamed job with default security; the handle is owned.
+    let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    match h.is_null() {
+        true => Err(format!("job: {}", std::io::Error::last_os_error())),
+        false => Ok(Owned(h)),
+    }
 }
 
 const JOB_OBJECT_ASSIGN_PROCESS: u32 = 1; // these are not in windows-sys
@@ -167,18 +188,11 @@ fn start(store: &Store, l: &Launcher, cid: &str, env: &[String]) -> Result<Owned
         .filter(|e| !e.contains('='))
         .collect();
     let block = sandbox::environment(cid, &keep);
-    let std = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|n| {
-        // SAFETY: our own standard handles; the child gets them.
-        unsafe {
-            let h = GetStdHandle(n);
-            SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-            h
-        }
-    });
+
     engine_syscalls::tty::save_console(); // in case the child is killed
     // SAFETY: a handler that only returns a constant.
     unsafe { SetConsoleCtrlHandler(Some(ignore_keys), 1) };
-    l.spawn(&arguments(), &block, std, &[])
+    l.spawn(&arguments(), &block, sandbox::std_handles(), &[])
         .map(|s| s.process)
         .map_err(|e| e.to_string())
 }
@@ -352,7 +366,9 @@ mod tests {
             }],
             settings: "7".into(),
             net: Vec::new,
-            plan: |_, _| Some(b"plan".to_vec()),
+            plan: |_, _, _| Some(b"plan".to_vec()),
+            spares: Default::default(),
+            kept: Default::default(),
         };
         let b = broker::serve("box1", b).unwrap();
         // a client that is not in the container's job gets no answer
@@ -402,7 +418,8 @@ mod tests {
         std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         // a request larger than a pipe's buffer; one that lies about its length
         let code = vec![0x90; 5 << 20];
-        assert_eq!(broker::plan(&[], &code).unwrap(), b"plan");
+        assert_eq!(broker::plan(&[], &code, &[]).unwrap(), b"plan");
+        assert_eq!(broker::plan(&[], &[], &[1; 48]), None, "no such blob");
         let mut liar = std::fs::File::options();
         let liar = liar.read(true).write(true);
         let mut liar = liar.open(r"\\.\pipe\winlinux-broker-box1").unwrap();

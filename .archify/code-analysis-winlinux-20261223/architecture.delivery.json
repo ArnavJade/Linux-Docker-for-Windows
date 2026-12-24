@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "f2f8d1b8-6203-426f-80e0-145583608457",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "D:\\Linux Docker Container to Windows\\.archify\\code-analysis-winlinux-20261223\\.analysis-input-e3fb71160b69cdc8b9fcbb30.json",
+  "output": "D:\\Linux Docker Container to Windows\\.archify\\code-analysis-winlinux-20261223\\architecture.html",
+  "specification": {
+    "sha256": "b33ac9ce606f84b278119f075a37e28daabe132d47681e42864601e104bfe7e7",
+    "bytes": 4884
+  },
+  "artifact": {
+    "sha256": "60c49da32e0175c4e307a1b2a637576f1fbe54ebab60ef6a56ec06689fae6c88",
+    "bytes": 970580
+  }
+}

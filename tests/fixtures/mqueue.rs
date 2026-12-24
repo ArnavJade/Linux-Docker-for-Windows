@@ -297,11 +297,12 @@ fn blocking(p: &str) {
     assert_eq!(recv(fd), Err(-EINTR));
     handle(SIGALRM, SA_RESTART);
     let hits = HITS.load(SeqCst);
+    // before the child starts: it rings before the message comes, also on a busy machine
+    alarm_ms(60);
     let c = child(|| {
         sleep(150);
         assert_eq!(send(fd, b"after", 0), 0);
     });
-    alarm_ms(30);
     assert_eq!(recv(fd).unwrap().1, b"after");
     assert_eq!(HITS.load(SeqCst), hits + 1);
     join(c);
@@ -449,7 +450,7 @@ fn notifications(p: &str) {
     // a receiver that waits gets the message; the registration stays
     assert_eq!(notify(fd, SIGEV_SIGNAL, SIGUSR1, 6), 0);
     let c = child(|| assert_eq!(recv(fd).unwrap().1, b"d"));
-    sleep(200);
+    sleep(1000);
     let n = HITS.load(SeqCst);
     assert_eq!(send(fd, b"d", 0), 0);
     join(c);

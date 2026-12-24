@@ -175,6 +175,14 @@ impl Drop for Sid {
 
 /// An owned kernel handle.
 pub struct Owned(pub HANDLE);
+
+impl Owned {
+    /// The handle, for whoever closes it.
+    pub fn into_raw(self) -> HANDLE {
+        std::mem::ManuallyDrop::new(self).0
+    }
+}
+
 // SAFETY: a kernel handle is usable from any thread.
 unsafe impl Send for Owned {}
 // SAFETY: as above.
@@ -230,13 +238,9 @@ pub fn volumes_of(job: &Owned) -> io::Result<Vec<String>> {
         QueryInformationJobObject(job.0, JobObjectBasicProcessIdList, p, size, null_mut());
         let n = (list[0] >> 32) as usize;
         for &pid in list[1..].iter().take(n) {
-            let process = Owned(OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION,
-                0,
-                pid as u32,
-            ));
+            let process = crate::peer::open(pid as u32, crate::peer::LOOK);
             let mut tok = null_mut();
-            if process.0.is_null() || OpenProcessToken(process.0, TOKEN_QUERY, &mut tok) == 0 {
+            if process.is_none_or(|p| OpenProcessToken(p.0, TOKEN_QUERY, &mut tok) == 0) {
                 last_error = last("container process");
                 continue; // it has just ended
             }
@@ -353,6 +357,19 @@ fn token(cid: &str, volumes: &[String]) -> io::Result<(Owned, PSECURITY_DESCRIPT
     }
 }
 
+/// Our own standard handles, made inheritable.
+pub fn std_handles() -> [HANDLE; 3] {
+    use windows_sys::Win32::System::Console::*;
+    [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|n| {
+        // SAFETY: our own standard handles.
+        unsafe {
+            let h = GetStdHandle(n);
+            SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            h
+        }
+    })
+}
+
 /// Starts processes of one container.
 pub struct Launcher {
     token: Owned,
@@ -381,6 +398,43 @@ impl Launcher {
             hklm: registry_copy()?,
             exe: wide(std::env::current_exe()?),
         })
+    }
+
+    /// Is the container far from its limits for processes and memory? The spare processes
+    /// count there, too.
+    pub fn has_room(&self) -> bool {
+        use windows_sys::Win32::System::JobObjects::*;
+        const PROCESSES: u32 = 32;
+        const MEMORY: u64 = 128 << 20;
+        const MEMORY_USAGE: JOBOBJECTINFOCLASS = 28; // not in windows-sys
+        // SAFETY: plain integers, which the calls fill in; a failure leaves zeros.
+        unsafe {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            let mut active: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+            let mut memory = [0u64; 2]; // now, at most
+            let ask = |class, p: *mut std::ffi::c_void, n: usize| {
+                QueryInformationJobObject(self.job.0, class, p, n as u32, null_mut()) != 0
+            };
+            let (l, a, m) = (&raw mut limits, &raw mut active, &raw mut memory);
+            if !ask(
+                JobObjectExtendedLimitInformation,
+                l.cast(),
+                size_of_val(&*l),
+            ) || !ask(
+                JobObjectBasicAccountingInformation,
+                a.cast(),
+                size_of_val(&*a),
+            ) || !ask(MEMORY_USAGE, m.cast(), size_of_val(&*m))
+            {
+                return false;
+            }
+            let basic = &limits.BasicLimitInformation;
+            let set = |flag| basic.LimitFlags & flag != 0;
+            (!set(JOB_OBJECT_LIMIT_ACTIVE_PROCESS)
+                || active.ActiveProcesses + PROCESSES <= basic.ActiveProcessLimit)
+                && (!set(JOB_OBJECT_LIMIT_JOB_MEMORY)
+                    || memory[0] + MEMORY <= limits.JobMemoryLimit as u64)
+        }
     }
 
     /// Is `process` one of the container's?
@@ -523,9 +577,11 @@ pub fn environment(cid: &str, keep: &[&str]) -> Vec<u16> {
     b
 }
 
-/// The current environment block (what a forked child must get).
+/// The current environment block (what a forked child must get), without `ENV_SUPERVISOR`:
+/// that is another one for `docker exec`.
 pub fn current_environment() -> Vec<u16> {
     let mut b: Vec<u16> = std::env::vars_os()
+        .filter(|(k, _)| k != ENV_SUPERVISOR)
         .flat_map(|(mut k, v)| {
             k.push("=");
             k.push(v);
@@ -754,7 +810,13 @@ pub fn prepare_store(store: &crate::Store) -> io::Result<()> {
 /// Opens `rel` in `dir` for the outside (dockerd, the supervisor), where `dir` is ours but
 /// what is in it may come from a hostile container: a link there, which would be followed
 /// with the user's rights, is an error. Inside the sandbox this is a plain open.
-pub fn open_in(dir: &Path, rel: &Path, options: &std::fs::OpenOptions) -> io::Result<File> {
+/// `through`: writes reach the disk before they return.
+pub fn open_in(
+    dir: &Path,
+    rel: &Path,
+    options: &std::fs::OpenOptions,
+    through: bool,
+) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -762,10 +824,11 @@ pub fn open_in(dir: &Path, rel: &Path, options: &std::fs::OpenOptions) -> io::Re
     };
     let path = dir.join(rel);
     let mut o = options.clone();
+    let through = if through { FILE_FLAG_WRITE_THROUGH } else { 0 };
     if active() {
-        return o.custom_flags(FILE_FLAG_WRITE_THROUGH).open(path);
+        return o.custom_flags(through).open(path);
     }
-    let flags = FILE_FLAG_WRITE_THROUGH | FILE_FLAG_OPEN_REPARSE_POINT;
+    let flags = through | FILE_FLAG_OPEN_REPARSE_POINT;
     let f = o.custom_flags(flags).open(&path)?;
     let mut real = vec![0u16; 1 << 15];
     // SAFETY: an open file; the buffer's length is passed along.

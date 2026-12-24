@@ -3,6 +3,8 @@
 //! blocking waits (poll family, epoll, futex, nanosleep, pause, pipe reads) notice
 //! pending signals and return EINTR, which SA_RESTART handlers turn into a restart
 //! at rt_sigreturn (`set_restart`). Ignored signals are discarded when generated.
+pub mod a64;
+
 use crate::guest::{read_val, write, write_val};
 use crate::{Process, R};
 use engine_abi::KSigaction;
@@ -23,8 +25,8 @@ const STOP_SET: u64 = 0xf << 18;
 /// park in `stop_point` at their delivery points until SIGCONT.
 #[derive(Default)]
 pub struct Stop {
-    sig: std::sync::Mutex<u32>,
-    cv: std::sync::Condvar,
+    pub sig: std::sync::Mutex<u32>,
+    pub cv: std::sync::Condvar,
 }
 
 pub const SIGCHLD: u32 = 17;
@@ -55,9 +57,16 @@ pub struct ThreadSig {
     /// Ends the thread's `waiter::sleep`.
     pub wake: Arc<crate::waiter::Wake>,
     /// Payload of pending thread signals that have one (rt_tgsigqueueinfo, timers).
-    pub queued: std::sync::Mutex<std::collections::BTreeMap<u32, SigInfo>>,
+    pub queued: std::sync::Mutex<Queue>,
     /// `set_robust_list`: address of the list head.
     pub robust: AtomicU64,
+    /// It is in a blocking call: /proc shows S.
+    pub asleep: std::sync::atomic::AtomicBool,
+    /// PR_SET_NAME of a thread; the main thread's name is the process's.
+    pub comm: std::sync::Mutex<Vec<u8>>,
+    /// Who traces it (ptrace.rs), and that the tracer wants it to stop.
+    pub trace: std::sync::Mutex<Option<Arc<crate::ptrace::Link>>>,
+    pub trap: std::sync::atomic::AtomicBool,
 }
 
 impl Default for ThreadSig {
@@ -68,14 +77,22 @@ impl Default for ThreadSig {
             wake: crate::waiter::Wake::thread(),
             queued: Default::default(),
             robust: 0.into(),
+            asleep: false.into(),
+            comm: Default::default(),
+            trace: Default::default(),
+            trap: false.into(),
         }
     }
 }
 
+pub const NO_ALTSTACK: (u64, u64, i32) = (0, 0, SS_DISABLE);
+
 thread_local! {
-    static TSIG: Arc<ThreadSig> = Arc::new(ThreadSig::default());
+    static TSIG: Arc<ThreadSig> = GIVEN.take().unwrap_or_default();
+    /// What `begin_thread` was given for this thread.
+    static GIVEN: Cell<Option<Arc<ThreadSig>>> = const { Cell::new(None) };
     /// sigaltstack: (sp, size, flags)
-    static ALTSTACK: Cell<(u64, u64, i32)> = const { Cell::new((0, 0, SS_DISABLE)) };
+    pub static ALTSTACK: Cell<(u64, u64, i32)> = const { Cell::new(NO_ALTSTACK) };
     /// rt_sigsuspend: the mask to restore after the handler (saved in the frame).
     static SUSPEND_RESTORE: Cell<Option<u64>> = const { Cell::new(None) };
     /// The syscall that just returned EINTR and may restart (see `set_restart`).
@@ -157,6 +174,11 @@ pub fn set_restart(nr: u64, args: &[u64; 6]) {
     RESTART.set(restartable.then_some(nr));
 }
 
+/// What `set_restart` found.
+pub fn restarts() -> bool {
+    RESTART.get().is_some()
+}
+
 /// A new syscall begins on this thread.
 pub fn begin_call() {
     DEADLINE.set(None);
@@ -213,10 +235,6 @@ fn tp() -> u64 {
     TSIG.with(|t| t.pending.load(Ordering::SeqCst))
 }
 
-fn tp_clear(sig: u32) {
-    TSIG.with(|t| t.pending.fetch_and(!bit(sig), Ordering::SeqCst));
-}
-
 pub fn bit(sig: u32) -> u64 {
     1 << (sig - 1)
 }
@@ -228,6 +246,44 @@ pub enum Delivery {
     Ignored,
     /// This signal's default action terminates the process.
     Fatal(u32),
+}
+
+/// What pending signals say, by number: one of each standard signal, any number of each
+/// real-time one, in the order they were sent.
+pub type Queue = std::collections::BTreeMap<u32, std::collections::VecDeque<SigInfo>>;
+
+/// Makes `info` pending. A standard signal that already is stays as it was; a timer whose
+/// signal is still pending counts an overrun in it.
+fn enqueue(q: &std::sync::Mutex<Queue>, pending: &AtomicU64, info: SigInfo) {
+    let sig = info.signo as u32;
+    let mut q = q.lock().unwrap();
+    let list = q.entry(sig).or_default();
+    if pending.load(Ordering::SeqCst) & bit(sig) == 0 {
+        list.clear();
+    } else if info.code == crate::timer::SI_TIMER
+        && let Some(i) = (list.iter_mut()).find(|i| i.code == info.code && i.pid == info.pid)
+    {
+        i.status = i.status.saturating_add(info.status).saturating_add(1);
+        return;
+    } else if sig < 32 || list.len() as u64 >= crate::rlimit::sigpending() {
+        return;
+    }
+    list.push_back(info);
+    pending.fetch_or(bit(sig), Ordering::SeqCst);
+}
+
+/// Takes one pending `sig`: None = there is none, Some(None) = nothing is known about it.
+fn dequeue(q: &std::sync::Mutex<Queue>, pending: &AtomicU64, sig: u32) -> Option<Option<SigInfo>> {
+    let mut q = q.lock().unwrap();
+    if pending.load(Ordering::SeqCst) & bit(sig) == 0 {
+        return None;
+    }
+    let list = q.entry(sig).or_default();
+    let info = list.pop_front();
+    if list.is_empty() {
+        pending.fetch_and(!bit(sig), Ordering::SeqCst);
+    }
+    Some(info)
 }
 
 /// Linux siginfo_t (128 bytes) with the fields we fill.
@@ -297,7 +353,8 @@ impl SigInfo {
 
 /// A live guest thread, for signal targeting and async injection.
 pub struct GThread {
-    /// Real thread handle (SUSPEND_RESUME | GET/SET_CONTEXT), closed on drop.
+    /// Real thread handle (SUSPEND_RESUME | GET/SET_CONTEXT), closed on drop; 0 like `ctx`
+    /// until a new thread runs.
     pub handle: usize,
     /// The ThreadCtx it runs; updated before an old one is freed (execve).
     pub ctx: usize,
@@ -306,8 +363,10 @@ pub struct GThread {
 
 impl Drop for GThread {
     fn drop(&mut self) {
-        // SAFETY: handle from cpu::current_thread_handle, owned by this entry.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle as _) };
+        if self.handle != 0 {
+            // SAFETY: handle from cpu::current_thread_handle, owned by this entry.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle as _) };
+        }
     }
 }
 
@@ -315,14 +374,27 @@ impl Process {
     /// Marks a process-directed signal pending (kill, SIGCHLD, timers) and makes a
     /// thread that does not block it notice even if it spins in guest code.
     pub fn raise(&self, info: SigInfo) {
+        self.raise_timer(info, None);
+    }
+
+    /// The signal of a timer, to thread `tid` or the process.
+    pub fn raise_timer(&self, info: SigInfo, tid: Option<u32>) {
         let sig = info.signo as u32;
         self.job_generate(sig);
-        if self.discards(sig, None) {
+        if self.discards(sig, tid) {
             return;
         }
-        self.sig_info.lock().unwrap()[sig as usize] = Some(info);
-        self.sig_pending.fetch_or(bit(sig), Ordering::SeqCst);
-        self.kick(sig, None);
+        match tid {
+            None => {
+                self.reserve_for_leader(sig);
+                enqueue(&self.sig_info, &self.sig_pending, info);
+            }
+            Some(t) => match self.gthreads.lock().unwrap().get(&t) {
+                Some(g) => enqueue(&g.sig.queued, &g.sig.pending, info),
+                None => return,
+            },
+        }
+        self.kick(sig, tid);
     }
 
     /// tgkill/tkill to thread `tid` of this process.
@@ -343,18 +415,18 @@ impl Process {
             };
         }
         if tid == crate::current_tid() {
-            if let Some(info) = info {
-                TSIG.with(|t| t.queued.lock().unwrap().insert(sig, info));
+            match info {
+                Some(i) => TSIG.with(|t| enqueue(&t.queued, &t.pending, i)),
+                None => raise_thread(sig),
             }
-            raise_thread(sig);
             return Ok(());
         }
         let g = self.gthreads.lock().unwrap();
         let t = g.get(&tid).ok_or(engine_abi::errno::ESRCH)?;
-        if let Some(info) = info {
-            t.sig.queued.lock().unwrap().insert(sig, info);
+        match info {
+            Some(i) => enqueue(&t.sig.queued, &t.sig.pending, i),
+            None => _ = t.sig.pending.fetch_or(bit(sig), Ordering::SeqCst),
         }
-        t.sig.pending.fetch_or(bit(sig), Ordering::SeqCst);
         drop(g);
         self.kick(sig, Some(tid));
         Ok(())
@@ -387,8 +459,8 @@ impl Process {
     /// with its default action, takes them, stops the process, and returns true once
     /// continued so the caller redoes the call (Linux restarts it: no handler ran).
     pub fn stopped_for(&self) -> bool {
-        let pend = (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask();
-        if pend == 0 || pend & !STOP_SET != 0 {
+        let pend = (self.sig_pending.load(Ordering::SeqCst) & !self.reserved() | tp()) & !mask();
+        if pend == 0 || pend & !STOP_SET != 0 || crate::ptrace::mine().is_some() {
             return false;
         }
         {
@@ -410,7 +482,8 @@ impl Process {
     /// Parks the calling guest thread while the process is stopped.
     fn stop_point(&self) {
         let mut s = self.stop.sig.lock().unwrap();
-        while *s != 0 && !self.zapped() {
+        // a traced thread stops in `trace_point`
+        while *s != 0 && !self.zapped() && crate::ptrace::mine().is_none() {
             s = self.stop.cv.wait(s).unwrap();
         }
     }
@@ -425,8 +498,10 @@ impl Process {
             return;
         }
         *self.stop.sig.lock().unwrap() = sig;
-        crate::proctab::set_job(crate::proctab::JOB_STOPPED, sig);
-        self.notify_parent(5, sig); // CLD_STOPPED
+        if !crate::ptrace::by_parent(self) {
+            crate::proctab::set_job(crate::proctab::JOB_STOPPED, sig);
+            self.notify_parent(5, sig); // CLD_STOPPED
+        }
         let me = crate::current_tid();
         for _ in 0..50 {
             let mut retry = false;
@@ -463,6 +538,9 @@ impl Process {
     /// Linux discards an ignored signal when it is generated (so it never interrupts
     /// a blocking call), unless the target blocks it (sigwait/signalfd may want it).
     fn discards(&self, sig: u32, tid: Option<u32>) -> bool {
+        if crate::ptrace::any() {
+            return false; // the tracer sees it first
+        }
         let h = self.sig.lock().unwrap().actions[sig as usize].handler;
         let ignored = h == 1 || (h == 0 && matches!(sig, 17 | 18 | 23 | 28));
         if !ignored {
@@ -484,6 +562,16 @@ impl Process {
         }
     }
 
+    /// The main thread blocks `sig`; asked by it, or by a thread of the engine.
+    pub fn leader_blocks(&self, sig: u32) -> bool {
+        let g = self.gthreads.lock().unwrap();
+        let m = match g.get(&self.pid) {
+            Some(t) if crate::current_tid() != self.pid => t.sig.mask.load(Ordering::SeqCst),
+            _ => mask(),
+        };
+        m & bit(sig) != 0
+    }
+
     /// Every live thread blocks `sig` (then a process-directed one waits).
     pub fn blocked_everywhere(&self, sig: u32) -> bool {
         let g = self.gthreads.lock().unwrap();
@@ -492,19 +580,30 @@ impl Process {
                 .all(|t| t.sig.mask.load(Ordering::SeqCst) & bit(sig) != 0)
     }
 
+    /// Wakes thread `tid`, which is no longer shown as asleep from here on: whoever sees S after
+    /// a kill() may count on the signal having been taken.
+    fn rouse(&self, tid: u32, t: &ThreadSig) {
+        t.asleep.store(false, Ordering::SeqCst);
+        if tid == self.pid {
+            crate::proctab::set_state(crate::proctab::SLEEPING, false);
+        }
+        t.wake.set();
+    }
+
     /// Async injection: stops a thread that can take pending `sig` (`tid` or any)
     /// at its next guest instruction so the run loop delivers it. Threads inside a
     /// syscall deliver on return by themselves. Never targets the calling thread.
     pub fn kick(&self, sig: u32, tid: Option<u32>) {
         use engine_cpu::cpu::{Kick, interrupt};
         let me = crate::current_tid();
-        // First those that sleep in a syscall, blocked signals too: sigwait and signalfd.
-        if tid.is_none() && self.offer_main(sig) {
+        // The main thread alone, if the signal is its to take; else everybody, those that
+        // block it too (sigwait and signalfd sleep on it).
+        if tid.is_none() && self.offer_leader(sig) {
             return;
         }
         for (t, e) in self.gthreads.lock().unwrap().iter() {
             if tid.is_none_or(|x| x == *t) {
-                e.sig.wake.set();
+                self.rouse(*t, &e.sig);
             }
         }
         for _ in 0..50 {
@@ -543,54 +642,99 @@ impl Process {
         }
     }
 
-    /// A process signal goes to the main thread if that one waits and does not block
-    /// it (Linux): wake it alone and give it a moment. True if the signal was taken.
-    fn offer_main(&self, sig: u32) -> bool {
-        if crate::current_tid() == self.pid || !crate::proctab::sleeps(self.pid) {
+    /// A process signal goes to the main thread if that does not block it (Linux:
+    /// complete_signal). Until it has had its chance the other threads leave it alone.
+    fn reserve_for_leader(&self, sig: u32) {
+        let g = self.gthreads.lock().unwrap();
+        let wants = |m: &GThread| m.sig.mask.load(Ordering::SeqCst) & bit(sig) == 0;
+        if g.len() > 1 && g.get(&self.pid).is_some_and(wants) {
+            self.sig_reserved.fetch_or(bit(sig), Ordering::SeqCst);
+        }
+    }
+
+    /// The process signals that are the main thread's to take, not the caller's.
+    fn reserved(&self) -> u64 {
+        if crate::current_tid() == self.pid {
+            0
+        } else {
+            self.sig_reserved.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Wakes the main thread alone for a signal reserved for it and gives it some time,
+    /// after which anybody may have it (it may sit where nothing wakes it). False if the
+    /// others have to be told.
+    fn offer_leader(&self, sig: u32) -> bool {
+        use engine_cpu::cpu::{Kick, interrupt};
+        if self.sig_reserved.load(Ordering::SeqCst) & bit(sig) == 0 {
             return false;
         }
-        match self.gthreads.lock().unwrap().get(&self.pid) {
-            Some(m) if m.sig.mask.load(Ordering::SeqCst) & bit(sig) == 0 => m.sig.wake.set(),
-            _ => return false,
+        if crate::current_tid() == self.pid {
+            return true; // it takes it on the way out of this system call
         }
-        for _ in 0..5 {
+        let mut armed = false;
+        for _ in 0..20 {
+            match self.gthreads.lock().unwrap().get(&self.pid) {
+                Some(m) if m.sig.mask.load(Ordering::SeqCst) & bit(sig) == 0 => {
+                    self.rouse(self.pid, &m.sig);
+                    // SAFETY: entries are removed (under this lock) before their thread
+                    // exits or frees its ctx, so handle and ctx are live.
+                    armed = armed
+                        || unsafe { interrupt(m.handle as _, m.ctx as *mut ThreadCtx) }
+                            == Kick::Armed;
+                }
+                _ => break,
+            }
             std::thread::sleep(std::time::Duration::from_millis(1));
             if self.sig_pending.load(Ordering::SeqCst) & bit(sig) == 0 {
                 return true;
             }
         }
+        self.sig_reserved.fetch_and(!bit(sig), Ordering::SeqCst);
         false
     }
 
-    /// The payload of thread signal `sig`, just taken: what was queued, else a tkill.
-    fn thread_info(&self, sig: u32) -> SigInfo {
-        TSIG.with(|t| t.queued.lock().unwrap().remove(&sig))
-            .unwrap_or_else(|| SigInfo {
-                uid: self.cred.lock().unwrap().uid[0],
-                ..SigInfo::tkill(sig, self.pid)
-            })
+    /// `dequeue` of a process signal.
+    fn take_process(&self, sig: u32) -> Option<Option<SigInfo>> {
+        let taken = dequeue(&self.sig_info, &self.sig_pending, sig);
+        if taken.is_some() {
+            self.sig_reserved.fetch_and(!bit(sig), Ordering::SeqCst);
+        }
+        self.count_overrun(taken.flatten());
+        taken
+    }
+
+    /// The program gets the signal `i`, maybe a timer's.
+    fn count_overrun(&self, i: Option<SigInfo>) {
+        if let Some(i) = i.filter(|i| i.code == crate::timer::SI_TIMER) {
+            self.timers.delivered(i.pid as i32, i.status);
+        }
+    }
+
+    /// Takes thread signal `sig`: what was queued, else a tkill.
+    fn take_thread(&self, sig: u32) -> SigInfo {
+        let taken = TSIG.with(|t| dequeue(&t.queued, &t.pending, sig)).flatten();
+        self.count_overrun(taken);
+        taken.unwrap_or_else(|| SigInfo {
+            uid: self.cred.lock().unwrap().uid[0],
+            ..SigInfo::tkill(sig, self.pid)
+        })
     }
 
     /// Claims a pending signal in `set` without running its handler (sigtimedwait).
     pub fn take_pending(&self, set: u64) -> Option<SigInfo> {
         let tp = tp() & set;
         if tp != 0 {
-            let sig = tp.trailing_zeros() + 1;
-            tp_clear(sig);
-            return Some(self.thread_info(sig));
+            return Some(self.take_thread(tp.trailing_zeros() + 1));
         }
         loop {
-            let pp = self.sig_pending.load(Ordering::SeqCst) & set;
+            let pp = self.sig_pending.load(Ordering::SeqCst) & set & !self.reserved();
             if pp == 0 {
                 return None;
             }
             let sig = pp.trailing_zeros() + 1;
-            if self.sig_pending.fetch_and(!bit(sig), Ordering::SeqCst) & bit(sig) != 0 {
-                return Some(
-                    self.sig_info.lock().unwrap()[sig as usize]
-                        .take()
-                        .unwrap_or(SigInfo::user(sig, 0)),
-                );
+            if let Some(i) = self.take_process(sig) {
+                return Some(i.unwrap_or(SigInfo::user(sig, 0)));
             }
         }
     }
@@ -601,34 +745,36 @@ impl Process {
 
     /// A deliverable (unblocked) signal is pending for the calling thread.
     pub fn signal_pending(&self) -> bool {
-        (self.sig_pending.load(Ordering::SeqCst) | tp()) & !mask() != 0 || self.zapped()
+        (self.sig_pending.load(Ordering::SeqCst) & !self.reserved() | tp()) & !mask() != 0
+            || self.zapped()
+            || crate::ptrace::trap_pending()
     }
 
     /// Delivers at most one pending signal to the calling thread's `ctx`.
     /// Returns Some(sig) if its default action terminates the process.
     pub fn deliver_pending(&self, ctx: &mut ThreadCtx) -> Option<u32> {
         self.stop_point();
+        self.trace_point(ctx);
         loop {
             let tp = tp() & !mask();
-            let pp = self.sig_pending.load(Ordering::SeqCst) & !mask();
+            let pp = self.sig_pending.load(Ordering::SeqCst) & !mask() & !self.reserved();
             let info = if tp != 0 {
-                let sig = tp.trailing_zeros() + 1;
-                tp_clear(sig);
-                self.thread_info(sig)
+                self.take_thread(tp.trailing_zeros() + 1)
             } else if pp != 0 {
                 let sig = pp.trailing_zeros() + 1;
-                if self.sig_pending.fetch_and(!bit(sig), Ordering::SeqCst) & bit(sig) == 0 {
-                    continue; // another thread took it
+                match self.take_process(sig) {
+                    None => continue, // another thread took it
+                    Some(i) => i.unwrap_or(SigInfo::user(sig, 0)),
                 }
-                self.sig_info.lock().unwrap()[sig as usize]
-                    .take()
-                    .unwrap_or(SigInfo::user(sig, 0))
             } else {
                 return None;
             };
+            let Some(info) = self.trace_signal(ctx, info) else {
+                continue;
+            };
             match self.deliver(ctx, info) {
                 Delivery::Handler => return None,
-                Delivery::Ignored => continue,
+                Delivery::Ignored => self.trace_point(ctx),
                 Delivery::Fatal(by) => return Some(by),
             }
         }
@@ -655,7 +801,7 @@ impl Process {
             0 => return Delivery::Fatal(sig),
             _ => {}
         }
-        if act.flags & SA_RESTORER == 0 {
+        if act.flags & SA_RESTORER == 0 && ctx.a64.is_none() {
             return Delivery::Fatal(sig); // no way back from the handler
         }
         match self.build_frame(ctx, &act, info) {
@@ -674,6 +820,9 @@ impl Process {
     }
 
     fn build_frame(&self, ctx: &mut ThreadCtx, act: &KSigaction, info: SigInfo) -> R<()> {
+        if ctx.a64.is_some() {
+            return a64::build_frame(self, ctx, act, info);
+        }
         let m = &self.mem;
         let r = &ctx.regs;
         let (ass, asz, aflags) = ALTSTACK.get();
@@ -751,6 +900,7 @@ impl Process {
         r.rdx = uc;
         r.rax = 0;
         r.rflags &= !(1 << 10 | 1 << 8); // clear DF and TF like the kernel
+        ctx.reset_fpu(); // a handler starts with a clean FPU
         Ok(())
     }
 
@@ -777,6 +927,15 @@ impl Process {
         set_mask(u[(UC_SIGMASK / 8) as usize]);
         Ok(restart_of(u[0]))
     }
+}
+
+/// A handler on another stack for SIGSEGV or SIGBUS expects to run when the stack is used
+/// up, and Go expects it on stacks of a few KiB: `watch_faults`.
+pub fn wants_watch(sig: usize, a: &KSigaction) -> bool {
+    matches!(sig, 7 | 11)
+        && a.handler > 1
+        && a.flags & SA_ONSTACK != 0
+        && !engine_cpu::a64::active()
 }
 
 /// sigaltstack(ss, old_ss).
@@ -818,20 +977,45 @@ pub fn raise_thread(sig: u32) {
     TSIG.with(|t| t.pending.fetch_or(bit(sig), Ordering::SeqCst));
 }
 
-/// Fork child / new thread: reset per-thread state (altstack is not inherited by
-/// threads; the mask is).
+/// Fork child: reset per-thread state (the altstack follows, the mask is kept).
 pub fn init_thread(mask: u64) {
     set_mask(mask);
     TSIG.with(|t| t.pending.store(0, Ordering::SeqCst));
-    ALTSTACK.set((0, 0, SS_DISABLE));
+    ALTSTACK.set(NO_ALTSTACK);
+}
+
+/// First thing in a new guest thread: its signal state, by which others know it already.
+pub fn begin_thread(sig: Arc<ThreadSig>) {
+    GIVEN.set(Some(sig));
+}
+
+pub const SI_KERNEL: i32 = 0x80;
+
+/// si_code of SIGFPE for x87/SSE exception flags (Linux: fpu__exception_code).
+pub fn fpe_code(flags: u32) -> i32 {
+    match flags {
+        f if f & 1 != 0 => 7,    // FPE_FLTINV
+        f if f & 4 != 0 => 3,    // FPE_FLTDIV
+        f if f & 8 != 0 => 4,    // FPE_FLTOVF
+        f if f & 0x12 != 0 => 5, // FPE_FLTUND, also denormal
+        _ => 6,                  // FPE_FLTRES
+    }
 }
 
 /// Windows exception code -> (Linux signal, si_code).
 pub fn fault_signal(code: u32, access: u64) -> (u32, i32) {
     match code {
-        0xC000_001D | 0xC000_0096 => (4, 1), // ILLEGAL_INSTRUCTION / PRIV -> SIGILL
+        0xC000_001D => (4, 2),               // ILLEGAL_INSTRUCTION -> ILL_ILLOPN
+        0xC000_0096 => (11, SI_KERNEL),      // PRIV_INSTRUCTION: #GP
+        0xC000_008D | 0xC000_0093 => (8, 5), // denormal, underflow -> FPE_FLTUND
+        0xC000_008E => (8, 3),
+        0xC000_008F => (8, 6),
+        0xC000_0090 | 0xC000_0092 => (8, 7), // invalid, x87 stack
+        0xC000_0091 => (8, 4),
+        0xC000_02B4 | 0xC000_02B5 => (8, 0), // the caller reads MXCSR
         0xC000_0094 | 0xC000_0095 => (8, 1), // INT_DIVIDE_BY_ZERO / OVERFLOW -> SIGFPE
-        0x8000_0003 | 0x8000_0004 => (5, 1), // BREAKPOINT / SINGLE_STEP -> SIGTRAP
+        0x8000_0003 => (5, SI_KERNEL),       // BREAKPOINT -> SIGTRAP
+        0x8000_0004 => (5, 2),               // SINGLE_STEP -> TRAP_TRACE
         0xC000_0005 if access == 8 => (11, 2), // exec fault -> SEGV_ACCERR
         0xC000_0005 => (11, 1),              // SEGV_MAPERR (approx.)
         0x8000_0002 => (7, 1),               // DATATYPE_MISALIGNMENT -> SIGBUS

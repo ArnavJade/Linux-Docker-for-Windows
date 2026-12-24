@@ -4,7 +4,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 use engine_abi::errno::*;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType, ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
@@ -213,8 +213,9 @@ fn read_any(h: HANDLE, buf: &mut [u8], nonblock: bool, ov: bool) -> Result<usize
     if nonblock {
         match available(h) {
             Some(0) => return Err(EAGAIN),
-            None => return Ok(0),
-            Some(_) => {}
+            // SAFETY: plain call. Stdio redirected to a file is no pipe and never waits.
+            None if unsafe { GetFileType(h) } == FILE_TYPE_PIPE => return Ok(0),
+            _ => {}
         }
     }
     // A pending read lowers the writer's WriteQuotaAvailable by its size: cap it so a
@@ -236,6 +237,21 @@ fn read_any(h: HANDLE, buf: &mut [u8], nonblock: bool, ov: bool) -> Result<usize
 /// (partial count, else EINTR).
 pub fn write(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
     write_any(h, buf, true)
+}
+
+/// Blocking write of one message of a message-mode pipe: never cut into pieces, so it pends
+/// until there is room for all of it.
+pub fn write_message(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
+    let len = buf.len() as u32;
+    // SAFETY: buf is valid for len bytes until `io_intr` returns.
+    match io_intr(h, true, Wait::UntilSignal, |n, o| unsafe {
+        WriteFile(h, buf.as_ptr(), len, n, o)
+    }) {
+        Ok(n) => Ok(n as usize),
+        Err(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Err(EPIPE),
+        Err(ERROR_OPERATION_ABORTED) => Err(EINTR),
+        Err(_) => Err(EIO),
+    }
 }
 
 /// O_NONBLOCK write: what fits now (PIPE_BUF-sized writes, and all with `whole` =
@@ -303,20 +319,6 @@ fn write_any(h: HANDLE, buf: &[u8], ov: bool) -> Result<usize, i32> {
         }
     }
     Ok(done)
-}
-
-/// Engine-internal blocking write (fork snapshots): never interrupted by a pending
-/// guest signal, which would fail the fork (Linux fork never fails with EINTR).
-pub fn write_uninterruptible(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
-    let len = buf.len().min(1 << 20) as u32;
-    // SAFETY: buf is valid for len bytes until `io_intr` returns.
-    match io_intr(h, true, Wait::Done, |n, o| unsafe {
-        WriteFile(h, buf.as_ptr(), len, n, o)
-    }) {
-        Ok(n) => Ok(n as usize),
-        Err(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Err(EPIPE),
-        Err(_) => Err(EIO),
-    }
 }
 
 /// Free bytes in the reader's buffer, queried on the write end; None if the reader is

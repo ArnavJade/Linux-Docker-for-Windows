@@ -5,14 +5,18 @@ use crate::vfs::{Dev, FileKind, OpenFile};
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
+use engine_cpu::elf::Library;
 use engine_cpu::mem::{self, At, Backing, page_down, page_up};
-use engine_cpu::section::Object;
+use engine_cpu::section::{Bytes, Object};
 use engine_vfs::Node;
 use engine_vfs::overlay::Comps;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use windows_sys::Win32::System::Threading::FlushProcessWriteBuffers;
+use windows_sys::Win32::System::Threading::{
+    FlushProcessWriteBuffers, GetCurrentProcess, GetCurrentThread, GetProcessAffinityMask,
+    SetThreadAffinityMask,
+};
 
 const MAP_SHARED_VALIDATE: u32 = 3;
 const MAP_32BIT: u32 = 0x40;
@@ -34,6 +38,12 @@ const MAP_OLD: u32 = MAP_SHARED
     | MAP_STACK
     | MAP_HUGETLB
     | 0x3f << 26; // huge page size
+
+/// Files and mappings from this size on are shown instead of copied, if they are part of an
+/// image: opening a file for that costs 10 ms and more (virus scanners).
+pub const LARGE: u64 = 16 << 20;
+/// Files of an image, or parts of one, from this size on are mapped, not read.
+pub const SHOWN: u64 = 32 << 10;
 
 fn ok() -> R<Flow> {
     Ok(Flow::Ret(0))
@@ -60,8 +70,22 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
     }
     let anon = flags & MAP_ANONYMOUS != 0;
     let f = (!anon).then(|| p.fd(a[4])).transpose()?;
+    if f.as_ref().is_some_and(|f| f.is_path()) {
+        return Err(EBADF);
+    }
     if len == 0 {
         return Err(EINVAL);
+    }
+    if len > page_down(u64::MAX) {
+        return Err(ENOMEM);
+    }
+    // no file has pages behind the largest offset
+    if !anon
+        && off
+            .checked_add(page_up(len))
+            .is_none_or(|e| e > i64::MAX as u64)
+    {
+        return Err(EOVERFLOW);
     }
     let shared = match flags & 0xf {
         MAP_PRIVATE => false,
@@ -96,6 +120,10 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
     if flags & MAP_FIXED != 0 {
         crate::sysvshm::sync(p); // it may have been put over a segment
     }
+    if flags & MAP_GROWSDOWN != 0 && anon && !shared {
+        p.mem.grows_down(start);
+        crate::watch_faults(); // the fault that makes it grow may be on this very stack
+    }
     if let Some(max) = limit
         && let Err(e) = p.mem.lock(start, start + page_up(len), max, false)
     {
@@ -113,9 +141,11 @@ fn map_zero(p: &Process, at: At, len: u64, prot: u32, write: bool, name: &str) -
     let obj = Arc::new(Object {
         handle: crate::shm::anon_section(size)?,
         ino: 0,
+        id: engine_cpu::section::new_id(),
         size,
         write,
         exec: true,
+        image: false,
     });
     p.mem.map_shared(at, len, prot, &obj, 0, name)
 }
@@ -134,7 +164,10 @@ fn map_file(
     }
     if matches!(
         f.kind,
-        FileKind::Dir { .. } | FileKind::Stdio(_) | FileKind::Pipe(_)
+        FileKind::Dir { .. }
+            | FileKind::Stdio(_)
+            | FileKind::Pipe(_)
+            | FileKind::Dev(Dev::Null | Dev::Full | Dev::Random | Dev::Tty)
     ) {
         return Err(ENODEV);
     }
@@ -142,6 +175,16 @@ fn map_file(
     // Code of a read-only file has its system calls rewritten, so it is a private copy.
     // shortcut: later changes of the file do not show there.
     let copy = prot & PROT_EXEC != 0 && !f.writable();
+    let of_file = |start: u64| {
+        if let FileKind::Host { node, .. } = &f.kind {
+            let id = mem::FileId {
+                dev: engine_vfs::Overlay::device(node),
+                ino: node.st_ino(),
+                offset: off,
+            };
+            p.mem.set_file(start, start + page_up(len), id);
+        }
+    };
     match &f.kind {
         FileKind::Dev(Dev::Zero) if shared => {
             return map_zero(p, at, len, prot, f.writable(), &name);
@@ -155,30 +198,118 @@ fn map_file(
             if sealed && prot & PROT_WRITE != 0 {
                 return Err(EPERM);
             }
-            let obj = Object::file(file, f.writable() && !sealed, exec).ok_or(EACCES)?;
-            return p.mem.map_shared(at, len, prot, &obj, off, &name);
+            let obj = Object::file(file.file()?, f.writable() && !sealed, exec).ok_or(EACCES)?;
+            let start = p.mem.map_shared(at, len, prot, &obj, off, &name)?;
+            of_file(start);
+            return Ok(start);
         }
         _ => {} // shortcut: shared mappings of virtual files are private copies
     }
-    let start = p.mem.map_at(at, len, PROT_READ | PROT_WRITE, &name)?;
+    // a file of the image is shown, until it is written to
+    let whole = page_down(f.size().saturating_sub(off).min(len));
+    let code = prot & PROT_EXEC != 0;
+    let shown = match &f.kind {
+        FileKind::Host { node, .. } if whole >= SHOWN && prot & PROT_WRITE == 0 => {
+            show_image(p, node, at, (len, whole), code, off, &name)
+        }
+        _ => None,
+    };
+    // the rest of the last page has the file's bytes too
+    let len = page_up(len);
+    let done = shown.map_or(0, |_| if code { len } else { whole });
+    let start = match shown {
+        Some(a) => a,
+        None => p.mem.map_at(at, len, PROT_READ | PROT_WRITE, &name)?,
+    };
     if matches!(f.kind, FileKind::Host { .. }) {
         let backing = Backing {
             file: f.clone(),
             offset: off,
         };
         p.mem.set_backing(start, backing);
+        of_file(start);
     }
-    load(p, f, off, start, len)?;
-    if prot & PROT_EXEC != 0 {
-        rewrite_exec(p, start, page_up(len), Some((f, off))).map_err(|e| {
+    load(p, f, off + done, start + done, len - done)?;
+    if code && shown.is_none() {
+        rewrite_exec(p, start, len, Some((f, off))).map_err(|e| {
             eprintln!("winlinux: rewrite of {name} failed: {e}");
             ENOMEM
         })?;
     }
     if prot != PROT_READ | PROT_WRITE {
-        p.mem.protect(start, page_up(len), prot)?;
+        p.mem.protect(start, len, prot)?;
+    }
+    let have = page_up(f.size().saturating_sub(off));
+    if have < len && matches!(f.kind, FileKind::Host { .. }) {
+        p.mem.beyond(start + have, start + len, true)?;
     }
     Ok(start)
+}
+
+/// The guest touched the page of `addr` behind the end of a mapped file: is it there by now?
+/// Only a private mapping needs that; a shared one shows it by itself.
+/// shortcut: not for code, nor in a fork child, which does not know the file.
+pub fn has_grown(p: &Process, addr: u64) -> bool {
+    let grown = || {
+        let (start, v) = p.mem.vma_at(addr)?;
+        let b = v.backing.filter(|_| v.prot & PROT_EXEC == 0)?;
+        let f = b.file.downcast::<OpenFile>().ok()?;
+        let end = v
+            .end
+            .min(start + page_up(f.size().saturating_sub(b.offset)));
+        if addr >= end {
+            return None;
+        }
+        p.mem.beyond(start, end, false).ok()?;
+        load(p, &f, b.offset, start, end - start).ok()?;
+        p.mem.protect(start, end - start, v.prot).ok()
+    };
+    grown().is_some()
+}
+
+/// A file of the image, whose bytes never change.
+pub struct ImageFile {
+    pub bytes: Bytes,
+    pub blob: [u8; 32],
+    /// Large files are not copied where they need no change, so there it can be mapped to run.
+    pub large: Option<Arc<Object>>,
+}
+
+pub fn image_file(p: &Process, node: &Node) -> Option<ImageFile> {
+    let (f, blob) = p.vfs.ov.image_file(node).ok()??;
+    let large = match node.inode.size >= LARGE {
+        true => Some(Object::image(&f)?),
+        false => None,
+    };
+    let bytes = Bytes::of(&f)?;
+    Some(ImageFile { bytes, blob, large })
+}
+
+/// Maps `len` bytes of an image's file from `off` on, `whole` of them full pages, for
+/// reading, or `code` with its changes, for writing still. None = copy it.
+fn show_image(
+    p: &Process,
+    node: &Node,
+    at: At,
+    (len, whole): (u64, u64),
+    code: bool,
+    off: u64,
+    name: &str,
+) -> Option<u64> {
+    if !code {
+        let (f, _) = p.vfs.ov.image_file(node).ok()??;
+        let o = Object::image_data(&f)?;
+        let all = [(0, whole)];
+        return p.mem.map_image(at, len, name, &o, off, &all).ok();
+    }
+    let f = image_file(p, node)?;
+    let l = Library {
+        name,
+        data: &f.bytes,
+        blob: &f.blob,
+        image: f.large.as_ref(),
+    };
+    engine_cpu::elf::map_library(&p.mem, p.cpu(), at, len, &l, off)
 }
 
 /// Rewrites newly executable code; of a file mapping only its SHF_EXECINSTR
@@ -196,7 +327,7 @@ fn rewrite_exec(
         .and_then(|(f, off)| engine_cpu::elf::code_ranges(&|at, b| read(f, at, b), off, len))
         .unwrap_or_else(|| vec![(0, len)]);
     for (a, b) in parts {
-        p.cpu.on_exec_mapping(&p.mem, start + a, b - a)?;
+        p.cpu().on_exec_mapping(&p.mem, start + a, b - a)?;
     }
     Ok(())
 }
@@ -204,6 +335,9 @@ fn rewrite_exec(
 pub fn mprotect(p: &Process, addr: u64, len: u64, prot: u32) -> R<Flow> {
     if addr & 0xfff != 0 {
         return Err(EINVAL);
+    }
+    if len > page_down(u64::MAX) || addr.checked_add(page_up(len)).is_none() {
+        return Err(ENOMEM);
     }
     let len = page_up(len);
     if prot & PROT_EXEC != 0 {
@@ -228,9 +362,94 @@ pub fn mprotect(p: &Process, addr: u64, len: u64, prot: u32) -> R<Flow> {
     ok()
 }
 
+/// The memory policy of the one node there is, node 0. Every policy that Linux accepts
+/// means the same here. shortcut: get_mempolicy always answers MPOL_DEFAULT.
+pub fn mempolicy(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let nodes = |at: u64, max: u64| -> R<u64> {
+        let max = max.saturating_sub(1); // the kernel ignores the last bit
+        if at == 0 || max == 0 {
+            return Ok(0);
+        }
+        if max > 8 * 4096 {
+            return Err(EINVAL);
+        }
+        let mut set = 0;
+        for w in 0..max.div_ceil(64) {
+            let mut v: u64 = crate::guest::read_val(m, at + w * 8)?;
+            if w == max / 64 {
+                v &= (1 << (max % 64)) - 1;
+            }
+            if w > 0 && v != 0 {
+                return Err(EINVAL);
+            }
+            set |= v;
+        }
+        Ok(set)
+    };
+    // DEFAULT, PREFERRED, BIND, INTERLEAVE, LOCAL, PREFERRED_MANY, WEIGHTED_INTERLEAVE
+    let check = |mode: u32, set: u64| {
+        let flags = mode & 0xe000; // STATIC_NODES, RELATIVE_NODES, NUMA_BALANCING
+        let both = flags & 0xc000 == 0xc000;
+        match mode & !flags {
+            _ if both || set & !1 != 0 => Err(EINVAL),
+            0 | 4 if set != 0 || flags != 0 => Err(EINVAL),
+            0 | 1 | 4 => Ok(()),
+            2 | 3 | 5 | 6 if set != 0 => Ok(()),
+            _ => Err(EINVAL),
+        }
+    };
+    if nr == 238 {
+        check(a[0] as u32, nodes(a[1], a[2])?)?;
+        return ok();
+    }
+    if nr == 237 {
+        let end = a[0].checked_add(page_up(a[1])).ok_or(EINVAL)?;
+        if a[0] & 0xfff != 0 || a[5] & !7 != 0 {
+            return Err(EINVAL);
+        }
+        if a[5] & 4 != 0 {
+            return Err(EPERM); // MPOL_MF_MOVE_ALL needs CAP_SYS_NICE
+        }
+        check(a[2] as u32, nodes(a[3], a[4])?)?;
+        if end > a[0] {
+            p.mem.residency(a[0], end).map_err(|_| EFAULT)?;
+        }
+        return ok();
+    }
+    // MPOL_F_NODE 1, F_ADDR 2, F_MEMS_ALLOWED 4
+    let flags = a[4];
+    if flags & !7 != 0
+        || flags & 4 != 0 && flags & 3 != 0
+        || a[1] != 0 && a[2] < 1
+        || flags & 2 == 0 && a[3] != 0
+        || flags == 1
+    // the next node of an interleaving that was not asked for
+    {
+        return Err(EINVAL);
+    }
+    if flags & 2 != 0 && p.mem.vma_at(a[3]).is_none() {
+        return Err(EFAULT);
+    }
+    if a[0] != 0 && flags & 4 == 0 {
+        crate::guest::write_val(m, a[0], &0u32)?; // the policy, or the node
+    }
+    if a[1] != 0 {
+        let words = a[2].saturating_sub(1).div_ceil(64).min(512);
+        for w in 0..words {
+            let v = (w == 0 && flags & 4 != 0) as u64;
+            crate::guest::write_val(m, a[1] + w * 8, &v)?;
+        }
+    }
+    ok()
+}
+
 pub fn munmap(p: &Process, addr: u64, len: u64) -> R<Flow> {
+    if len != 0 && page_up(len) == 0 {
+        return Err(EINVAL); // so long that it wraps around
+    }
     p.mem.unmap(addr, len)?;
-    p.cpu.on_code_invalidate(addr, len);
+    p.cpu().on_code_invalidate(addr, len);
     crate::sysvshm::sync(p);
     ok()
 }
@@ -239,6 +458,9 @@ pub fn munmap(p: &Process, addr: u64, len: u64) -> R<Flow> {
 pub fn mremap(p: &Process, a: [u64; 6]) -> R<Flow> {
     let new = p.mem.remap(a[0], a[1], a[2], a[3] as u32, a[4])?;
     let (from, to) = (new + page_up(a[1]), new + page_up(a[2]));
+    // what was in either place is not there any more
+    p.cpu().on_code_invalidate(a[0], page_up(a[1]));
+    p.cpu().on_code_invalidate(new, page_up(a[2]));
     // a private file mapping that grew shows more of its file
     if from < to
         && let Some((s, v)) = p.mem.vma_at(from)
@@ -250,6 +472,18 @@ pub fn mremap(p: &Process, a: [u64; 6]) -> R<Flow> {
         p.mem.protect(from, to - from, v.prot)?;
     }
     Ok(Flow::Ret(new))
+}
+
+/// remap_file_pages(2), which Linux also only emulates with a new mapping.
+pub fn remap_file_pages(p: &Process, a: [u64; 6]) -> R<Flow> {
+    let (addr, len) = (page_down(a[0]), page_down(a[1]));
+    let offset = a[3].checked_mul(mem::PAGE).ok_or(EINVAL)?;
+    if a[2] != 0 || offset.checked_add(len).is_none() {
+        return Err(EINVAL);
+    }
+    p.mem.show_other(addr, len, offset)?;
+    p.cpu().on_code_invalidate(addr, len);
+    ok()
 }
 
 /// msync(2): writes shared file views in the range back to their files.
@@ -270,6 +504,9 @@ pub fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R<Flow> {
 pub fn mincore(p: &Process, addr: u64, len: u64, vec: u64) -> R<Flow> {
     if addr & 0xfff != 0 {
         return Err(EINVAL);
+    }
+    if len != 0 && page_up(len) == 0 {
+        return Err(ENOMEM);
     }
     let end = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
     let v = p.mem.residency(addr, end)?;
@@ -400,14 +637,45 @@ pub fn mseal(p: &Process, addr: u64, len: u64, flags: u64) -> R<Flow> {
 /// This process may use MEMBARRIER_CMD_PRIVATE_EXPEDITED.
 pub static BARRIER: AtomicBool = AtomicBool::new(false);
 
+/// A barrier on the processors of other processes too: we run on each one once, and what
+/// was running there was switched out for it.
+/// shortcut: only the processors of our own affinity; more than 64 are not reached.
+fn global_barrier() {
+    // SAFETY: plain calls on our own process and thread, with locals to fill.
+    unsafe {
+        let (mut ours, mut system) = (0, 0);
+        GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut system);
+        let mut before = 0;
+        for cpu in (0..usize::BITS).filter(|c| ours >> c & 1 != 0) {
+            let old = SetThreadAffinityMask(GetCurrentThread(), 1 << cpu);
+            if before == 0 {
+                before = old;
+            }
+        }
+        if before != 0 {
+            SetThreadAffinityMask(GetCurrentThread(), before);
+        }
+        FlushProcessWriteBuffers();
+    }
+}
+
 /// membarrier(cmd, flags): Windows has the one for the threads of a process.
 /// musl calls it without asking first, so it must work or fail.
 pub fn membarrier(cmd: u64, flags: u64) -> R<Flow> {
+    const GLOBAL: u64 = 1;
+    const GLOBAL_EXPEDITED: u64 = 2;
+    const REGISTER_GLOBAL_EXPEDITED: u64 = 4;
     const PRIVATE: u64 = 8;
     const REGISTER_PRIVATE: u64 = 16;
     match cmd as u32 as u64 {
         _ if flags as u32 != 0 => return Err(EINVAL),
-        0 => return Ok(Flow::Ret(PRIVATE | REGISTER_PRIVATE)),
+        0 => {
+            let global = GLOBAL | GLOBAL_EXPEDITED | REGISTER_GLOBAL_EXPEDITED;
+            return Ok(Flow::Ret(global | PRIVATE | REGISTER_PRIVATE));
+        }
+        GLOBAL | GLOBAL_EXPEDITED => global_barrier(),
+        // every process is reached, registered or not
+        REGISTER_GLOBAL_EXPEDITED => {}
         REGISTER_PRIVATE => BARRIER.store(true, SeqCst),
         PRIVATE if !BARRIER.load(SeqCst) => return Err(EPERM),
         // SAFETY: no arguments; makes all processors that run our threads do a barrier.
@@ -434,15 +702,21 @@ pub fn maps(mem: &mem::GuestMemory, smaps: bool) -> String {
         } else {
             &v.name
         };
-        let _ = writeln!(
-            out,
-            "{s:x}-{:x} {}{}{}{} 00000000 00:00 0 {name}",
+        let (dev, ino) = (v.file.dev, v.file.ino);
+        let line = format!(
+            "{s:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {ino}",
             v.end,
             p(PROT_READ, 'r'),
             p(PROT_WRITE, 'w'),
             p(PROT_EXEC, 'x'),
             if v.shared { 's' } else { 'p' },
+            v.file.offset,
+            dev >> 8 & 0xfff,
+            dev & 0xff,
         );
+        // names begin in column 73
+        let width = if name.is_empty() { 0 } else { 72 };
+        let _ = writeln!(out, "{line:width$} {name}");
         if smaps {
             let has = |b: bool, n: u64| if b { n / 1024 } else { 0 };
             let locked = v.flags & mem::LOCKED != 0;
@@ -516,7 +790,7 @@ pub fn open_node(p: &Process, comps: Comps, node: Node, flags: u32) -> R<Arc<Ope
         Err(MAPPED) => {
             let f = p.vfs.open_node(comps, node, flags & !O_TRUNC)?;
             if let FileKind::Host { file, .. } = &f.kind {
-                set_len(p, file, 0)?;
+                set_len(p, file.file()?, 0)?;
             }
             Ok(f)
         }

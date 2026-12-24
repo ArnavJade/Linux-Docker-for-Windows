@@ -2,7 +2,7 @@
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_cpu::GuestMemory;
-use engine_cpu::mem::{At, Backing, reserve_early};
+use engine_cpu::mem::{At, Backing, PAGE, reserve_early};
 use engine_cpu::section::Object;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use windows_sys::Win32::System::Memory::*;
@@ -153,9 +153,11 @@ fn section(size: u64) -> Arc<Object> {
     Arc::new(Object {
         handle: h as usize,
         ino: 0,
+        id: 0,
         size,
         write: true,
         exec: false,
+        image: false,
     })
 }
 
@@ -265,6 +267,20 @@ fn shared_view_splits_and_moves() {
 }
 
 #[test]
+fn shared_pages_in_another_order() {
+    let m = mem();
+    let s = section(8 * P);
+    let a = m.map_shared(At::Any, 4 * P, RW, &s, 0, "s").unwrap();
+    fill_pages(a, 4);
+    for i in 0..4 {
+        m.show_other(a + i * P, P, (3 - i) * P).unwrap();
+    }
+    assert_eq!([0, 1, 2, 3].map(|i| page(a + i * P)), [4, 3, 2, 1]);
+    let b = m.map(0, P, RW, false, false, "").unwrap();
+    assert_eq!(m.show_other(b, P, 0), Err(EINVAL));
+}
+
+#[test]
 fn private_remap_keeps_unreadable_pages() {
     let m = mem();
     let a = m.map(0, 4 * P, RW, false, false, "").unwrap();
@@ -303,20 +319,20 @@ fn file_views_follow_the_file() {
     fill_pages(a, 3);
     assert_eq!((page(r), page(r + P)), (2, 3));
     assert_eq!(
-        m.fault_in(a + 4 * P, PROT_READ),
+        m.fault_in(a + 4 * P, PROT_READ, 0),
         Some(false),
         "past the end"
     );
     assert!(f.set_len(P).is_err());
     m.without_views(obj.ino, || f.set_len(P)).unwrap();
     assert_eq!(page(a), 1);
-    assert_eq!(m.fault_in(a + P, PROT_READ), Some(false));
+    assert_eq!(m.fault_in(a + P, PROT_READ, 0), Some(false));
     f.set_len(6 * P).unwrap();
     for at in [a + 5 * P, r + 4 * P] {
-        assert_eq!(m.fault_in(at, PROT_READ), Some(true));
+        assert_eq!(m.fault_in(at, PROT_READ, 0), Some(true));
         assert_eq!(page(at), 0);
     }
-    assert_eq!(m.fault_in(a, PROT_EXEC), None);
+    assert_eq!(m.fault_in(a, PROT_EXEC, 0), None);
     m.unmap(a, 8 * P).unwrap();
     m.unmap(r, 8 * P).unwrap();
     f.set_len(0).unwrap();
@@ -388,4 +404,171 @@ fn reserve_early_reports_a_taken_range() {
     m.map(at + 0x5000, 0x2000, PROT_READ | PROT_WRITE, true, false, "")
         .unwrap();
     bytes(at + 0x5000, 0x2000).fill(1);
+}
+
+#[test]
+fn patched_code_is_shared() {
+    use engine_cpu::prepared::{Extra, Key, SHELF, Shelf};
+    use windows_sys::Win32::Foundation::*;
+    let named = |key: &str| -> Vec<u16> {
+        let name = format!("Local\\wl-shelf-{}-{key}", std::process::id());
+        name.encode_utf16().chain([0]).collect()
+    };
+    static NAMED: OnceLock<fn(&str) -> Vec<u16>> = OnceLock::new();
+    NAMED.get_or_init(|| named);
+    let _ = SHELF.set(Shelf {
+        open: |key| {
+            let (name, access) = (NAMED.get().unwrap()(key), FILE_MAP_READ | FILE_MAP_EXECUTE);
+            // SAFETY: NUL-terminated name.
+            let h = unsafe { OpenFileMappingW(access, 0, name.as_ptr()) };
+            (!h.is_null()).then_some(h as usize)
+        },
+        make: |key, size| {
+            let (name, none) = (NAMED.get().unwrap()(key), INVALID_HANDLE_VALUE);
+            let (rwx, sa) = (PAGE_EXECUTE_READWRITE, std::ptr::null());
+            // SAFETY: NUL-terminated name.
+            let h = unsafe { CreateFileMappingW(none, sa, rwx, 0, size as u32, name.as_ptr()) };
+            Some(h as usize)
+        },
+        // the handle that `publish` closes is not the last one
+        keep: |h| {
+            let (me, mut out) = (-1isize as HANDLE, std::ptr::null_mut());
+            // SAFETY: our own handle; the copy stays until the test ends.
+            unsafe { DuplicateHandle(me, h as _, me, &mut out, 0, 0, DUPLICATE_SAME_ACCESS) };
+        },
+    });
+    let m = mem();
+    let at = m.map(0, 5 * P, RW, false, false, "").unwrap();
+    for k in 0..5 {
+        bytes(at + k * P, P as usize).fill(k as u8 + 1);
+    }
+    // two pages of code; stubs in the fourth; the third and the fifth are something else
+    let stub = (at + 3 * P, at + 4 * P);
+    let key = |len| Key::new(&[7; 32], 0, len, at, 0);
+    assert!(!key(2 * P).show(&m, at, 2 * P, "/l"));
+    let x = Extra {
+        stubs: vec![stub],
+        ud2: vec![at + 5],
+    };
+    // SAFETY: mapped just above.
+    unsafe { key(2 * P).publish(at, 2 * P, &x) };
+    // the place of the stubs is taken
+    assert!(!key(2 * P).show(&m, at, 2 * P, "/l"));
+    m.unmap(stub.0, P).unwrap();
+    bytes(at, 2 * P as usize).fill(9);
+    assert!(!key(P).show(&m, at, P, "/l"), "another length");
+    assert!(key(2 * P).show(&m, at, 2 * P, "/l"));
+    let all: Vec<_> = (0..5).map(|k| page(at + k * P)).collect();
+    assert_eq!(all, [1, 2, 3, 4, 5]);
+    assert!(engine_cpu::cpu::ud2_sites().contains(&(at + 5)));
+    m.protect(at, 2 * P, PROT_READ | PROT_EXEC).unwrap();
+    let running = [at, stub.0].map(|a| query(a).Protect);
+    assert_eq!(running, [PAGE_EXECUTE_READ; 2]);
+    // what one process writes stays its own
+    m.protect(at, P, RW).unwrap();
+    bytes(at, 1)[0] = 99;
+    let two = m.map(0, 2 * P, PROT_READ, false, false, "").unwrap();
+    m.unmap(stub.0, P).unwrap();
+    assert!(key(2 * P).show(&m, two, 2 * P, "/l"));
+    assert_eq!((page(two), page(at)), (1, 99));
+    m.unmap(at, 5 * P).unwrap();
+    m.unmap(two, 2 * P).unwrap();
+}
+
+#[test]
+fn image_is_shown_until_written() {
+    let path = std::env::temp_dir().join(format!("wl-image-{}", std::process::id()));
+    let n = 8u64;
+    let bytes: Vec<u8> = (0..n * PAGE).map(|i| (i / PAGE) as u8 + 1).collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let o = Object::image(&std::fs::File::open(&path).unwrap()).unwrap();
+    let m = mem();
+    // pages 1 to 7 of the file, of which all but the third are shown
+    let shown = [(0, 2 * PAGE), (3 * PAGE, 7 * PAGE)];
+    let at = m
+        .map_image(At::Any, 7 * PAGE, "/f", &o, PAGE, &shown)
+        .unwrap();
+    let all = |at: u64| (0..7).map(|k| page(at + k * PAGE)).collect::<Vec<_>>();
+    assert_eq!(all(at), [2, 3, 0, 5, 6, 7, 8]);
+    m.protect(at, 7 * PAGE, PROT_READ | PROT_EXEC).unwrap();
+    assert!(m.check(at, 7 * PAGE, PROT_READ) && !m.check(at, 1, PROT_WRITE));
+    assert!(m.shared_at(at).is_none());
+    assert_eq!(m.vma_at(at).unwrap().1.end, at + 7 * PAGE, "one mapping");
+    // writing takes the pages out of the file, and no others
+    m.protect(at + 4 * PAGE, 2 * PAGE, RW).unwrap();
+    // SAFETY: a page of ours, writable now.
+    unsafe { ((at + 4 * PAGE) as *mut u8).write(99) };
+    assert_eq!(all(at), [2, 3, 0, 5, 99, 7, 8]);
+    m.protect(at + 4 * PAGE, 2 * PAGE, PROT_NONE).unwrap();
+    m.protect(at, 7 * PAGE, PROT_READ).unwrap();
+    assert_eq!(all(at), [2, 3, 0, 5, 99, 7, 8]);
+    // moved, cut and replaced like any private memory
+    let to = m.remap(at, 7 * PAGE, 9 * PAGE, 1, 0);
+    let at = match to {
+        Ok(a) => a,
+        Err(e) => panic!("remap {e}"),
+    };
+    m.unmap(at + PAGE, PAGE).unwrap();
+    m.map(at + 3 * PAGE, PAGE, RW, true, false, "").unwrap();
+    assert_eq!(
+        (page(at), page(at + 3 * PAGE), page(at + 6 * PAGE)),
+        (2, 0, 8)
+    );
+    m.clear();
+    drop((m, o));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_large_mapping_is_committed_when_touched() {
+    const MB: u64 = 1 << 20;
+    let m = mem();
+    let state = |at: u64| {
+        // SAFETY: queries our own memory into a local.
+        unsafe {
+            let mut i: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(at as _, &mut i, size_of::<MEMORY_BASIC_INFORMATION>());
+            i.State == MEM_COMMIT
+        }
+    };
+    // more than any machine has
+    let len = 4 << 40;
+    let at = m.map_at(At::Any, len, RW, "").unwrap();
+    let mid = at + len / 2 + 5 * MB;
+    assert!(!state(mid));
+    assert_eq!(m.fault_in(mid, PROT_WRITE, 0), Some(true));
+    assert!(state(mid) && !state(mid + 8 * MB) && !state(mid - 8 * MB));
+    // SAFETY: committed for writing now.
+    unsafe { (mid as *mut u8).write(7) };
+    // the buffer of a system call, over the border of two pieces
+    assert!(m.check(at + 8 * MB - 1, 2, PROT_WRITE));
+    assert!(state(at + 8 * MB - PAGE) && state(at + 8 * MB) && !state(at + 16 * MB));
+    // protection of all, of a part, and none
+    m.protect(at, len, PROT_READ).unwrap();
+    assert!(!state(at + 100 * MB) && page(mid) == 7);
+    assert_eq!(m.fault_in(at + 100 * MB, PROT_WRITE, 0), None);
+    assert_eq!(m.fault_in(at + 100 * MB, PROT_READ, 0), Some(true));
+    m.protect(at + 200 * MB, MB, PROT_NONE).unwrap();
+    assert_eq!(m.fault_in(at + 200 * MB, PROT_READ, 0), None);
+    assert!(!m.check(at + 199 * MB, 2 * MB, PROT_READ));
+    m.protect(at, len, RW).unwrap();
+    assert!(m.check(at + 200 * MB, MB, PROT_WRITE) && page(mid) == 7);
+    // code that the program writes itself, as V8's
+    m.protect(at, len, RW | PROT_EXEC).unwrap();
+    assert!(!state(at + 400 * MB));
+    assert_eq!(m.fault_in(at + 400 * MB, PROT_EXEC, 0), Some(true));
+    assert_eq!(page(at + 400 * MB), 0);
+    m.protect(at, len, RW).unwrap();
+    // moved with what is in it; given back; cut
+    let to = m.remap(at, len / 2 + 64 * MB, len / 2 + 256 * MB, 1, 0);
+    let to = to.unwrap();
+    assert_eq!(page(to + (mid - at)), 7);
+    assert!(!state(to + 160 * MB));
+    m.discard(to, to + len / 2, false, false, &mut |_, _, _| ())
+        .unwrap();
+    m.unmap(to + 300 * MB, 10 * MB).unwrap();
+    assert_eq!(m.fault_in(to + 300 * MB, PROT_READ, 0), None);
+    assert!(m.check(to + 299 * MB, MB, PROT_READ));
+    m.clear();
 }

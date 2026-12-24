@@ -1,0 +1,97 @@
+===== warning 
+Node.js 20 is deprecated. The following actions target Node.js 20 but are being forced to run on Node.js 24: actions/checkout@v4. For more information see: https://github.blog/changelog/2025-09-19-deprecation-of-node-20-on-github-actions-runners/
+===== failure 
+Process completed with exit code 1.
+===== failure containerd.log
+cting to shim test" address="\\\\.\\pipe\\winlinux-shim-36ba203686c12d886636a44e443c3c71" namespace=default protocol=ttrpc version=2
+time="2026-12-23T06:53:33.570169300Z" level=info msg="shim disconnected" id=test namespace=default
+time="2026-12-23T06:53:33.570169300Z" level=info msg="cleaning up after shim disconnected" id=test namespace=default
+time="2026-12-23T06:53:33.570169300Z" level=info msg="cleaning up dead shim" id=test namespace=default
+time="2026-12-23T06:53:33.580758700Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+time="2026-12-23T06:53:33.727967600Z" level=info msg="connecting to shim test" address="\\\\.\\pipe\\winlinux-shim-7ad2e9f55e788c32d6019abd169d73f1" namespace=default protocol=ttrpc version=2
+time="2026-12-23T06:53:33.818478100Z" level=info msg="shim disconnected" id=test namespace=default
+time="2026-12-23T06:53:33.818478100Z" level=info msg="cleaning up after shim disconnected" id=test namespace=default
+time="2026-12-23T06:53:33.818478100Z" level=info msg="cleaning up dead shim" id=test namespace=default
+time="2026-12-23T06:53:33.972500300Z" level=info msg="connecting to shim c1" address="\\\\.\\pipe\\winlinux-shim-de4d6b611bd2ef8844ac2c1fbe178333" namespace=default protocol=ttrpc version=2
+time="2026-12-23T06:53:34.131041800Z" level=info msg="connecting to shim c2" address="\\\\.\\pipe\\winlinux-shim-e15c79ee0899b00178b2f93bc95fb75b" namespace=default protocol=ttrpc version=2
+time="2026-12-23T06:53:34.300780200Z" level=info msg="connecting to shim c3" address="\\\\.\\pipe\\winlinux-shim-41193618666d1a55ed4a31a64275ca90" namespace=default protocol=ttrpc version=2
+time="2026-12-23T06:53:35.274611900Z" level=info msg="shim disconnected" id=c1 namespace=default
+time="2026-12-23T06:53:35.274611900Z" level=info msg="cleaning up after shim disconnected" id=c1 namespace=default
+time="2026-12-23T06:53:35.274611900Z" level=info msg="cleaning up dead shim" id=c1 namespace=default
+time="2026-12-23T06:53:35.284358100Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+time="2026-12-23T06:53:35.819679400Z" level=info msg="shim disconnected" id=c2 namespace=default
+time="2026-12-23T06:53:35.819679400Z" level=info msg="cleaning up after shim disconnected" id=c2 namespace=default
+time="2026-12-23T06:53:35.819679400Z" level=info msg="cleaning up dead shim" id=c2 namespace=default
+time="2026-12-23T06:53:35.830004400Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+time="2026-12-23T06:53:36.068486100Z" level=info msg="connecting to shim c2" address="\\\\.\\pipe\\winlinux-shim-1eb1de7c1a52da58b26d6abdc20818dd" namespace=default protocol=ttrpc version=2
+time="2026-12-23T06:53:36.172793300Z" level=info msg="shim disconnected" id=c2 namespace=default
+time="2026-12-23T06:53:36.172793300Z" level=info msg="cleaning up after shim disconnected" id=c2 namespace=default
+time="2026-12-23T06:53:36.172793300Z" level=info msg="cleaning up dead shim" id=c2 namespace=default
+time="2026-12-23T06:53:36.182480100Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+time="2026-12-23T06:53:36.382199800Z" level=info msg="shim disconnected" id=c3 namespace=default
+time="2026-12-23T06:53:36.382692800Z" level=info msg="cleaning up after shim disconnected" id=c3 namespace=default
+time="2026-12-23T06:53:36.382692800Z" level=info msg="cleaning up dead shim" id=c3 namespace=default
+time="2026-12-23T06:53:36.392291100Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+
+===== notice containerd test
+4 failed
+Client:
+  Version:  v2.4.3
+  Revision: 4c315d1b6e22360ebab31214e9e4302f503988df
+  Go version: go1.27.4
+
+Server:
+  Version:  v2.4.3
+  Revision: 4c315d1b6e22360ebab31214e9e4302f503988df
+  UUID: 792547e9-db31-4905-863e-a060d9131c77
+
+===== failure delete-force-3
+exit 0, wanted 137; output: 
+stderr:
+time="2026-12-23T06:53:36Z" level=warning msg="task c3 exit with non-zero exit code 137"
+containerd:
+time="2026-12-23T06:53:36.182480100Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+time="2026-12-23T06:53:36.382199800Z" level=info msg="shim disconnected" id=c3 namespace=default
+time="2026-12-23T06:53:36.382692800Z" level=info msg="cleaning up after shim disconnected" id=c3 namespace=default
+time="2026-12-23T06:53:36.382692800Z" level=info msg="cleaning up dead shim" id=c3 namespace=default
+time="2026-12-23T06:53:36.392291100Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+snapshotter:
+listening \\.\pipe\winlinux@snapshotter
+
+===== failure delete-force
+exit 0, wanted 137; output: 
+stderr:
+time="2026-12-23T06:53:36Z" level=warning msg="task c2 exit with non-zero exit code 137"
+containerd:
+time="2026-12-23T06:53:36.172793300Z" level=info msg="shim disconnected" id=c2 namespace=default
+time="2026-12-23T06:53:36.172793300Z" level=info msg="cleaning up after shim disconnected" id=c2 namespace=default
+time="2026-12-23T06:53:36.172793300Z" level=info msg="cleaning up dead shim" id=c2 namespace=default
+time="2026-12-23T06:53:36.182480100Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+snapshotter:
+listening \\.\pipe\winlinux@snapshotter
+
+===== failure delete-killed
+exit 0, wanted 137; output: 
+stderr:
+time="2026-12-23T06:53:35Z" level=warning msg="task c2 exit with non-zero exit code 137"
+containerd:
+time="2026-12-23T06:53:35.284358100Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+time="2026-12-23T06:53:35.819679400Z" level=info msg="shim disconnected" id=c2 namespace=default
+time="2026-12-23T06:53:35.819679400Z" level=info msg="cleaning up after shim disconnected" id=c2 namespace=default
+time="2026-12-23T06:53:35.819679400Z" level=info msg="cleaning up dead shim" id=c2 namespace=default
+time="2026-12-23T06:53:35.830004400Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+snapshotter:
+listening \\.\pipe\winlinux@snapshotter
+
+===== failure delete-code
+exit 0, wanted 3; output: 
+stderr:
+time="2026-12-23T06:53:35Z" level=warning msg="task c1 exit with non-zero exit code 3"
+containerd:
+time="2026-12-23T06:53:35.274611900Z" level=info msg="shim disconnected" id=c1 namespace=default
+time="2026-12-23T06:53:35.274611900Z" level=info msg="cleaning up after shim disconnected" id=c1 namespace=default
+time="2026-12-23T06:53:35.274611900Z" level=info msg="cleaning up dead shim" id=c1 namespace=default
+time="2026-12-23T06:53:35.284358100Z" level=error msg="copy shim log" error="file has already been closed" namespace=default
+snapshotter:
+listening \\.\pipe\winlinux@snapshotter
+

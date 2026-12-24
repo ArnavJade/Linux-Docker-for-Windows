@@ -109,8 +109,8 @@ Baseline for progress: 10 `dpkg` calls in bash 0.67 s, 15 commands in sh 0.58 s.
 
 ## 5. Conformance runs (S6-03)
 
-**State:** LTP runs in CI; failures with their reasons: `LTP-failures.txt`. gVisor: one round (4549 of about 13 400 cases
-pass, engine of session 11); a second one is due. How to read CI results: `HANDOFF.md` §10.
+**State:** LTP and gVisor run in CI, numbers per round in `HANDOFF.md` §10. The failures of the second gVisor round were worked on in
+session 14; a third round is due. LTP: 812 tests pinned. How to read CI results: `HANDOFF.md` §10.
 
 Purpose: find wrong behaviour that images do not show. The CI already compares our fixtures with real
 Linux; the `linux-reference` artifact holds their strace logs.
@@ -151,51 +151,35 @@ Exit: pinned lists for both, no regression, a step in `init.ps1 -Stage 6`.
 Exit: `ctr run --snapshotter winlinux --runtime io.containerd.winlinux.v1 --rm
 docker.io/library/alpine:3.20 test /bin/echo ok` prints `ok`.
 
-## 7. Translating backend, DBT (S6-01)
+## 7. Self-modifying code (S6-01): DONE without a translator (D145)
 
-For code the rewriter cannot see: `0F 05` written into a page that is already writable and executable,
-and data in `.text`. Behind the `CpuBackend` trait (`backend.rs`), selected with `--backend=dbt`.
+`engine-cpu/src/mem/jit.rs` searches a page each time it runs after a write. Rest, only if a program needs it: code that builds a `syscall` in a
+page that is written and run more than 512 times; a `syscall` that is entered from another page and has its number from somewhere else than
+the `mov eax` before it. Programs that compare their own code with their file see our patches. A translator (basic blocks with iced-x86, blink's
+`GetJitHook` as the model) would solve all three and is large.
 
-- Translate basic blocks on demand with iced-x86 into a code cache; replace `syscall`, indirect branches
-  and, if useful, `fs:` accesses (orig).
-- Dispatch through a table without locks (model: blink's `GetJitHook`, box64's fast path). Dispatch is
-  where such translators lose their time (orig, box64 issue 3577).
-- Self-modifying code: make translated guest pages read-only. On a write fault raise
-  `code_cache_generation`, unlink every direct jump into stale blocks, allow the write, translate again at
-  the next entry. A forgotten link jumps into freed code (orig).
-- `RtlInstallFunctionTableCallback` for the cache, so that debuggers can unwind (orig).
-- It would also remove B4 (faults on the guest stack) for the code it runs, since it controls the stack.
-- Windows has nothing like Linux's syscall user dispatch: an unpatched `syscall` enters the NT kernel with
-  a Linux number.
+## 8. linux/arm64 images (S6-02): DONE, interpreter and JIT (D146, D153)
 
-Exit: a program that writes raw `0F 05` into a writable and executable page, without mprotect, passes.
-
-## 8. linux/arm64 images (S6-02)
-
-- Pull with `--platform linux/arm64`; an interpreter or JIT behind `CpuBackend`; `SVC #0` with the
-  `asm-generic` syscall numbers, mapped to our dispatch by name. Struct layouts differ too (`stat`,
-  `epoll_event` is not packed, signal frame) (partly ours, not in the original).
-- Engines, both pure Rust: `icicle-emu` with `icicle-jit` (MIT/Apache, from git, crates lack the licence
-  field) or `rsemu` from `nixvm` (MIT) (orig).
-- `nixvm` as a whole is no option: it targets KVM, HVF and wasm, not Windows (orig).
-
-Exit: `winlinux run --platform linux/arm64 alpine:3.20 uname -m` prints `aarch64`.
+Left, by use: speed (native division, FP and SIMD in `a64/jit.rs`; guests that are JITs themselves lose all compiled code at each IC IVAU: drop only what lies on the page);
+`--platform` in the containerd shim; ptrace; FP16; about 20 fixtures with x86 numbers. Read the first run of
+`arm64-reference.yml` before you change semantics.
 
 ## 9. Memory and CPU correctness
 
 Read: `D-memory-cpu.md`, the part named in each line.
 
-**D1 shared mappings at 4 KiB, C10 memfd seals: DONE** (D132, session 13). Left of D1: file mappings are private copies, not
-copy-on-write views (2.6); commit on demand (2.7).
+**D1 shared mappings at 4 KiB, C10 memfd seals, 2.6 views of large image files, 2.7 commit on demand: DONE** (D132, D151, D152). Left: executable mappings of large
+libraries (libjvm, libLLVM, torch) are still copied (`map_file` could use `rewrite::prepare` and `untouched` as `elf.rs` does); Go's 64 MiB arenas and MAP_SHARED
+memory are committed at once; SIGBUS beyond the end of a private file mapping.
 
 **D3, decoding (2.2).** The rewriter decodes linearly, only over executable sections (D98), which already
 broke a library once (F67). Better: start from known function starts (`.eh_frame_hdr`, Go's `pclntab`,
 symbols, relocations) and follow the code; patch only what was reached. `plan.rs` caches the result; its key
 contains the source, so old plans expire by themselves.
 
-**B4, faults on the guest stack (2.3).** Windows writes 2 to 5 KiB below RSP for every exception before we
-see it (F27). It cannot be moved: larger patch windows do not help (F106); keep spare
-committed space below stacks we create, take no lock in the handler. The complete fix is [7].
+**B4, faults on the guest stack: DONE** (D144). Every process with a SIGSEGV or SIGBUS handler with SA_ONSTACK, or a
+MAP_GROWSDOWN mapping, is watched (`watch_faults`): Go, Rust programs, CPython's faulthandler; not HotSpot. Costs
+4 ms at start and 40 us for each thread made and ended; switches and computation are as before.
 
 **D6, vDSO (2.11).** An ELF image with `__vdso_clock_gettime`, `__vdso_gettimeofday`, `__vdso_time`,
 `__vdso_getcpu`, version `LINUX_2.6`, announced by `AT_SYSINFO_EHDR` (orig). Go needs `DT_VERDEF`. Clock from
@@ -210,33 +194,43 @@ a free register two instructions.
 Fix them when an image or [5] shows the need. "Note" = section of that name in the file of the area.
 
 **I/O and network** (`A-io-ipc.md`)
-- A7 socket options: most done in session 13; ignored: multicast, IP_RECVERR. Winsock gives
+- UDPLITE: EPROTONOSUPPORT, as Linux without it (7.1 removed it); CPython skips on that, older CPython fails 224 tests.
+  Plain UDP underneath would not reach a real UDP-Lite peer.
+- Data that was received before a reset is lost (test_ssl test_preauth_data_to_tls_*). Linux keeps it: recv gives the
+  data, then ECONNRESET. Winsock drops it when the RST arrives, so the receiver cannot keep it, and the sender cannot
+  know whether it was read: to match, every abortive close would have to become a FIN with a "was reset" mark in a
+  shared section, and data still on its way to the closed socket would still draw a Windows RST. Not done. Bridge
+  network has no IPv6.
+- A7 socket options: done but for IP_RECVERR / MSG_ERRQUEUE (session 14). Winsock gives
   datagrams of a shared port to one socket only, and its SO_REUSEADDR allows stealing a port (orig).
-- A8 SIGIO: done (session 13), without `si_fd`. A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
+- A socket bound to a multicast group also gets unicast to its port, as Winsock cannot bind to a group. TCP_DEFER_ACCEPT does nothing.
+  A reset after which data was still unread loses that data (Windows). On `--network bridge`: no multicast, pktinfo on `lo` names eth0.
+- A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
 - A11 descriptors are lost when they arrive through plain `read()` or their sender has exited.
-- splice drops bytes when the output fails. inotify: mmap writes, fallocate and changes made
-  by Windows are silent. pidfd_getfd gives EPERM.
+- inotify: mmap writes, fallocate and changes made
+  by Windows are silent.
 
 **Processes, signals** (`B-process-signals.md`)
-- Robust futexes of a process killed with SIGKILL stay locked (F110).
-- /proc/PID of another process: no fd/ and maps; task/ lists only its main thread (F107).
-- B6 ITIMER_VIRTUAL/PROF count wall time; SIGEV_THREAD_ID goes to the process.
-- B12 ptrace missing (strace, gdb): the note has a staged subset.
-- A signal for the process may run its handler on any thread; Linux prefers the main thread.
-- seccomp: filters apply to all threads, no TRACE or USER_NOTIF; Docker's default profile is not applied.
+- MAP_GROWSDOWN grows on a fault of guest code only: a system call buffer below the mapping is EFAULT.
+- setitimer(ITIMER_PROF) with many busy threads gives at most about 500 signals a second (Go uses per-thread
+  timers, which are right). kcmp is EPERM, also with --cap-add SYS_PTRACE.
+- Robust futexes of a process whose engine crashed stay locked. Root can list /proc/PID/fd, maps and environ of other users without SYS_PTRACE.
+- B12 ptrace: done (D142), only on x86-64, without: hardware breakpoints (debug registers; gdb needs `set can-use-hw-watchpoints 0`), PTRACE_O_TRACESECCOMP,
+  SYSEMU, per-thread tracers, Yama's PR_SET_PTRACER. PEEK of code shows our patched bytes; a step over `mov eax, N; syscall` is one step.
+- seccomp: filters apply to all threads, no TRACE or USER_NOTIF; no custom profiles; PR_GET_SECCOMP and `Seccomp:` say 0 under Docker's profile (D154).
 - D2 mprotect over several mappings is not atomic.
 - RLIMIT_STACK, MEMLOCK and RSS are only stored.
 
 **Files** (`C-filesystem.md`)
-- C6 a layer's hard link to a file of a lower layer is skipped (about 80 lines, see note).
-- C8 device nodes: EPERM. C11 directory positions are per process after fork; directory fds are
+- Small files are in the database (D149). Next for speed: fewer commits (rsync makes 6 a file: a chmod that changes nothing could wait for the next one).
+- C8 device nodes: made with CAP_MKNOD, only the usual ones (null, zero, tty ...) can be opened. C11 directory positions are per process after fork; directory fds are
   re-opened by path. `/proc/self/fd/N` of a file shares its position.
 - C13 root directory without `./` in the tar shows 1970. C15 /proc, /dev, /sys must exist in the image.
 - C16 redb hang between processes (F31), avoided by `gate.rs`: experiment "E1" of the note opens a second
   handle for the locks. Without the gate, lookups of one container would run in parallel.
 - C17 linkat with AT_EMPTY_PATH and rename of open files: not checked against Linux.
 - sync/syncfs do nothing; behaviour at power loss was never tested (needs real hardware, D64).
-- No xattr permission checks, file capabilities or setfsuid. statx btime = mtime. Bind mounts have no xattrs.
+- No file capabilities. statx btime = mtime. Bind mounts have no xattrs.
 - Bind mounts: no symlinks, FIFOs, sockets or exec bit per file.
 - `plans/` and leftovers of crashes in `tmp/` are never deleted.
 
@@ -244,8 +238,8 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - E2 console: VMIN/VTIME ignored, Ctrl-Z does not send SIGTSTP. B15 extra empty line after Ctrl-C. Both
   end with the pty's line discipline used for the console (note 2.1.5).
 - pty: no flow control (TCOOFF), no ONOCR, BOTHER speeds read as 38400.
-- F3 capabilities are enforced for files, uid/gid changes, chroot and limits; not CAP_NET_BIND_SERVICE,
-  CAP_KILL and others (table in note 2.3.3). No ambient set.
+- F3 capabilities: done but for CAP_NET_ADMIN's calls and a few others (table in note 2.3.3); every port is for everybody, as Docker sets it.
+  `no-new-privileges` and `docker exec --privileged` are not acted on.
 - F5 registry: done (D130). Left: a partial blob is not kept for the next pull; push sends layers of the same registry again.
 
 **dockerd:** list in `docs/S5-docker-api.md`, "Shortcuts".

@@ -1,11 +1,13 @@
 //! Container table: one `winlinux run` child per running container, its json-file log
 //! and the exit/wait/kill/remove state machine.
 use crate::http::now;
+use crate::logfile::{Limits, LogFile, Past};
+use engine_syscalls::seccomp_profile::{Profile, security_opts};
 use engine_vfs::Store;
 use engine_vfs::store::{hex, sha256_bytes};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
@@ -25,6 +27,8 @@ pub struct St {
     pub restarting: bool,
     /// `docker stop` was used since the last start (no restart policy then).
     pub manual_stop: bool,
+    /// A process of the current or last run was killed for lack of memory.
+    pub oom_killed: bool,
     pub pid: u32,
     pub code: i64,
     pub started: String,
@@ -55,6 +59,7 @@ impl St {
             paused: false,
             restarting: false,
             manual_stop: false,
+            oom_killed: false,
             pid: 0,
             code: 0,
             started: ZERO_TIME.into(),
@@ -83,7 +88,7 @@ impl St {
 }
 
 struct Out {
-    file: Option<File>,
+    log: LogFile,
     subs: Vec<Sender<Chunk>>,
     /// No run is producing output: subscribers would never be closed.
     closed: bool,
@@ -130,10 +135,10 @@ impl Container {
         st: St,
     ) -> std::io::Result<Arc<Container>> {
         fs::create_dir_all(&dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(format!("{id}-json.log")))?;
+        // checked at create
+        let limits = Limits::parse(&cfg["HostConfig"]["LogConfig"]);
+        let limits = limits.map_err(std::io::Error::other)?;
+        let log = LogFile::open(dir.join(format!("{id}-json.log")), limits)?;
         let c = Arc::new(Container {
             id,
             name: Mutex::new(name),
@@ -145,7 +150,7 @@ impl Container {
             st: Mutex::new(st),
             cv: Condvar::new(),
             out: Mutex::new(Out {
-                file: Some(file),
+                log,
                 subs: Vec::new(),
                 closed: false,
             }),
@@ -177,41 +182,26 @@ impl Container {
         let v = json!({"id": self.id, "name": self.name(), "image": self.image, "image_id": self.image_id,
             "created": self.created, "cfg": self.cfg,
             "state": {"status": st.status, "code": st.code, "started": st.started, "finished": st.finished, "runs": st.runs,
-                "restarts": st.restarts, "manual_stop": st.manual_stop, "nets": st.nets, "policy": st.policy}});
+                "restarts": st.restarts, "manual_stop": st.manual_stop, "oom_killed": st.oom_killed, "nets": st.nets, "policy": st.policy}});
         let _ = fs::write(self.dir.join("config.json"), v.to_string());
     }
 
     fn emit(&self, stream: u8, data: &[u8]) {
-        let t = now();
+        let chunk = (stream, data.to_vec(), now());
         let mut o = lock(&self.out);
-        if let Some(f) = o.file.as_mut() {
-            let line = json!({"log": String::from_utf8_lossy(data), "stream": if stream == 1 { "stdout" } else { "stderr" }, "time": t});
-            let _ = writeln!(f, "{line}");
-        }
-        o.subs
-            .retain(|s| s.send((stream, data.to_vec(), t.clone())).is_ok());
+        o.log.write(&chunk);
+        o.subs.retain(|s| s.send(chunk.clone()).is_ok());
     }
 
     /// Past output (when `replay`) and, while a run may still produce output and
     /// `follow` is set, a channel that ends when the run does. Atomic w.r.t. `emit`.
-    pub fn subscribe(&self, replay: bool, follow: bool) -> (Vec<Chunk>, Option<Receiver<Chunk>>) {
+    pub fn subscribe(&self, replay: bool, follow: bool) -> (Past, Option<Receiver<Chunk>>) {
         let mut o = lock(&self.out);
-        let mut old = Vec::new();
-        if replay {
-            // shortcut: whole log read into memory; page it if logs get huge.
-            let text = fs::read_to_string(self.dir.join(format!("{}-json.log", self.id)))
-                .unwrap_or_default();
-            for l in text.lines() {
-                if let Ok(v) = serde_json::from_str::<Value>(l) {
-                    let s = if v["stream"] == "stderr" { 2 } else { 1 };
-                    old.push((
-                        s,
-                        v["log"].as_str().unwrap_or("").as_bytes().to_vec(),
-                        v["time"].as_str().unwrap_or("").to_string(),
-                    ));
-                }
-            }
-        }
+        let old = if replay {
+            o.log.past()
+        } else {
+            Past::default()
+        };
         let rx = (follow && !o.closed).then(|| {
             let (tx, rx) = channel();
             o.subs.push(tx);
@@ -243,7 +233,7 @@ impl Container {
     }
 
     /// `winlinux run` arguments (everything before the image) from the create config.
-    fn run_args(&self, d: &Daemon, tty: bool) -> Result<Vec<String>, String> {
+    pub(crate) fn run_args(&self, d: &Daemon, tty: bool) -> Result<Vec<String>, String> {
         let cfg = &self.cfg;
         let hc = &cfg["HostConfig"];
         let mut a: Vec<String> = ["run", "--keep", "--cid", self.cid()]
@@ -268,6 +258,9 @@ impl Container {
         if let Some(m) = hc["Memory"].as_u64().filter(|m| *m > 0) {
             a.extend(["--memory".into(), m.to_string()]);
         }
+        if let Some(m) = hc["ShmSize"].as_u64().filter(|m| *m > 0) {
+            a.extend(["--shm-size".into(), m.to_string()]);
+        }
         let cpus = match (
             hc["NanoCpus"].as_u64(),
             hc["CpuQuota"].as_u64(),
@@ -285,25 +278,39 @@ impl Container {
         if let Some(p) = hc["PidsLimit"].as_i64().filter(|p| *p > 0) {
             a.extend(["--pids-limit".into(), p.to_string()]);
         }
+        for (flag, key) in [("--cap-add", "CapAdd"), ("--cap-drop", "CapDrop")] {
+            for c in strs(&hc[key]) {
+                a.extend([flag.into(), c]);
+            }
+        }
+        let opts = strs(&hc["SecurityOpt"]);
+        let opts = security_opts(opts.iter().map(String::as_str))?;
+        if let Some(mut seccomp) = opts.seccomp.map(String::from) {
+            // the docker CLI sends a profile file's content; `winlinux run` takes a file
+            if !matches!(&*seccomp, "unconfined" | "builtin") {
+                Profile::parse(&seccomp, 0)
+                    .map_err(|e| format!("Decoding seccomp profile failed: {e}"))?;
+                let file = self.dir.join("seccomp.json");
+                fs::write(&file, &seccomp).map_err(|e| format!("seccomp profile: {e}"))?;
+                seccomp = file.display().to_string();
+            }
+            a.extend(["--security-opt".into(), format!("seccomp={seccomp}")]);
+        }
+        if opts.no_new_privileges {
+            a.extend(["--security-opt".into(), "no-new-privileges".into()]);
+        }
+        if hc["Privileged"].as_bool() == Some(true) {
+            a.push("--privileged".into());
+        }
         Ok(a)
     }
 
     /// The image name for winlinux: by id, or by name for containers of older versions.
-    fn image_ref(&self) -> &str {
+    pub(crate) fn image_ref(&self) -> &str {
         let by_id = self.cfg["_ImageRef"].as_str();
         by_id
             .or(self.cfg["_ImageName"].as_str())
             .unwrap_or(&self.image)
-    }
-
-    /// `winlinux run` of `argv` on this (stopped) container's own writable layer and
-    /// mounts: `docker cp` into/out of an exited container.
-    pub fn oneshot(&self, d: &Daemon, argv: &[&str]) -> Result<Command, String> {
-        let mut cmd = Command::new(&d.exe);
-        cmd.args(self.run_args(d, false)?);
-        let image = self.image_ref();
-        cmd.args(["--entrypoint", "", image]).args(argv);
-        Ok(cmd)
     }
 
     /// Spawns the container; Ok(false) if it already runs. A failed start counts as a run
@@ -338,6 +345,9 @@ impl Container {
         let cfg = &self.cfg;
         // of the previous run; `exec` waits for the new one
         let _ = fs::remove_file(d.store.container_dir(self.cid()).join("run.json"));
+        let oom = d.store.container_dir(self.cid());
+        let oom = oom.join(engine_syscalls::cgroup::OOM_FILE);
+        let _ = fs::remove_file(&oom);
         let mut cmd = Command::new(&d.exe);
         cmd.args(self.run_args(d, self.tty())?);
         let net = d.join_networks(self, &mut st.nets, &used, &all)?;
@@ -362,6 +372,7 @@ impl Container {
         st.paused = false;
         st.restarting = false;
         st.manual_stop = false;
+        st.oom_killed = false;
         let hc = crate::exec::health_argv(cfg).is_some();
         st.health = if hc {
             json!({"Status": "starting", "FailingStreak": 0, "Log": []})
@@ -408,6 +419,20 @@ impl Container {
         .collect();
         let (c, d2) = (self.clone(), d.clone());
         std::thread::spawn(move || {
+            // the engine counts processes it kills for lack of memory
+            let mut kills = 0;
+            loop {
+                let ended = ended_within(&child, 500);
+                let n = fs::metadata(&oom).map_or(0, |m| m.len());
+                if n > kills {
+                    kills = n;
+                    lock(&c.st).oom_killed = true;
+                    d2.cevent(&c, "oom", json!({}));
+                }
+                if ended {
+                    break;
+                }
+            }
             let code = child
                 .wait()
                 .ok()
@@ -541,18 +566,21 @@ impl Container {
     }
 }
 
+fn ended_within(child: &std::process::Child, ms: u32) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: the process handle of a child we own.
+    unsafe { WaitForSingleObject(child.as_raw_handle(), ms) != WAIT_TIMEOUT }
+}
+
 /// Ends the `winlinux run` process; its kill-on-close job takes the guest processes along.
 fn terminate(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-    // SAFETY: plain Win32 calls; the handle is closed here. A reused pid is excluded by
-    // callers checking the container is still "running" a moment before.
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !h.is_null() {
-            TerminateProcess(h, 137);
-            CloseHandle(h);
-        }
+    use engine_vfs::peer;
+    if let Some(h) = peer::open(pid, peer::END) {
+        // SAFETY: a live handle. A reused pid is excluded by callers checking the container
+        // is still "running" a moment before.
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(h.0, 137) };
     }
 }
 
@@ -644,6 +672,7 @@ impl Daemon {
             st.runs = sv["runs"].as_u64().unwrap_or(0) + died as u64;
             st.restarts = sv["restarts"].as_u64().unwrap_or(0);
             st.manual_stop = sv["manual_stop"].as_bool().unwrap_or(false);
+            st.oom_killed = sv["oom_killed"].as_bool().unwrap_or(false);
             if sv["nets"].is_object() {
                 st.nets = sv["nets"].clone();
             }
@@ -766,7 +795,7 @@ impl Daemon {
 
     /// Deletes an exited (or never started) container and its writable layer.
     pub fn remove(&self, c: &Arc<Container>) {
-        lock(&c.out).file = None;
+        lock(&c.out).log.close();
         let store_dir = self.store.container_dir(c.cid());
         for _ in 0..50 {
             // owner.lock is released a moment after the run process exits.

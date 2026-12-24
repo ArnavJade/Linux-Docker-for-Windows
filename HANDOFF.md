@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D142, F113.
+> `docs/HANDOFF-archive.md`. Next free numbers: D160, F123.
 
 ## 1. Goal
 
@@ -23,22 +23,23 @@ levels: unit tests, Linux fixtures, the same fixtures on real Linux, real images
 
 ## 2. What is implemented
 
-Tickets S0-01 to S5-04 are done. Status per ticket:
+All tickets but S6-03 (conformance, goes on) are done. Status per ticket:
 `.harness/feature_list.json`.
 
 | Area | Works |
 |---|---|
-| Images, storage | pull (digest-checked, gzip/zstd, `docker login` credentials, retry and resume), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit/export/import/push, blob collection (`winlinux prune`) |
-| CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, shared mappings at any page (placeholders, D132), mremap, madvise, mlock, mseal, membarrier, memfd |
-| Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection, job control, sessions, /proc, rlimits, timers |
+| Images, storage | pull (digest-checked, gzip/zstd, `docker login` credentials, retry and resume), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit/export/import/push, blob collection (`winlinux prune`); small files in the database (`body.rs`, D149) |
+| CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, shared mappings at any page (placeholders, D132), large programs shown from the image (D151), large mappings committed when touched (D152), mremap, madvise, mlock, mseal, membarrier, memfd, code that a program writes itself (JITs with raw `syscall`, `mem/jit.rs`, D145), vDSO (D158), patched code shared by the processes of a container (`prepared.rs`, D157) |
+| linux/arm64 | `--platform linux/arm64` for `winlinux run/pull` and `docker run/pull/build`: an interpreter (`engine-cpu/src/a64`, D146) with AES and SHA, and a JIT for hot blocks that is 4 to 9 times faster (`a64/jit.rs`, D153), also for division, FP, SIMD and exclusives |
+| Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection and real-time queues, job control, sessions, /proc (also of other processes: `procask.rs`), rlimits, timers (also on CPU time), ptrace (real `strace -f` and `gdb` work, D142) |
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console, SysV shared memory (D133), semaphores and queues, POSIX message queues, Linux AIO; guest pipes are our own rings (`ring.rs`) |
 | Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
-| Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, seccomp filters, chroot |
-| Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, networks, volumes, healthchecks, restart policies, plain `docker build` and `compose build` over BuildKit's protocol (D140), here-documents, secrets, `RUN --mount`) |
+| Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, `--cap-add/--cap-drop/--privileged`, seccomp filters, Docker's default profile (D154) or your own, no-new-privileges, chroot; no process has a handle to read or write the memory of another (D159) |
+| Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, pause (`job.rs`), OOMKilled, log rotation (`logfile.rs`), networks, volumes, healthchecks, restart policies, plain `docker build` and `compose build` over BuildKit's protocol (D140), here-documents, secrets, `RUN --mount`) |
 | containerd | `containerd-shim-winlinux-v1` and snapshotter: `ctr run` works with containerd 2.0.7 and 2.4.3 on GitHub's Windows runner (`docs/S5-containerd.md`) |
 
-About 75 % of the goal (estimate: common images 90 %, exact Linux behaviour 65 %, Docker integration 85 %, security 65 %,
-arm64 and self-modifying code 5 %; 23 of 26 tickets). What is on which branch: §11.
+About 88 % of the goal (estimate: common images 95 %, exact Linux behaviour 80 %, Docker integration 89 %, security 69 %,
+arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch: §11.
 
 ## 3. Environment and toolchain (not obvious)
 
@@ -49,14 +50,17 @@ arm64 and self-modifying code 5 %; 23 of 26 tickets). What is on which branch: �
   unknown module. `vendor/windows-link` replaces windows-link for this reason, and `schannel` is
   pinned to `=0.1.27`. Pin an older version or avoid the crate (F4).
 - Linux fixtures: `tests/fixtures/*.rs`, built with rust-lld by `scripts/build-fixtures.ps1` into
-  `target/fixtures/NAME` and `NAME_nopie`; add new ones to `run_fixtures.rs`.
+  `target/fixtures/NAME` and `NAME_nopie`; add new ones to `init.ps1` (`run_fixtures.rs`, that is `cargo test`, only runs those that
+  do not fork). A fixture also runs on real Linux in CI: assert only what Linux does.
 - Bash tool: put `MSYS_NO_PATHCONV=1` before `winlinux.exe` commands with Linux paths; host paths for
   `-v` as `D:/...`. Its safety check refuses `rm` inside `sh -c` strings: use `unlink`.
 - PowerShell 5.1 drops double quotes in arguments of native programs: write gate commands without
   them (F46, F66). Step logs in `.harness/logs/` are UTF-16: `tr -d '\0'` before grep; stderr is not
   in them (F53).
 - Data: `%LOCALAPPDATA%\winlinux`, or `WINLINUX_ROOT`. Use a root of your own to test prune/rmi.
-- Sophos deletes copies of winlinux.exe that start many processes: do not copy it around (F56).
+- **The machine above is out of use for now** (F121): its Sophos reported winlinux.exe as "Creds_4a (T1003.001)", credential dumping, on
+  2026-12-24, and the local repository is gone. Do not run or copy the exe there until its administrators have allowed it. Work from
+  a Linux machine instead: `scripts/cross.sh build|clippy|test|fixtures` (comments in the file), Windows only in CI (`gate`, §10).
 - The release exe cannot be rebuilt while a winlinux or dockerd process runs (F63). `timeout` in Git
   Bash can leave processes behind (F19): stop only those you started.
 - 25 GB of commit in total: heavy images (elastic, wordpress, mongo) alone or with `sweep.sh -j 2`,
@@ -83,6 +87,9 @@ arm64 and self-modifying code 5 %; 23 of 26 tickets). What is on which branch: �
   Whatever makes a file ready must call `f.edge(side)` or `waiters.notify()`, and whatever must end a
   thread's wait sets its `ThreadSig.wake` (D124). Do not hold the `Arc<OpenFile>` of a pipe or socket
   while you sleep: it delays the close.
+- **Never open another process for its memory** (D159): ask it (`procask.rs`), or share a section (`window.rs`). Handles of other
+  processes only through `engine_vfs::peer::open`; a test in peer.rs looks for everything else. Never touch lsass, SAM, the registry's
+  security hives, other users' files or browsers' data. The exception is the debugger of `faults.rs`, for processes of our own container (`WINLINUX_NO_DEBUGGER=1`: without).
 - A helper thread must not keep an `Arc<Process>` (F24).
 - A passing fixture only shows that engine and test agree. Linux is the reference: read the CI
   result after each push (F78).
@@ -99,10 +106,11 @@ engine-cpu       mem (VMAs, arena), elf, cpu (enter/exit guest, VEH), rewrite, p
                  backend (CpuBackend trait)
 engine-syscalls  lib (Process, exec, run loop), sys (dispatch, most syscalls), vfs (fds, /dev),
                  procfs, cgroup, perm, seccomp, rlimit, rusage
-                 fork, proctab, pidfd, signal, sigbox (signals between processes), timer, futex,
+                 fork, proctab, procself + procask (/proc/PID, asked from its owner), pidfd, ptrace, signal,
+                 sigbox (signals and requests between processes), timer, futex,
                  futex_shared (between processes)
                  waiter (all sleeping, AFD, WaitSet), events (poll/epoll), pipe, splice, inotify, locks, fpos, shm, sysvshm, sysvipc
-                 net, bridge, ports, netlink, unix, pty, tty (console), relay (-t without console)
+                 net, tcp, udp, sockopt, bridge, ports, netlink, unix, pty, tty (console), relay (-t without console)
 cli-runner       winlinux.exe: main, supervise (process outside the sandbox), runcfg, publish (-p)
 docker-api       winlinux-dockerd.exe: http, api, exec, extra, images, build, dockerfile, netvol, dns,
                  events, state
@@ -114,11 +122,13 @@ token → guest. Syscall: patched site → stub → `sys::dispatch` → result i
 ## 6. Commands and debugging
 
 - Quick gate, before each commit: `powershell -NoProfile -File scripts/init.ps1`, must print
-  `ALL GREEN`. `-Stage 5` adds all real-image steps. Real programs: `bash scripts/sweep.sh -j 2 [NAME...]`
+  `ALL GREEN`. `-Stage 5` adds all real-image steps, `-Stage 6` arm64. Real programs: `bash scripts/sweep.sh -j 2 [NAME...]`
   (`elastic` alone, about 150 s).
 - `winlinux run --strace IMAGE CMD`: every syscall; a last line that ends in `...` is where a thread
   is blocked. `WINLINUX_WARN=1`: unimplemented calls. `WINLINUX_TIMING=1`: fork/exec phases.
-- One fixture: `winlinux run --host-elf target/fixtures/NAME alpine:3.20`, parameters with `-e K=V`.
+- One fixture: `winlinux run --security-opt seccomp=unconfined --host-elf target/fixtures/NAME alpine:3.20` (some need calls that
+  Docker's profile refuses), parameters with `-e K=V`.
+- Something fails only here and not without `--security-opt seccomp=unconfined`: see `seccomp::profile` (D154).
 - Hang: first `scripts/stackscan.ps1 -ProcessId PID` for each winlinux.exe of the container, while it hangs. A Go
   program prints its goroutines on `winlinux exec CID kill -QUIT PID`. `--strace` can hide a race (F95).
 - Only fails in the sandbox? Compare with `WINLINUX_NO_SANDBOX=1` (for `run` and `exec`). Who denied
@@ -133,8 +143,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 
 **Tickets**
 - S6-03 conformance runs: LTP and gVisor run in CI; numbers in §10, reasons per test in the CI results [5]
-- S6-01 self-modifying code: design only (branch `s12-rewriter`) [7]; S6-02 linux/arm64: not started [8]
-- Not started either: ptrace + kcmp + process_vm_* + pidfd_getfd, vDSO
+- S6-02 linux/arm64 runs, with a JIT; left: the containerd shim, ptrace, FP16 [8]
 
 **Security, do not run images you do not trust** (D120 to D123)
 - A container can reach the host's loopback and LAN (needs a WFP filter, administrator rights).
@@ -146,19 +155,22 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 
 **Speed**
 - Still looked at every 10 ms: pipes that are full, ptys, inotify, the console (D124)
-- B1 fork + exec about 28 ms, 0.12 s with 300 MB of memory (D139) [4]; B14 `fs:` stubs 2.8 times slower; D6 no vDSO [9]
+- Files over 16 KiB, or written more than twice by one descriptor, still cost 1 to 1.5 ms each to create or open (NTFS, virus scanner); the rest is a commit of 0.3 ms per change (D149).
+- B1 fork + exec about 28 ms, 0.12 s with 300 MB of memory (D139) [4]; B14 `fs:` stubs 2.8 times slower [9]
+- Next for exec: tell the parent of the exit before Windows takes the process apart (5 to 8 ms), open image layers when first used (12 of 19 ms of a mount) (D157)
+- D159 costs a second copy of the memory in a large fork: not measured on Windows yet
 
 **Correctness, larger**
-- B4 faults are dispatched on the guest stack: Go nil panics can damage a neighbour's stack [9]
+- Large shared libraries with code (libjvm, libLLVM) are copied by each process; programs are not any more [9]
 - D3 linear decoding can patch data inside `.text` [9]
-- MAP_GROWSDOWN does not grow; membarrier has no GLOBAL commands; no /proc/PID/pagemap
 - C16 cause of the redb hang between processes unknown, avoided by the gate [10]
-- B12 ptrace missing [10]
+
 
 **Smaller gaps** by area: [10]. dockerd (`build -o`, cache export, swarm): "Shortcuts" in
 `docs/S5-docker-api.md`.
 
 **Seen, not explained**
+- A process that is watched by the supervisor (D150) cannot be opened with cdb: use `WINLINUX_NO_SANDBOX=1` to debug the engine.
 - `-m 64m` is too small for a shell pipeline (what each process commits was not measured).
 - `ubuntu` in the sweep once failed with "Temporary failure resolving" while the WiFi changed. If it
   comes back on a steady network: `--strace`.
@@ -172,19 +184,17 @@ only the section REMAINING.md names, and check the code before you believe an "o
 
 ## 9. Next steps
 
-1. `git switch main` (all work is merged there since the end of session 13), `git log --oneline -8`, `git status`. `.archify/` and `.harness/sweep/` are untracked on purpose. Read §11: which
-   branches are merged, which work was still running. Run the quick gate.
-2. Read the CI results of the newest commit of `origin/main` (§10): fixtures, LTP, containerd. Not yet confirmed on real Linux: the
-   `inotify` order (F111; the test stops at its first difference, so look for a new one). Fix what they show first, then the list
-   "Passed in gVisor round 1, not in round 2" and the start error F112 (§11).
-3. Merge what §11 lists as finished. After each merge: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 5`, then
-   ask the user to push for an LTP round (our session cannot, §10). The user had `main` updated at the end of session 13; change it again only
-   when the user says so: work on a branch from `main`.
-4. Pin tests that passed in two rounds: LTP in `tests/conformance/ltp.txt`, gVisor in `tests/conformance/gvisor.txt`.
+1. `git switch claude/cool-ritchie-6u3351` (session 15, on top of `s14`; `main` is session 13), `git log --oneline -8`, `git status`. `.archify/` and
+   `.harness/{sweep,ci-mem,ctr2}/` are leftovers that the last commit of `s14` added; nothing needs them. Run the quick gate, or `scripts/cross.sh clippy`, `test`, `fixtures`.
+2. Read the CI results of the last push (§10), first `gate`: it is what the Windows machine did. **Push in batches**, not to try something: every push starts
+   some 15 runners, and we do not want to be blocked for abuse. What fails in `linux-reference` is a fault of the fixture, not of the engine.
+3. After each merge of a branch: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 6`.
+   Change `main` only when the user says so.
+4. Pin tests that passed in two rounds: gVisor in `tests/conformance/gvisor.txt` (still empty). LTP is pinned up to `651f3b9`.
 5. Then the largest groups of failures (§11, "Work left by group") and §7.
 
 **Several agents at once** (worked in session 12): rules in `.harness/notes/agent-brief.md`; give each one its own area and
-`isolation: worktree`, and tell it to run `git merge --ff-only s12` first. Limits measured: 8 building agents bring this machine
+`isolation: worktree`, and tell it to run `git merge --ff-only s14` first. Limits measured: 8 building agents bring this machine
 to 100 % CPU, a `git status` then takes minutes, and time-measuring tests lie. 4 or 5 are better. Merge each branch
 as soon as its first commit works: eight unmerged branches at the end are the price of not doing that.
 `init.ps1 -Stage 5` uses fixed names (port 23750, pipe `wl_gate`): only one at a time. Agents share one scratchpad folder:
@@ -192,7 +202,7 @@ each needs a subfolder of its own. Stop processes with PowerShell `Stop-Process 
 
 ## 10. CI on GitHub: how to read results and logs
 
-There is **no `gh`** on this machine. `git push` needs the user's saved GitHub login, which **works in the user's own terminal, not in ours** (2026-12-23): it hangs or says
+(On the Windows machine; a cloud session has `gh api`, and pushes itself.) There is **no `gh`** on this machine. `git push` needs the user's saved GitHub login, which **works in the user's own terminal, not in ours** (2026-12-23): it hangs or says
 "user interactivity has been disabled". Test with `GCM_INTERACTIVE=never GIT_TERMINAL_PROMPT=0 timeout 60 git push`; only the user can
 sign in again (one `git push` in their own terminal). The repository is public: states and
 **annotations** can be read without a login, but log files and artifacts cannot (HTTP 403). So every workflow writes
@@ -224,6 +234,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `787b153` (memory, containerd) | **598**, nothing lost | containerd 2.0.7 and 2.4.3 pass; fixtures pass on real Linux |
 | `8cc7387`, `96015aa` (`wip/s13-lead`) | not run (`wip/**`) | all fixtures pass on real Linux |
 | `67cd97f` (`s12`, all of session 13) | **812**, nothing lost; 575 + 23 pinned | containerd passes; gVisor **7200 pass**, 2404 fail, 145 hang, 202 crash, 2876 not run; fixtures: only `inotify` failed (F111, fixed after it) |
+| `651f3b9` (`s12`, last of session 13) | 811 | after it the 214 tests that passed in both rounds were pinned (812 in all) |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -246,38 +257,29 @@ if the annotations do not hold the reason. Never ask for a token or a password.
 
 | Workflow | Runs on | Does |
 |---|---|---|
+| `gate` | push that touches `crates/`, fixtures or `init.ps1`, to `main` or `claude/**` | `init.ps1 -Stage 6` on Windows with `GATE_KEEP_GOING=1` (all failures in one run); who opened lsass.exe (Windows' audit log: must not be us); Defender on our exes |
 | `linux-reference` | every push | all fixtures on real Linux (Docker), about 2 min |
+| `arm64-reference` | every push | the arm64 fixtures on a real arm64 Linux |
 | `conformance` | push that touches `crates/`, `tests/conformance/` or itself; not on `wip/**` | LTP on Linux (cached), then in winlinux on 10 runners, about 12 min |
-| `containerd` | push to `main`, `s12`, `wip/containerd` | `scripts/containerd-test.sh` with two versions of containerd, about 5 min |
+| `containerd` | push to `main`, `claude/**`, `wip/containerd` | `scripts/containerd-test.sh` with two versions of containerd, about 5 min |
 | `gvisor` | push to `wip/gvisor`, or by hand | gVisor's syscall tests, 1 to 3 hours |
 
 A new push to the same branch cancels the LTP run in progress: wait for the results before you push again.
 
-## 11. State of the branches (session 13)
-
-The nine branches of session 12 are merged or dropped as below; their reports are in `docs/research/session-12-reports.md`, the merge
-notes of then at the end of the archive.
+## 11. State of the branches (session 15)
 
 | Branch | State |
 |---|---|
-| `main` | everything of sessions 12 and 13 (fast-forward of `s12`); the user pushes it |
-| `s12` | same as `main`; what is on GitHub: `git log origin/s12` (the user pushes, §10) |
-| `s13-lead` (on GitHub as `wip/s13-lead`, up to `96015aa`) | session 13: exec checks (D134), rewriter fixes (D135), mqueue + AIO, SysV shm (D133), sockets, processes, `/proc` of others, files, pipes, memfd seals, epoll, inotify, xattrs, sandbox without the logon SID (D137), docker export/import/push/diff and build syntax, faster fork (D139), agents' round 3, BuildKit protocol (D140) |
-| `worktree-agent-adf8a99298be716f7` (agent A), `worktree-agent-afbd9b397c5759ee4` (agent B) | all three rounds merged; nothing running |
-| `s12-rewriter` | **do not merge**: a `0F 05` it does not reach stays unpatched and would enter the NT kernel |
+| `main`, `s12` | everything of sessions 12 and 13 |
+| `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
+| `claude/cool-ritchie-6u3351` | session 15: `s14`, the virus scanner's finding (D159), the regressions of `s14` in CI |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with
 different layouts of the shared sections must not run in one container.
 
-**Passed in gVisor round 1, not in round 2** (94; compare `.harness/ltp-gvisor{,2}/results.tsv`): 51 are one start error (F112). The others:
-UDP `SO_REUSEADDR` then `SO_REUSEPORT` on one address must be EADDRINUSE; AF_UNIX `listen(0)` + nonblocking connect must be EAGAIN; negative IP_TOS and
-TCP_DEFER_ACCEPT read back as -1; TCP_WINDOW_CLAMP 1151 for 1152; exec checks of D134 too strict (ElfTest.MissingText, PIEOverflow, UnalignedOffset: ENOEXEC,
-Linux starts them); RENAME_EXCHANGE with an own ancestor must be EINVAL; getcpu IsValidCpu; mknod FifoRacesWithOpenCreate hangs; multicast (3); AlignmentHalt.
+**The list of gVisor's failures** is `.harness/ltp-gvisor2/results.tsv`, of an engine before session 14: most of its groups were worked on since, so
+wait for a new round before you use it. In it, 51 cases are one start error (F112).
 
-**Work left by group** (from the first gVisor round, less what session 13 fixed; the second is in `.harness/ltp-gvisor2`): futex PI and wake_op, `/proc/PID/fd` + maps, clocks of other processes;
-AF_INET dual-stack connect hangs (86), SO_LINGER and buffer sizes, TCP_INFO. LTP: mmap18 (MAP_GROWSDOWN), membarrier01 (GLOBAL),
-mmap12 (pagemap), msync03 (cause not looked at).
-
-**Pin after two rounds**: 214 LTP tests passed once, in `67cd97f` (`.harness/ltp-67cd97f/pass.txt` less `tests/conformance/ltp.txt`); after the next round pin
-those in both. The same for gVisor (`tests/conformance/gvisor.txt` is still empty).
+**Work left by group**: LTP clone302, clone05, ioctl_ns*, remap_file_pages, getrusage04; clocks of other processes; Shared_Dirty in smaps; SIGBUS beyond the end
+of a private file mapping. Sockets: see REMAINING [10].

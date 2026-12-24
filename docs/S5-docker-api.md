@@ -93,6 +93,21 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - tmpfs (`--tmpfs`, `Mounts` type tmpfs): the same kind of filesystem in `containers/<cid>/tmpfs/<n>`, made
   anew at every start.
 - HostConfig.Memory / NanoCpus (or CpuQuota/CpuPeriod) / PidsLimit -> `--memory/--cpus/--pids-limit`.
+  A process killed for lack of memory adds a byte to `containers/<cid>/oom` (`cgroup::OOM_FILE`): that is
+  `memory.events`' `oom_kill`, and the daemon looks every 500 ms and at the end: `State.OOMKilled`, event `oom`.
+  A Windows allocation that fails in the engine itself (not the guest's memory) is not counted.
+- HostConfig.CapAdd / CapDrop / Privileged -> the same flags.
+- HostConfig.SecurityOpt (moby's parseSecurityOpt; anything else is a 400 at create): `seccomp=unconfined|builtin` is
+  passed on; a custom profile (the CLI sends the file's text) is checked and written to `seccomp.json` for
+  `winlinux run --security-opt seccomp=FILE` (`seccomp_profile.rs`: moby's format, a table by syscall number, applied
+  instead of the default profile, to privileged containers too). Unlike moby, unknown keys are refused. `label=` and
+  `apparmor=` are ignored. `no-new-privileges` is passed on (no set-user-ID, `NoNewPrivs: 1`, inherited by exec).
+- Exec `Privileged` -> `winlinux exec --privileged`: every capability; the container's seccomp profile stays (as
+  moby). A non-root exec user has no effective capabilities after execve, only the bounding set. `Seccomp:` in
+  /proc/PID/status and PR_GET_SECCOMP are 2 under any profile; `Seccomp_filters:` is not a count of the program's own.
+- HostConfig.ShmSize -> `winlinux run --shm-size`, only when given: /dev/shm is then a size-limited tmpfs volume
+  (ENOSPC, `df`), which starts a container 25-60 ms later and creates small files there about 5 times slower.
+  Without it /dev/shm is a directory of the writable layer with no 64 MB limit (inspect still says 64 MB).
 - Build (`build.rs`, `dockerfile.rs`): `docker build`, `docker compose build` and buildx with its docker driver work without
   settings. `buildkit.rs` speaks BuildKit's protocol (gRPC over `POST /grpc` and `POST /session`, D140) and lets the
   same builder do the work as the classic API (`POST /build`, `DOCKER_BUILDKIT=0`). All instructions, multi-stage, `--target`, build args, ONBUILD, `ADD` of tar files. The
@@ -109,8 +124,10 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   stays as an untagged one; `image prune` deletes those no container uses.
   `rmi` frees little disk space by itself: file contents go with `image prune`,
   `builder prune` or `winlinux prune`, and only while no container runs.
-- docker cp: GET/PUT/HEAD `archive` run the image's `tar`/`stat` in the container (`winlinux exec` when
-  running, a one-shot `winlinux run` on the container's own writable layer and mounts when stopped).
+- docker cp: GET/PUT/HEAD `archive` need nothing in the image. The hidden `winlinux exec|run --archive
+  stat|get|put PATH` is the engine inside the container's sandbox (`engine-vfs/src/archive.rs`): it sees volumes and
+  binds, follows symlinks only within the container, and streams (`get`: a JSON stat line, then the tar; `put`: a
+  tar, also gzip/zstd, on stdin). A running container is joined, a stopped one is run on its own layer.
 - stats: CPU time / working set summed over the container's host processes (`proctab::peek` ->
   GetProcessTimes/GetProcessMemoryInfo); system CPU from GetSystemTimes; network/blkio are zeros.
 
@@ -124,7 +141,10 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - A subnet outside 172.17-31.x.x (compose `ipam`) is replaced by an automatic one; a fixed IPv4 address keeps
   its host part. The gateway is always 172.B.0.1.
 - A port is free for a moment between the daemon's test bind and the container's proxy binding it.
-- pause = SIGSTOP/SIGCONT to every guest process except pid 1 (init ignores both).
+- pause freezes the container's job object (`engine_vfs::job`, `JobObjectFreezeInformation`): no process runs, sees
+  no signal, and `kill`, `stop` and `rm -f` work as in Docker. The daemon holds the gates of the container's layers
+  meanwhile; a process frozen inside one of the engine's other shared mutexes (held for a few instructions; `bridge`,
+  port table, sockets on a volume) delays whoever needs it until `unpause`. `commit` does not pause.
 - The builder is not BuildKit: steps run one after the other, also of stages nobody needs; no `-o`/`--output` other than an image, no
   cache import and export, attestations, `--build-context`, `--check`/`--call`, no platform but linux/amd64 (an error each,
   except cache and attestations, which are ignored, as are `--shm-size` and `--ulimit`). `# syntax=` is ignored. `RUN --mount`: writes into
@@ -134,12 +154,15 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - `docker load` needs docker's manifest.json (no plain OCI layouts). `docker import` reads plain, gzip and zstd tars.
 - Image id is the manifest digest for pulled images, the config digest (as in docker) for built ones. Blobs of deleted layers stay on disk.
   Untagging a tag a container was created from is refused (409), stricter than docker.
-- tmpfs is on disk; `size=` is a limit (ENOSPC). `ShmSize` is ignored: /dev/shm has no limit. `StorageOpt: {size}` works,
+- tmpfs is on disk; `size=` is a limit (ENOSPC). `StorageOpt: {size}` works,
   other storage options are ignored. `:nocopy` and volume `driver_opts` are ignored.
 - Volume contents are not readable as files on Windows; use `docker cp`.
 - `top` has fixed `ps -ef` columns (ps_args ignored); stats one-shot sleeps 250 ms between two samples.
-- docker cp needs `tar` and `stat` in the image (busybox/GNU). Archive bodies are held in memory (<= 64 MiB).
-- Whole json log read into memory on replay; log chunks are raw read chunks; non-UTF-8 output is lossy.
+- docker cp: no `copyUIDGID` (files keep the archive's uid/gid). A paused container is read and written by a helper
+  outside its frozen job, which the broker refuses: its bind mounts fail (500). `--storage-opt` is checked per file.
+- json-file log (`logfile.rs`): one entry per line, `max-size` / `max-file` rotation, replay reads line by line.
+  `compress` is accepted and does nothing; other log drivers are written as json-file. A line that arrived in two
+  reads is two entries; non-UTF-8 output is lossy. `logs --since/--until` are ignored.
 - Chunked request bodies are decoded; `Expect: 100-continue` is not handled.
 - Default pipe ACL: any program of the user can drive the daemon, with `--host` any local program and container. No auth. No swarm,
   plugins or secrets.

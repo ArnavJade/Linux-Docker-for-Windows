@@ -1,12 +1,13 @@
 #!/bin/bash
 # Runs the tests of a conformance image (tests/conformance/*.Dockerfile), each in its own container.
 #   scripts/conformance.sh OUT IMAGE [LIST]
-# RUN: the command that starts a container (default: winlinux run). J: how many at once.
+# RUN: the command that starts a container (default: winlinux run, seccomp unconfined as the
+# reference runs). J: how many at once.
 # SHARD=I/N: run only every N-th test, starting at I (from 0).
 # LIST: run only the tests that it says PASS (the result of a run on real Linux).
 # Writes OUT/results.txt (NAME PASS|SKIP|FAIL|HANG) and one log per test that did not pass.
 export MSYS_NO_PATHCONV=1
-export RUN=${RUN:-target/release/winlinux.exe run} OUT=$1 IMAGE=$2
+export RUN=${RUN:-target/release/winlinux.exe run --security-opt seccomp=unconfined} OUT=$1 IMAGE=$2
 mkdir -p "$OUT/log"
 
 one() {

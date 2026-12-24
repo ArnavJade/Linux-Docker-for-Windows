@@ -362,7 +362,93 @@ fn autobind() {
     assert_eq!(read_all(fd, 2), 2);
 }
 
+/// A netlink route dump: NLMSG_DONE is its own datagram, a zero length MSG_TRUNC receive says
+/// how long each one is, and a request can be spliced in from a pipe.
+fn netlink() {
+    const TRUNC: i32 = 0x20;
+    let fd = ok(unsafe { socket(16, 3, 0) }) as i32;
+    // struct nlmsghdr + rtgenmsg: RTM_GETADDR, NLM_F_REQUEST | NLM_F_DUMP
+    let mut req = [0u8; 64]; // more than the request: zeros behind it are ignored
+    req[0] = 20;
+    req[4] = 22;
+    req[6..8].copy_from_slice(&0x301u16.to_le_bytes());
+    let dump = |first: &mut dyn FnMut()| {
+        first();
+        let mut lens = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            // SAFETY: a zero length receive touches no buffer.
+            let full = ok(unsafe { recv(fd, buf.as_mut_ptr(), 0, TRUNC | 2) } as i64); // MSG_PEEK
+            // SAFETY: valid buffer.
+            let n = ok(unsafe { recv(fd, buf.as_mut_ptr(), buf.len(), 0) } as i64);
+            assert_eq!(full, n, "MSG_TRUNC length");
+            lens.push(n);
+            if u16::from_le_bytes([buf[4], buf[5]]) == 3 {
+                return lens; // NLMSG_DONE starts its datagram
+            }
+        }
+    };
+    let lens = dump(&mut || {
+        // SAFETY: valid buffer.
+        ok(unsafe { send(fd, req.as_ptr(), 64, 0) } as i64);
+    });
+    assert!(lens.len() >= 2 && lens[0] != lens[lens.len() - 1], "{lens:?}");
+    let mut p = [0i32; 2];
+    ok(unsafe { syscall(293, p.as_mut_ptr(), 0) }); // pipe2
+    dump(&mut || {
+        // SAFETY: valid fds and buffer; splice(2) without offsets.
+        unsafe {
+            ok(syscall(1, p[1], req.as_ptr(), 20usize)); // write
+            assert_eq!(syscall(275, p[0], 0usize, fd, 0usize, 21usize, 0), 20, "splice");
+        }
+    });
+    // SAFETY: our fds.
+    unsafe { (close(fd), close(p[0]), close(p[1])) };
+}
+
+/// recvmsg() and recvfrom() of a datagram larger than the buffer.
+fn truncated_datagrams() {
+    const TRUNC: i32 = 0x20;
+    const PEEK: i32 = 2;
+    let r = ok(unsafe { socket(INET, DGRAM, 0) }) as i32;
+    let mut a = sa(&[127, 0, 0, 1], 0);
+    let mut len = a.len() as u32;
+    // SAFETY: a valid sockaddr_in of `len` bytes.
+    unsafe {
+        ok(bind(r, a.as_ptr(), len));
+        ok(getsockname(r, a.as_mut_ptr(), &mut len));
+    }
+    // (result, msg_flags) with `room` bytes of buffer
+    let msg = |room: usize, fl: i32| {
+        let mut buf = [0u8; 16];
+        let mut iov = [buf.as_mut_ptr() as usize, room];
+        // struct msghdr: name, namelen, iov, iovlen, control, controllen, flags
+        let mut m = [0u64, 0, iov.as_mut_ptr() as u64, 1, 0, 0, u64::MAX];
+        // SAFETY: m points at valid locals.
+        let n = ok(unsafe { syscall(47, r as i64, m.as_mut_ptr(), fl as i64) });
+        (n, m[6] as u32 as i32)
+    };
+    // SAFETY: valid buffer and sockaddr_in.
+    let put = || ok(unsafe { sendto(r, b"0123456789".as_ptr(), 10, 0, a.as_ptr(), len) } as i64);
+    put();
+    assert_eq!(msg(0, TRUNC | PEEK), (10, TRUNC));
+    assert_eq!(msg(4, PEEK), (4, TRUNC));
+    assert_eq!(msg(16, TRUNC | PEEK), (10, 0));
+    assert_eq!(msg(4, TRUNC), (10, TRUNC));
+    put();
+    assert_eq!(msg(4, 0), (4, TRUNC));
+    put();
+    let mut buf = [0u8; 4];
+    // SAFETY: valid buffer.
+    assert_eq!(ok(unsafe { recv(r, buf.as_mut_ptr(), 4, TRUNC) } as i64), 10);
+    assert_eq!(&buf, b"0123");
+    // SAFETY: our fd.
+    unsafe { close(r) };
+}
+
 fn main() {
+    truncated_datagrams();
+    netlink();
     to_self();
     arguments();
     options();

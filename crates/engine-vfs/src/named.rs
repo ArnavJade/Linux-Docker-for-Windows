@@ -34,6 +34,23 @@ struct ObjectAttributes {
 
 type Oa = *const ObjectAttributes;
 
+#[repr(C)]
+#[derive(Default)]
+struct SectionBasic {
+    base: usize,
+    attributes: u32,
+    size: i64,
+}
+
+/// Bytes of a section, rounded up to pages; None if it is none.
+pub(crate) fn section_size(h: HANDLE) -> Option<u64> {
+    let mut b = SectionBasic::default();
+    // SAFETY: class 0 fills this struct; any handle may be asked.
+    let r = unsafe { NtQuerySection(h, 0, &mut b, size_of::<SectionBasic>(), null_mut()) };
+    // even an empty one has to count, or there may be any number of them
+    (r >= 0).then(|| (b.size as u64).max(1).next_multiple_of(4096))
+}
+
 #[link(name = "ntdll")]
 unsafe extern "system" {
     fn NtCreateMutant(h: *mut HANDLE, access: u32, oa: Oa, owner: u8) -> i32;
@@ -50,6 +67,13 @@ unsafe extern "system" {
         file: HANDLE,
     ) -> i32;
     fn NtOpenSection(h: *mut HANDLE, access: u32, oa: Oa) -> i32;
+    fn NtQuerySection(
+        h: HANDLE,
+        class: i32,
+        out: *mut SectionBasic,
+        n: usize,
+        ret: *mut usize,
+    ) -> i32;
 }
 
 /// The directory. It lives as long as a process has it open: a container's supervisor does.
@@ -295,6 +319,7 @@ mod tests {
             assert_eq!(GetLastError(), ERROR_INVALID_HANDLE);
             let (rw, no) = (mem::PAGE_READWRITE, INVALID_HANDLE_VALUE);
             let s = CreateFileMappingW(no, null(), rw, 0, 5000, name("s").as_ptr());
+            assert_eq!((section_size(s), section_size(e)), (Some(8192), None));
             let v = mem::MapViewOfFile(s, mem::FILE_MAP_ALL_ACCESS, 0, 0, 0)
                 .Value
                 .cast::<u8>();

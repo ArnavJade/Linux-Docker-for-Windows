@@ -19,7 +19,7 @@ impl Vma {
 
     /// Memory with contents from a file.
     fn file_like(&self) -> bool {
-        self.backing.is_some() || self.name.starts_with('/') || self.name == "[image]"
+        self.backing.is_some() || self.name.starts_with('/')
     }
 }
 
@@ -138,7 +138,8 @@ impl GuestMemory {
             // back raw syscalls, so it (and files whose backing is unknown) keeps its bytes.
             // shortcut: no backing after fork => contents kept, not re-read.
             let refile = v.backing.as_ref().filter(|_| v.prot & PROT_EXEC == 0);
-            if v.shared || v.file_like() && refile.is_none() {
+            // What an image shows was never written to, so it is still the file.
+            if v.shared || v.file_like() && refile.is_none() || !m.view_parts(a, b).is_empty() {
                 return Ok(());
             }
             m.decommit(a, b)?;
@@ -146,7 +147,7 @@ impl GuestMemory {
                 return Ok(()); // a later mprotect commits fresh zero pages
             }
             let Some(bk) = refile else {
-                return m.commit(a, b, v.prot);
+                return m.commit_lazily(a, b, v.prot);
             };
             m.commit(a, b, PROT_READ | PROT_WRITE)?;
             // SAFETY: [a, b) was just committed RW, and the lock keeps it mapped.
@@ -283,7 +284,8 @@ impl GuestMemory {
 
     /// Touches every page of [lo, hi) that can be read, so that it is in memory.
     pub fn populate(&self, lo: u64, hi: u64) {
-        let m = self.inner.lock().unwrap();
+        let mut m = self.inner.lock().unwrap();
+        let _ = m.touch(lo, hi);
         for (_, a, b, v) in m.pieces(lo, hi) {
             if v.page_prot() != PROT_NONE {
                 (a..b).step_by(PAGE as usize).for_each(|p| {

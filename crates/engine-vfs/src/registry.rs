@@ -1,5 +1,5 @@
 //! OCI Distribution v1.1 / Docker Registry v2: pulls and pushes images (anonymous, basic and token logins; see creds.rs).
-//! Resolves image indexes to linux/amd64, verifies every manifest/config/layer SHA-256,
+//! Resolves image indexes to linux/amd64 (or arm64), verifies every manifest/config/layer SHA-256,
 //! and extracts layers into the blob store + per-layer redb.
 use crate::creds::{Auth, base64, host_of};
 use crate::layer::{Layer, extract_tar};
@@ -559,14 +559,30 @@ pub fn decompress(f: File) -> io::Result<Box<dyn Read>> {
     })
 }
 
+/// The name under which the image for `platform` is stored.
+pub fn on_platform(image: &str, platform: Option<&str>) -> Result<String, String> {
+    match platform {
+        None | Some("" | "linux/amd64" | "linux/amd64/v1" | "linux/x86_64") => {
+            Ok(image.to_string())
+        }
+        Some("linux/arm64" | "linux/arm64/v8") => {
+            let name = ImageRef::parse(image).name();
+            Ok(format!("{name}#arm64"))
+        }
+        Some(p) => Err(format!("unsupported platform {p}")),
+    }
+}
+
 /// Pulls `image` into the store and writes its record; returns the record. `auth` gets the
-/// registry's host.
+/// registry's host. A `#arm64` behind the name takes that platform, and the record keeps the
+/// suffix, apart from the amd64 image.
 pub fn pull(
     store: &Store,
     image: &str,
     auth: impl FnOnce(&str) -> Auth,
     log: &mut dyn FnMut(&str),
 ) -> io::Result<Value> {
+    let (image, arch) = image.split_once('#').unwrap_or((image, "amd64"));
     let r = ImageRef::parse(image);
     let mut c = Client::new(r.clone(), auth(&r.registry));
     let (mut manifest, mut mdigest) =
@@ -574,8 +590,8 @@ pub fn pull(
     if let Some(list) = manifest["manifests"].as_array() {
         let pick = list
             .iter()
-            .find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == "amd64")
-            .ok_or_else(|| err(format!("{image}: no linux/amd64 manifest")))?;
+            .find(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch)
+            .ok_or_else(|| err(format!("{image}: no linux/{arch} manifest")))?;
         let d = pick["digest"]
             .as_str()
             .ok_or_else(|| err("index entry without digest"))?
@@ -587,9 +603,9 @@ pub fn pull(
         .ok_or_else(|| err("manifest without config"))?
         .to_string();
     let (config, _) = c.get_json(&format!("blobs/{cdigest}"), "*/*", Some(&cdigest))?;
-    if config["architecture"] != "amd64" || config["os"] != "linux" {
+    if config["architecture"] != arch || config["os"] != "linux" {
         return Err(err(format!(
-            "{image}: image is {}/{}, need linux/amd64",
+            "{image}: image is {}/{}, need linux/{arch}",
             config["os"], config["architecture"]
         )));
     }
@@ -629,8 +645,12 @@ pub fn pull(
         }
         layers.push(d.to_string());
     }
+    let mut name = r.name();
+    if arch != "amd64" {
+        name = format!("{name}#{arch}");
+    }
     let rec =
-        json!({ "name": r.name(), "manifest_digest": mdigest, "config": config, "layers": layers });
+        json!({ "name": name, "manifest_digest": mdigest, "config": config, "layers": layers });
     crate::put_image(store, &rec)?;
     Ok(rec)
 }

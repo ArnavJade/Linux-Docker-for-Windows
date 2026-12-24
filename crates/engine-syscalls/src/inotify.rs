@@ -16,6 +16,8 @@
 //! readers poll (2 ms) instead of waiting on an event; fork copies the watches and
 //! starts the child's queue empty.
 use crate::Process;
+use crate::signal::SigInfo;
+use crate::vfs::{FileKind, OpenFile};
 use engine_abi::errno::*;
 use engine_vfs::named::CreateFileMappingW;
 use std::collections::{BTreeMap, VecDeque};
@@ -388,6 +390,105 @@ pub fn renamed(
     }
 }
 
+// ---- dnotify: fcntl(F_NOTIFY) on a directory, told by a signal ----
+
+const DN_MULTISHOT: u32 = 0x8000_0000;
+
+struct Dnotify {
+    file: Weak<OpenFile>,
+    fd: i32,
+    dn: u32,
+    /// Has one watch, on the directory.
+    watch: Inotify,
+}
+
+static DNOTIFY: Mutex<Vec<Dnotify>> = Mutex::new(Vec::new());
+
+/// Sets what `f` (descriptor `fd`) is told of; no events: nothing any more.
+/// shortcut: a thread looks every 10 ms, and a forked child is not told.
+pub fn dnotify(p: &Process, f: &Arc<OpenFile>, fd: i32, dn: u32) -> Result<(), i32> {
+    let key = match &f.kind {
+        FileKind::Dir { node, .. } => node.as_ref().map(|n| n.st_ino()),
+        _ => return Err(ENOTDIR),
+    };
+    // (DN_* bit, the inotify events it stands for)
+    let mask = [
+        (1, IN_ACCESS),
+        (2, IN_MODIFY),
+        (4, IN_CREATE | IN_MOVED_TO),
+        (8, IN_DELETE | IN_MOVED_FROM),
+        (0x10, IN_MOVED_FROM | IN_MOVED_TO),
+        (0x20, IN_ATTRIB),
+    ]
+    .iter()
+    .filter(|(bit, _)| dn & bit != 0)
+    .fold(0, |m, (_, events)| m | events);
+    let mut all = DNOTIFY.lock().unwrap();
+    all.retain(|d| !std::ptr::eq(d.file.as_ptr(), Arc::as_ptr(f)));
+    // shortcut: a directory of /proc or /sys is accepted and says nothing
+    let (false, Some(key)) = (mask == 0, key) else {
+        return Ok(());
+    };
+    let watch = Inotify::new();
+    watch.add(key, mask)?;
+    if f.sigio.id.load(SeqCst) == 0 {
+        f.sigio.own(p, 1, p.pid)?;
+    }
+    if all.is_empty() {
+        std::thread::spawn(tell_dnotify);
+    }
+    all.push(Dnotify {
+        file: Arc::downgrade(f),
+        fd,
+        dn,
+        watch,
+    });
+    Ok(())
+}
+
+/// Sends the signals, as long as anything is watched.
+fn tell_dnotify() {
+    loop {
+        std::thread::sleep(Duration::from_millis(10));
+        let mut told = Vec::new();
+        let mut all = DNOTIFY.lock().unwrap();
+        all.retain(|d| {
+            let Some(f) = d.file.upgrade() else {
+                return false;
+            };
+            let mut s = d.watch.0.lock().unwrap();
+            s.pump();
+            let happened = s.q.drain(..).any(|e| e.mask != IN_IGNORED);
+            if happened {
+                told.push((f, d.fd));
+            }
+            !happened || d.dn & DN_MULTISHOT != 0
+        });
+        let done = all.is_empty();
+        drop(all);
+        if let Some(p) = process() {
+            for (f, fd) in told {
+                let info = match f.sigio.sig.load(SeqCst) {
+                    0 => SigInfo {
+                        code: crate::timer::SI_KERNEL,
+                        ..SigInfo::user(29, 0)
+                    },
+                    // POLL_MSG; si_band = POLLIN | POLLRDNORM lies where si_pid does
+                    sig => SigInfo {
+                        code: 3,
+                        status: fd,
+                        ..SigInfo::user(sig, 0x41)
+                    },
+                };
+                crate::sigsend::tell_owner(&p, &f, info);
+            }
+        }
+        if done {
+            return;
+        }
+    }
+}
+
 // ---- the fd ----
 
 struct Watch {
@@ -481,28 +582,28 @@ impl St {
         }
     }
 
+    /// Records were lost. The rest goes too: an overflow is the last event of a queue.
+    fn lapped(&mut self, head: u64) {
+        (self.pos, self.stuck) = (head, None);
+        self.queue(Ev {
+            wd: -1,
+            mask: IN_Q_OVERFLOW,
+            cookie: 0,
+            name: vec![],
+        });
+    }
+
     /// Moves the ring records published since the last call into the queue.
     fn pump(&mut self) {
         let Some(r) = ring() else { return };
         let head = r.hdr().head.load(Acquire);
         if head - self.pos > NSLOT as u64 {
-            self.pos = head - NSLOT as u64;
-            self.queue(Ev {
-                wd: -1,
-                mask: IN_Q_OVERFLOW,
-                cookie: 0,
-                name: vec![],
-            });
+            return self.lapped(head);
         }
         while self.pos < head {
             match r.get(self.pos) {
                 Got::Rec(rec) => self.deliver(rec),
-                Got::Lapped => self.queue(Ev {
-                    wd: -1,
-                    mask: IN_Q_OVERFLOW,
-                    cookie: 0,
-                    name: vec![],
-                }),
+                Got::Lapped => return self.lapped(r.hdr().head.load(Acquire)),
                 Got::NotYet => {
                     // a writer between claiming and publishing; skip it if it died there
                     let t = *self.stuck.get_or_insert_with(Instant::now);
@@ -533,6 +634,20 @@ impl Inotify {
             q: VecDeque::new(),
             stuck: None,
         }))
+    }
+
+    /// The watch lines of /proc/self/fdinfo.
+    pub fn fdinfo(&self) -> String {
+        let s = self.0.lock().unwrap();
+        let line = |(wd, w): (&i32, &Watch)| {
+            let mask = w.mask & (ALL_EVENTS | IN_EXCL_UNLINK | IN_ONESHOT);
+            format!(
+                "inotify wd:{wd} ino:{:x} sdev:2a mask:{mask:x} ignored_mask:0 \
+                 fhandle-bytes:8 fhandle-type:1 f_handle:{:016x}\n",
+                w.key, w.key
+            )
+        };
+        s.watches.iter().map(line).collect()
     }
 
     /// Fork snapshot: (wd, key, mask) triples and the next wd.

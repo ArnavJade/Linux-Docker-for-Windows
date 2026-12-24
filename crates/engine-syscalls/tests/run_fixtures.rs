@@ -32,7 +32,7 @@ fn put(p: &Process, parent: &[&str], name: &str, data: &[u8], mode: u32) {
         .vfs
         .create_file(&parent, name.as_bytes(), mode, (0, 0))
         .unwrap();
-    std::fs::write(p.vfs.ov.data_path(&n).unwrap(), data).unwrap();
+    std::fs::write(p.vfs.ov.spill(&n).unwrap(), data).unwrap();
 }
 
 fn run(fix: &str, args: &[&str], env: &[&str]) -> i32 {
@@ -60,6 +60,8 @@ fn run(fix: &str, args: &[&str], env: &[&str]) -> i32 {
 // same binary would race for it.
 #[test]
 fn fixtures_run() {
+    // first: a host process binds its guest process once, which atime and set-id bits need
+    assert_eq!(run("fsem", &[], &[]), 0);
     assert_eq!(run("hello", &["x"], &[]), 0);
     assert_eq!(run("hello_nopie", &[], &[]), 0);
     assert_eq!(run("sys_basic", &["arg1"], &["SB_VAR=x=1"]), 7);

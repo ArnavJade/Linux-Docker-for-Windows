@@ -18,18 +18,11 @@ const CLOCK_REALTIME: u32 = 0;
 /// System-wide monotonic clock (time since boot), identical in every process of
 /// the container, unlike `Instant` which cannot be shared across processes.
 pub fn mono() -> Duration {
-    use windows_sys::Win32::System::Performance::*;
-    let (mut c, mut f) = (0i64, 0i64);
-    // SAFETY: plain Win32 queries into locals.
-    unsafe {
-        QueryPerformanceCounter(&mut c);
-        QueryPerformanceFrequency(&mut f);
-    }
-    let f = f.max(1) as u128;
-    Duration::from_nanos((c as u128 * 1_000_000_000 / f) as u64)
+    Duration::from_nanos(engine_cpu::vdso::monotonic())
 }
 
-/// Converts an absolute time on `clock` to an Instant.
+/// Converts an absolute time on `clock` to an Instant; one that has passed too, as an
+/// interval timer counts what it has missed since then.
 pub fn abs_to_instant(clock: u32, t: Duration) -> Instant {
     let now = if clock == CLOCK_REALTIME {
         std::time::SystemTime::now()
@@ -38,7 +31,11 @@ pub fn abs_to_instant(clock: u32, t: Duration) -> Instant {
     } else {
         mono()
     };
-    Instant::now() + t.saturating_sub(now)
+    let i = Instant::now();
+    if t < now {
+        return i.checked_sub(now - t).unwrap_or(i); // (before the machine started)
+    }
+    i + (t - now)
 }
 
 /// Expirations since the last call; re-arms an interval timer past `now`.
@@ -72,12 +69,74 @@ fn remaining(next: Option<Instant>) -> Duration {
 
 struct Timer {
     next: Option<Instant>,
+    /// CPU clocks: the CPU time it expires at; `next` is when to look again.
+    due: Duration,
     interval: Duration,
+    /// SIGEV_THREAD_ID: the thread that gets the signal.
+    tid: Option<u32>,
     sig: u32,
     value: u64,
     code: i32,
     clock: u32,
     overrun: u32,
+}
+
+fn is_cpu(clock: u32) -> bool {
+    clock == 2 || (clock as i32) < 0
+}
+
+/// The time on CPU clock `clock`: None for clocks that go with the wall, and once the
+/// thread has ended.
+fn cpu_now(clock: u32) -> Option<Duration> {
+    if !is_cpu(clock) {
+        return None;
+    }
+    crate::sys::clock_time(&*crate::inotify::process()?, clock).ok()
+}
+
+/// When the CPU clock `clock` with `left` to go is looked at again: all processors may
+/// count for the clock of a process, one for that of a thread.
+fn look_again(clock: u32, left: Duration) -> Instant {
+    let thread = (clock as i32) < 0 && clock & 4 != 0;
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    let n = if thread { 1 } else { all };
+    Instant::now() + (left / n).max(Duration::from_millis(1))
+}
+
+impl Timer {
+    fn remaining(&self) -> Duration {
+        match (self.next, cpu_now(self.clock)) {
+            (Some(_), Some(now)) => (self.due.saturating_sub(now)).max(Duration::from_nanos(1)),
+            (next, _) => remaining(next),
+        }
+    }
+
+    /// Expirations since the last call.
+    fn expire(&mut self, now: Instant) -> u64 {
+        if self.next.is_none_or(|t| t > now) {
+            return 0;
+        }
+        if !is_cpu(self.clock) {
+            return expire(&mut self.next, self.interval, now);
+        }
+        let Some(cpu) = cpu_now(self.clock) else {
+            self.next = None; // its thread has ended
+            return 0;
+        };
+        if cpu < self.due {
+            self.next = Some(look_again(self.clock, self.due - cpu));
+            return 0;
+        }
+        if self.interval.is_zero() {
+            self.next = None;
+            return 1;
+        }
+        let n = 1 + ((cpu - self.due).as_nanos() / self.interval.as_nanos()) as u64;
+        let step = self.interval.as_nanos().saturating_mul(n as u128);
+        self.due += Duration::from_nanos(step.min(u64::MAX as u128) as u64);
+        self.next = Some(look_again(self.clock, self.due.saturating_sub(cpu)));
+        n
+    }
 }
 
 #[derive(Default)]
@@ -120,33 +179,36 @@ impl Timers {
         let mut g = self.0.m.lock().unwrap();
         g.map.entry(id).or_insert(Timer {
             next: None,
+            due: Duration::ZERO,
             interval: Duration::ZERO,
+            tid: None,
             sig,
             value: 0,
             code: SI_KERNEL,
-            clock: 1,
+            // shortcut: ITIMER_VIRTUAL counts time in the kernel too
+            clock: if which == 0 { 1 } else { 2 },
             overrun: 0,
         });
         drop(g);
-        self.arm(
-            p,
-            id,
-            (!value.is_zero()).then(|| Instant::now() + value),
-            interval,
-        )
+        self.settime(p, id, false, value, interval)
     }
 
     pub fn get(&self, id: i32) -> R<Setting> {
         let g = self.0.m.lock().unwrap();
         match g.map.get(&id) {
-            Some(t) => Ok((remaining(t.next), t.interval)),
+            Some(t) => Ok((t.remaining(), t.interval)),
             None if id < 0 => Ok((Duration::ZERO, Duration::ZERO)),
             None => Err(EINVAL),
         }
     }
 
-    /// timer_create: SIGEV_NONE has sig 0.
-    pub fn create(&self, clock: u32, sig: u32, value: Option<u64>) -> R<i32> {
+    /// timer_create: SIGEV_NONE has sig 0; `tid` = the thread that gets the signal.
+    pub fn create(&self, clock: u32, sig: u32, value: Option<u64>, tid: Option<u32>) -> R<i32> {
+        // this thread's CPU clock, by a number that means it to other threads
+        let clock = match clock {
+            3 => !crate::current_tid() << 3 | 6,
+            c => c,
+        };
         let mut g = self.0.m.lock().unwrap();
         let id = g.next_id;
         g.next_id += 1;
@@ -154,7 +216,9 @@ impl Timers {
             id,
             Timer {
                 next: None,
+                due: Duration::ZERO,
                 interval: Duration::ZERO,
+                tid,
                 sig,
                 value: value.unwrap_or(id as u64),
                 code: SI_TIMER,
@@ -176,11 +240,19 @@ impl Timers {
             .ok_or(EINVAL)
     }
 
+    /// A signal of timer `id` that counts `overrun` expirations goes to the program now.
+    pub fn delivered(&self, id: i32, overrun: i32) {
+        if let Some(t) = self.0.m.lock().unwrap().map.get_mut(&id) {
+            t.overrun = overrun as u32;
+        }
+    }
+
     /// POSIX timers do not survive execve (interval timers do).
     pub fn clear_posix(&self) {
         self.0.m.lock().unwrap().map.retain(|k, _| *k < 0);
     }
 
+    /// timer_getoverrun: of the signal that was delivered last.
     pub fn overrun(&self, id: i32) -> R<u32> {
         self.0
             .m
@@ -201,28 +273,19 @@ impl Timers {
         value: Duration,
         interval: Duration,
     ) -> R<Setting> {
-        let clock = self.0.m.lock().unwrap().map.get(&id).ok_or(EINVAL)?.clock;
-        let next = if value.is_zero() {
-            None
-        } else if abs {
-            Some(abs_to_instant(clock, value))
-        } else {
-            Some(Instant::now() + value)
-        };
-        self.arm(p, id, next, interval)
-    }
-
-    fn arm(
-        &self,
-        p: &Arc<Process>,
-        id: i32,
-        next: Option<Instant>,
-        interval: Duration,
-    ) -> R<Setting> {
         let mut g = self.0.m.lock().unwrap();
         let t = g.map.get_mut(&id).ok_or(EINVAL)?;
-        let old = (remaining(t.next), t.interval);
-        t.next = next;
+        let old = (t.remaining(), t.interval);
+        t.next = match cpu_now(t.clock) {
+            _ if value.is_zero() => None,
+            Some(now) => {
+                t.due = if abs { value } else { now + value };
+                Some(look_again(t.clock, t.due.saturating_sub(now)))
+            }
+            None if abs => Some(abs_to_instant(t.clock, value)),
+            None => Some(Instant::now() + value),
+        };
+        let next = t.next;
         t.interval = interval;
         t.overrun = 0;
         if next.is_some() && !g.thread {
@@ -238,31 +301,43 @@ impl Timers {
 /// Raises the signals of expired timers until the process is gone.
 fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
     let _reg = sh.w.join();
+    // busy guest threads must not delay their own expirations (Linux fires from the tick)
+    // SAFETY: the pseudo-handle of this thread.
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
     loop {
         let mut g = sh.m.lock().unwrap();
         let now = Instant::now();
         let mut fire = Vec::new();
         for (id, t) in g.map.iter_mut() {
-            let n = expire(&mut t.next, t.interval, now);
+            let n = t.expire(now);
             if n > 0 && t.sig != 0 {
-                t.overrun = (n - 1).min(i32::MAX as u64) as u32;
-                fire.push(SigInfo {
+                let info = SigInfo {
                     signo: t.sig as i32,
                     code: t.code,
                     pid: if t.code == SI_TIMER { *id as u32 } else { 0 },
-                    status: t.overrun as i32,
+                    status: (n - 1).min(i32::MAX as u64) as i32,
                     addr: 0,
                     value: t.value,
                     uid: 0,
-                });
+                };
+                fire.push((t.tid, info));
             }
         }
-        let next = g.map.values().filter_map(|t| t.next).min();
+        // A time of day is kept to microseconds by spinning at its end; a CPU clock is only
+        // looked at, as our spinning would be counted by the process's clock.
+        let soonest = |cpu: bool| {
+            let of = g.map.values().filter(|t| is_cpu(t.clock) == cpu);
+            of.filter_map(|t| t.next).min()
+        };
+        let (next, look) = (soonest(false), soonest(true));
         drop(g);
         if !fire.is_empty() {
             let Some(p) = weak.upgrade() else { return };
-            for info in fire {
-                p.raise(info);
+            for (tid, info) in fire {
+                p.raise_timer(info, tid);
             }
         }
         if weak.strong_count() == 0 {
@@ -270,7 +345,7 @@ fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
         }
         // Wake at the earliest deadline, when a timer is (re)armed, or to see the process end.
         let end = now + Duration::from_secs(1);
-        crate::waiter::sleep_or_look(&[], next, Some(end));
+        crate::waiter::sleep_or_look(&[], next, Some(look.map_or(end, |t| t.min(end))));
     }
 }
 

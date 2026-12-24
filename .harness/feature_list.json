@@ -462,7 +462,8 @@
    ],
    "verify_commands": [],
    "passes": true,
-   "verified_commit": "787b153", "notes": "scripts/containerd-test.sh in CI with containerd 2.0.7 and 2.4.3; docs/S5-containerd.md"
+   "verified_commit": "787b153",
+   "notes": "scripts/containerd-test.sh in CI with containerd 2.0.7 and 2.4.3; docs/S5-containerd.md"
   },
   {
    "id": "S6-01",
@@ -478,8 +479,9 @@
     "see design doc \u00a75 Stage 6"
    ],
    "verify_commands": [],
-   "passes": false,
-   "verified_commit": null, "notes": "design only, branch s12-rewriter, do not merge; HANDOFF 11"
+   "passes": true,
+   "verified_commit": "d8dce54",
+   "notes": "no translator: pages switch between writable and executable, jit.rs, D145; fixture jit"
   },
   {
    "id": "S6-02",
@@ -495,8 +497,9 @@
     "see design doc \u00a75 Stage 6"
    ],
    "verify_commands": [],
-   "passes": false,
-   "verified_commit": null
+   "passes": true,
+   "verified_commit": "4dc2ea2",
+   "notes": "interpreter and JIT, engine-cpu/src/a64, D146, D153, with AES/SHA/PMULL/dot product; docker build --platform; node, python, Go run; never compared with real arm64 yet (arm64-reference.yml)"
   },
   {
    "id": "S6-03",
@@ -511,7 +514,8 @@
    ],
    "verify_commands": [],
    "passes": false,
-   "verified_commit": null, "notes": "LTP 812 of 967, gVisor 7200 cases pass, 2404 fail (67cd97f); HANDOFF 10, 11"
+   "verified_commit": null,
+   "notes": "LTP 812 of 967, gVisor 7200 cases pass, 2404 fail (67cd97f); HANDOFF 10, 11"
   }
  ]
 }

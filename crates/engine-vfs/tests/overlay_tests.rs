@@ -277,7 +277,7 @@ fn copy_up_create_unlink_rename() {
     // copy-up preserves bytes, then upper writes don't touch the blob
     let n = o.copy_up(&comps("etc/motd")).unwrap();
     assert_eq!(n.layer, 0);
-    std::fs::write(o.data_path(&n).unwrap(), b"upper").unwrap();
+    std::fs::write(o.spill(&n).unwrap(), b"upper").unwrap();
     assert_eq!(read(&o, "/etc/motd"), b"upper");
     // create, then unlink an upper-only file: no whiteout left behind
     o.create(
@@ -454,7 +454,7 @@ fn race_copy_up_no_lost_writes() {
                 let n = o.copy_up(&comps("var/log")).unwrap();
                 let mut f = std::fs::OpenOptions::new()
                     .append(true)
-                    .open(o.data_path(&n).unwrap())
+                    .open(o.spill(&n).unwrap())
                     .unwrap();
                 // one write each: `writeln!` makes three, and other lines get in between
                 f.write_all(format!("line{t}\n").as_bytes()).unwrap();
@@ -581,8 +581,8 @@ fn metacopy_and_rename_hardlink_noop() {
     );
     assert_eq!(read(&o, "/moved"), b"payload");
     let n = o.copy_up(&comps("moved")).unwrap();
-    assert_ne!(o.data_path(&n).unwrap(), blob);
-    std::fs::write(o.data_path(&n).unwrap(), b"changed").unwrap();
+    assert_ne!(o.spill(&n).unwrap(), blob);
+    std::fs::write(o.spill(&n).unwrap(), b"changed").unwrap();
     assert_eq!(read(&o, "/moved"), b"changed");
     assert_eq!(std::fs::read(&blob).unwrap(), b"payload", "blob untouched");
     assert_eq!(found(&o, "/moved").unwrap().inode.mode & 0o777, 0o600);
@@ -645,9 +645,18 @@ fn timestamps_follow_changes() {
     std::fs::write(o.data_path(&n).unwrap(), b"more").unwrap();
     let t1 = times("/d/f");
     assert!(
-        t1[1] > t0[1] && t1[2] >= t1[1] && t1[0] >= t1[1],
-        "{t0:?} {t1:?}"
+        t1[1] > t0[1] && t1[2] >= t1[1] && t1[0] == t0[0],
+        "a write moves no atime: {t0:?} {t1:?}"
     );
+    o.accessed(&found(&o, "/d/f").unwrap());
+    let read = times("/d/f");
+    assert!(read[0] > t1[0] && read[2] == t1[2], "{t1:?} {read:?}");
+    o.accessed(&found(&o, "/d/f").unwrap());
+    assert_eq!(times("/d/f")[0], read[0], "relatime");
+    let stored = |o: &Overlay| found(o, "/d/f").unwrap().inode.atime_nsec;
+    assert_ne!(stored(&o), read[0].1, "not yet stored");
+    o.save_atimes();
+    assert_eq!((stored(&o), times("/d/f")[0]), (read[0].1, read[0]));
     std::thread::sleep(std::time::Duration::from_millis(20));
     o.set_meta(&comps("d/f"), |i| i.mode = S_IFREG | 0o600)
         .unwrap();
@@ -815,7 +824,7 @@ fn volumes_are_linux_filesystems() {
         (b"image".into(), b"mine".into())
     );
     let n = o.copy_up(&comps("data/sub/f")).unwrap();
-    std::fs::write(o.data_path(&n).unwrap(), b"new").unwrap();
+    std::fs::write(o.spill(&n).unwrap(), b"new").unwrap();
     // what bind mounts cannot do: case, chown, symlinks, names Windows forbids
     for f in [&b"File"[..], b"file", b"a:b"] {
         o.create(&data, f, reg()).unwrap();
@@ -1019,13 +1028,40 @@ fn planted_links_are_refused() {
     assert!(secret.join(name.file_name().unwrap()).exists());
 }
 
+/// A layer of a version without copies of small files gets them, also while it is in use.
+#[test]
+fn old_layers_get_small_files() {
+    let s = tmp_store();
+    let db = s.tmp_path("old");
+    let tar = tar_bytes(&[E::Dir("d"), E::File("d/a", b"abc"), E::File("d/b", b"")]);
+    extract_tar(&s, &tar[..], &db).unwrap();
+    {
+        let raw = redb::Database::open(&db).unwrap();
+        let w = raw.begin_write().unwrap();
+        let small = redb::TableDefinition::<u64, &[u8]>::new("small");
+        assert!(w.delete_table(small).unwrap());
+        w.commit().unwrap();
+    }
+    let running = Layer::open_ro(&db).unwrap();
+    engine_vfs::layer::add_small(&s, &db, |n| assert_eq!(n, 1)).unwrap();
+    let ino = running.lookup(1, b"d").unwrap().unwrap();
+    let a = running.lookup(ino, b"a").unwrap().unwrap();
+    let up = Layer::open_rw(&s.tmp_path("u"), Some(s.tmp_path("ud"))).unwrap();
+    let o = Overlay::new(s.clone(), up, vec![Layer::open_ro(&db).unwrap()]);
+    let n = found(&o, "/d/a").unwrap();
+    assert_eq!(n.ino, a);
+    std::fs::remove_file(o.data_path(&n).unwrap()).unwrap();
+    let b = o.open_body(&n, false).unwrap().unwrap();
+    assert_eq!(b.small(<[u8]>::to_vec).unwrap().unwrap(), b"abc");
+}
+
 /// An unlinked file that is still open keeps its record and data until `release`.
 #[test]
 fn unlinked_open_file_stays_until_its_last_close() {
     let s = tmp_store();
     let o = mount(&s, &[tar_bytes(&[E::Dir("d")])]);
     let n = o.create(&comps("d"), b"f", reg()).unwrap();
-    let held = o.open_data(&n, true).unwrap().unwrap();
+    let held = o.open_body(&n, true).unwrap().unwrap();
     let data = o.data_path(&n).unwrap();
     o.remove(&comps("d"), b"f", false).unwrap();
     assert!(found(&o, "/d/f").is_none() && data.exists());
@@ -1034,4 +1070,96 @@ fn unlinked_open_file_stays_until_its_last_close() {
     drop(held);
     assert!(o.release(&n));
     assert!(!data.exists() && o.refresh(&comps("d/f"), &n).is_none());
+}
+
+/// A small new file is in the database, for every process, until one needs it on disk.
+#[test]
+fn small_file_moves_to_disk() {
+    let s = tmp_store();
+    let o = mount(
+        &s,
+        &[tar_bytes(&[E::Dir("d"), E::File("d/image", b"blob")])],
+    );
+    let make = |name: &[u8]| {
+        let n = o.create_to_open(&comps("d"), name, reg()).unwrap();
+        let (a, b) = (o.open_body(&n, true), o.open_body(&n, true));
+        (n, a.unwrap().unwrap(), b.unwrap().unwrap())
+    };
+    let bytes = |b: &engine_vfs::body::Body| b.small(<[u8]>::to_vec).unwrap();
+    let (n, a, b) = make(b"f");
+    assert_eq!(a.write_at(b"one", 2), Ok(3));
+    assert_eq!(b.write_at(b"two", u64::MAX), Ok(3));
+    assert_eq!(bytes(&a).unwrap(), b"\0\0onetwo");
+    let now = o.refresh(&comps("d/f"), &n).unwrap();
+    assert_eq!((o.size_of(&now), o.read_data(&now).unwrap().len()), (8, 8));
+    // the third write of a holder, a large one, a handle
+    assert_eq!((a.write_at(b"3", 0), a.write_at(b"4", 1)), (Ok(1), Ok(1)));
+    assert!(a.opened().is_some() && bytes(&b).is_none());
+    let now = o.refresh(&comps("d/f"), &n).unwrap();
+    assert_eq!(o.read_data(&now).unwrap(), b"34onetwo");
+    assert_eq!((b.resize(3), b.size()), (Ok(false), 8));
+    let (n2, c, _d) = make(b"g");
+    let big = vec![7; engine_vfs::body::MAX + 1];
+    assert_eq!(
+        (c.write_at(&big, 0), c.size()),
+        (Ok(big.len()), big.len() as u64)
+    );
+    // unlinked while open, small or not: kept until the last close
+    let (m, e, e2) = make(b"h");
+    assert_eq!(e.write_at(b"x", 0), Ok(1));
+    for (n, name) in [(&n, b"f"), (&n2, b"g"), (&m, b"h")] {
+        o.remove(&comps("d"), name, false).unwrap();
+        assert!(!o.release(n), "still open");
+    }
+    assert_eq!(bytes(&e2).unwrap(), b"x");
+    drop((e, e2));
+    assert!(o.release(&m) && o.refresh(&comps("d/h"), &m).is_none());
+    // an image's bytes come from its layer
+    let i = found(&o, "/d/image").unwrap();
+    std::fs::remove_file(o.data_path(&i).unwrap()).unwrap();
+    let i = o.open_body(&i, false).unwrap().unwrap();
+    assert_eq!(bytes(&i).unwrap(), b"blob");
+    // and a copy of them that is written to stays in the database, without the blob
+    let up = o.copy_up(&comps("d/image")).unwrap();
+    assert_eq!((up.layer, o.data_path(&up)), (0, None));
+    let w = o.open_body(&up, true).unwrap().unwrap();
+    assert_eq!(w.write_at(b"!", u64::MAX), Ok(1));
+    assert_eq!(bytes(&w).unwrap(), b"blob!");
+    assert_eq!(bytes(&i).unwrap(), b"blob", "opened before the copy");
+}
+
+/// C6: a layer's hard link to a file of a layer under it names that file.
+#[test]
+fn hard_link_to_a_lower_layer() {
+    let s = tmp_store();
+    let o = mount(
+        &s,
+        &[
+            tar_bytes(&[E::Dir("d"), E::File("d/a", b"old")]),
+            tar_bytes(&[E::Hard("d/b", "./d/a"), E::Hard("c", "d/none")]),
+            tar_bytes(&[E::File("d/a", b"new")]),
+        ],
+    );
+    let b = found(&o, "/d/b").unwrap();
+    assert_eq!(o.read_data(&b).unwrap(), b"old");
+    assert!(found(&o, "/c").is_none());
+    assert_eq!(o.readdir(&o.root().unwrap()).unwrap().len(), 1);
+    let up = o.copy_up(&comps("d/b")).unwrap();
+    assert_eq!(
+        (up.st_ino(), o.read_data(&up).unwrap()),
+        (b.st_ino(), b"old".to_vec())
+    );
+    // saved or pushed again, it is still a link
+    let db = s.tmp_path("linked");
+    let layer = tar_bytes(&[E::Hard("d/b", "d/a")]);
+    engine_vfs::layer::extract_tar(&s, &layer[..], &db).unwrap();
+    let mut out = Vec::new();
+    let l = engine_vfs::layer::Layer::open_ro(&db).unwrap();
+    engine_vfs::pack::export_layer(&s, &l, &mut out).unwrap();
+    let mut ar = tar::Archive::new(&out[..]);
+    let e = ar.entries().unwrap().map(Result::unwrap);
+    let link = e
+        .into_iter()
+        .find(|e| e.header().entry_type().is_hard_link());
+    assert_eq!(link.unwrap().link_name_bytes().unwrap().as_ref(), b"d/a");
 }

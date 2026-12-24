@@ -360,7 +360,9 @@ fn sealed() {
 
 fn barrier() {
     let call = |cmd, flags| sys(324, [cmd, flags, 0, 0, 0, 0]);
-    assert_eq!(call(0, 0) & 24, 24);
+    assert_eq!(call(0, 0) & 31, 31);
+    // GLOBAL, REGISTER_GLOBAL_EXPEDITED, GLOBAL_EXPEDITED
+    assert_eq!((call(1, 0), call(4, 0), call(2, 0)), (0, 0, 0));
     assert_eq!((call(0, 1), call(1 << 20, 0)), (-EINVAL, -EINVAL));
     assert_eq!((call(8, 0), call(16, 0), call(8, 0)), (-EPERM, 0, 0));
 }
@@ -376,7 +378,92 @@ fn protection_up_to_a_hole() {
     assert_eq!(mprotect(a + 3 * PG, 1, R), -ENOMEM);
 }
 
+/// A hint is taken wherever it is free, so what is mapped without one stays out of it
+/// (Go's TestMemmoveOverflow unmaps a hinted range and maps into it again).
+fn hints() {
+    for at in [0xa0_i64 << 32, 0x31 << 32] {
+        assert_eq!(mmap(at, 16, RW, PRIVATE | ANON, -1, 0), at, "hint");
+        let other = anon(16, PRIVATE);
+        assert!(!(at..at + 16 * PG).contains(&other), "{other:#x} at a hint");
+        assert_ne!(mmap(at, 1, RW, PRIVATE | ANON, -1, 0), at, "a taken hint");
+        assert_eq!(munmap(at, 16), 0);
+        let next = anon(16, PRIVATE);
+        assert!(!(at..at + 16 * PG).contains(&next), "{next:#x} in the hole");
+        assert_eq!(mmap(at, 16, RW, SHARED | ANON, -1, 0), at, "shared hint");
+        assert_eq!(munmap(at, 16), 0);
+    }
+}
+
+/// Far more memory than there is, of which little is used (V8, Java, databases).
+fn huge() {
+    const NORESERVE: i64 = 0x4000;
+    let pages = 1 << 28; // 1 TiB
+    let a = mmap(0, pages, RW, PRIVATE | ANON | NORESERVE, -1, 0);
+    assert!(a > 0, "mmap of 1 TiB: {a}");
+    let at = |page: i64| (a + page * PG) as *mut u8;
+    let mid = pages / 2 + 77;
+    let zero = File::open("/proc/self/exe").unwrap();
+    // SAFETY: pages of our mapping.
+    unsafe {
+        assert_eq!(at(5).read(), 0);
+        at(mid).write(9);
+        // a system call is the first to touch its buffer, which is at no page's border
+        let n = sys(0, [zero.as_raw_fd() as i64, a + 3000 * PG - 2, 4, 0, 0, 0]);
+        assert_eq!((n, *at(3000)), (4, b'L'));
+        assert_eq!(
+            sys(4, [a + 9000 * PG, a + 9001 * PG, 0, 0, 0, 0]),
+            -2,
+            "an empty path: ENOENT"
+        );
+        let st = child(|| {
+            assert_eq!(
+                (at(mid).read(), at(3000).read(), at(20000).read()),
+                (9, b'L', 0)
+            );
+            at(mid + 1).write(1);
+        });
+        assert_eq!((st, at(mid + 1).read()), (0, 0));
+        assert_eq!(mprotect(a, pages, R), 0);
+        assert_eq!((at(mid).read(), at(40000).read()), (9, 0));
+        // with a core dump handler in core_pattern, Linux would look at every page of it
+        assert_eq!(madvise(a, pages, 16), 0); // MADV_DONTDUMP
+        assert_eq!(child(|| at(50000).write(1)), SIGSEGV);
+        assert_eq!(mprotect(a, pages, RW), 0);
+        assert_eq!(sys(28, [a, pages * PG, 4, 0, 0, 0]), 0); // MADV_DONTNEED
+        assert_eq!(at(mid).read(), 0);
+    }
+    assert_eq!(munmap(a, pages), 0);
+}
+
+/// A private mapping that is longer than its file.
+fn behind_the_file() {
+    use std::os::unix::fs::FileExt;
+    let f = file("mapping-short", 0);
+    let fd = f.as_raw_fd();
+    f.write_all_at(&[7; PG as usize + 100], 0).unwrap();
+    let a = mmap(0, 6, RW, PRIVATE, fd, 0);
+    assert_eq!([PG + 99, PG + 100, 2 * PG - 1].map(|o| get(a + o)), [7, 0, 0]);
+    put(a + PG + 200, 1);
+    assert_eq!(child(|| drop(get(a + 2 * PG))), SIGBUS);
+    assert_eq!(child(|| put(a + 5 * PG, 1)), SIGBUS);
+    assert_eq!(sys(17, [fd as i64, a + 2 * PG, 8, 0, 0, 0]), -EFAULT);
+    assert_eq!(mprotect(a + 2 * PG, 1, R), 0);
+    assert_eq!(child(|| drop(get(a + 2 * PG))), SIGBUS);
+    // the file grows
+    f.write_all_at(&[8; 2 * PG as usize], 2 * PG as u64).unwrap();
+    assert_eq!([2 * PG, 4 * PG - 1, PG + 200].map(|o| get(a + o)), [8, 8, 1]);
+    put(a + 3 * PG, 9);
+    assert_eq!(child(|| drop(get(a + 4 * PG))), SIGBUS);
+    // a length that ends inside a page: the rest of the page is there too
+    let b = sys(9, [0, 10, R, PRIVATE, fd as i64, 0]);
+    assert_eq!(get(b + 4000), 7);
+    assert_eq!((munmap(a, 6), munmap(b, 1)), (0, 0));
+}
+
 fn main() {
+    behind_the_file();
+    hints();
+    huge();
     shared_at_any_page();
     split_and_move();
     file_changes_size();

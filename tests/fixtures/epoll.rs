@@ -11,7 +11,8 @@ use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
-#[repr(C, packed)]
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
 #[derive(Clone, Copy, Default)]
 struct Ev {
     events: u32,
@@ -293,6 +294,19 @@ fn modes() {
         });
         assert_eq!(outer.wait(3000), [(IN, ep.0.as_raw_fd())]);
     });
+
+    // ET: an edge reports all that is ready, not only what changed
+    for (a, b) in [UnixStream::pair().map(|(a, b)| (a.into(), b.into())).unwrap(), {
+        let (c, s) = tcp();
+        (OwnedFd::from(c), OwnedFd::from(s))
+    }] {
+        let ep = Ep::new();
+        ep.ctl(ADD, a.as_raw_fd(), IN | OUT | ET);
+        assert_eq!(ep.wait(1000), [(OUT, a.as_raw_fd())]);
+        put(b.as_raw_fd(), b"hi");
+        assert_eq!(ep.wait(1000), [(IN | OUT, a.as_raw_fd())]);
+        assert!(ep.wait(20).is_empty());
+    }
 
     // TCP: what a half-closed, then fully closed connection reports
     let (c, s) = tcp();

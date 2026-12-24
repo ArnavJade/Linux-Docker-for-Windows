@@ -25,8 +25,12 @@ unsafe extern "C" {
     fn fork() -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn usleep(us: u32) -> i32;
+    fn getpid() -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn _exit(c: i32) -> !;
     fn write(fd: i32, b: *const u8, n: usize) -> isize;
+    fn syscall(n: i64, ...) -> i64;
+    fn execv(path: *const u8, argv: *const *const u8) -> i32;
 }
 
 static HITS: AtomicI32 = AtomicI32::new(0);
@@ -62,7 +66,136 @@ fn handle(sig: i32, f: extern "C" fn(i32), flags: i32) {
     assert_eq!(unsafe { sigaction(sig, &a, std::ptr::null_mut()) }, 0);
 }
 
+const BEFORE_EXEC: usize = 8123;
+
+static WHO: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_who(_: i32) {
+    // SAFETY: gettid; musl's own would tell the tid of the thread-local storage.
+    WHO.store(unsafe { syscall(186) as i32 }, SeqCst);
+}
+
+/// A signal for the process goes to the main thread while that does not block it.
+fn main_thread_first() {
+    // SAFETY: valid signal numbers and a handler that only stores.
+    unsafe {
+        handle(10, on_who, 0);
+        let me = getpid();
+        let send = move || assert_eq!(kill(me, 10), 0);
+        static STOP: AtomicI32 = AtomicI32::new(0);
+        let idle: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    while STOP.load(SeqCst) == 0 {
+                        usleep(1000);
+                    }
+                })
+            })
+            .collect();
+        for i in 0..60 {
+            WHO.store(0, SeqCst);
+            // by a thread while we sleep, by a thread while we run, by ourselves
+            let t = (i % 3 < 2).then(|| {
+                std::thread::spawn(move || {
+                    usleep(2000);
+                    send();
+                })
+            });
+            if t.is_none() {
+                send();
+            }
+            while WHO.load(SeqCst) == 0 {
+                if i % 3 == 0 {
+                    usleep(20_000);
+                }
+                std::hint::spin_loop();
+            }
+            assert_eq!(WHO.load(SeqCst), me, "round {i}");
+            if let Some(t) = t {
+                t.join().unwrap();
+            }
+        }
+        // blocked here: one of the others takes it
+        let mut set = [0u64; 16];
+        set[0] = 1 << (10 - 1);
+        WHO.store(0, SeqCst);
+        sigprocmask(0, &set, std::ptr::null_mut());
+        send();
+        while WHO.load(SeqCst) == 0 {
+            usleep(1000);
+        }
+        assert_ne!(WHO.load(SeqCst), me);
+        sigprocmask(1, &set, std::ptr::null_mut());
+        STOP.store(1, SeqCst);
+        idle.into_iter().for_each(|t| t.join().unwrap());
+    }
+}
+
+static NEW: AtomicI32 = AtomicI32::new(0);
+static LET_GO: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn new_thread() -> ! {
+    // raw calls only: it has no thread-local storage of its own
+    while LET_GO.load(SeqCst) == 0 {
+        std::hint::spin_loop();
+    }
+    // SAFETY: exit(2) of this thread.
+    unsafe { std::arch::asm!("syscall", in("rax") 60, in("rdi") 0, options(noreturn)) }
+}
+
+/// A thread is there as soon as clone returns: in /proc, and for tgkill, whose signal it
+/// gets however early it comes.
+fn threads_from_the_start() {
+    let mut stack = vec![0u8; 65536];
+    // SAFETY: a stack of its own that outlives the thread (joined by its cleared tid);
+    // the thread and the handler make no libc calls but gettid.
+    unsafe {
+        handle(10, on_who, 0);
+        let top = ((stack.as_mut_ptr().add(65536 - 64)) as usize & !15) as *mut u8;
+        for i in 0..200 {
+            WHO.store(0, SeqCst);
+            LET_GO.store(0, SeqCst);
+            NEW.store(-1, SeqCst);
+            // VM FS FILES SIGHAND THREAD SYSVSEM CHILD_CLEARTID
+            let flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x200000;
+            let t: i64; // (musl's clone makes no threads)
+            std::arch::asm!(
+                "syscall", "test eax, eax", "jnz 2f", "xor ebp, ebp", "call {f}", "2:",
+                f = in(reg) new_thread as extern "C" fn() -> !,
+                inout("rax") 56i64 => t, in("rdi") flags as i64, in("rsi") top, in("rdx") 0,
+                in("r10") NEW.as_ptr(), in("r8") 0, out("rcx") _, out("r11") _,
+            );
+            let t = t as i32;
+            assert!(t > 0);
+            assert_eq!(syscall(234, getpid() as i64, t as i64, 10i64), 0, "tgkill, round {i}");
+            assert!(std::fs::metadata(format!("/proc/self/task/{t}")).is_ok(), "task, round {i}");
+            let t0 = std::time::Instant::now();
+            while WHO.load(SeqCst) == 0 {
+                assert!(t0.elapsed().as_secs() < 5, "round {i}: the signal is lost");
+                std::hint::spin_loop();
+            }
+            assert_eq!(WHO.load(SeqCst), t);
+            LET_GO.store(1, SeqCst);
+            while NEW.load(SeqCst) != 0 {
+                syscall(202, NEW.as_ptr(), 0i64, -1i64, 0usize);
+            }
+        }
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("after-exec") {
+        let mut old = StackT { sp: std::ptr::null_mut(), flags: 0, size: 0 };
+        // SAFETY: plain libc calls with valid pointers.
+        unsafe {
+            assert_eq!(sigaltstack(std::ptr::null(), &mut old), 0);
+            handle(10, on_alt, 0x0800_0000); // SA_ONSTACK
+            assert_eq!(raise(10), 0);
+        }
+        // Rust's runtime may have made a stack of its own, but never the one from before
+        assert_ne!(old.size, BEFORE_EXEC);
+        return;
+    }
     // SAFETY (whole block): libc calls with valid arguments; single-threaded.
     unsafe {
         handle(10, on_usr, 0); // SIGUSR1
@@ -81,6 +214,10 @@ fn main() {
         assert_eq!(HITS.load(SeqCst), 1, "blocked");
         sigprocmask(1, &set, std::ptr::null_mut()); // SIG_UNBLOCK
         assert_eq!((HITS.load(SeqCst), LAST.load(SeqCst)), (2, 12), "delivered on unblock");
+
+        threads_from_the_start();
+        main_thread_first();
+        handle(10, on_usr, 0);
 
         // SIGCHLD when a forked child exits
         handle(17, on_chld, 0x1000_0000); // SA_RESTART
@@ -108,6 +245,19 @@ fn main() {
         let at = SP.load(SeqCst) as usize;
         assert!(at > low && at < low + 8192, "handler at {at:#x}, stack at {low:#x}");
         assert!(area[..8192].iter().all(|b| *b == 0x5a), "written below the alternate stack");
+
+        // execve forgets the alternate stack: its memory is gone
+        let pid = fork();
+        if pid == 0 {
+            let ss = StackT { sp: low as *mut u8, flags: 0, size: BEFORE_EXEC };
+            assert_eq!(sigaltstack(&ss, std::ptr::null_mut()), 0);
+            let argv = [c"signals".as_ptr().cast(), c"after-exec".as_ptr().cast(), std::ptr::null()];
+            execv(c"/proc/self/exe".as_ptr().cast(), argv.as_ptr());
+            _exit(100);
+        }
+        let mut st = -1;
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(st, 0, "signal stack after execve");
 
         // SIGSEGV handler on an alternate stack
         let stack = vec![0u8; 64 * 1024].leak();

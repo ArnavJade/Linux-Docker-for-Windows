@@ -9,6 +9,8 @@
   processes (-Serial: one after another). Dependent and timing-sensitive steps (bind
   mounts, limits, dockerd) stay together, in order, in shard 1.
   Verbose output goes to .harness/logs/; only summaries are printed.
+  With GATE_KEEP_GOING=1 (the "gate" workflow) a failed step does not end the run: all of
+  them are listed at the end, which is red all the same.
 #>
 param([switch]$Setup, [switch]$Quick, [int]$Stage = -1, [switch]$Serial, [string]$Shard = '')
 $ErrorActionPreference = 'Stop'
@@ -25,7 +27,7 @@ if ($Setup) { Write-Host 'setup ok'; exit 0 }
 $Shards = 3
 if ($Stage -ge 1 -and -not $Serial -and -not $Shard) {
   $self = "-NoProfile -File `"$PSCommandPath`" -Stage $Stage -Shard"
-  $bad = 0
+  $bad = $red = 0
   foreach ($group in @('prep'), @(1..$Shards)) {
     $ps = @(foreach ($g in $group) {
         $p = Start-Process powershell -ArgumentList "$self $g" -PassThru -NoNewWindow -RedirectStandardOutput ".harness/logs/shard-$g.txt"
@@ -35,12 +37,19 @@ if ($Stage -ge 1 -and -not $Serial -and -not $Shard) {
     $ps | Wait-Process
     foreach ($g in $group) { Get-Content ".harness/logs/shard-$g.txt" | Write-Host }
     $bad = @($ps | Where-Object { $_.ExitCode -ne 0 }).Count
-    if ($bad) { exit 1 }
+    if ($bad -and -not ($env:GATE_KEEP_GOING -and (Test-Path target/release/winlinux.exe))) { exit 1 }
+    $red += $bad
   }
+  if ($red) { exit 1 }
   Write-Host 'ALL GREEN'
   exit 0
 }
 $script:stepNo = 0
+$script:failed = @()
+function Stop-Gate($name) {
+  $script:failed += $name
+  if (-not $env:GATE_KEEP_GOING -or $name -like 'build-*') { exit 1 }
+}
 # Does this process skip step $name? (never without -Shard)
 function Test-Skip($name) {
   if (-not $Shard) { return $false }
@@ -59,13 +68,15 @@ function Invoke-Step($name, [scriptblock]$cmd) {
 function Invoke-Always($name, [scriptblock]$cmd) {
   $log = ".harness/logs/$name.log"
   $ErrorActionPreference = 'Continue' # PS 5.1 turns native stderr into errors; judge by exit code
+  $global:LASTEXITCODE = 0 # not that of the step before
   $sw = [Diagnostics.Stopwatch]::StartNew()
   & $cmd *> $log
   $code = $LASTEXITCODE
   if ($code -ne 0) {
     Write-Host "FAIL $name (exit $code) -- see $log; first errors:"
     Select-String -Path $log -Pattern '^(error|warning: unused|FAILED|panicked|test .* FAILED)' | Select-Object -First 20 | ForEach-Object { Write-Host "  $($_.Line)" }
-    exit 1
+    Stop-Gate $name
+    return
   }
   Write-Host ("ok   {0} ({1:n1}s)" -f $name, $sw.Elapsed.TotalSeconds)
 }
@@ -73,10 +84,12 @@ function Invoke-Always($name, [scriptblock]$cmd) {
 # Step whose log must also contain $pattern (regex) -- for real-image behaviour checks.
 function Invoke-Expect($name, $pattern, [scriptblock]$cmd) {
   if (Test-Skip $name) { return }
+  $before = $script:failed.Count
   Invoke-Always $name $cmd
+  if ($script:failed.Count -ne $before) { return }
   if (-not (Select-String -Path ".harness/logs/$name.log" -Pattern $pattern -Quiet)) {
     Write-Host "FAIL $name -- output lacks /$pattern/ (see .harness/logs/$name.log)"
-    exit 1
+    Stop-Gate $name
   }
 }
 
@@ -113,7 +126,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-debian-pipeline' '^there$' { & $wl run debian:bookworm-slim bash -c 'echo hello-world | sed s/world/there/ | cut -d- -f2 | cat' }
     Invoke-Expect 's3-sigpipe' '^y$' { & $wl run alpine:3.20 sh -c 'yes | head -1' }
     Invoke-Expect 's3-net-fixture' '^net OK$' { & $wl run --host-elf target/fixtures/net alpine:3.20 }
-    Invoke-Expect 's3-sockets-fixture' '^sockets OK$' { & $wl run --host-elf target/fixtures/sockets alpine:3.20 }
+    Invoke-Expect 's3-sockets-fixture' '^sockets OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/sockets alpine:3.20 }
+    Invoke-Expect 's3-inet-fixture' '^inet OK$' { & $wl run --host-elf target/fixtures/inet alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
     # madvise/mprotect/mincore/mlock/msync semantics (D-G3..D-G11)
@@ -128,7 +142,14 @@ if ($Stage -ge 0) {
     # wait/auto-reap/pgrp selectors, signal right after fork, init survives kill -9, FIN at exit
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }
     # zombies and S state in /proc, subreaper/orphans, CLONE_PARENT, kill permissions
-    Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --host-elf target/fixtures/procs alpine:3.20 }
+    Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/procs alpine:3.20 }
+    # faults and signals on small stacks (Go) write nothing below the stack pointer
+    Invoke-Expect 's3-gostack-fixture' '^gostack OK$' { & $wl run --host-elf target/fixtures/gostack alpine:3.20 }
+    # a used-up stack still reaches the SIGSEGV handler on the alternate stack
+    Invoke-Expect 's3-overflow-fixture' '^overflow OK$' { & $wl run --host-elf target/fixtures/overflow alpine:3.20 }
+    Invoke-Expect 's3-vdso-fixture' '^vdso OK$' { & $wl run --host-elf target/fixtures/vdso alpine:3.20 }
+    # raw syscall instructions in code that the program writes itself (mem/jit.rs)
+    Invoke-Expect 's3-jit-fixture' '^jit OK$' { & $wl run --host-elf target/fixtures/jit alpine:3.20 }
     # core-dump bit, SIGSEGV for an unwritable frame, queued signals and argument checks
     Invoke-Expect 's3-sigerrs-fixture' '^sigerrs OK$' { & $wl run --host-elf target/fixtures/sigerrs alpine:3.20 }
     # job control: SIGSTOP/SIGCONT, wait4 WUNTRACED/WCONTINUED, SIGTERM held while stopped
@@ -136,9 +157,10 @@ if ($Stage -ge 0) {
     # software ptys (E1): ldisc, ctty, ^C/SIGWINCH/SIGHUP, EIO
     Invoke-Expect 's3-pty-fixture' '^pty OK$' { & $wl run --host-elf target/fixtures/pty alpine:3.20 }
     # seccomp filters (D99): nnp/EACCES, ERRNO, TRAP siginfo, KILL_PROCESS, fork inheritance, strict
-    Invoke-Expect 's3-seccomp-fixture' '^seccomp OK$' { & $wl run --host-elf target/fixtures/seccomp alpine:3.20 }
+    Invoke-Expect 's3-seccomp-fixture' '^seccomp OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/seccomp alpine:3.20 }
     Invoke-Expect 's3-splice-fixture' '^splice OK$' { & $wl run --host-elf target/fixtures/splice alpine:3.20 }
-    Invoke-Expect 's3-fileops-fixture' '^fileops OK$' { & $wl run --host-elf target/fixtures/fileops alpine:3.20 }
+    Invoke-Expect 's3-fileops-fixture' '^fileops OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/fileops alpine:3.20 }
+    Invoke-Expect 's3-fsem-fixture' '^fsem OK$' { & $wl run --host-elf target/fixtures/fsem alpine:3.20 }
     Invoke-Expect 's3-memfd-fixture' '^memfd OK$' { & $wl run --host-elf target/fixtures/memfd alpine:3.20 }
     # MariaDB 11: entrypoint init (temp server), InnoDB redo log via MAP_SHARED_VALIDATE mmap, gosu
     Invoke-Step 'pull-mariadb' { & $wl pull mariadb:11 }
@@ -152,9 +174,13 @@ if ($Stage -ge 0) {
     # chroot(2): absolute paths, .. and symlinks stay inside; inherited by fork
     Invoke-Expect 's3-chroot-fixture' '^chroot OK$' { & $wl run --host-elf target/fixtures/chroot alpine:3.20 }
     Invoke-Expect 's3-perm-fixture' '^perm OK$' { & $wl run --host-elf target/fixtures/perm alpine:3.20 }
+    # --cap-drop / --cap-add as in docker: the sets of root and what hangs on them
+    Invoke-Expect 's3-cap-options' '^0000000000000001-chowned-denied$' { & $wl run --cap-drop ALL --cap-add CHOWN alpine:3.20 sh -c 'printf %s- $(awk ''/CapEff/ {print $2}'' /proc/self/status); touch /tmp/a; chown 5:5 /tmp/a && printf chowned-; chmod 0 /tmp/a 2>/dev/null || echo denied' }
+    # what Docker's default seccomp profile refuses (the fixtures above that call such run without it)
+    Invoke-Expect 's3-seccomp-profile' '^conform OK$' { & $wl run --host-elf target/fixtures/conform alpine:3.20 /conform profile }
     Invoke-Expect 's3-dac-nobody' '^denied-denied-ok$' { & $wl run --user nobody alpine:3.20 sh -c 'cat /etc/shadow 2>/dev/null || printf denied-; touch /x 2>/dev/null || printf denied-; touch /tmp/y && echo ok' }
     # pidfd_open/send_signal/waitid(P_PIDFD), clone3 thread + fork + CLONE_PIDFD (B7/B8)
-    Invoke-Expect 's3-pidfd-fixture' '^pidfd OK$' { & $wl run --host-elf target/fixtures/pidfd alpine:3.20 }
+    Invoke-Expect 's3-pidfd-fixture' '^pidfd OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/pidfd alpine:3.20 }
     # shared memory at any page, files that change size under a mapping, mlock, mseal (D1, D2)
     Invoke-Expect 's3-mapping-fixture' '^mapping OK$' { & $wl run --host-elf target/fixtures/mapping alpine:3.20 }
     # SysV semaphores and message queues; shared memory outlives its creator (A15)
@@ -167,6 +193,11 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-stop-term-cont' '^T-alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 5 & p=$!; sleep 0.3; kill -STOP $p; sleep 0.3; read x y s z < /proc/$p/stat; kill -TERM $p; sleep 0.3; kill -0 $p && a=alive; kill -CONT $p; wait $p; echo $s-$a-$?' }
     Invoke-Expect 's3-rlimits-fixture' '^rlimits OK$' { & $wl run --host-elf target/fixtures/rlimits alpine:3.20 }
     Invoke-Expect 's3-futex-ops-fixture' '^futex_ops OK$' { & $wl run --host-elf target/fixtures/futex_ops alpine:3.20 }
+    # flags, errors and order of checks in open/exec/clone/futex/wait/mmap, fault siginfo
+    Invoke-Expect 's3-conform-fixture' '^conform OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/conform alpine:3.20 }
+    Invoke-Expect 's3-ptrace-fixture' '^ptrace OK$' { & $wl run --host-elf target/fixtures/ptrace alpine:3.20 }
+    # D159: processes reach each other's memory by asking, forks send theirs through a section
+    Invoke-Expect 's3-crossmem-fixture' '^crossmem OK$' { & $wl run --host-elf target/fixtures/crossmem alpine:3.20 }
     Invoke-Expect 's3-fdident-fixture' '^fdident OK$' { & $wl run --host-elf target/fixtures/fdident alpine:3.20 }
     Invoke-Expect 's3-inotify-fixture' '^inotify OK$' { & $wl run --host-elf target/fixtures/inotify alpine:3.20 }
     Invoke-Expect 's3-inotifyd' '^n\s/tmp/w\shello$' { & $wl run alpine:3.20 sh -c 'mkdir -p /tmp/w; inotifyd - /tmp/w:n > /tmp/out & sleep 1; touch /tmp/w/hello; sleep 1; cat /tmp/out; kill %1' }
@@ -249,13 +280,19 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     # Stage 3 exit gate: initdb, postmaster, SQL over TCP + AF_UNIX, clean SIGTERM shutdown.
     Invoke-Expect 's3-postgres' '^42-500500-down$' { & $wl run postgres:16-alpine sh -c 'su postgres -c ''initdb -D /tmp/pg'' >/dev/null 2>&1; su postgres -c ''postgres -D /tmp/pg -c listen_addresses=127.0.0.1 -p 15432'' >>/tmp/pg.log 2>&1 & sleep 6; a=$(psql -U postgres -h 127.0.0.1 -p 15432 -tAc ''select 40+2''); b=$(psql -U postgres -h /var/run/postgresql -p 15432 -tAc ''create table t(a int); insert into t select generate_series(1,1000); select sum(a) from t'' | tail -1); kill -TERM $(head -1 /tmp/pg/postmaster.pid); sleep 4; grep -q ''system is shut down'' /tmp/pg.log && ! pgrep postgres >/dev/null && echo $a-$b-down' }
     Invoke-Step 'pull-node' { & $wl pull node:22-alpine }
+    Invoke-Step 'pull-rust' { & $wl pull rust:1-alpine }
     # /dev is a writable tmpfs-like dir with the synthetic device nodes overlaid
     Invoke-Expect 's3-dev-writable' '^ok-6-0$' { & $wl run alpine:3.20 sh -c 'touch /dev/foo && mkdir /dev/d && ln -s /proc/self/fd /dev/fd2 && mkfifo /dev/p && test -p /dev/p && ls /dev/fd2/ >/dev/null && ! touch /dev/null/x 2>/dev/null && ! ln -s x /dev/null 2>/dev/null && rm /dev/foo && mv /dev/p /dev/q && echo x > /dev/null && n=$(ls /dev | grep -cx -e null -e foo -e d -e fd2 -e q -e shm -e pts) && echo ok-$n-$(wc -c < /dev/null | tr -d '' '')' }
     Invoke-Expect 's3-dev-syslog' '^1$' { & $wl run alpine:3.20 sh -c 'syslogd -n -O /tmp/messages >/dev/null 2>&1 & sleep 1; logger hello-dev-log; sleep 1; grep -c hello-dev-log /tmp/messages' }
     Invoke-Expect 's3-node-hello' '^42 v22' { & $wl run node:22-alpine node -e 'console.log(6*7, process.version)' }
     Invoke-Expect 's3-node-http-loopback' '^got hi$' { & $wl run node:22-alpine node -e 'const h=require(`http`);const s=h.createServer((q,r)=>r.end(`hi`)).listen(0,()=>h.get(`http://127.0.0.1:`+s.address().port,r=>{r.on(`data`,d=>{console.log(`got `+d);s.close()})}))' }
     # netlink (S3-02): getifaddrs via RTM_GETLINK/GETADDR dumps
+    # a large program is shown from the image file: mapped, written to, forked, debugged (D151)
+    Invoke-Expect 's3-bigfile-fixture' '^bigfile OK$' { & $wl run -v "$PWD/target/fixtures:/fx" --entrypoint /fx/bigfile node:22-alpine /usr/local/bin/node }
+    Invoke-Expect 's3-big-library' '^sum 385$' { & $wl run -v "$PWD/tests/fixtures:/t:ro" --entrypoint sh rust:1-alpine /t/biglib.sh }
     Invoke-Expect 's3-node-ifaces' '^lo 127\.0\.0\.1$' { & $wl run node:22-alpine node -e 'const o=require(`os`).networkInterfaces();console.log(`lo`,o.lo[0].address)' }
+    # stdin redirected from a file is a pipe for the guest: watched with epoll, read without waiting
+    Invoke-Expect 's3-node-stdin-file' '^from a file$' { cmd /c "`"$wl`" run -i node:22-alpine node - < tests\fixtures\stdin.js" }
     Invoke-Expect 's3-node-child' '^exit 4$' { & $wl run node:22-alpine node -e 'require(`child_process`).spawn(`sh`,[`-c`,`exit 4`]).on(`exit`,x=>console.log(`exit`,x))' }
     # host bind mounts (C4, -v HOST:GUEST[:ro]): the guest reads/writes/renames/unlinks in a host dir
     $bm = Join-Path $root '.harness/tmp/bind'
@@ -280,7 +317,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     # S4-01: resource limits via the container job object (--memory/--cpus/--pids-limit)
     Invoke-Expect 's4-cgroup-limits' '^134217728 5 50000 100000$' { & $wl run --memory=128m --pids-limit 5 --cpus 0.5 alpine:3.20 sh -c 'cd /sys/fs/cgroup; echo $(cat memory.max) $(cat pids.max) $(cat cpu.max)' }
     Invoke-Expect 's4-cgroup-unlimited' '^max max max 100000$' { & $wl run alpine:3.20 sh -c 'cd /sys/fs/cgroup; echo $(cat memory.max) $(cat pids.max) $(cat cpu.max)' }
-    Invoke-Expect 's4-mem-limit' '^50ok MemoryError$' { & $wl run --memory=128m python:3.12-alpine python3 -c 'b=bytearray(50*2**20); print(''50ok'',end='' ''); exec(''try:\n bytearray(300*2**20); print(\''touched\'')\nexcept MemoryError: print(\''MemoryError\'')'')' }
+    Invoke-Expect 's4-mem-limit' '^50ok MemoryError 9 9$' { & $wl run --memory=128m -v ('{0}:/t:ro' -f (Join-Path $root 'tests/fixtures')) python:3.12-alpine python3 /t/oom.py }
     Invoke-Expect 's4-pids-limit' "can't fork|Resource temporarily unavailable" { & $wl run --pids-limit 5 alpine:3.20 sh -c 'sh -c \"for i in 1 2 3 4 5 6 7 8; do sleep 2 & done; wait\"; true' }
     # cpu cap: informational only (timing-sensitive), never fails the gate
     Invoke-Step 's4-cpu-cap-info' { $t = Measure-Command { & $wl run --cpus 0.5 alpine:3.20 sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done' }; $t2 = Measure-Command { & $wl run alpine:3.20 sh -c 'i=0; while [ $i -lt 300000 ]; do i=$((i+1)); done' }; "cpus=0.5: {0:n1}s unlimited: {1:n1}s" -f $t.TotalSeconds, $t2.TotalSeconds }
@@ -435,4 +472,11 @@ volumes: {data: {}}
     } finally { Stop-Process -Id $dp.Id -Force -ErrorAction SilentlyContinue }
   }
 }
+# linux/arm64: the interpreter (engine-cpu/src/a64)
+if ($Stage -ge 6) {
+  Invoke-Step 'pull-alpine-arm64' { & $wl pull --platform linux/arm64 alpine:3.20 }
+  Invoke-Expect 's6-arm64-uname' '^aarch64$' { & $wl run --platform linux/arm64 alpine:3.20 uname -m }
+  Invoke-Expect 's6-arm64-fork-pipe' '^9$' { & $wl run --platform linux/arm64 alpine:3.20 sh -c 'for i in $(seq 9); do (echo $i | sort) & done | wc -l' }
+}
+if ($script:failed) { Write-Host "$($script:failed.Count) failed: $($script:failed)"; exit 1 }
 Write-Host $(if ($Shard) { "shard $Shard ok" } else { 'ALL GREEN' })

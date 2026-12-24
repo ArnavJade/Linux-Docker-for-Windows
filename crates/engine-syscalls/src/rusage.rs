@@ -3,7 +3,9 @@
 //! child while its process handle is still open; wait4 reads it back via `last_reaped`.
 //! shortcut: a child's own waited-for descendants are not folded into its times
 //! (Windows has no cutime), until the B2 child table carries child rusage back.
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use engine_vfs::peer;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Threading::*;
 
@@ -62,19 +64,9 @@ pub fn mem_of(winpid: u32) -> (u64, u64, u64) {
         // SAFETY: pseudo-handle of this process.
         mem(unsafe { GetCurrentProcess() })
     } else {
-        // SAFETY: query-only handle, closed before return.
-        unsafe {
-            let h = OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                0,
-                winpid,
-            );
-            if h.is_null() {
-                return (0, 0, 0);
-            }
-            let m = mem(h);
-            CloseHandle(h);
-            m
+        match peer::open(winpid, peer::LOOK) {
+            Some(h) => mem(h.0),
+            None => return (0, 0, 0),
         }
     };
     (
@@ -111,14 +103,36 @@ pub fn rusage(who: i32) -> Option<Rusage> {
     Some(r)
 }
 
-/// CPU time (user + kernel) of this process, or of its thread with this handle.
-/// shortcut: in steps of the Windows clock tick (15.6 ms), until a program needs finer
-/// ones (QueryThreadCycleTime).
-pub fn cpu_time(thread: Option<HANDLE>) -> std::time::Duration {
-    // SAFETY: pseudo-handle of this process.
-    let h = thread.unwrap_or(unsafe { GetCurrentProcess() });
-    let (u, k) = cpu_times(h, thread.is_some());
-    std::time::Duration::from_nanos((u + k) * 100)
+/// CPU time (user + kernel) of this process, or of its thread with this handle. Counted in
+/// cycles: GetProcessTimes moves in steps of 15.6 ms, too coarse for a profiler's timers.
+pub fn cpu_time(thread: Option<HANDLE>) -> Duration {
+    let mut c = 0;
+    // SAFETY: a valid process or thread handle of the caller and a local out-pointer.
+    unsafe {
+        match thread {
+            Some(h) => QueryThreadCycleTime(h, &mut c),
+            None => QueryProcessCycleTime(GetCurrentProcess(), &mut c),
+        }
+    };
+    Duration::from_secs_f64(c as f64 / tsc_hz())
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
+    fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> i32;
+}
+
+/// Time stamp counter ticks in a second, the unit of the cycle counts; measured once.
+fn tsc_hz() -> f64 {
+    static HZ: std::sync::LazyLock<f64> = std::sync::LazyLock::new(|| {
+        // SAFETY: reads a counter.
+        let now = || unsafe { std::arch::x86_64::_rdtsc() };
+        let (t, c) = (Instant::now(), now());
+        while t.elapsed() < Duration::from_millis(2) {}
+        (now() - c) as f64 / t.elapsed().as_secs_f64()
+    });
+    *HZ
 }
 
 /// User + kernel CPU seconds of this process.

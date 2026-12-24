@@ -8,6 +8,7 @@ unsafe extern "C" {
     fn _exit(code: i32) -> !;
     fn kill(pid: i32, sig: i32) -> i32;
     fn pause() -> i32;
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     fn syscall(nr: i64, ...) -> i64;
     fn __errno_location() -> *mut i32;
 }
@@ -111,6 +112,9 @@ fn semaphores() {
     assert_eq!(semctl(id, 3, 12, 0), -EINVAL);
     let mut ds = [0u64; 13];
     assert_eq!(semctl(id, 0, STAT, ds.as_mut_ptr() as i64), 0);
+    // SEM_STAT, SEM_STAT_ANY take an index, and an id works as one
+    let at = ds.as_mut_ptr() as i64;
+    assert_eq!((semctl(id, 0, 18, at), semctl(id, 0, 20, at)), (id, id));
     assert_eq!((ds[0] as u32, ds[10]), (0x51, 3), "{ds:?}");
     assert_eq!(ds[2] >> 32 & 0o777, 0o600, "{ds:x?}");
 
@@ -223,6 +227,8 @@ fn messages() {
     std::thread::sleep(Duration::from_millis(30));
     let mut ds = [0u64; 15];
     assert_eq!(sys(71, [id, STAT, ds.as_mut_ptr() as i64, 0, 0]), 0);
+    let mut stat = |cmd| sys(71, [id, cmd, ds.as_mut_ptr() as i64, 0, 0]);
+    assert_eq!((stat(11), stat(13)), (id, id)); // MSG_STAT, MSG_STAT_ANY
     assert_eq!((ds[9], ds[10], ds[11]), (16005, 3, 16384), "{ds:?}");
     assert_eq!(rcv(id, 8192, 1, 0), Ok((1, big.to_vec())));
     assert_eq!(join(c), 0);
@@ -280,6 +286,9 @@ fn shared_memory() {
     let at = |addr: i64, flags: i64| sys(30, [id, addr, flags, 0, 0]);
     let dt = |addr: i64| sys(67, [addr, 0, 0, 0, 0]);
     assert_eq!(shm_stat(id), Ok((0o600, 5000, 0, 0)));
+    let mut d = [0u64; 14];
+    let mut stat = |cmd| sys(31, [id, cmd, d.as_mut_ptr() as i64, 0, 0]);
+    assert_eq!((stat(13), stat(15)), (id, id)); // SHM_STAT, SHM_STAT_ANY
     let a = at(0, 0);
     assert!(a > 0, "shmat {a}");
     // SAFETY: the segment just attached (two pages).
@@ -360,6 +369,48 @@ fn shared_memory() {
     assert_eq!(shm_stat(id), Err(-EINVAL));
 }
 
+extern "C" fn nothing(_: i32) {}
+
+/// A process is not shown asleep between kill() and the end of what the signal makes it do.
+fn wakes() {
+    const N: usize = 20;
+    let id = sys(29, [0, 4096, CREAT | 0o600, 0, 0]);
+    let asleep = |pid: i32| {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        s.rsplit_once(") ").unwrap().1.starts_with('S')
+    };
+    let kids: Vec<i32> = (0..N)
+        .map(|_| {
+            child(|| {
+                // SAFETY: the handler does nothing.
+                unsafe {
+                    signal(10, nothing);
+                    pause();
+                }
+                assert!(sys(30, [id, 0, 0, 0, 0]) > 0);
+                // SAFETY: as before.
+                unsafe { pause() };
+            })
+        })
+        .collect();
+    for want in [N as u64, 0] {
+        for &k in &kids {
+            until("asleep", || asleep(k));
+        }
+        for &k in &kids {
+            // SAFETY: a child that waits for it.
+            assert_eq!(unsafe { kill(k, 10) }, 0);
+            if want > 0 {
+                until("asleep again", || asleep(k));
+            } else {
+                assert_eq!(join(k), 0);
+            }
+        }
+        assert_eq!(nattch(id), want);
+    }
+    assert_eq!(sys(31, [id, RMID, 0, 0, 0]), 0);
+}
+
 fn main() {
     if let Some(id) = std::env::args().nth(1) {
         std::process::exit(nattch(id.parse().unwrap()) as i32);
@@ -369,6 +420,7 @@ fn main() {
     semaphores();
     messages();
     outlive();
+    wakes();
     let c = child(|| {
         semaphores();
         messages();

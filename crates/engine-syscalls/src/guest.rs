@@ -38,6 +38,20 @@ pub fn slice_mut(mem: &GuestMemory, addr: u64, len: usize) -> R<&mut [u8]> {
 // only to the OS (ReadFile/WriteFile/Winsock probe the buffer and fail cleanly);
 // everything host code reads or writes goes through `copy`/`fill`/`drain`.
 
+/// The bytes from `addr` on, `len` at most, that `prot` allows: a transfer stops where the
+/// buffer does. EFAULT if there is none.
+pub(crate) fn usable(mem: &GuestMemory, addr: u64, len: usize, prot: u32) -> R<usize> {
+    if len == 0 || mem.check(addr, len as u64, prot) {
+        return Ok(len);
+    }
+    let first = (4096 - (addr & 0xfff)) as usize;
+    let ok = (0..)
+        .map(|i| first + i * 4096)
+        .take_while(|&n| n < len && mem.check(addr, n as u64, prot))
+        .last();
+    ok.ok_or(EFAULT)
+}
+
 /// Longest bounce buffer of one `fill`/`drain` (a longer request is a short read/write).
 const BOUNCE: usize = 16 << 20;
 
@@ -50,7 +64,8 @@ pub fn copy(mem: &GuestMemory, addr: u64, len: usize) -> R<Vec<u8>> {
 
 /// A read into guest memory by `f`, which returns the byte count. `direct`: only the
 /// OS touches the buffer, so guest memory is passed through; otherwise `f` fills a
-/// host bounce buffer that is copied out fault-tolerantly.
+/// host bounce buffer that is copied out fault-tolerantly. A buffer that is only partly
+/// there is filled up to its hole.
 pub fn fill(
     mem: &GuestMemory,
     addr: u64,
@@ -58,10 +73,10 @@ pub fn fill(
     direct: bool,
     f: impl FnOnce(&mut [u8]) -> R<usize>,
 ) -> R<usize> {
+    let len = usable(mem, addr, len, PROT_WRITE)?; // EFAULT before any side effect
     if direct {
         return f(slice_mut(mem, addr, len)?);
     }
-    slice_mut(mem, addr, len)?; // EFAULT before any side effect (probe only)
     let mut b = vec![0u8; len.min(BOUNCE)];
     let n = f(&mut b)?;
     write(mem, addr, &b[..n.min(b.len())])?;
@@ -76,6 +91,7 @@ pub fn drain(
     direct: bool,
     f: impl FnOnce(&[u8]) -> R<usize>,
 ) -> R<usize> {
+    let len = usable(mem, addr, len, PROT_READ)?;
     if direct {
         return f(slice(mem, addr, len)?);
     }

@@ -33,6 +33,12 @@ fn text<E: ToString>(e: E) -> String {
     e.to_string()
 }
 
+/// The image architecture of a `--platform` value.
+pub fn arch(platform: &str) -> Res<&'static str> {
+    let arm = registry::on_platform("x", Some(platform))?.ends_with("#arm64");
+    Ok(if arm { "arm64" } else { "amd64" })
+}
+
 // ------------------------------------------------------------ image under construction
 
 /// An image being made: the state between two steps.
@@ -378,8 +384,8 @@ fn chown(ov: &Overlay, spec: &str) -> Res<(u32, u32)> {
         if let Ok(n) = s.parse() {
             return Ok(n);
         }
-        let data = found(ov, file).and_then(|n| ov.data_path(&n));
-        let text = data.and_then(|p| fs::read(p).ok()).unwrap_or_default();
+        let data = found(ov, file).and_then(|n| ov.read_data(&n).ok());
+        let text = data.unwrap_or_default();
         let text = String::from_utf8_lossy(&text);
         let line = text.lines().find(|l| l.split(':').next() == Some(s));
         line.and_then(|l| l.split(':').nth(2)?.parse().ok())
@@ -511,6 +517,8 @@ pub struct Job<'a> {
     pub args: BTreeMap<String, String>,
     pub labels: Value,
     pub network: &'a str,
+    /// `--platform`; "" is the host's.
+    pub platform: &'a str,
     /// `--add-host`: NAME:ADDRESS
     pub hosts: Vec<String>,
     pub tags: &'a [&'a str],
@@ -533,6 +541,7 @@ pub fn make(
         hits: job.cache,
         ctx: job.ctx,
         build_args: job.args,
+        platform: job.platform.to_string(),
         network: job.network.to_string(),
         hosts: job.hosts,
         stages: vec![],
@@ -549,10 +558,9 @@ pub fn make(
 pub fn text_file(ctx: &Unpacked, path: &str) -> io::Result<Option<String>> {
     let node = found(ctx.overlay(), path).filter(|n| n.inode.is_reg());
     let Some(node) = node else { return Ok(None) };
-    Ok(Some(match ctx.overlay().data_path(&node) {
-        Some(p) => String::from_utf8_lossy(&fs::read(p)?).into_owned(),
-        None => String::new(),
-    }))
+    let data = ctx.overlay().read_data(&node);
+    let data = data.map_err(|e| io::Error::other(format!("errno {e}")))?;
+    Ok(Some(String::from_utf8_lossy(&data).into_owned()))
 }
 
 struct Builder<'a> {
@@ -563,6 +571,8 @@ struct Builder<'a> {
     hits: bool,
     ctx: Unpacked,
     build_args: BTreeMap<String, String>,
+    /// `--platform`; "" is the host's.
+    platform: String,
     network: String,
     hosts: Vec<String>,
     /// Finished stages: name and image.
@@ -588,9 +598,12 @@ impl Builder<'_> {
         Ok(name)
     }
 
-    fn base(&mut self, name: &str, pull: bool, esc: char) -> Res<Img> {
+    fn base(&mut self, name: &str, pull: bool, esc: char, platform: &str) -> Res<Img> {
+        let arch = arch(platform)?;
         if name == "scratch" {
-            return Ok(Img::scratch(esc));
+            let mut img = Img::scratch(esc);
+            img.cfg["architecture"] = json!(arch);
+            return Ok(img);
         }
         let mut stages = self.stages.iter().rev();
         if let Some((_, i)) = stages.find(|(n, _)| n.eq_ignore_ascii_case(name)) {
@@ -600,23 +613,27 @@ impl Builder<'_> {
                 ..i.clone()
             });
         }
-        if let Some(r) = find_image(self.d, name).filter(|_| !pull) {
+        // the name the image of this platform is stored under
+        let full = registry::on_platform(name, Some(platform))?;
+        if let Some(r) = find_image(self.d, &full).filter(|_| !pull) {
             return Ok(Img::of(&r, esc));
         }
         (self.out)(Say::Log(format!("Pulling {name}\n").as_bytes()))?;
-        let r = registry::pull(&self.d.store, name, self.auth, &mut |_| {}).map_err(text)?;
+        let r = registry::pull(&self.d.store, &full, self.auth, &mut |_| {}).map_err(text)?;
         Ok(Img::of(&r, esc))
     }
 
     /// Runs the Dockerfile `src`; returns the final image.
     fn run(&mut self, src: &str, target: &str, pull: bool, labels: &Value) -> Res<Value> {
         let (instrs, esc) = parse(src).map_err(|e| format!("dockerfile parse error: {e}"))?;
+        let arch = arch(&self.platform)?;
+        let target_platform = format!("linux/{arch}");
         let mut globals: BTreeMap<String, String> = [
-            ("TARGETPLATFORM", "linux/amd64"),
+            ("TARGETPLATFORM", target_platform.as_str()),
             ("BUILDPLATFORM", "linux/amd64"),
             ("TARGETOS", "linux"),
             ("BUILDOS", "linux"),
-            ("TARGETARCH", "amd64"),
+            ("TARGETARCH", arch),
             ("BUILDARCH", "amd64"),
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -643,7 +660,11 @@ impl Builder<'_> {
                     [_, a, n] if a.eq_ignore_ascii_case("as") => n.clone(),
                     _ => return Err("FROM requires either one or three arguments".into()),
                 };
-                let mut img = self.base(&w[0], pull, esc)?;
+                let platform = match i.flags.iter().find(|(k, _)| k == "platform") {
+                    Some((_, v)) => words(v, esc, true, &|k| globals.get(k).cloned())?.concat(),
+                    None => self.platform.clone(),
+                };
+                let mut img = self.base(&w[0], pull, esc, &platform)?;
                 for t in strs(&img.cfg["config"]["OnBuild"]).iter().rev() {
                     todo.push_front((None, Instr::new(t)));
                 }
@@ -934,7 +955,7 @@ impl Builder<'_> {
         let nth = name.parse::<usize>().ok().and_then(|n| self.stages.get(n));
         match nth {
             Some((_, i)) => Ok(i.clone()),
-            None => self.base(name, false, esc),
+            None => self.base(name, false, esc, &self.platform.clone()),
         }
     }
 
@@ -1116,6 +1137,9 @@ pub fn build(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
         }
         Ok(_) => {}
     }
+    if let Err(e) = arch(q("platform")) {
+        return err(400, e);
+    }
     stream_head(conn.as_mut(), 200, "application/json")?;
     let args = obj("buildargs");
     let args = args.as_object().into_iter().flatten();
@@ -1151,6 +1175,7 @@ pub fn build(d: &Arc<Daemon>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
             .collect(),
         labels: obj("labels"),
         network: q("networkmode"),
+        platform: q("platform"),
         hosts: strs(&obj("extrahosts")),
         tags: &req.all("t"),
         auth: &|registry| {

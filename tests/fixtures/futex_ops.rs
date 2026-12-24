@@ -2,7 +2,8 @@
 // waits and wakes between processes (their latency and the counts they return),
 // PI ops with Linux TID-word semantics (FUTEX_WAITERS, OWNER_DIED, EDEADLK, ESRCH,
 // EPERM, ETIMEDOUT, handover) and a contended musl PTHREAD_PRIO_INHERIT mutex.
-// robust mutexes whose owner died (EOWNERDEAD). Prints "futex_ops OK".
+// robust mutexes whose owner died (EOWNERDEAD), exact counts and order of shared wake-ups,
+// of processes and of threads. Prints "futex_ops OK".
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ unsafe extern "C" {
     fn mmap(a: *mut u8, n: usize, prot: i32, fl: i32, fd: i32, off: i64) -> *mut u8;
     fn fork() -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
+    fn kill(pid: i32, sig: i32) -> i32;
     fn _exit(c: i32) -> !;
     fn pthread_mutexattr_init(a: *mut [u32; 2]) -> i32;
     fn pthread_mutexattr_setprotocol(a: *mut [u32; 2], p: i32) -> i32;
@@ -242,10 +244,125 @@ fn between_processes() {
     assert_eq!(shared(&m[1], WAKE, i32::MAX as u32, NT), 3);
     kids.into_iter().for_each(join);
     assert_eq!(shared(&m[1], WAKE, 1, NT), 0);
+    // CMP_REQUEUE: of three, one wakes and two move to the second word, still asleep
+    let kids: Vec<_> = (0..3)
+        .map(|_| {
+            spawn(&|| {
+                m[6].fetch_add(1, SeqCst);
+                let ts = Ts { sec: 10, nsec: 0 };
+                if shared(&m[4], WAIT, 0, &ts) != 0 {
+                    // SAFETY: the child gives up.
+                    unsafe { _exit(1) };
+                }
+            })
+        })
+        .collect();
+    until(|| m[6].load(SeqCst) == 3);
+    std::thread::sleep(Duration::from_millis(100));
+    // SAFETY: raw futex syscall on live words; val2 = 2, val3 = the value of the first.
+    let n = unsafe { syscall(SYS_FUTEX, m[4].as_ptr(), CMP_REQUEUE, 1u32, 2usize, m[5].as_ptr(), 0u32) };
+    assert_eq!(n, 3, "woken and requeued");
+    assert_eq!(shared(&m[4], WAKE, 10, NT), 0);
+    assert_eq!(shared(&m[5], WAKE, 10, NT), 2);
+    kids.into_iter().for_each(join);
     // a waiter that timed out is not counted
     let ts = Ts { sec: 0, nsec: 20_000_000 };
     assert_eq!(shared(&m[3], WAIT, 0, &ts), -1);
     assert_eq!(shared(&m[3], WAKE, 1, NT), 0);
+}
+
+/// Shared words: FUTEX_WAKE wakes as many as it was told to, the first to come first, and
+/// tells how many. Programs that wait for others that way (LTP) add the answers up.
+fn exact_counts() {
+    // SAFETY: fresh MAP_SHARED | MAP_ANONYMOUS pages, used through atomics only.
+    let page = || unsafe { &*(mmap(std::ptr::null_mut(), 4096, 3, 0x21, -1, 0) as *const [AtomicU32; 64]) };
+    let (m, other): (&'static [AtomicU32; 64], &'static [AtomicU32; 64]) = (page(), page());
+    // m[1]: how many wait or are about to; m[2 + i]: child i was woken
+    let kids: Vec<i32> = (0..5usize)
+        .map(|i| {
+            // SAFETY: the child waits, tells and exits.
+            let pid = unsafe { fork() };
+            if pid == 0 {
+                m[1].fetch_add(1, SeqCst);
+                let ts = Ts { sec: 20, nsec: 0 };
+                // FUTEX_WAIT_BITSET (absolute, so no timeout) for the last, bit 1
+                let r = match i {
+                    4 => unsafe { syscall(SYS_FUTEX, m[0].as_ptr(), 9i64, 0u32, NT, NW, 2u32) },
+                    _ => shared(&m[0], WAIT, 0, &ts),
+                };
+                m[2 + i].store(1, SeqCst);
+                // SAFETY: plain exit.
+                unsafe { _exit((r != 0) as i32) };
+            }
+            until(|| m[1].load(SeqCst) == i as u32 + 1);
+            std::thread::sleep(Duration::from_millis(50)); // asleep: the next one is behind it
+            pid
+        })
+        .collect();
+    let woken = || (0..5).map(|i| m[2 + i].load(SeqCst)).collect::<Vec<_>>();
+    let settle = || std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(shared(&other[0], WAKE, 9, NT), 0, "another mapping, the same offset");
+    let bits = |b: u32| unsafe { syscall(SYS_FUTEX, m[0].as_ptr(), 10i64, 9u32, NT, NW, b) };
+    let op = |cmparg: u32| unsafe {
+        // *m[10] |= 0; wake 1 of m[11], and if the old value was `cmparg` 1 of m[0]
+        syscall(SYS_FUTEX, m[11].as_ptr(), WAKE_OP, 1u32, 1usize, m[10].as_ptr(), 2 << 28 | cmparg)
+    };
+    assert_eq!(op(1), 0);
+    settle();
+    assert_eq!(woken(), [0; 5]);
+    assert_eq!(shared(&m[0], WAKE, 1, NT), 1);
+    settle();
+    assert_eq!(woken(), [1, 0, 0, 0, 0]);
+    assert_eq!(shared(&m[0], WAKE, 2, NT), 2);
+    settle();
+    assert_eq!(woken(), [1, 1, 1, 0, 0]);
+    assert_eq!(bits(4), 1, "the one that waits for any bit");
+    settle();
+    assert_eq!(woken(), [1, 1, 1, 1, 0]);
+    assert_eq!((bits(4), bits(3), bits(3)), (0, 1, 0));
+    for pid in kids {
+        let mut st = -1;
+        // SAFETY: waits for our own child.
+        assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+        assert_eq!(st, 0);
+    }
+    // threads of one process: each round wakes until all were counted, and none is left over
+    const THREADS: u32 = 4;
+    for round in 0..300u32 {
+        let w = &m[20];
+        let all: Vec<_> = (0..THREADS)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let ts = Ts { sec: 10, nsec: 0 };
+                    shared(w, WAIT, 0, &ts)
+                })
+            })
+            .collect();
+        let (mut sum, end) = (0, std::time::Instant::now() + Duration::from_secs(10));
+        while sum < THREADS as i64 {
+            assert!(std::time::Instant::now() < end, "round {round}: {sum} counted");
+            sum += shared(w, WAKE, THREADS - sum as u32, NT);
+            std::thread::yield_now();
+        }
+        assert_eq!(sum, THREADS as i64);
+        assert!(all.into_iter().all(|t| t.join().unwrap() == 0), "round {round}");
+    }
+    // the robust list of another user's process is not to be seen
+    // SAFETY: the child drops its rights, asks for the list of init (us) and exits.
+    unsafe {
+        let me = std::process::id();
+        let pid = fork();
+        if pid == 0 {
+            let (mut head, mut len) = (0usize, 0usize);
+            let own = syscall(274, 0i64, &mut head, &mut len);
+            let ids = syscall(119, 1i64, 1i64, 1i64) | syscall(117, 1i64, 1i64, 1i64);
+            let r = syscall(274, me as i64, &mut head, &mut len);
+            _exit(!(own == 0 && ids == 0 && r == -1 && *__errno_location() == EPERM) as i32);
+        }
+        let mut st = -1;
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(st, 0, "get_robust_list");
+    }
 }
 
 /// Robust mutexes: the next one to lock learns that the owner died (EOWNERDEAD).
@@ -274,7 +391,6 @@ fn robust() {
     let held = unsafe { &*held };
     for pi in [0, 1] {
         // another process ends with two locks, while we wait
-        // (killed with SIGKILL is not tested: winlinux does not handle that)
         let m = page as *mut [u64; 5];
         let m2 = m.wrapping_add(1);
         new(m, pi);
@@ -325,12 +441,103 @@ fn robust() {
     }
 }
 
+/// A process that is killed lets go of its robust futexes: of every thread.
+fn killed() {
+    const EOWNERDEAD: i32 = 130;
+    // SAFETY: a new shared anonymous mapping of one page, used only here.
+    let page = unsafe { mmap(std::ptr::null_mut(), 4096, 3, 0x21, -1, 0) };
+    // SAFETY: zeroed, aligned, lives until the process ends.
+    let held = unsafe { &*(page.wrapping_add(2048) as *const AtomicU32) };
+    let m = page as *mut [u64; 5];
+    for (pi, sig) in [(0, 9), (1, 9), (0, 15), (1, 15)] {
+        // SAFETY: valid attribute and mutex storage.
+        unsafe {
+            let mut a = [0u32; 2];
+            assert_eq!(pthread_mutexattr_init(&mut a), 0);
+            assert_eq!(pthread_mutexattr_setrobust(&mut a, 1), 0);
+            assert_eq!(pthread_mutexattr_setpshared(&mut a, 1), 0);
+            assert_eq!(pthread_mutexattr_setprotocol(&mut a, pi), 0);
+            for i in 0..3 {
+                assert_eq!(pthread_mutex_init(m.add(i), &a), 0);
+            }
+        }
+        held.store(0, SeqCst);
+        // SAFETY: the child locks, starts one thread that locks too, and is killed.
+        let c = unsafe { fork() };
+        if c == 0 {
+            let at = m as usize;
+            std::thread::spawn(move || unsafe {
+                pthread_mutex_lock((at as *mut [u64; 5]).add(2));
+                held.fetch_add(1, SeqCst);
+                loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            });
+            unsafe {
+                pthread_mutex_lock(m);
+                pthread_mutex_lock(m.add(1));
+            }
+            until(|| held.load(SeqCst) == 1);
+            held.store(2, SeqCst);
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+        until(|| held.load(SeqCst) == 2);
+        // kill while we wait for the first lock
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: our own child.
+            assert_eq!(unsafe { kill(c, sig) }, 0);
+        });
+        for i in 0..3 {
+            // SAFETY: initialised mutexes in shared memory.
+            unsafe {
+                assert_eq!(pthread_mutex_lock(m.add(i)), EOWNERDEAD, "pi {pi} signal {sig} lock {i}");
+                assert_eq!(pthread_mutex_consistent(m.add(i)), 0);
+                assert_eq!(pthread_mutex_unlock(m.add(i)), 0);
+            }
+        }
+        killer.join().unwrap();
+        let mut st = 0;
+        // SAFETY: waits for our own child.
+        assert_eq!(unsafe { waitpid(c, &mut st, 0) }, c);
+        assert_eq!(st & 0x7f, sig);
+    }
+    // a PI lock without a robust list goes to the one who waits for it
+    let w = held;
+    w.store(0, SeqCst);
+    // SAFETY: the child takes the lock and is killed.
+    let c = unsafe { fork() };
+    if c == 0 {
+        shared(w, LOCK_PI, 0, NT);
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    }
+    until(|| w.load(SeqCst) == c as u32);
+    let killer = std::thread::spawn(move || {
+        until(|| w.load(SeqCst) & WAITERS != 0);
+        std::thread::sleep(Duration::from_millis(100));
+        // SAFETY: our own child.
+        assert_eq!(unsafe { kill(c, 9) }, 0);
+    });
+    assert_eq!(shared(w, LOCK_PI, 0, NT), 0);
+    assert_eq!(w.load(SeqCst) & !WAITERS, tid() | OWNER_DIED);
+    assert_eq!(shared(w, UNLOCK_PI, 0, NT), 0);
+    killer.join().unwrap();
+    // SAFETY: waits for our own child.
+    assert_eq!(unsafe { waitpid(c, std::ptr::null_mut(), 0) }, c);
+}
+
 fn main() {
     requeue_timeout();
     between_processes();
+    exact_counts();
     wake_op();
     pi_ops();
     pi_mutex();
     robust();
+    killed();
     println!("futex_ops OK");
 }

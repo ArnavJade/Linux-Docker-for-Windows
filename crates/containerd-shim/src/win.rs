@@ -40,13 +40,10 @@ pub fn keep_std_handles() {
 
 /// Ends process `pid`, which the caller knows to be one it started and has not closed yet.
 pub fn kill(pid: u32, code: u32) {
-    // SAFETY: plain Win32 calls; the handle is closed here.
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !h.is_null() {
-            TerminateProcess(h, code);
-            CloseHandle(h);
-        }
+    use engine_vfs::peer;
+    if let Some(h) = peer::open(pid, peer::END) {
+        // SAFETY: a live handle.
+        unsafe { TerminateProcess(h.0, code) };
     }
 }
 

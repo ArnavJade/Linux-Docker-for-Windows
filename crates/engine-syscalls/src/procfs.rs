@@ -114,13 +114,34 @@ fn sysctl(key: &str, hostname: &[u8]) -> Option<String> {
             "kernel/overflowuid" | "kernel/overflowgid" => "65534".into(),
             "kernel/shmmax" | "kernel/shmall" => crate::sysvshm::MAX.to_string(),
             "kernel/shmmni" => crate::sysvshm::SEGS.to_string(),
-            "kernel/sem" => "32000\t1024000000\t500\t32000".into(),
+            "kernel/sem" => format!(
+                "32000\t{}\t500\t{}",
+                crate::sysvipc::SEMS,
+                crate::sysvipc::SETS
+            ),
             "kernel/msgmax" => "8192".into(),
             "kernel/msgmnb" => "16384".into(),
-            "kernel/msgmni" => "32000".into(),
+            "kernel/msgmni" => crate::sysvipc::QUEUES.to_string(),
             "kernel/printk" => "4\t4\t1\t7".into(),
             "kernel/tainted" | "kernel/panic" => "0".into(),
             "kernel/core_pattern" => "core".into(),
+            "kernel/randomize_va_space" => "2".into(),
+            "kernel/perf_event_paranoid" => "4".into(),
+            "kernel/kptr_restrict" | "kernel/dmesg_restrict" => "1".into(),
+            "kernel/yama/ptrace_scope" => "1".into(),
+            "kernel/unprivileged_bpf_disabled" => "2".into(),
+            "kernel/sched_rt_period_us" => "1000000".into(),
+            "kernel/sched_rt_runtime_us" => "950000".into(),
+            "kernel/keys/maxkeys" => "200".into(),
+            "kernel/keys/maxbytes" => "20000".into(),
+            "user/max_user_namespaces" => "126877".into(),
+            "vm/mmap_min_addr" => "65536".into(),
+            "vm/nr_hugepages" => "0".into(),
+            "fs/suid_dumpable" => "0".into(),
+            "fs/protected_hardlinks" | "fs/protected_symlinks" => "1".into(),
+            "fs/protected_fifos" => "1".into(),
+            "fs/protected_regular" => "2".into(),
+            "fs/lease-break-time" => "45".into(),
             "kernel/random/uuid" => {
                 let mut b = [0u8; 16];
                 getrandom(&mut b);
@@ -149,6 +170,9 @@ fn sysctl(key: &str, hostname: &[u8]) -> Option<String> {
             "net/core/somaxconn" => "4096".into(),
             "net/core/rmem_max" | "net/core/wmem_max" => "212992".into(),
             "net/ipv4/ip_local_port_range" => "32768\t60999".into(),
+            // as Docker sets them: every port and ping are for everybody
+            "net/ipv4/ip_unprivileged_port_start" => "0".into(),
+            "net/ipv4/ping_group_range" => "0\t2147483647".into(),
             "net/ipv4/ip_forward" => "1".into(),
             "net/ipv4/tcp_syncookies" => "1".into(),
             "net/ipv4/tcp_fin_timeout" => "60".into(),
@@ -195,6 +219,25 @@ const SYSCTL_KEYS: &[&str] = &[
     "kernel/tainted",
     "kernel/panic",
     "kernel/core_pattern",
+    "kernel/randomize_va_space",
+    "kernel/perf_event_paranoid",
+    "kernel/kptr_restrict",
+    "kernel/dmesg_restrict",
+    "kernel/yama/ptrace_scope",
+    "kernel/unprivileged_bpf_disabled",
+    "kernel/sched_rt_period_us",
+    "kernel/sched_rt_runtime_us",
+    "kernel/keys/maxkeys",
+    "kernel/keys/maxbytes",
+    "user/max_user_namespaces",
+    "vm/mmap_min_addr",
+    "vm/nr_hugepages",
+    "fs/suid_dumpable",
+    "fs/protected_hardlinks",
+    "fs/protected_symlinks",
+    "fs/protected_fifos",
+    "fs/protected_regular",
+    "fs/lease-break-time",
     "kernel/random/uuid",
     "kernel/random/boot_id",
     "kernel/random/entropy_avail",
@@ -211,6 +254,8 @@ const SYSCTL_KEYS: &[&str] = &[
     "net/core/rmem_max",
     "net/core/wmem_max",
     "net/ipv4/ip_local_port_range",
+    "net/ipv4/ip_unprivileged_port_start",
+    "net/ipv4/ping_group_range",
     "net/ipv4/ip_forward",
     "net/ipv4/tcp_syncookies",
     "net/ipv4/tcp_fin_timeout",
@@ -243,9 +288,20 @@ pub fn sys(rest: &[&[u8]], hostname: &[u8]) -> Option<VNode> {
     if let Some(v) = sysctl(&key, hostname) {
         return Some(VNode::File(v.into_bytes()));
     }
-    let prefix = if key.is_empty() { key } else { key + "/" };
+    listing(&key, SYSCTL_KEYS.iter().copied())
+}
+
+/// The directory `key` of a tree given by the paths of its files.
+fn listing<'a>(key: &str, files: impl Iterator<Item = &'a str>) -> Option<VNode> {
+    let prefix = match key {
+        "" => String::new(),
+        k => format!("{k}/"),
+    };
     let mut names: Vec<(Vec<u8>, u8)> = Vec::new();
-    for k in SYSCTL_KEYS.iter().filter_map(|k| k.strip_prefix(&prefix)) {
+    for k in files.filter_map(|k| k.strip_prefix(&prefix)) {
+        if k.is_empty() {
+            return Some(VNode::Dir(names)); // "dir/": an empty directory
+        }
         let (name, t) = match k.split_once('/') {
             Some((d, _)) => (d, 4),
             None => (k, 8),
@@ -255,6 +311,176 @@ pub fn sys(rest: &[&[u8]], hostname: &[u8]) -> Option<VNode> {
         }
     }
     (!names.is_empty()).then_some(VNode::Dir(names))
+}
+
+/// CPUs as sysfs lists them: "0-3,8".
+fn cpu_list(cpus: &[usize]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut k = 0;
+    while k < cpus.len() {
+        let from = cpus[k];
+        while k + 1 < cpus.len() && cpus[k + 1] == cpus[k] + 1 {
+            k += 1;
+        }
+        out.push(match cpus[k] {
+            to if to == from => from.to_string(),
+            to => format!("{from}-{to}"),
+        });
+        k += 1;
+    }
+    out.join(",") + "\n"
+}
+
+/// CPUs of a machine with `n` as sysfs masks them: 32 bits a group, the highest first.
+fn cpu_mask(cpus: &[usize], n: usize) -> String {
+    let words: Vec<String> = (0..n.div_ceil(32))
+        .rev()
+        .map(|w| {
+            let bits = cpus.iter().filter(|&&c| c / 32 == w);
+            let width = if n >= 32 { 8 } else { n.div_ceil(4) };
+            format!("{:0width$x}", bits.fold(0u32, |m, c| m | 1 << (c % 32)))
+        })
+        .collect();
+    words.join(",") + "\n"
+}
+
+/// /sys but /sys/fs: CPUs, the memory node, huge pages and network interfaces, which C
+/// libraries, language runtimes and monitoring agents read.
+/// shortcut: one package and one node, no cache and no frequency directories.
+pub fn sysfs(rest: &[&[u8]]) -> Option<VNode> {
+    let key = rest
+        .iter()
+        .map(|c| String::from_utf8_lossy(c))
+        .collect::<Vec<_>>()
+        .join("/");
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let all: Vec<usize> = (0..n).collect();
+    let (list, mask) = (cpu_list(&all), cpu_mask(&all, n));
+    let mut f: Vec<(String, String)> = Vec::new();
+    let mut add = |k: String, v: &str| f.push((k, v.to_string()));
+    let cpu = "devices/system/cpu";
+    for (k, v) in [
+        ("online", &*list),
+        ("possible", &list),
+        ("present", &list),
+        ("offline", "\n"),
+        ("isolated", "\n"),
+        ("kernel_max", "8191\n"),
+    ] {
+        add(format!("{cpu}/{k}"), v);
+    }
+    let core_of = topology(n).1;
+    for (i, core) in core_of.iter().enumerate() {
+        let twins: Vec<usize> = all
+            .iter()
+            .copied()
+            .filter(|&c| core_of[c] == *core)
+            .collect();
+        let (tl, tm) = (cpu_list(&twins), cpu_mask(&twins, n));
+        if i > 0 {
+            add(format!("{cpu}/cpu{i}/online"), "1\n");
+        }
+        for (k, v) in [
+            ("core_id", &*format!("{core}\n")),
+            ("physical_package_id", "0\n"),
+            ("die_id", "0\n"),
+            ("core_cpus", &tm),
+            ("core_cpus_list", &tl),
+            ("thread_siblings", &tm),
+            ("thread_siblings_list", &tl),
+            ("core_siblings", &mask),
+            ("core_siblings_list", &list),
+            ("package_cpus", &mask),
+            ("package_cpus_list", &list),
+        ] {
+            add(format!("{cpu}/cpu{i}/topology/{k}"), v);
+        }
+    }
+    let node = "devices/system/node";
+    for k in [
+        "online",
+        "possible",
+        "has_cpu",
+        "has_memory",
+        "has_normal_memory",
+    ] {
+        add(format!("{node}/{k}"), "0\n");
+    }
+    let (total, _, free, ..) = crate::vfs::host_mem();
+    let used = total.saturating_sub(free);
+    let mem = format!(
+        "Node 0 MemTotal:       {:8} kB\nNode 0 MemFree:        {:8} kB\nNode 0 MemUsed:        {:8} kB\n",
+        total / 1024,
+        free / 1024,
+        used / 1024
+    );
+    for (k, v) in [
+        ("cpulist", &*list),
+        ("cpumap", &mask),
+        ("distance", "10\n"),
+        ("meminfo", &mem),
+    ] {
+        add(format!("{node}/node0/{k}"), v);
+    }
+    for dir in [
+        "block/",
+        "class/block/",
+        "dev/block/",
+        "dev/char/",
+        "module/",
+    ] {
+        add(dir.into(), "");
+    }
+    let huge = "kernel/mm/transparent_hugepage";
+    for (k, v) in [
+        ("enabled", "always madvise [never]\n"),
+        ("defrag", "always defer defer+madvise madvise [never]\n"),
+        ("hpage_pmd_size", "2097152\n"),
+    ] {
+        add(format!("{huge}/{k}"), v);
+    }
+    if key.is_empty() || key.starts_with("class") {
+        for i in crate::netlink::ifaces() {
+            let mac: Vec<String> = match i.mac.is_empty() {
+                true => vec!["00".into(); 6],
+                false => i.mac.iter().map(|b| format!("{b:02x}")).collect(),
+            };
+            let up = if i.loopback { "unknown\n" } else { "up\n" };
+            for (k, v) in [
+                ("address", &*format!("{}\n", mac.join(":"))),
+                ("carrier", "1\n"),
+                ("flags", &format!("{:#x}\n", i.flags & 0xffff)),
+                ("ifindex", &format!("{}\n", i.index)),
+                ("mtu", &format!("{}\n", i.mtu)),
+                ("operstate", up),
+                ("type", if i.loopback { "772\n" } else { "1\n" }),
+            ] {
+                add(format!("class/net/{}/{k}", i.name), v);
+            }
+        }
+    }
+    if let Some((_, v)) = f.iter().find(|(k, _)| *k == key) {
+        return Some(VNode::File(v.clone().into_bytes()));
+    }
+    listing(&key, f.iter().map(|(k, _)| k.as_str()))
+}
+
+/// Files of /proc itself that never change here.
+pub fn fixed(name: &[u8]) -> Option<&'static str> {
+    Some(match name {
+        b"cmdline" => "BOOT_IMAGE=/boot/vmlinuz root=/dev/sda1 ro quiet\n",
+        b"devices" => {
+            "Character devices:\n  1 mem\n  5 /dev/tty\n  5 /dev/console\n  5 /dev/ptmx\n\
+             136 pts\n\nBlock devices:\n  8 sd\n"
+        }
+        b"diskstats" | b"locks" | b"misc" | b"modules" => "",
+        b"partitions" => "major minor  #blocks  name\n\n",
+        b"swaps" => "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n",
+        b"vmstat" => {
+            "pgpgin 0\npgpgout 0\npswpin 0\npswpout 0\npgfault 0\npgmajfault 0\noom_kill 0\n"
+        }
+        _ => return None,
+    })
 }
 
 /// Raw host table from GetExtendedTcpTable/GetExtendedUdpTable.
@@ -279,6 +505,37 @@ fn host_table(tcp: bool, af: u32) -> Vec<u8> {
         buf = vec![0; (size as usize).div_ceil(8) + 1];
     }
     Vec::new()
+}
+
+/// Does a socket of this machine listen at `a` (Windows side)?
+pub(crate) fn listens(a: &[u8]) -> bool {
+    let port = [a[2], a[3], 0, 0];
+    let v4: [u8; 4] = match a.len() {
+        ..24 => a[4..8].try_into().unwrap(),
+        _ => a[20..24].try_into().unwrap(),
+    };
+    let is_v4 = a.len() < 24 || a[18..20] == [0xff, 0xff];
+    // rows: {state, address, port, ...} and {address, scope, port, ..., state, pid}
+    let t = host_table(true, 2);
+    let four = t
+        .get(4..)
+        .unwrap_or_default()
+        .as_chunks::<24>()
+        .0
+        .iter()
+        .any(|r| r[0] == 2 && r[8..12] == port && is_v4 && (r[4..8] == v4 || r[4..8] == [0; 4]));
+    let t = host_table(true, 23);
+    four || t
+        .get(4..)
+        .unwrap_or_default()
+        .as_chunks::<56>()
+        .0
+        .iter()
+        .any(|r| {
+            r[48] == 2
+                && r[20..24] == port
+                && (r[..16] == [0; 16] || a.get(8..24) == Some(&r[..16]))
+        })
 }
 
 /// /proc/net/{tcp,tcp6,udp,udp6} rows for sockets owned by this container's processes.
@@ -444,7 +701,7 @@ fn reg_mhz() -> u32 {
 }
 
 /// XCR0 (which register states the OS saves); 0 without OSXSAVE.
-fn xcr0(osxsave: bool) -> u64 {
+pub(crate) fn xcr0(osxsave: bool) -> u64 {
     if !osxsave {
         return 0;
     }
@@ -505,6 +762,20 @@ fn topology(n: usize) -> (usize, Vec<usize>, u32) {
 
 /// /proc/cpuinfo from CPUID; AVX/AVX-512 flags only when the OS enabled their state.
 pub fn cpuinfo() -> Vec<u8> {
+    if engine_cpu::a64::active() {
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        return (0..n)
+            .map(|k| {
+                format!(
+                    "processor\t: {k}\nBogoMIPS\t: 2000.00\n\
+                     Features\t: fp asimd aes pmull sha1 sha2 crc32 atomics cpuid asimddp\nCPU implementer\t: 0x41\n\
+                     CPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd03\n\
+                     CPU revision\t: 4\n\n"
+                )
+            })
+            .collect::<String>()
+            .into_bytes();
+    }
     let n = std::thread::available_parallelism().map_or(1, |n| n.get());
     let l0 = __cpuid(0);
     let vendor: Vec<u8> = [l0.ebx, l0.edx, l0.ecx]
@@ -593,6 +864,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cpu_lists_and_masks() {
+        assert_eq!(cpu_list(&[0, 1, 2, 5, 7, 8]), "0-2,5,7-8\n");
+        assert_eq!(cpu_mask(&[0, 3], 6), "09\n");
+        assert_eq!(cpu_mask(&[0, 33], 40), "00000002,00000001\n");
+    }
+
+    #[test]
     fn cpuinfo_and_stat_look_like_linux() {
         let c = String::from_utf8(cpuinfo()).unwrap();
         let n = std::thread::available_parallelism().unwrap().get();
@@ -621,7 +899,7 @@ mod tests {
             panic!()
         };
         let names: Vec<_> = d.iter().map(|(n, _)| n.as_slice()).collect();
-        assert_eq!(names, [&b"kernel"[..], b"vm", b"net", b"fs"]);
+        assert_eq!(names, [&b"kernel"[..], b"user", b"vm", b"fs", b"net"]);
         assert!(matches!(f("kernel/random"), Some(VNode::Dir(_))));
         assert!(f("kernel/nope").is_none());
         let Some(VNode::File(u)) = f("kernel/random/uuid") else {

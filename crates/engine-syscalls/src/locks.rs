@@ -22,7 +22,7 @@ use engine_vfs::named::{CreateEventW, CreateFileMappingW, CreateMutexW, OpenEven
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::*;
@@ -395,8 +395,54 @@ pub fn key(f: &OpenFile) -> Option<u64> {
     match &f.kind {
         FileKind::Host { node, .. } | FileKind::Empty { node, .. } => Some(node.st_ino()),
         FileKind::Dir { node: Some(n), .. } => Some(n.st_ino()),
+        // both ends of a pipe are one file (a bit no st_ino of ours has)
+        FileKind::Pipe(h) => h.id().map(|i| i | 1 << 62),
         _ => None,
     }
+}
+
+/// F_SETLEASE: `arg` is F_RDLCK 0, F_WRLCK 1 or F_UNLCK 2; `open` is this process's table.
+/// shortcut: a lease is never broken, and only this process's opens stand against it;
+/// breaking (SIGIO, a blocked opener) waits for a program that depends on it.
+pub fn set_lease<'a>(
+    p: &crate::Process,
+    f: &Arc<OpenFile>,
+    arg: u64,
+    mut open: impl Iterator<Item = &'a Arc<OpenFile>>,
+) -> R<()> {
+    const CAP_LEASE: u32 = 28;
+    let st = p.fstat_file(f);
+    let c = p.cred.lock().unwrap();
+    if st.st_uid != c.fs[0].unwrap_or(c.uid[1]) && !c.cap(CAP_LEASE) {
+        return Err(EACCES);
+    }
+    drop(c);
+    let lease = match arg {
+        0 => 1,
+        1 => 2,
+        2 => match f.lease.swap(0, Ordering::SeqCst) {
+            0 => return Err(EAGAIN),
+            _ => return Ok(()),
+        },
+        _ => return Err(EINVAL),
+    };
+    let FileKind::Host { node, .. } = &f.kind else {
+        return Err(EINVAL);
+    };
+    if st.st_mode & 0o170000 != 0o100000 {
+        return Err(EINVAL);
+    }
+    let same = |o: &Arc<OpenFile>| !o.is_path() && key(o) == Some(node.st_ino());
+    // read: nobody has it open for writing, the asker included; write: nobody else at all
+    let taken = match lease {
+        1 => f.writable() || open.any(|o| same(o) && o.writable()),
+        _ => open.any(|o| same(o) && !Arc::ptr_eq(o, f)),
+    };
+    if taken {
+        return Err(EAGAIN);
+    }
+    f.lease.store(lease, Ordering::SeqCst);
+    Ok(())
 }
 
 /// A conflicting lock, for F_GETLK: (write?, start, end, pid; -1 for OFD/flock).

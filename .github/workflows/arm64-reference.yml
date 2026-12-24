@@ -1,0 +1,34 @@
+# The arm64 fixtures on a real arm64 Linux kernel: they may assert only what happens here.
+name: arm64-reference
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable   # rust-toolchain.toml pins the Windows one
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build fixtures
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-unknown-linux-musl
+          ./scripts/build-fixtures.ps1 -Arch aarch64
+      - name: Run on real Linux
+        run: |
+          fail=""
+          for f in target/fixtures-arm64/*; do
+            n=$(basename "$f")
+            case $n in hello|*_nopie) continue;; esac   # hello prints no "NAME OK" line
+            # A fixture is pid 1 and ignores the SIGTERM of a plain `timeout`: kill the container.
+            rc=0; timeout -k 1 60 docker run --rm --name fx --security-opt seccomp=unconfined \
+              --tmpfs /q:size=1m -v "$PWD/target/fixtures-arm64:/f:ro" alpine:3.20 /f/$n > out.txt 2>&1 || rc=$?
+            docker rm -f fx >/dev/null 2>&1 || true
+            if grep -q "^$n OK" out.txt; then echo "ok   $n"
+            else echo "FAIL $n (exit $rc)"; tail -5 out.txt; fail="$fail%0A$n: $(tail -3 out.txt | tr '\n' ' ')"; fi
+          done
+          if [ -n "$fail" ]; then echo "::error title=fixtures that fail on arm64 Linux::$fail"; exit 1; fi

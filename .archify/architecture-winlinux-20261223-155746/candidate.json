@@ -1,0 +1,371 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "layout": {
+  "mode": "grid",
+  "cols": 3,
+  "cellW": 170,
+  "cellH": 68,
+  "gapX": 130,
+  "gapY": 80
+ },
+ "meta": {
+  "title": "winlinux: Linux containers on Windows without a VM",
+  "locale": "en",
+  "output": ".archify/architecture-winlinux-20261223-155746/architecture-winlinux.html",
+  "quality_profile": "showcase",
+  "repository": {
+   "url": "https://github.com/ArnavJade/Linux-Docker-for-Windows.git",
+   "revision": "651f3b99bd7d0470ec1b1f56d95504e1af08c7ce",
+   "link_mode": "local-only"
+  }
+ },
+ "components": [
+  {
+   "id": "cli",
+   "type": "external",
+   "label": "docker CLI",
+   "sublabel": "and compose",
+   "sources": [
+    {
+     "path": "crates/docker-api/src/main.rs",
+     "line": 186,
+     "end_line": 197
+    }
+   ],
+   "row": 0,
+   "col": 1
+  },
+  {
+   "id": "ctr",
+   "type": "external",
+   "label": "containerd",
+   "sublabel": "ctr run",
+   "sources": [
+    {
+     "path": "crates/containerd-shim/src/shim.rs",
+     "line": 153,
+     "end_line": 156
+    }
+   ],
+   "row": 1,
+   "col": 2
+  },
+  {
+   "id": "dockerd",
+   "type": "backend",
+   "label": "winlinux-dockerd",
+   "sublabel": "Docker Engine API",
+   "sources": [
+    {
+     "path": "crates/docker-api/src/state.rs",
+     "line": 340,
+     "end_line": 350
+    },
+    {
+     "path": "crates/docker-api/src/api.rs",
+     "line": 287,
+     "end_line": 287
+    }
+   ],
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "shim",
+   "type": "backend",
+   "label": "containerd shim",
+   "sublabel": "task + snapshots",
+   "sources": [
+    {
+     "path": "crates/containerd-shim/src/task.rs",
+     "line": 319,
+     "end_line": 326
+    }
+   ],
+   "row": 2,
+   "col": 2
+  },
+  {
+   "id": "sup",
+   "type": "security",
+   "label": "winlinux run",
+   "sublabel": "job + broker",
+   "sources": [
+    {
+     "path": "crates/cli-runner/src/supervise.rs",
+     "line": 69,
+     "end_line": 82
+    },
+    {
+     "path": "crates/engine-vfs/src/broker.rs",
+     "line": 263,
+     "end_line": 300
+    }
+   ],
+   "row": 2,
+   "col": 1
+  },
+  {
+   "id": "sys",
+   "type": "backend",
+   "label": "engine-syscalls",
+   "sublabel": "Linux syscalls",
+   "sources": [
+    {
+     "path": "crates/engine-syscalls/src/lib.rs",
+     "line": 873,
+     "end_line": 910
+    },
+    {
+     "path": "crates/engine-syscalls/src/fork.rs",
+     "line": 616,
+     "end_line": 623
+    }
+   ],
+   "row": 3,
+   "col": 1
+  },
+  {
+   "id": "cpu",
+   "type": "backend",
+   "label": "engine-cpu",
+   "sublabel": "load + rewrite ELF",
+   "sources": [
+    {
+     "path": "crates/engine-cpu/src/elf.rs",
+     "line": 47,
+     "end_line": 60
+    },
+    {
+     "path": "crates/engine-cpu/src/backend.rs",
+     "line": 61,
+     "end_line": 64
+    }
+   ],
+   "row": 3,
+   "col": 2
+  },
+  {
+   "id": "guest",
+   "type": "external",
+   "label": "Linux x86-64 code",
+   "sublabel": "runs natively",
+   "sources": [
+    {
+     "path": "crates/engine-syscalls/src/lib.rs",
+     "line": 873,
+     "end_line": 874
+    }
+   ],
+   "row": 4,
+   "col": 2
+  },
+  {
+   "id": "vfs",
+   "type": "backend",
+   "label": "engine-vfs",
+   "sublabel": "overlay rootfs",
+   "sources": [
+    {
+     "path": "crates/engine-vfs/src/overlay.rs",
+     "line": 144,
+     "end_line": 151
+    }
+   ],
+   "row": 4,
+   "col": 1
+  },
+  {
+   "id": "store",
+   "type": "database",
+   "label": "Image store",
+   "sublabel": "blobs + redb layers",
+   "sources": [
+    {
+     "path": "crates/engine-vfs/src/store.rs",
+     "line": 1,
+     "end_line": 9
+    }
+   ],
+   "row": 5,
+   "col": 1
+  },
+  {
+   "id": "reg",
+   "type": "external",
+   "label": "OCI registry",
+   "sublabel": "images",
+   "sources": [
+    {
+     "path": "crates/engine-vfs/src/registry.rs",
+     "line": 564,
+     "end_line": 575
+    }
+   ],
+   "row": 1,
+   "col": 0
+  },
+  {
+   "id": "shared",
+   "type": "messagebus",
+   "label": "Named sections",
+   "sublabel": "cross-process state",
+   "sources": [
+    {
+     "path": "crates/engine-vfs/src/named.rs",
+     "line": 1,
+     "end_line": 8
+    }
+   ],
+   "row": 3,
+   "col": 0
+  },
+  {
+   "id": "win",
+   "type": "cloud",
+   "label": "Windows",
+   "sublabel": "NT + Win32",
+   "sources": [
+    {
+     "path": "crates/engine-vfs/src/sandbox.rs",
+     "line": 396,
+     "end_line": 398
+    }
+   ],
+   "row": 4,
+   "col": 0
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "security-group",
+   "label": "Restricted low-integrity token",
+   "wraps": [
+    "sys",
+    "cpu",
+    "guest",
+    "vfs"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "id": "cli-to-dockerd",
+   "from": "cli",
+   "to": "dockerd",
+   "label": "Engine API",
+   "variant": "emphasis"
+  },
+  {
+   "id": "ctr-to-shim",
+   "from": "ctr",
+   "to": "shim",
+   "label": "ttrpc"
+  },
+  {
+   "id": "dockerd-to-sup",
+   "from": "dockerd",
+   "to": "sup",
+   "label": "run / exec",
+   "variant": "emphasis"
+  },
+  {
+   "id": "shim-to-sup",
+   "from": "shim",
+   "to": "sup",
+   "label": "spawn"
+  },
+  {
+   "id": "sup-to-sys",
+   "from": "sup",
+   "to": "sys",
+   "label": "start confined",
+   "variant": "emphasis"
+  },
+  {
+   "id": "sys-to-sup",
+   "from": "sys",
+   "to": "sup",
+   "label": "open, fork, plan",
+   "variant": "security"
+  },
+  {
+   "id": "sys-to-cpu",
+   "from": "sys",
+   "to": "cpu",
+   "label": "load, run",
+   "variant": "emphasis"
+  },
+  {
+   "id": "cpu-to-guest",
+   "from": "cpu",
+   "to": "guest",
+   "label": "enter / trap"
+  },
+  {
+   "id": "sys-to-vfs",
+   "from": "sys",
+   "to": "vfs",
+   "label": "file calls"
+  },
+  {
+   "id": "vfs-to-store",
+   "from": "vfs",
+   "to": "store",
+   "label": "layers"
+  },
+  {
+   "id": "dockerd-to-reg",
+   "from": "dockerd",
+   "to": "reg",
+   "label": "pull"
+  },
+  {
+   "id": "dockerd-to-shared",
+   "from": "dockerd",
+   "to": "shared",
+   "label": "ps, kill, tty"
+  },
+  {
+   "id": "sys-to-shared",
+   "from": "sys",
+   "to": "shared",
+   "label": "proc, futex"
+  },
+  {
+   "id": "sys-to-win",
+   "from": "sys",
+   "to": "win",
+   "label": "host calls"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "emerald",
+   "title": "One syscall",
+   "items": [
+    "The rewriter patches syscall sites into stubs",
+    "engine-cpu returns a Syscall stop to the thread loop",
+    "seccomp check, then sys::dispatch writes rax"
+   ]
+  },
+  {
+   "dot": "rose",
+   "title": "Trust boundary",
+   "items": [
+    "The supervisor stays outside the restricted token",
+    "It opens bind mounts and starts fork children",
+    "The container cannot create processes itself"
+   ]
+  },
+  {
+   "dot": "cyan",
+   "title": "Not drawn",
+   "items": [
+    "winlinux.exe and dockerd both link engine-vfs to pull and manage images",
+    "Networking, ptys and IPC live inside engine-syscalls"
+   ]
+  }
+ ]
+}

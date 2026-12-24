@@ -10,6 +10,7 @@
 //! the entry path may use them. The guest red zone (128 bytes below RSP) is never
 //! written; the host side runs on the thread's own Windows stack.
 use crate::backend::GuestRegs;
+use crate::vdso;
 use iced_x86::{Decoder, DecoderOptions, Register};
 use std::arch::{asm, global_asm};
 use std::collections::HashSet;
@@ -37,9 +38,28 @@ pub struct ThreadCtx {
     pub fault_code: u64,
     pub fault_addr: u64,
     pub fault_access: u64,
-    _pad: [u64; 6],
+    /// Single step: 1 = stop after the next instruction, 2 = that one is running.
+    step: u64,
+    _pad: [u64; 5],
     pub xsave: [u8; XSAVE_SIZE],
+    /// From the supervisor (engine-vfs, faults.rs): the record and context of a fault.
+    fault: Fault,
+    /// The thread has looked for signals and goes into guest code: `interrupt` tries again.
+    pub entering: std::sync::atomic::AtomicBool,
+    /// Of an arm64 thread: it is interpreted, and only `regs.rsp` and `regs.rip` of the
+    /// above mirror it.
+    pub a64: Option<Box<crate::a64::State>>,
 }
+
+#[repr(C, align(16))]
+struct Fault {
+    record: EXCEPTION_RECORD,
+    _pad: u64,
+    context: CONTEXT,
+}
+const _: () = assert!(offset_of!(Fault, context) == 160);
+// SAFETY: its pointers are addresses in the guest; nobody follows them.
+unsafe impl Send for Fault {}
 const _: () = assert!(offset_of!(ThreadCtx, xsave) % 64 == 0);
 
 impl ThreadCtx {
@@ -47,11 +67,37 @@ impl ThreadCtx {
         // SAFETY: all-zero is a valid ThreadCtx (plain integers / byte arrays).
         let mut c: Box<ThreadCtx> = unsafe { Box::new_zeroed().assume_init() };
         c.regs.rflags = 0x202;
-        // Legacy region: FCW (x87 control) = 0x37F at 0, MXCSR = 0x1F80 at 24.
-        // XSTATE_BV stays 0 so xrstor loads the init state for everything except MXCSR.
-        c.xsave[0..2].copy_from_slice(&0x37Fu16.to_le_bytes());
-        c.xsave[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        c.reset_fpu();
         c
+    }
+
+    /// The FPU state a program and a signal handler start with. XSTATE_BV 0 makes xrstor
+    /// load the init state for everything except MXCSR.
+    pub fn reset_fpu(&mut self) {
+        self.xsave[..576].fill(0);
+        // Legacy region: FCW (x87 control) = 0x37F at 0, MXCSR = 0x1F80 at 24.
+        self.xsave[0..2].copy_from_slice(&0x37Fu16.to_le_bytes());
+        self.xsave[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+    }
+
+    /// What the system call returns.
+    pub fn set_ret(&mut self, v: u64) {
+        match &mut self.a64 {
+            Some(a) => a.regs.x[0] = v,
+            None => {
+                self.regs.rax = v;
+                self.regs.r11 = self.regs.rflags; // as `syscall` leaves it
+            }
+        }
+    }
+
+    /// The next `run` ends after one instruction (a system call counts as one).
+    pub fn set_step(&mut self, on: bool) {
+        self.step = on as u64;
+        if on {
+            // r11 differs from it, so `winlinux_enter_guest` takes its general path
+            self.regs.rflags |= TRAP_FLAG;
+        }
     }
 
     /// Guest MXCSR from the saved XSAVE area.
@@ -59,6 +105,8 @@ impl ThreadCtx {
         u32::from_le_bytes(self.xsave[24..28].try_into().unwrap())
     }
 }
+
+const TRAP_FLAG: u64 = 0x100;
 
 macro_rules! r {
     ($f:ident) => {
@@ -77,40 +125,26 @@ global_asm!(
     "stmxcsr [rsp+160]", "fnstcw [rsp+164]",
     "mov [rcx + {host_rsp}], rsp",
     "mov r11, rcx",
+    ".globl winlinux_resume",
+    "winlinux_resume:", // r11 = ctx, rsp = its host_rsp
     "mov qword ptr [r11 + {in_guest}], 1",
     "mov eax, -1", "mov edx, -1",
     "xrstor64 [r11 + {xsave}]",
     "mov rax, [r11 + {fs}]",
     "wrfsbase rax",
-    // Fast path (resume after a syscall: rcx == rip && r11 == rflags, exactly what the
-    // syscall instruction leaves): never touches the guest stack, which may already be
-    // unmapped (musl __unmapself: munmap(own stack); exit).
-    "mov rax, [r11 + {rcx}]", "cmp rax, [r11 + {rip}]", "jne 2f",
-    "mov rax, [r11 + {r11}]", "cmp rax, [r11 + {rflags}]", "jne 2f",
+    // Touches no guest memory: the stack may be gone (musl __unmapself: munmap(own stack);
+    // exit), or end just below, with another goroutine's behind it.
+    "mov rax, [r11 + {rip}]",
+    "mov gs:[{resume}], rax",
     "push qword ptr [r11 + {rflags}]",
     "popfq",
-    "mov rax, [r11 + {rax}]", "mov rbx, [r11 + {rbx}]", "mov rdx, [r11 + {rdx}]",
-    "mov rsi, [r11 + {rsi}]", "mov rdi, [r11 + {rdi}]", "mov rbp, [r11 + {rbp}]", "mov r8, [r11 + {r8}]",
-    "mov r9, [r11 + {r9}]", "mov r10, [r11 + {r10}]", "mov r12, [r11 + {r12}]", "mov r13, [r11 + {r13}]",
-    "mov r14, [r11 + {r14}]", "mov r15, [r11 + {r15}]",
-    "mov rsp, [r11 + {rsp}]",
-    "mov rcx, [r11 + {rip}]",
-    "mov r11, [r11 + {r11}]",
-    "jmp rcx",
-    // General path: build [rflags, rip] below the guest red zone, restore GPRs, popfq, jump.
-    "2:",
-    "mov rsp, [r11 + {rsp}]",
-    "lea rsp, [rsp - 128]",
-    "push qword ptr [r11 + {rip}]",
-    "push qword ptr [r11 + {rflags}]",
     "mov rax, [r11 + {rax}]", "mov rbx, [r11 + {rbx}]", "mov rcx, [r11 + {rcx}]", "mov rdx, [r11 + {rdx}]",
     "mov rsi, [r11 + {rsi}]", "mov rdi, [r11 + {rdi}]", "mov rbp, [r11 + {rbp}]", "mov r8, [r11 + {r8}]",
     "mov r9, [r11 + {r9}]", "mov r10, [r11 + {r10}]", "mov r12, [r11 + {r12}]", "mov r13, [r11 + {r13}]",
     "mov r14, [r11 + {r14}]", "mov r15, [r11 + {r15}]",
+    "mov rsp, [r11 + {rsp}]",
     "mov r11, [r11 + {r11}]",
-    "popfq",
-    "lea rsp, [rsp + 136]",
-    "jmp qword ptr [rsp - 136]",
+    "jmp qword ptr gs:[{resume}]",
 
     // Entered from guest code with R11 = ctx, RCX = return RIP, everything else guest.
     ".globl winlinux_syscall_entry",
@@ -122,7 +156,7 @@ global_asm!(
     "mov [r11 + {rip}], rcx",
     "mov [r11 + {rcx}], rcx",
     "mov [r11 + {rsp}], rsp",
-    // RFLAGS via the host stack: the guest stack may be gone (see fast path above).
+    // RFLAGS via the host stack: the guest stack may be gone (see above).
     "mov rsp, [r11 + {host_rsp}]",
     "pushfq",
     "pop rax",
@@ -139,7 +173,8 @@ global_asm!(
     "movdqu xmm6, [rsp]", "movdqu xmm7, [rsp+16]", "movdqu xmm8, [rsp+32]", "movdqu xmm9, [rsp+48]",
     "movdqu xmm10, [rsp+64]", "movdqu xmm11, [rsp+80]", "movdqu xmm12, [rsp+96]", "movdqu xmm13, [rsp+112]",
     "movdqu xmm14, [rsp+128]", "movdqu xmm15, [rsp+144]",
-    "ldmxcsr [rsp+160]", "fldcw [rsp+164]",
+    // fnclex: fldcw would report an x87 exception that the guest left pending
+    "ldmxcsr [rsp+160]", "fnclex", "fldcw [rsp+164]",
     "add rsp, 168",
     "pop r15", "pop r14", "pop r13", "pop r12", "pop rsi", "pop rdi", "pop rbp", "pop rbx",
     "ret",
@@ -188,6 +223,26 @@ global_asm!(
     "mov eax, -1", "mov edx, -1",
     "xsave64 [r11 + {xsave}]",
     "jmp winlinux_exit_to_host",
+
+    // Where the supervisor puts a thread whose guest code faulted (engine-vfs, faults.rs):
+    // rcx = ctx, rsp = its host_rsp, `fault` filled, vector registers as the guest left them.
+    // Asks the VEH as Windows would, then goes on as it says. Not with NtContinue: without
+    // floating point state in the context it loads xmm0 to xmm5 with what is on the kernel stack.
+    ".globl winlinux_debug_entry",
+    "winlinux_debug_entry:",
+    "mov rbx, rcx",
+    "mov eax, -1", "mov edx, -1",
+    "xsave64 [rbx + {xsave}]",
+    "ldmxcsr [rsp+160]", "fnclex", "fldcw [rsp+164]",
+    "sub rsp, 32",
+    "call {told}",
+    "add rsp, 32",
+    "mov r11, rbx",
+    "test al, al",
+    "jnz winlinux_resume",
+    "jmp winlinux_exit_to_host",
+    told = sym debugged,
+    resume = const 0x1480 + RESUME_SLOT * 8,
     host_rsp = const offset_of!(ThreadCtx, host_rsp),
     in_guest = const offset_of!(ThreadCtx, in_guest),
     stop = const offset_of!(ThreadCtx, stop),
@@ -200,6 +255,7 @@ global_asm!(
     r13 = const r!(r13), r14 = const r!(r14), r15 = const r!(r15),
 );
 
+#[allow(improper_ctypes)] // the asm knows ThreadCtx by offsets
 unsafe extern "win64" {
     fn winlinux_enter_guest(ctx: *mut ThreadCtx);
     fn winlinux_syscall_entry();
@@ -208,6 +264,44 @@ unsafe extern "win64" {
     fn winlinux_copy_guest(dst: *mut u8, src: *const u8, n: usize) -> u32;
     fn winlinux_copy_insn();
     fn winlinux_copy_fixup();
+    fn winlinux_debug_entry();
+}
+
+/// See `winlinux_debug_entry`: does the thread go on where the VEH says (with `ctx.regs`)? Or
+/// is it a stop for the host?
+unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) -> bool {
+    // SAFETY: the running thread's context; the supervisor has filled `fault`.
+    let handled = unsafe {
+        let f = &raw mut (*ctx).fault;
+        let mut info = EXCEPTION_POINTERS {
+            ExceptionRecord: &raw mut (*f).record,
+            ContextRecord: &raw mut (*f).context,
+        };
+        veh(&mut info)
+    };
+    if handled == 0 {
+        eprintln!("winlinux: a fault that nobody handles");
+        std::process::abort();
+    }
+    // SAFETY: as above.
+    let ctx = unsafe { &mut *ctx };
+    if ctx.fault.context.Rip == winlinux_fault_entry as *const () as u64 {
+        return false;
+    }
+    ctx.regs.load(&ctx.fault.context);
+    true
+}
+
+/// What the supervisor needs to know of us: engine-vfs, faults.rs `Entry`.
+pub fn fault_entry() -> [u64; 6] {
+    [
+        0x1480 + g().tls_index as u64 * 8,
+        offset_of!(ThreadCtx, in_guest) as u64,
+        offset_of!(ThreadCtx, host_rsp) as u64,
+        offset_of!(ThreadCtx, fault) as u64,
+        winlinux_debug_entry as *const () as u64,
+        winlinux_async_entry as *const () as u64,
+    ]
 }
 
 /// Copies `n` bytes from `src` to `dst`, either of which may be guest memory that
@@ -282,7 +376,9 @@ fn g() -> &'static Globals {
         code.extend_from_slice(&disp.to_le_bytes());
         code.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
         code.extend_from_slice(&(winlinux_syscall_entry as *const () as u64).to_le_bytes());
-        // SAFETY: page is a fresh 4 KiB RW allocation; code is < 32 bytes.
+        code.resize(vdso::CLOCK_AT, 0xCC);
+        code.extend_from_slice(&(vdso::clock as *const () as u64).to_le_bytes());
+        // SAFETY: page is a fresh 4 KiB RW allocation; code is < 100 bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
             let mut old = 0;
@@ -293,6 +389,7 @@ fn g() -> &'static Globals {
             std::env::var_os("WINLINUX_VEH_TRACE").is_some(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        reserve_slot(RESUME_SLOT);
         Globals {
             tls_index: idx,
             fs_index: reserve_slot(FS_SLOT),
@@ -306,6 +403,8 @@ fn g() -> &'static Globals {
 /// Fixed TEB TLS slots for rewritten `fs:` instructions. Fixed, not TlsAlloc'd:
 /// the rewritten code is copied into fork children, which must agree on them.
 const FS_SLOT: u32 = 62;
+/// Where `winlinux_enter_guest` jumps to: no register is free for it.
+const RESUME_SLOT: u32 = 61;
 const SCRATCH_SLOT: u32 = 63;
 
 /// Claims TLS index `want` (TlsAlloc hands out the lowest free index, so take and
@@ -381,6 +480,17 @@ pub fn syscall_entry_stub() -> u64 {
 
 pub fn register_ud2_site(rip: u64) {
     g().ud2_sites.write().unwrap().insert(rip);
+}
+
+/// Forgets the ud2 sites that start in [lo, hi) and returns them.
+pub fn take_ud2_sites(lo: u64, hi: u64) -> Vec<u64> {
+    let here = |a: &u64| (lo..hi).contains(a);
+    let sites = &g().ud2_sites;
+    let found: Vec<u64> = sites.read().unwrap().iter().copied().filter(here).collect();
+    if !found.is_empty() {
+        sites.write().unwrap().retain(|a| !here(a));
+    }
+    found
 }
 
 /// Name of the VMAs holding rewriter stubs (see `mem.rs`, which registers them here).
@@ -543,6 +653,11 @@ pub enum Kick {
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
+/// Installs the exception handler (guest code of an arm64 thread needs nothing else).
+pub fn install_handler() {
+    let _ = g();
+}
+
 /// Async signal injection: stops `thread` (whose guest context is `ctx`) before its
 /// next guest instruction, making `run` return STOP_ASYNC. The thread is redirected
 /// (SetThreadContext) to `winlinux_async_entry` rather than trapped, because a
@@ -552,15 +667,25 @@ struct AlignedContext(CONTEXT);
 /// `thread` must be a live thread handle with SUSPEND_RESUME | GET_CONTEXT |
 /// SET_CONTEXT access, and `ctx` the ThreadCtx it runs (or null if none yet).
 pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
-    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+    use windows_sys::Win32::System::Threading::{
+        ResumeThread, SetThreadPriority, SuspendThread, THREAD_PRIORITY_HIGHEST,
+        THREAD_PRIORITY_NORMAL,
+    };
     if ctx.is_null() {
         return Kick::InHost;
+    }
+    // SAFETY: per the contract; only atomics of it are touched.
+    if let Some(a) = unsafe { (*ctx).a64.as_deref() } {
+        return a.interrupt();
     }
     // SAFETY: per the contract; the thread is suspended between Suspend and Resume,
     // and GetThreadContext waits until the suspension has taken effect. While a
     // thread runs guest code the host never touches its ctx.regs, so writing rip/r11
     // there is race-free.
     unsafe {
+        // Windows suspends a thread that waits for a processor only once it runs again: with
+        // more busy threads than processors that took 11 ms of the one who asks.
+        SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
         if SuspendThread(thread) == u32::MAX {
             return Kick::InHost;
         }
@@ -569,7 +694,11 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
         let r = if GetThreadContext(thread, &mut c.0) == 0 {
             Kick::Retry
         } else if std::ptr::read_volatile(&(*ctx).in_guest) == 0 {
-            Kick::InHost
+            // about to enter, after it has looked for signals?
+            match (*ctx).entering.load(std::sync::atomic::Ordering::SeqCst) {
+                true => Kick::Retry,
+                false => Kick::InHost,
+            }
         } else if is_host_code(c.0.Rip) || in_stub(c.0.Rip) {
             // enter/exit asm, the VEH, an exception dispatch, or a rewriter stub that may
             // hold a guest register in the TEB scratch slot (D-G24)
@@ -587,12 +716,25 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
             }
         };
         ResumeThread(thread);
+        // guest threads have no other; what we read could be from another `interrupt`
+        SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
         r
     }
 }
 
 /// Debug aid (`WINLINUX_VEH_TRACE=1`): print every exception the VEH sees.
 static VEH_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl GuestRegs {
+    fn load(&mut self, c: &CONTEXT) {
+        let r = self;
+        (r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp) =
+            (c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp);
+        (r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15) =
+            (c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15);
+        (r.rip, r.rflags) = (c.Rip, c.EFlags as u64);
+    }
+}
 
 unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     const CONTINUE_EXECUTION: i32 = -1;
@@ -617,6 +759,10 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         c0.Rip = winlinux_copy_fixup as *const () as u64;
         return CONTINUE_EXECUTION;
     }
+    // 0a. A load or store of the arm64 interpreter faulted: it gets the address.
+    if crate::a64::active() && crate::a64::fixup(rec0, c0) {
+        return CONTINUE_EXECUTION;
+    }
     // SAFETY: TlsGetValue on our own slot; null for non-guest threads.
     let ctxp = unsafe { TlsGetValue(gl.tls_index) } as *mut ThreadCtx;
     if ctxp.is_null() {
@@ -634,6 +780,12 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         return CONTINUE_SEARCH;
     }
     let code = rec.ExceptionCode;
+    // 0b. `interrupt` came between the fault and us and has moved the thread: it goes there,
+    // and comes back to the same fault. (The record may name either place; the entry's own
+    // first instruction cannot fault.)
+    if code != EXCEPTION_SINGLE_STEP && c.Rip == winlinux_async_entry as *const () as u64 {
+        return CONTINUE_EXECUTION;
+    }
     // 1. Windows reset FS_BASE on a context switch: restore and retry (design §2.4).
     if code == EXCEPTION_ACCESS_VIOLATION
         && ctx.regs.fs_base != 0
@@ -651,13 +803,36 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
         c.Rip = winlinux_syscall_entry as *const () as u64;
         return CONTINUE_EXECUTION;
     }
-    // 3. Genuine guest fault: capture state and leave guest execution.
-    let r = &mut ctx.regs;
-    (r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp) =
-        (c.Rax, c.Rbx, c.Rcx, c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp);
-    (r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15) =
-        (c.R8, c.R9, c.R10, c.R11, c.R12, c.R13, c.R14, c.R15);
-    (r.rip, r.rflags) = (c.Rip, c.EFlags as u64);
+    // 3. Single step: one instruction of the guest may be many here.
+    if code == EXCEPTION_SINGLE_STEP && ctx.step != 0 {
+        c.EFlags &= !TRAP_FLAG as u32;
+        // the vDSO calls us, not a system call: all of it is part of the call instruction
+        if c.Rip == vdso::clock as *const () as u64 {
+            c.Rax = vdso::clock(c.Rdi);
+            // SAFETY: the return address that the call has just written.
+            c.Rip = unsafe { *(c.Rsp as *const u64) };
+            c.Rsp += 8;
+        }
+        let enter = winlinux_enter_guest as *const () as u64;
+        let entry = winlinux_syscall_entry as *const () as u64;
+        if is_host_code(c.Rip) {
+            if (enter..entry).contains(&c.Rip) {
+                c.EFlags |= TRAP_FLAG as u32;
+            } // else it is a system call
+            return CONTINUE_EXECUTION;
+        }
+        if in_stub(c.Rip) || c.Rip & !0xfff == gl.entry_stub & !0xfff || ctx.step == 1 {
+            // (the first trap comes before the instruction, from the jump to it)
+            ctx.step = 2;
+            c.EFlags |= TRAP_FLAG as u32;
+            return CONTINUE_EXECUTION;
+        }
+    }
+    // 4. Genuine guest fault: capture state and leave guest execution.
+    ctx.regs.load(c);
+    if code == EXCEPTION_BREAKPOINT {
+        ctx.regs.rip += 1; // Linux says where to go on, Windows where the int3 is
+    }
     ctx.stop = STOP_FAULT;
     ctx.fault_code = code as u32 as u64;
     ctx.fault_access = rec.ExceptionInformation[0] as u64;

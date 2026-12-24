@@ -4,7 +4,7 @@
 //! BuildKit's progress. Messages: control.proto, gateway.proto, filesync.proto and upload.proto
 //! of moby/buildkit, wire.proto and stat.proto of tonistiigi/fsutil.
 use crate::api::{Resp::*, *};
-use crate::build::{Job, Say, make, text_file};
+use crate::build::{self, Job, Say, make, text_file};
 use crate::http::Req;
 use crate::images::rec_id;
 use crate::state::*;
@@ -577,13 +577,10 @@ impl Build {
             }
         }
         let platform = o("platform");
-        if !matches!(
-            platform,
-            "" | "linux/amd64" | "linux/amd64/v1" | "linux/x86_64"
-        ) {
+        if build::arch(platform).is_err() {
             return fail(
                 INVALID_ARGUMENT,
-                format!("cannot build for {platform}, only for linux/amd64"),
+                format!("cannot build for {platform}, only for linux/amd64 or linux/arm64"),
             );
         }
         let s = SESSIONS.get(&self.session)?;
@@ -611,6 +608,7 @@ impl Build {
             args: below("build-arg:"),
             labels: labels.collect::<Map<_, _>>().into(),
             network: o("force-network-mode"),
+            platform,
             hosts: {
                 let l = o("add-hosts").split(',').filter(|h| !h.is_empty());
                 l.map(|h| h.replacen('=', ":", 1)).collect()
@@ -851,8 +849,9 @@ async fn unary(d: &Arc<Daemon>, path: &str, id: String, m: Vec<u8>) -> Res<Vec<u
         Enc::new().str(1, "winlinux").str(2, &format!("v{v}"))
     };
     let worker = || {
-        let amd64 = Enc::new().str(1, "amd64").str(2, "linux");
-        let w = Enc::new().str(1, "winlinux").msg(3, amd64);
+        let platform = |arch| Enc::new().str(1, arch).str(2, "linux");
+        let w = Enc::new().str(1, "winlinux").msg(3, platform("amd64"));
+        let w = w.msg(3, platform("arm64"));
         w.msg(5, version())
     };
     let (service, method) = path

@@ -3,7 +3,8 @@
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_abi::{Stat, Statx, StatxTimestamp};
-use engine_vfs::inode::{Data, Inode};
+use engine_cpu::cpu::copy_guest;
+use engine_vfs::inode::Inode;
 use engine_vfs::overlay::{Comps, Resolved, dtype};
 use engine_vfs::{Node, Overlay};
 use std::os::windows::fs::FileExt;
@@ -31,6 +32,9 @@ pub enum Stdio {
     Err,
 }
 
+/// The descriptor behind a /proc/<pid>/fd link: (pid, or 0 for our own; fd).
+pub type FdRef = (u32, i32);
+
 /// A virtual (synthesized) filesystem object.
 #[derive(Clone, Debug)]
 pub enum VNode {
@@ -39,7 +43,7 @@ pub enum VNode {
     Symlink(Vec<u8>),
     Dev(Dev),
     /// /proc/self/fd/N: reads as a symlink to `path`, opens as the fd's open file.
-    FdLink(i32, Vec<u8>),
+    FdLink(FdRef, Vec<u8>),
     /// /dev/ptmx (opens a new pty master) and /dev/pts/N, N >= 1 (pty.rs).
     Ptmx,
     Pts(u32),
@@ -48,7 +52,7 @@ pub enum VNode {
 pub enum FileKind {
     /// Overlay regular file backed by a host file (blob read-only, or upper read-write).
     Host {
-        file: std::fs::File,
+        file: engine_vfs::body::Body,
         node: Node,
         comps: Comps,
         /// Size limit of the filesystem it is in.
@@ -116,6 +120,8 @@ pub struct OpenFile {
     /// [read side, write side]: bumped when the guest consumed input or found the file
     /// full, which arms EPOLLET interests again (see `edge`).
     edges: [AtomicU32; 2],
+    /// Where the file is since a directory above it was renamed (moves.rs).
+    pub(crate) moved: Mutex<Option<Comps>>,
     /// Threads waiting for a change that only this process makes.
     pub waiters: Arc<crate::waiter::Waiters>,
     /// Inode of the directory the file was opened in, once inotify asked (io_event).
@@ -126,8 +132,15 @@ pub struct OpenFile {
     pub sigio: crate::sigsend::Sigio,
     /// Seals of a memfd (memfd.rs).
     pub seals: Option<crate::memfd::Seals>,
+    /// The name a FIFO was opened by: fstat and fchmod act on that inode.
+    pub fifo: std::sync::OnceLock<(Vec<Vec<u8>>, engine_vfs::Node)>,
     /// Identity for OFD/flock locks (locks.rs).
     pub lock: crate::locks::Desc,
+    /// F_SETLEASE: 0 none, 1 read, 2 write.
+    pub lease: std::sync::atomic::AtomicU8,
+    /// atime was looked at by a read, the set-id bits by a write.
+    atime_done: std::sync::atomic::AtomicBool,
+    privs_done: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for OpenFile {
@@ -146,9 +159,10 @@ impl Drop for OpenFile {
             } => (comps, n.st_ino(), true, false),
             _ => return,
         };
+        let moved = self.moved.lock().unwrap().take();
         event_at(
             if w { IN_CLOSE_WRITE } else { IN_CLOSE_NOWRITE },
-            comps,
+            moved.as_ref().unwrap_or(comps),
             key,
             dir,
         );
@@ -170,14 +184,31 @@ impl OpenFile {
             flags: AtomicU32::new(flags),
             pos: crate::fpos::Pos::new(0),
             edges: Default::default(),
+            moved: Default::default(),
             waiters: Default::default(),
             parent_key: Default::default(),
             rd_shut: Default::default(),
             sigio: Default::default(),
+            fifo: Default::default(),
             seals: crate::memfd::Seals::of(&kind),
             kind,
             lock: Default::default(),
+            atime_done: Default::default(),
+            privs_done: Default::default(),
+            lease: Default::default(),
         })
+    }
+    /// Its path in the container, if it has one.
+    pub fn comps(&self) -> Option<Comps> {
+        match &self.kind {
+            FileKind::Host { comps, .. }
+            | FileKind::Empty { comps, .. }
+            | FileKind::Dir { comps, .. } => {
+                let moved = self.moved.lock().unwrap().clone();
+                Some(moved.unwrap_or_else(|| comps.clone()))
+            }
+            _ => None,
+        }
     }
     pub fn edges(&self) -> [u32; 2] {
         [0, 1].map(|i| self.edges[i].load(Ordering::SeqCst))
@@ -195,10 +226,10 @@ impl OpenFile {
         self.flags.load(Ordering::Relaxed) & O_PATH != 0
     }
     pub fn readable(&self) -> bool {
-        self.acc() != O_WRONLY && !self.is_path()
+        matches!(self.acc(), O_RDONLY | O_RDWR) && !self.is_path()
     }
     pub fn writable(&self) -> bool {
-        self.acc() != O_RDONLY && !self.is_path()
+        matches!(self.acc(), O_WRONLY | O_RDWR) && !self.is_path()
     }
     pub fn nonblock(&self) -> bool {
         self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0
@@ -220,9 +251,27 @@ impl OpenFile {
             FileKind::Host {
                 file, node, comps, ..
             } => {
-                let n = file
-                    .seek_read(buf, at)
-                    .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+                let small = |b: &[u8]| {
+                    let b = &b[(at as usize).min(b.len())..];
+                    let n = buf.len().min(b.len());
+                    // SAFETY: both are `n` bytes long, `buf` may be guest memory.
+                    let ok = unsafe { copy_guest(buf.as_mut_ptr(), b.as_ptr(), n) };
+                    if ok { Ok(n) } else { Err(EFAULT) }
+                };
+                let n = match file.small(small)? {
+                    Some(n) => n?,
+                    None => file
+                        .file()?
+                        .seek_read(buf, at)
+                        .map_err(|e| engine_vfs::overlay::io_errno(&e))?,
+                };
+                // shortcut: once per description, not after its own later writes
+                if self.flags.load(Ordering::Relaxed) & O_NOATIME == 0
+                    && !self.atime_done.swap(true, Ordering::Relaxed)
+                    && let Some(p) = crate::inotify::process()
+                {
+                    p.vfs.ov.accessed(node);
+                }
                 if n > 0 {
                     let mask = crate::inotify::IN_ACCESS;
                     crate::inotify::io_event(mask, comps, node.st_ino(), &self.parent_key);
@@ -230,6 +279,19 @@ impl OpenFile {
                 n
             }
             FileKind::Empty { .. } => 0,
+            FileKind::Mem { path, .. } if crate::procself::mem_of(path).is_some() => {
+                let pid = crate::procself::mem_of(path).unwrap();
+                let p = crate::inotify::process().ok_or(EIO)?;
+                match crate::procself::read_mem(&p, pid, at, buf) {
+                    Ok(0) if !buf.is_empty() => return Err(EIO),
+                    Ok(n) => n,
+                    Err(_) => 0, // the process has ended
+                }
+            }
+            FileKind::Mem { path, .. } if path.ends_with(b"/pagemap") => {
+                let p = crate::inotify::process().ok_or(EIO)?;
+                crate::procself::pagemap(&p, path, at, buf)?
+            }
             FileKind::Mem { data, .. } => {
                 let s = (at as usize).min(data.len());
                 let n = buf.len().min(data.len() - s);
@@ -272,6 +334,7 @@ impl OpenFile {
                     return Err(EINVAL);
                 }
                 buf[..8].copy_from_slice(&e.read(self.nonblock())?.to_le_bytes());
+                self.edge(1); // as every write, for those who wait for room
                 return Ok(8);
             }
             FileKind::TimerFd(t) => {
@@ -358,17 +421,13 @@ impl OpenFile {
                 };
                 let mut buf = buf;
                 if let Some(s) = &self.seals {
-                    let size = file.metadata().map_or(0, |m| m.len());
+                    let size = file.size();
                     let from = if append { size } else { at };
                     buf = &buf[..s.clip(from, buf.len(), size)?];
                 }
                 if crate::rlimit::fsize() != u64::MAX {
                     // regular files only: write what fits, EFBIG + SIGXFSZ when nothing does
-                    let end = if at == u64::MAX {
-                        file.metadata().map(|m| m.len()).unwrap_or(0)
-                    } else {
-                        at
-                    };
+                    let end = if at == u64::MAX { file.size() } else { at };
                     let room = crate::rlimit::fsize().saturating_sub(end);
                     if room == 0 && !buf.is_empty() {
                         crate::rlimit::check_fsize(u64::MAX)?;
@@ -378,16 +437,31 @@ impl OpenFile {
                 if let Some(q) = quota
                     && !buf.is_empty()
                 {
-                    let len = file.metadata().map_or(0, |m| m.len());
+                    let len = file.size();
                     let from = if append { len } else { at };
                     let n = q.write(len, from, buf.len() as u64)?;
                     buf = &buf[..n as usize];
                 }
-                let n = file
-                    .seek_write(buf, at)
-                    .map_err(|e| engine_vfs::overlay::io_errno(&e))?;
+                // shortcut: looked at before the first write only; a chmod +s after it
+                // survives the later writes of this description
+                if !buf.is_empty()
+                    && !self.privs_done.swap(true, Ordering::Relaxed)
+                    && let Some(p) = crate::inotify::process()
+                {
+                    crate::files::drop_privs(&p, comps, node)?;
+                }
+                let n = if file.opened().is_none() && buf.len() <= engine_vfs::body::MAX {
+                    let mut own = vec![0; buf.len()]; // `buf` may be guest memory
+                    // SAFETY: both are as long as `buf`.
+                    if !unsafe { copy_guest(own.as_mut_ptr(), buf.as_ptr(), buf.len()) } {
+                        return Err(EFAULT);
+                    }
+                    file.write_at(&own, at)?
+                } else {
+                    file.write_at(buf, at)?
+                };
                 if append && off.is_none() {
-                    *pos = file.metadata().map(|m| m.len()).unwrap_or(0);
+                    *pos = file.size();
                 } else if off.is_none() {
                     *pos = at + n as u64;
                 }
@@ -427,7 +501,15 @@ impl OpenFile {
             FileKind::Dev(Dev::Full) => return Err(ENOSPC),
             FileKind::Dev(_) => buf.len(),
             FileKind::Dir { .. } => return Err(EISDIR),
-            FileKind::Empty { .. } | FileKind::Mem { .. } => return Err(EBADF),
+            FileKind::Empty { .. } => return Err(EBADF),
+            FileKind::Mem { path, .. } => {
+                let mut pos = self.pos.lock().unwrap();
+                let n = crate::procself::write(path, buf, off.unwrap_or(*pos))?;
+                if off.is_none() {
+                    *pos += n as u64;
+                }
+                n
+            }
         };
         Ok(n)
     }
@@ -452,7 +534,7 @@ impl OpenFile {
 
     pub fn size(&self) -> u64 {
         match &self.kind {
-            FileKind::Host { file, .. } => file.metadata().map(|m| m.len()).unwrap_or(0),
+            FileKind::Host { file, .. } => file.size(),
             FileKind::Mem { data, .. } => data.len() as u64,
             FileKind::Pipe(h) => h.len() as u64,
             FileKind::Unix(u) => u.available(),
@@ -561,13 +643,24 @@ pub enum Target {
     Virt { path: Vec<u8>, node: VNode },
 }
 
+/// What /proc/<pid>/task/<tid> shows of a thread.
+pub struct Thread {
+    pub tid: u32,
+    /// `proctab` state bits
+    pub state: u32,
+    /// Its signal mask
+    pub blocked: u64,
+    /// Its own name, empty if it goes by that of the process
+    pub comm: Vec<u8>,
+}
+
 pub struct ProcInfo {
     pub exe: Vec<u8>,
     pub cmdline: Vec<u8>,
     pub environ: Vec<u8>,
     pub hostname: Vec<u8>,
     pub fd_paths: Vec<(i32, Vec<u8>)>,
-    pub tids: Vec<u32>,
+    pub tids: std::collections::BTreeMap<u32, Thread>,
     pub mem: Arc<engine_cpu::GuestMemory>,
     pub cwd: Vec<u8>,
     pub mounts: Vec<engine_vfs::overlay::Mounted>,
@@ -617,7 +710,7 @@ impl Vfs {
         follow: bool,
         pi: &dyn Fn() -> ProcInfo,
     ) -> R<Target> {
-        self.resolve_as(&[], base, path, follow, pi, &|_| Ok(()), 0)
+        self.resolve_as(&[], base, path, follow, pi, &|_, _| Ok(()), 0)
     }
 
     /// `resolve` below the chroot `root`, with a search-permission check on every
@@ -629,73 +722,92 @@ impl Vfs {
         path: &[u8],
         follow: bool,
         pi: &dyn Fn() -> ProcInfo,
-        search: &dyn Fn(&engine_vfs::inode::Inode) -> R<()>,
+        may: &dyn Fn(&engine_vfs::inode::Inode, Option<&engine_vfs::inode::Inode>) -> R<()>,
         resolve: u64,
     ) -> R<Target> {
         use engine_vfs::overlay::{
             RESOLVE_BENEATH, RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS,
         };
         let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
-        // every link of a virtual mount counts as a magic link
-        let virt_link = if resolve & (RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS) != 0 {
-            Err(ELOOP)
-        } else if scoped {
-            Err(EXDEV)
-        } else {
-            Ok(())
+        // a link with a relative target (/proc/self, /proc/mounts) is an ordinary one, all
+        // others count as magic links
+        let virt_link = |to: &[u8]| {
+            let plain = !to.starts_with(b"/") && !to.contains(&b'[');
+            if resolve & RESOLVE_NO_SYMLINKS != 0 {
+                Err(ELOOP)
+            } else if plain {
+                Ok(())
+            } else if resolve & RESOLVE_NO_MAGICLINKS != 0 {
+                Err(ELOOP)
+            } else if scoped {
+                Err(EXDEV)
+            } else {
+                Ok(())
+            }
         };
         let mut path = path.to_vec();
         let mut base = base.to_vec();
         let mut root = root;
         for _ in 0..8 {
-            match self.ov.resolve_as(
-                root,
-                &base,
-                &path,
-                follow,
-                &Self::is_mount,
-                search,
-                resolve,
-            )? {
+            match self
+                .ov
+                .resolve_as(root, &base, &path, follow, &Self::is_mount, may, resolve)?
+            {
                 Resolved::Found { comps, node } => return Ok(Target::Ov { comps, node }),
                 Resolved::Missing { parent, name, .. } => {
                     return Ok(Target::OvMissing { parent, name });
                 }
-                Resolved::Mount { at, rest } => {
+                Resolved::Mount { at, mut rest } => {
+                    // /proc/self/x is /proc/<pid>/x, whoever reads it later
+                    if at == [b"proc"] && rest.len() > 1 {
+                        let pid = crate::inotify::process().map(|p| p.pid);
+                        if let Some(to) = pid.and_then(|p| self_link(&rest[0], p)) {
+                            virt_link(b"")?;
+                            rest.splice(..1, engine_vfs::overlay::split(&to));
+                        }
+                    }
                     let full: Vec<u8> = join(&[at.clone(), rest.clone()].concat());
                     let inner = [&at[1..], &rest[..]].concat();
                     if scoped && rest.iter().any(|c| c == b"..") {
                         return Err(EXDEV);
                     }
                     let info = pi();
-                    let node = virt_lookup(&at[0], &inner, &info);
-                    // A symlink on the way (/dev/fd/63, /proc/self/cwd/x) is followed first.
-                    if node.is_err()
-                        && let Some((k, t)) = (1..inner.len()).find_map(|k| {
-                            match virt_lookup(&at[0], &inner[..k], &info) {
-                                Ok(VNode::Symlink(t)) => Some((k, t)),
-                                _ => None,
+                    let node = match rest.iter().any(|c| c == b"." || c == b"..") {
+                        false => virt_lookup(&at[0], &inner, &info),
+                        true => Err(ENOENT),
+                    };
+                    let (full, node) = match node {
+                        Ok(n) => (full, n),
+                        Err(_) => match virt_walk(&at, &rest, &info)? {
+                            Walk::Node(inner, n) => (join(&[&at[..1], &inner].concat()), n),
+                            Walk::Elsewhere { to, link } => {
+                                if let Some(link) = link {
+                                    virt_link(&link)?;
+                                }
+                                path = to;
+                                base = Vec::new();
+                                root = &[];
+                                continue;
                             }
-                        })
-                    {
-                        virt_link?;
-                        path = [&t, &b"/"[..], &inner[k..].join(&b'/')].concat();
-                        base = Vec::new();
-                        root = &[];
-                        continue;
-                    }
-                    match node? {
+                        },
+                    };
+                    match node {
                         // Symlinks inside virtual mounts (/proc/self/exe, /dev/stdout) restart
                         // resolution from the root when followed.
-                        VNode::Symlink(t) if follow => {
-                            virt_link?;
-                            path = t;
+                        VNode::Symlink(t) if follow || path.ends_with(b"/") => {
+                            virt_link(&t)?;
+                            if t.contains(&b'[') {
+                                // a namespace: a file of its own
+                                let node = VNode::File(Vec::new());
+                                return Ok(Target::Virt { path: t, node });
+                            }
+                            path = target_of(&full, &t);
                             base = Vec::new();
                             root = &[]; // these targets are container-wide paths
                         }
                         n => {
                             if follow && matches!(n, VNode::FdLink(..)) {
-                                virt_link?;
+                                virt_link(b"/")?;
                             }
                             return Ok(Target::Virt {
                                 path: full,
@@ -715,14 +827,20 @@ impl Vfs {
         Stat {
             st_dev: Overlay::device(n),
             st_ino: n.st_ino(),
-            st_nlink: i.nlink.max(1) as u64,
+            // 1 = not counted, as overlayfs says of a merged directory: a wrong count
+            // would make `find` skip subdirectories
+            st_nlink: if i.is_dir() { 1 } else { i.nlink.max(1) as u64 },
             st_mode: i.mode,
             st_uid: i.uid,
             st_gid: i.gid,
             st_rdev: i.rdev,
             st_size: if i.is_dir() { 4096 } else { size as i64 },
             st_blksize: 4096,
-            st_blocks: size.div_ceil(512) as i64,
+            st_blocks: match i.kind() {
+                S_IFDIR => 8,
+                S_IFLNK => 0, // short links live in the inode
+                _ => blocks(size),
+            },
             st_atime: a.0,
             st_atime_nsec: a.1 as i64,
             st_mtime: m.0,
@@ -742,7 +860,7 @@ impl Vfs {
         owner: (u32, u32),
     ) -> R<Node> {
         let now = now_secs();
-        let n = self.ov.create(
+        let n = self.ov.create_to_open(
             parent,
             name,
             Inode {
@@ -769,7 +887,7 @@ impl Vfs {
             | FileKind::Dir { comps, .. } = &f.kind
         {
             event_at(IN_OPEN, comps, key, dir);
-            if flags & O_TRUNC != 0 && f.writable() {
+            if flags & O_TRUNC != 0 {
                 event_at(IN_MODIFY, comps, key, false);
             }
         }
@@ -779,9 +897,7 @@ impl Vfs {
     pub(crate) fn open_node_raw(&self, comps: Comps, node: Node, flags: u32) -> R<Arc<OpenFile>> {
         let acc = flags & O_ACCMODE;
         if node.inode.is_dir() {
-            if acc != O_RDONLY {
-                return Err(EISDIR);
-            }
+            check_dir_flags(flags)?;
             return Ok(OpenFile::new(
                 FileKind::Dir {
                     comps,
@@ -801,32 +917,55 @@ impl Vfs {
         }
         if !node.inode.is_reg() {
             return match node.inode.kind() {
-                S_IFCHR => Ok(OpenFile::new(FileKind::Dev(Dev::Null), flags)),
+                S_IFCHR => {
+                    let (major, minor) = (node.inode.rdev >> 8 & 0xfff, node.inode.rdev & 0xff);
+                    let d = match (major, minor) {
+                        (1, 3) => Dev::Null,
+                        (1, 5) => Dev::Zero,
+                        (1, 7) => Dev::Full,
+                        (1, 8 | 9) => Dev::Random,
+                        (5, 0) if crate::tty::on_console() => Dev::Tty,
+                        (5, 0) => return Err(ENXIO),
+                        // Docker's device cgroup refuses all others
+                        _ => return Err(EPERM),
+                    };
+                    Ok(OpenFile::new(FileKind::Dev(d), flags))
+                }
+                S_IFBLK => Err(EPERM),
                 S_IFIFO => {
                     let (vol, ino) = self.ov.identity(&node);
                     let side = [acc != O_WRONLY, acc != O_RDONLY];
                     let nb = flags & O_NONBLOCK != 0;
                     let h = crate::ring::open(crate::inotify::host(), vol, ino, side, nb)?;
-                    Ok(OpenFile::new(FileKind::Pipe(h), flags))
+                    let f = OpenFile::new(FileKind::Pipe(h), flags);
+                    let _ = f.fifo.set((comps, node));
+                    Ok(f)
                 }
                 _ => Err(ENXIO),
             };
         }
         let write = acc != O_RDONLY || flags & O_TRUNC != 0;
-        let node = if write && node.inode.data != Data::Upper {
+        let node = if write && !Overlay::is_upper(&node) {
             self.ov.copy_up(&comps)?
         } else {
             node
         };
-        let Some(file) = self.ov.open_data(&node, write)? else {
+        let Some(file) = self.ov.open_body(&node, write)? else {
             return Ok(OpenFile::new(FileKind::Empty { node, comps }, flags));
         };
         let quota = self.ov.quota(&node).cloned();
-        if flags & O_TRUNC != 0 && acc != O_RDONLY {
+        if flags & O_TRUNC != 0 {
             if let Some(q) = &quota {
-                q.resize(file.metadata().map_or(0, |m| m.len()), 0)?;
+                q.resize(file.size(), 0)?;
             }
-            file.set_len(0).map_err(|e| crate::memory::len_errno(&e))?;
+            if !file.resize(0)? {
+                let file = file.file()?;
+                file.set_len(0).map_err(|e| crate::memory::len_errno(&e))?;
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+            if let Some(p) = crate::inotify::process() {
+                crate::files::drop_privs(&p, &comps, &node)?;
+            }
         }
         let kind = FileKind::Host {
             file,
@@ -840,6 +979,7 @@ impl Vfs {
     pub fn open_virt(&self, path: Vec<u8>, node: VNode, flags: u32) -> R<Arc<OpenFile>> {
         Ok(match node {
             VNode::Dir(list) => {
+                check_dir_flags(flags)?;
                 let comps = engine_vfs::overlay::split(&path).collect();
                 OpenFile::new(
                     FileKind::Dir {
@@ -874,7 +1014,14 @@ impl Vfs {
         };
         let mut s = snap.lock().unwrap();
         if s.is_none() {
-            let mut v = vec![(b".".to_vec(), 1, 4u8), (b"..".to_vec(), 1, 4u8)];
+            let (mut dot, mut dotdot) = (1, 1);
+            if let Some(n) = node {
+                let at = f.comps().unwrap_or_default();
+                let up = &at[..at.len().saturating_sub(1)];
+                dot = n.st_ino();
+                dotdot = self.ov.walk(up).map_or(dot, |n| n.st_ino());
+            }
+            let mut v = vec![(b".".to_vec(), dot, 4u8), (b"..".to_vec(), dotdot, 4u8)];
             if let Some(n) = node {
                 for (name, c) in self.ov.readdir(n)? {
                     v.push((name, c.st_ino(), dtype(c.inode.mode)));
@@ -901,6 +1048,23 @@ impl Vfs {
     }
 }
 
+/// A directory is only opened for reading, and never created, cut or read directly.
+fn check_dir_flags(flags: u32) -> R<()> {
+    if flags & (O_ACCMODE | O_CREAT | O_TRUNC) != 0 {
+        return Err(EISDIR);
+    }
+    if flags & O_DIRECT != 0 {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// st_blocks: 512-byte units of whole 4 KiB pages, as ext4 and tmpfs allocate.
+/// shortcut: holes count as allocated (upper files are not NTFS sparse files).
+pub fn blocks(size: u64) -> i64 {
+    (size.div_ceil(4096) * 8) as i64
+}
+
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -909,8 +1073,11 @@ pub fn now_secs() -> i64 {
 }
 
 pub fn virt_stat(path: &[u8], n: &VNode) -> Stat {
+    use crate::procself;
     let (mode, size, rdev) = match n {
         VNode::Dir(_) => (S_IFDIR | 0o555, 0, 0),
+        // a file of /proc has no size
+        VNode::File(_) if path.starts_with(b"/proc/") => (S_IFREG | procself::mode(path), 0, 0),
         VNode::File(d) => (S_IFREG | 0o444, d.len() as i64, 0),
         VNode::Symlink(t) | VNode::FdLink(_, t) => (S_IFLNK | 0o777, t.len() as i64, 0),
         VNode::Dev(d) => {
@@ -933,11 +1100,28 @@ pub fn virt_stat(path: &[u8], n: &VNode) -> Stat {
     let ino = path.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ *b as u64).wrapping_mul(0x100000001b3)
     });
+    // "pid:[4026531836]" (a namespace) says its number; the root of /proc is 1
+    let named = path.split(|b| b"[]".contains(b)).nth(1);
+    let ino = match named.and_then(|n| std::str::from_utf8(n).ok()?.parse().ok()) {
+        Some(n) if !path.starts_with(b"/") => n,
+        _ if path == b"/proc" => 1,
+        _ => ino,
+    };
+    // the files of a process belong to its effective ids
+    let row = procself::owner_of(path).and_then(crate::proctab::get);
+    let (uid, gid) = row.map_or((0, 0), |i| (i.uid, i.gid));
+    // a directory has a link from each directory in it
+    let nlink = match n {
+        VNode::Dir(l) => 2 + l.iter().filter(|e| e.1 == 4).count() as u64,
+        _ => 1,
+    };
     let t = now_secs();
     Stat {
         st_dev: 0x3,
         st_ino: ino,
-        st_nlink: 1,
+        st_nlink: nlink,
+        st_uid: uid,
+        st_gid: gid,
         st_mode: mode,
         st_rdev: rdev,
         st_size: size,
@@ -955,8 +1139,17 @@ pub fn stat_to_statx(s: &Stat) -> Statx {
         tv_nsec: nsec as u32,
         __reserved: 0,
     };
+    // the id of the mount in /proc/self/mountinfo
+    let mnt = match s.st_dev {
+        d if d == engine_vfs::overlay::ROOT_DEV => 1,
+        d if d > engine_vfs::overlay::ROOT_DEV => d - engine_vfs::overlay::ROOT_DEV + 7,
+        _ => 2,
+    };
+    let mut spare = [0; 14];
+    spare[0] = mnt; // stx_mnt_id
     Statx {
-        stx_mask: engine_abi::STATX_BASIC_STATS,
+        stx_mask: engine_abi::STATX_BASIC_STATS | 0x1000, // STATX_MNT_ID
+        __spare: spare,
         stx_blksize: s.st_blksize as u32,
         stx_nlink: s.st_nlink as u32,
         stx_uid: s.st_uid,
@@ -975,6 +1168,12 @@ pub fn stat_to_statx(s: &Stat) -> Statx {
         stx_dev_minor: s.st_dev as u32,
         ..Default::default()
     }
+}
+
+/// The descriptor a name in fd/ or fdinfo/ stands for: only as the kernel writes it.
+fn fd_name(n: &[u8]) -> Option<i32> {
+    let fd: i32 = std::str::from_utf8(n).ok()?.parse().ok()?;
+    (fd.to_string().as_bytes() == n).then_some(fd)
 }
 
 fn dir(names: &[(&str, u8)]) -> VNode {
@@ -1005,6 +1204,61 @@ fn dev_dir() -> VNode {
 }
 
 /// /dev, /proc, /sys contents. `rest` is the path below the mount point.
+enum Walk {
+    /// Path below the mount, and what is there.
+    Node(Comps, VNode),
+    /// The walk goes on at this path: behind the target of a link, or out of the mount
+    /// by "..".
+    Elsewhere { to: Vec<u8>, link: Option<Vec<u8>> },
+}
+
+/// Where the link `name` of /proc points in process `pid`: self and thread-self.
+fn self_link(name: &[u8], pid: u32) -> Option<Vec<u8>> {
+    match name {
+        b"self" => Some(pid.to_string().into_bytes()),
+        b"thread-self" => Some(format!("{pid}/task/{}", crate::current_tid()).into_bytes()),
+        _ => None,
+    }
+}
+
+/// The path that the target `t` of the link at `link` stands for.
+fn target_of(link: &[u8], t: &[u8]) -> Vec<u8> {
+    if t.starts_with(b"/") {
+        return t.to_vec();
+    }
+    let dir = link.iter().rposition(|&b| b == b'/').unwrap_or(0);
+    [&link[..=dir], t].concat()
+}
+
+/// `virt_lookup` step by step, for a path with ".", ".." or a link on its way
+/// (/dev/fd/63, /proc/self/cwd/x, /proc/self/fd/3/x).
+fn virt_walk(at: &[Vec<u8>], rest: &[Vec<u8>], pi: &ProcInfo) -> R<Walk> {
+    let mut cur = at[1..].to_vec();
+    for (k, c) in rest.iter().enumerate() {
+        let on = |to: &[u8], k: usize| [to, &b"/"[..], &rest[k..].join(&b'/')].concat();
+        match virt_lookup(&at[0], &cur, pi)? {
+            VNode::Symlink(t) | VNode::FdLink(_, t) if !t.contains(&b'[') => {
+                let from = join(&[&at[..1], &cur].concat());
+                let to = on(&target_of(&from, &t), k);
+                return Ok(Walk::Elsewhere { to, link: Some(t) });
+            }
+            VNode::Dir(_) => {}
+            _ => return Err(ENOTDIR),
+        }
+        match c.as_slice() {
+            b"." => {}
+            b".." if cur.len() < at.len() => {
+                let to = on(&join(&at[..at.len() - 1]), k + 1);
+                return Ok(Walk::Elsewhere { to, link: None });
+            }
+            b".." => _ = cur.pop(),
+            _ => cur.push(c.clone()),
+        }
+    }
+    let n = virt_lookup(&at[0], &cur, pi)?;
+    Ok(Walk::Node(cur, n))
+}
+
 pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
     let r: Vec<&[u8]> = rest.iter().map(|v| v.as_slice()).collect();
     match mount {
@@ -1045,12 +1299,19 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     .ok()
                     .and_then(|s| s.parse::<u32>().ok())
             };
-            // /proc/<pid>/task/<tid> is that thread: here the process, under its number
+            // /proc/<pid>/task/<tid> is that thread: here the process, under its number.
+            // Below, "self" stands for this process; the link of that name is "link".
             let mut tid = None;
             let r: Vec<&[u8]> = match r.as_slice() {
-                [b"self" | b"thread-self", tail @ ..] => [&[&b"self"[..]][..], tail].concat(),
+                [n @ (b"self" | b"thread-self")] => {
+                    return Ok(VNode::Symlink(self_link(n, pi.me.pid).unwrap()));
+                }
                 [n, tail @ ..] if pid_of(n) == Some(pi.me.pid) => {
                     [&[&b"self"[..]][..], tail].concat()
+                }
+                // a thread of ours has a directory of its own, which no listing shows
+                [n, tail @ ..] if pid_of(n).is_some_and(|t| pi.tids.contains_key(&t)) => {
+                    [&[&b"self"[..], b"task", n][..], tail].concat()
                 }
                 [n, tail @ ..] if pid_of(n).is_some() => {
                     return other_process(pid_of(n).unwrap(), tail, pi);
@@ -1059,7 +1320,10 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             };
             let r = match r.as_slice() {
                 [b"self", b"task", t, tail @ ..] => {
-                    let t = pid_of(t).filter(|t| pi.tids.contains(t)).ok_or(ENOENT)?;
+                    let t = (pid_of(t).filter(|t| pi.tids.contains_key(t))).ok_or(ENOENT)?;
+                    if tail == [b"task"] {
+                        return Err(ENOENT);
+                    }
                     tid = Some(t);
                     [&[&b"self"[..]][..], tail].concat()
                 }
@@ -1067,7 +1331,13 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             };
             let me = || {
                 let mut me = pi.me.clone();
-                me.pid = tid.unwrap_or(me.pid);
+                if let Some(t) = tid.and_then(|t| pi.tids.get(&t)) {
+                    (me.pid, me.tgid, me.state) = (t.tid, pi.me.pid, t.state);
+                    me.sigs[0] = t.blocked;
+                    if !t.comm.is_empty() {
+                        me.comm = t.comm.clone();
+                    }
+                }
                 me
             };
             Ok(match r.as_slice() {
@@ -1085,8 +1355,17 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                         ("sys", 4),
                         ("sysvipc", 4),
                         ("loadavg", 8),
-                        ("net", 4),
+                        ("net", 10),
                         ("cgroups", 8),
+                        ("cmdline", 8),
+                        ("devices", 8),
+                        ("diskstats", 8),
+                        ("locks", 8),
+                        ("misc", 8),
+                        ("modules", 8),
+                        ("partitions", 8),
+                        ("swaps", 8),
+                        ("vmstat", 8),
                     ]);
                     if let VNode::Dir(v) = &mut d {
                         let mut pids: Vec<u32> =
@@ -1099,31 +1378,58 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     d
                 }
                 [b"self"] => dir(&[
-                    ("exe", 10),
-                    ("cwd", 10),
-                    ("root", 10),
-                    ("fd", 4),
-                    ("cmdline", 8),
-                    ("comm", 8),
-                    ("maps", 8),
-                    ("smaps", 8),
-                    ("stat", 8),
-                    ("status", 8),
-                    ("mounts", 8),
-                    ("mountinfo", 8),
-                    ("cgroup", 8),
-                    ("environ", 8),
-                    ("limits", 8),
-                    ("statm", 8),
-                    ("task", 4),
-                ]),
+                    &[
+                        ("exe", 10),
+                        ("cwd", 10),
+                        ("root", 10),
+                        ("fd", 4),
+                        ("cmdline", 8),
+                        ("comm", 8),
+                        ("maps", 8),
+                        ("smaps", 8),
+                        ("stat", 8),
+                        ("status", 8),
+                        ("mounts", 8),
+                        ("mountinfo", 8),
+                        ("cgroup", 8),
+                        ("environ", 8),
+                        ("limits", 8),
+                        ("statm", 8),
+                        ("auxv", 8),
+                        ("fdinfo", 4),
+                        ("net", 4),
+                        // a thread's directory has the one and not the other
+                        if tid.is_some() {
+                            ("children", 8)
+                        } else {
+                            ("task", 4)
+                        },
+                    ][..],
+                    &crate::procself::NAMES,
+                ]
+                .concat()),
                 [b"self", b"task"] => VNode::Dir(
                     pi.tids
-                        .iter()
+                        .keys()
                         .map(|t| (t.to_string().into_bytes(), 4))
                         .collect(),
                 ),
-                [b"self", b"comm"] => VNode::File([&pi.me.comm[..], b"\n"].concat()),
+                [b"self", b"comm"] => VNode::File([&me().comm[..], b"\n"].concat()),
+                [b"self", b"auxv"] => {
+                    let p = crate::inotify::process().ok_or(ENOENT)?;
+                    VNode::File(crate::procself::auxv(&p))
+                }
+                [b"self", b"fdinfo"] => VNode::Dir(
+                    pi.fd_paths
+                        .iter()
+                        .map(|(fd, _)| (fd.to_string().into_bytes(), 8))
+                        .collect(),
+                ),
+                [b"self", b"fdinfo", n] => {
+                    let p = crate::inotify::process().ok_or(ENOENT)?;
+                    let i = fd_name(n).and_then(|fd| crate::procself::fdinfo(&p, fd));
+                    VNode::File(i.ok_or(ENOENT)?.into_bytes())
+                }
                 [b"self", b"exe"] => VNode::Symlink(pi.exe.clone()),
                 [b"self", b"cwd"] => VNode::Symlink(pi.cwd.clone()),
                 [b"self", b"root"] => VNode::Symlink(b"/".to_vec()),
@@ -1142,7 +1448,9 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"statm"] => {
                     VNode::File(crate::proctab::statm(&pi.me, pi.vsize).into_bytes())
                 }
-                [b"self", b"mounts"] | [b"mounts"] => VNode::File(mounts(&pi.mounts).into_bytes()),
+                [b"mounts"] => VNode::Symlink(b"self/mounts".to_vec()),
+                [b"net"] => VNode::Symlink(b"self/net".to_vec()),
+                [b"self", b"mounts"] => VNode::File(mounts(&pi.mounts).into_bytes()),
                 [b"self", b"mountinfo"] => VNode::File(mountinfo(&pi.mounts).into_bytes()),
                 [b"loadavg"] => {
                     let n = crate::proctab::list().len().max(1);
@@ -1155,12 +1463,9 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                         .collect(),
                 ),
                 [b"self", b"fd", n] => {
-                    let fd: i32 = std::str::from_utf8(n)
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .ok_or(ENOENT)?;
+                    let fd = fd_name(n).ok_or(ENOENT)?;
                     VNode::FdLink(
-                        fd,
+                        (0, fd),
                         pi.fd_paths
                             .iter()
                             .find(|(f, _)| *f == fd)
@@ -1184,34 +1489,41 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 }
                 [b"filesystems"] => VNode::File(b"nodev\tproc\nnodev\ttmpfs\n\toverlay\n".to_vec()),
                 [b"stat"] => VNode::File(crate::procfs::stat()),
-                [b"net"] | [b"self", b"net"] => dir(&[
+                [b"self", b"net"] => dir(&[
                     ("dev", 8),
                     ("route", 8),
                     ("if_inet6", 8),
+                    ("igmp", 8),
+                    ("igmp6", 8),
                     ("tcp", 8),
                     ("tcp6", 8),
                     ("udp", 8),
                     ("udp6", 8),
                     ("unix", 8),
                 ]),
-                [b"net", b"dev"] | [b"self", b"net", b"dev"] => {
-                    VNode::File(crate::netlink::proc_net_dev())
+                [b"self", b"net", b"dev"] => VNode::File(crate::netlink::proc_net_dev()),
+                [b"self", b"net", b"route"] => VNode::File(crate::netlink::proc_net_route()),
+                [b"self", b"net", b"if_inet6"] => VNode::File(crate::netlink::proc_net_if_inet6()),
+                [b"self", b"net", b"igmp"] => VNode::File(crate::netlink::proc_net_igmp()),
+                [b"self", b"net", b"igmp6"] => VNode::File(crate::netlink::proc_net_igmp6()),
+                [b"self", b"net", t] => VNode::File(crate::procfs::net(t).ok_or(ENOENT)?),
+                [b"self", tail @ ..] => {
+                    crate::procself::node(tail, &pi.me, &pi.hostname).ok_or(ENOENT)?
                 }
-                [b"net", b"route"] | [b"self", b"net", b"route"] => {
-                    VNode::File(crate::netlink::proc_net_route())
-                }
-                [b"net", b"if_inet6"] | [b"self", b"net", b"if_inet6"] => {
-                    VNode::File(crate::netlink::proc_net_if_inet6())
-                }
-                [b"net", t] | [b"self", b"net", t] => {
-                    VNode::File(crate::procfs::net(t).ok_or(ENOENT)?)
-                }
+                [name] => VNode::File(crate::procfs::fixed(name).ok_or(ENOENT)?.into()),
                 _ => return Err(ENOENT),
             })
         }
         _ => Ok(match r.as_slice() {
-            [] => dir(&[("fs", 4)]),
             [b"fs"] => dir(&[("cgroup", 4)]),
+            [top, ..] if *top != b"fs" => crate::procfs::sysfs(&r).ok_or(ENOENT)?,
+            [] => {
+                let VNode::Dir(mut l) = crate::procfs::sysfs(&[]).ok_or(ENOENT)? else {
+                    return Err(ENOENT);
+                };
+                l.push((b"fs".to_vec(), 4));
+                VNode::Dir(l)
+            }
             // cgroup v2 root of the container. limits come from the job object (cgroup.rs).
             [b"fs", b"cgroup"] => dir(&[
                 ("cgroup.controllers", 8),
@@ -1222,6 +1534,8 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 ("memory.high", 8),
                 ("memory.current", 8),
                 ("memory.peak", 8),
+                ("memory.events", 8),
+                ("memory.events.local", 8),
                 ("memory.swap.max", 8),
                 ("pids.max", 8),
                 ("pids.current", 8),
@@ -1243,6 +1557,9 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
             }
             [b"fs", b"cgroup", b"memory.max"] => {
                 VNode::File(format!("{}\n", crate::cgroup::memory_max()).into_bytes())
+            }
+            [b"fs", b"cgroup", b"memory.events" | b"memory.events.local"] => {
+                VNode::File(crate::cgroup::memory_events().into_bytes())
             }
             [b"fs", b"cgroup", b"pids.max"] => {
                 VNode::File(format!("{}\n", crate::cgroup::pids_max()).into_bytes())
@@ -1297,14 +1614,16 @@ fn mount_fields(m: &engine_vfs::overlay::Mounted) -> (String, String, &'static s
 }
 
 /// /proc/<pid> of another process of the container (proctab.rs).
-/// shortcut: no fd/ and no maps (they would have to be asked for), only the main thread
-/// in task/, and the reader's mount table.
+/// shortcut: the reader's mount table; and fd/N can be read, not opened.
 fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
     let i = crate::proctab::get(pid).ok_or(ENOENT)?;
     let tail = match tail {
         [b"task", t, rest @ ..] if *t == pid.to_string().as_bytes() => rest,
         _ => tail,
     };
+    if let Some(n) = crate::procself::node(tail, &i, &pi.hostname) {
+        return Ok(n);
+    }
     // ptrace_may_access: root, or every id of the target is the caller's
     let allowed = pi.me.uid == 0 || [i.uid, i.ruid, i.suid] == [pi.me.uid; 3] && i.gid == pi.me.gid;
     let files = || {
@@ -1323,26 +1642,42 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
     };
     Ok(match tail {
         [] => dir(&[
-            ("exe", 10),
-            ("cwd", 10),
-            ("root", 10),
-            ("stat", 8),
-            ("status", 8),
-            ("cmdline", 8),
-            ("comm", 8),
-            ("cgroup", 8),
-            ("statm", 8),
-            ("environ", 8),
-            ("limits", 8),
-            ("mounts", 8),
-            ("mountinfo", 8),
-            ("task", 4),
-        ]),
-        [b"task"] => VNode::Dir(vec![(pid.to_string().into_bytes(), 4)]),
+            &[
+                ("exe", 10),
+                ("cwd", 10),
+                ("root", 10),
+                ("stat", 8),
+                ("status", 8),
+                ("cmdline", 8),
+                ("comm", 8),
+                ("cgroup", 8),
+                ("statm", 8),
+                ("environ", 8),
+                ("limits", 8),
+                ("mounts", 8),
+                ("mountinfo", 8),
+                ("task", 4),
+            ][..],
+            &ASKED,
+            &crate::procself::NAMES,
+        ]
+        .concat()),
+        [b"task"] => {
+            let main = || VNode::Dir(vec![(pid.to_string().into_bytes(), 4)]);
+            let more = i.threads > 1 && !i.zombie();
+            let all = more.then(|| crate::procask::ask(&pi.hostname, pid, tail).ok());
+            all.flatten().unwrap_or_else(main)
+        }
+        [b"task", _, ..] if i.threads > 1 => crate::procask::ask(&pi.hostname, pid, tail)?,
+        [n, ..] if ASKED.iter().any(|a| a.0.as_bytes() == *n) => match () {
+            _ if !allowed => return Err(EACCES),
+            _ if i.zombie() => return Err(ENOENT),
+            _ => crate::procask::ask(&pi.hostname, pid, tail)?,
+        },
         [b"exe"] => link(|f| f.exe)?,
         [b"cwd"] => link(|f| f.cwd)?,
         [b"root"] => link(|f| f.root)?,
-        [b"fd", ..] if !allowed => return Err(EACCES),
+
         [b"environ"] => {
             let env = files()?.environ;
             VNode::File(if i.zombie() { Vec::new() } else { env })
@@ -1355,7 +1690,24 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
         [b"mountinfo"] => VNode::File(mountinfo(&pi.mounts).into_bytes()),
         [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
         [b"statm"] => VNode::File(crate::proctab::statm(&i, 0).into_bytes()),
-        [b"status"] => VNode::File(crate::proctab::status(&i, 0, 0).into_bytes()),
+        [b"status"] => {
+            // shortcut: the container's set for another root process, none otherwise
+            let mut i = i.clone();
+            if let Some(me) = &pi.me.cred {
+                let mut caps = crate::Caps::of(me.caps.container);
+                if i.uid != 0 {
+                    (caps.eff, caps.perm) = (0, 0);
+                }
+                let (uid, gid, caps) = ([i.uid; 3], [i.gid; 3], caps);
+                i.cred = Some(crate::Cred {
+                    uid,
+                    gid,
+                    caps,
+                    ..Default::default()
+                });
+            }
+            VNode::File(crate::proctab::status(&i, 0, 0).into_bytes())
+        }
         [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
         [b"cmdline"] => VNode::File(i.cmdline),
         [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
@@ -1363,21 +1715,41 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
     })
 }
 
+/// Files of /proc/<pid> that only the process itself knows (procask.rs).
+const ASKED: [(&str, u8); 5] = [
+    ("fd", 4),
+    ("fdinfo", 4),
+    ("maps", 8),
+    ("smaps", 8),
+    ("auxv", 8),
+];
+
+/// The fixed table, without its last line when something is really mounted at /dev/shm.
+fn fixed<'a>(table: &'a str, last: &str, more: &[engine_vfs::overlay::Mounted]) -> &'a str {
+    let shm = more.iter().any(|m| join(&m.at) == b"/dev/shm");
+    match table.split_once(last) {
+        Some((before, _)) if shm => before,
+        _ => table,
+    }
+}
+
 fn mounts(more: &[engine_vfs::overlay::Mounted]) -> String {
+    let table = fixed(PROC_MOUNTS, "shm /dev/shm", more).to_string();
     let more = more.iter().map(|m| {
         let (at, opts, fs, src) = mount_fields(m);
         format!("{src} {at} {fs} {opts} 0 0\n")
     });
-    PROC_MOUNTS.to_string() + &more.collect::<String>()
+    table + &more.collect::<String>()
 }
 
 fn mountinfo(more: &[engine_vfs::overlay::Mounted]) -> String {
+    let table = fixed(MOUNTINFO, "7 3 0:9", more).to_string();
     let more = more.iter().enumerate().map(|(k, m)| {
         let (at, opts, fs, src) = mount_fields(m);
         let (id, dev) = (k + 8, m.dev);
         format!("{id} 1 0:{dev} / {at} {opts} - {fs} {src} rw\n")
     });
-    MOUNTINFO.to_string() + &more.collect::<String>()
+    table + &more.collect::<String>()
 }
 
 /// (total, avail phys, free phys, total pagefile, avail pagefile) in bytes.

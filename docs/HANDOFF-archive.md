@@ -2355,3 +2355,172 @@ Two branches set the "sleeping" state in `/proc/PID/stat` (procs and pipes) and 
   the start path now names the step. Look for "winlinux:" in the next gVisor results.
 * End of session 13: `main` fast-forwarded to `s12` at the user's request (90 commits); only `s12-rewriter` (= `worktree-agent-a45671c82132dfac9`) stays out.
 * `scripts/ci-results.sh` takes the check suite: LTP and gVisor runs of one commit have jobs of the same name and overwrote each other's files.
+
+## Session 14 (2026-12-23), branch `s14`
+
+* Work from the failures of the second gVisor round and of LTP: `/proc` of a process (`procself.rs`), exec checks that were too strict, credentials
+  (`setfsuid`, securebits, ambient set), device nodes, `clock_*`, SysV limits, real-time signals that queue, handlers that start with a clean FPU,
+  timers on CPU clocks and for one thread, SIGIO with `si_fd`, FIOSETOWN, mempolicy. New fixture `conform`; one part alone with `-e ONLY=name`.
+* **D142** ptrace (`ptrace.rs`): the engine is the kernel of both sides, so Windows' debug API is not used. A traced thread puts its registers, siginfo and
+  XSAVE area into a named section and sleeps; the tracer changes them there and sets an event. Attach, interrupt and "I am traced" go through the mailboxes
+  of the processes (`sigbox.rs`). Stops: entry and end of a system call, a signal before its delivery, clone/exec/exit events, group stops, PTRACE_INTERRUPT.
+  Memory with Read/WriteProcessMemory. Single step: the trap flag; the VEH goes on by itself inside our stubs, so a step ends in guest code. A system call that
+  was interrupted shows its end with ERESTARTSYS and then its entry again, as on Linux. Checked with real programs: `strace -f`, `strace -p`,
+  gdb with breakpoints, `next`, `step`, threads, `gdb -p`.
+* **D143** (`procask.rs`) `/proc/PID/{maps,smaps,auxv,fd,fdinfo,task}` of another process: its mailbox listener is asked and answers into a section of the one who asks.
+  gdb needs `auxv` to find out where a program was loaded. Thread ids now come from one counter per container, and are never a multiple of 4, as process ids always are.
+* **F113** AF_UNIX lost data: of 16 MiB sent, 6.2 MB arrived when the writer closed early. Fixed in `4d5b236` (agent B).
+* **F114** On Windows, peeking at a UDP socket does not remove a stored ICMP error: a loop that peeks until there is data never ends. `Sock::sift` takes it out with a real read;
+  if two threads poll one socket at that moment, one datagram can be lost.
+* Agent A (INET): option limits, addresses of the wrong family, big writes, TIME_WAIT and shutdown states, TCP_INFO; UDP errors of the peer, disconnect, control messages,
+  FIONREAD, SIOCGSTAMP, multicast per interface. A socket bound to a group address is bound to all addresses on Windows: it also gets unicast to its port,
+  which is wider than on Linux. Speed unchanged within the noise (Redis SET 26.9k/s, GET 28.3k/s).
+* Agent B (AF_UNIX): truncated datagrams, SO_RCVTIMEO with MSG_WAITALL, descriptors that a plain `read()` drops are closed, a socket file has a mode and connect needs write
+  permission on it. Round trip 18.5 to 22.1 us (before 20.1 to 26.7). Left: unconnected datagram sockets are always writable; descriptors in unread datagrams are not closed;
+  a mode set with fchmod on a socket is lost in a fork child.
+* The gate step `s5-cli-volume-postgres` failed once while two agents and a build were running: its 30 s for `initdb` were not enough (127 s in all). Run the gate on a quiet machine.
+
+## Session 14, second part (2026-12-23), branch `s14-ptrace`, merged into `s14`
+
+* **D144** B4 solved for Go (`engine-vfs/src/faults.rs`, `cpu.rs` `winlinux_debug_entry`). Windows writes 2 to 5 KiB below RSP for each exception, on goroutine stacks into
+  the neighbour's. So the supervisor becomes the debugger of a process that runs a Go program (`elf::is_go`, the note of its linker): it gets the fault before anything is
+  written, puts record and context into the `ThreadCtx` and sets the thread to our entry on the host stack. Only Go programs: the debugger costs one round trip per fault.
+  It stays after exec (gosu -> java), so that path serves every kind of program. The guest is entered through a fixed TLS slot (`RESUME_SLOT`); nothing is written to its stack.
+  2000 recovered nil panics: 0 bad in 60 runs.
+* **F115** Never resume with `NtContinue` and a context without CONTEXT_FLOATING_POINT: the kernel then loads xmm0 to xmm5 from an old trap frame. The first version of D144 did; Go
+  tests passed, but Cassandra's JVM (started by gosu) crashed in 8 of 13 starts. How it was found, because the first five guesses were wrong (upper YMM halves, red zone, page switching
+  races): the wrong bytes in the crash reports were registers, two of them pointers 15 bytes apart = the slice our own handler gives to the decoder; then a check in the
+  engine that compared the registers at the fault with those saved showed `ContextFlags` 0x100003. `gostack` now checks xmm0 to xmm7; before it looked at xmm7 only.
+* **D145** Self-modifying and JIT code without a translator (`engine-cpu/src/mem/jit.rs`, S6-01). A private page that is writable and executable for the guest is one of the two on the
+  host: a write makes it RW, running it makes it RX after a search for `syscall`. A site becomes `ud2` (VEH) and gets its bytes back before the next write. Only sites are
+  changed that can be reached from RIP within the page, or directly behind `mov eax, imm32` below 512: a linear search changed HotSpot's relocation tables. Pages that
+  only become executable (mprotect) are searched when they hold `0F 05`. After 512 switches a page stays both (shortcut in the code). Java, Node and .NET start as fast as before; PCRE2-JIT costs 14 us more
+  for each compiled pattern. A translator would only be needed for code that builds a `syscall` in a page that changes all the time.
+* **D146** linux/arm64 (S6-02, `engine-cpu/src/a64/`, `engine-syscalls/src/arm64.rs`, `signal/a64.rs`): our own interpreter for A64 with decoded blocks, about 180 million instructions/s at best.
+  Not a separate crate, because `ThreadCtx`, `CpuBackend` and the VEH are in engine-cpu. Loads and stores are single asm instructions with a marker behind them; the VEH turns a fault there into a
+  guest SIGSEGV. System call numbers are translated by name. Images are stored as `name:tag#arm64`. Runs: alpine (apk add), python:3.12-alpine (same output as x86 for a mixed workload), debian bookworm
+  (bash, perl, apt), a static Go program. Missing: ptrace, AES/SHA/PMULL 64 (not announced), FP16, dot product, `--platform` in builds and the containerd shim (docker run and pull have it), exec of the other architecture (ENOEXEC).
+  Never compared with a real arm64 kernel: `.github/workflows/arm64-reference.yml` does that after a push. One `inet` run left an empty log once, 30 reruns passed.
+* **D147** File metadata (`gate.rs`, `layer.rs`): each layer has a cache of inodes and names, valid while a counter that all processes of the container share has not moved. A writer makes it odd before the commit
+  and even after it; an odd count under the lock means a killed writer. The database of a container without `--keep` is no longer written through to the disk (a volume's is). A new file is opened once: `create_to_open`
+  keeps the handle for `open_data`; a handle kept after a plain `create` made unlink take the file for one in use. stat 0.14-0.25 ms -> 4-9 us; `cp -r` of 1261 files 8.9 -> 4.4 s, `tar x` 11.5 -> 5.1 s,
+  walk of /usr 569 -> 50 ms. What is left is NTFS and the virus scanner: about 1.5 ms per file that is created or opened.
+* **D148** vfork without a copy of the stack (`Loan`): what the child writes to the parent's stack goes back; atimes are kept in memory and stored at exit; `/proc/PID/pagemap`.
+* Plans of programs with 256 to 512 MB of code are cached (ClickHouse: exec 4.9 -> 1.7 s). Stubs of a program that execs itself found no room, because `map_near` kept away from the heap of the program before.
+* ClickHouse compares the hash of its code in memory with the file and accepts a debugger as the reason for a difference: PTRACE_TRACEME of a process with several threads is EPERM. Programs that check their own code without
+  such a way out cannot work here (they see our patches).
+* `utime` was missing. EPERM, not ENOSYS, for the calls Docker's seccomp profile blocks (as real Docker). A netlink request with bytes behind it is accepted (iproute2 6).
+* Agent C (files): O_TMPFILE, partial transfers at bad buffers, relatime, set-id and capability clearing on write, splice/tee without loss, F_SETLEASE (never broken; sees only the opens of its own process), order of rename's errnos,
+  hard links to files of lower layers (images loaded before must be loaded again), inotify fdinfo and overflow. Left: statx btime = mtime, st_blocks ignores holes, xattr errno in /dev, IN_EXCL_UNLINK, readv stops at 16 MiB, F_SETOWN of a
+  process that does not exist gives 0. Expects LTP fcntl23-27, 32, inotify05, 12, open14, openat03 to pass and fcntl33 to fail.
+* Network agent, from the tests of Go's `net`: connect() whose peer has accepted and closed is a success; a lost EPOLLOUT on unix stream sockets (hung any edge-triggered writer); splice from a socket takes only what was written; prlimit64 of other
+  processes; MSG_CMSG_CLOEXEC in msg_flags; /proc/net/igmp, igmp6. Go's net/netip, net/rpc, net/smtp, net/textproto, internal/poll and syscall pass completely. `net`: left are three tests that need NET_ADMIN, TestLookupCNAME (DNS answer differs),
+  and TestTCPSpuriousConnSetupCompletion, which passes alone in 171 s (probably Windows' 16384 dynamic ports in TIME_WAIT, not proven). On the bridge network: no IPv6, and the `inet` fixture fails in `left_names` (old).
+  A non-blocking connect to a unix listener under load once gave EAGAIN (`open_server` waits 20 ms for a free pipe instance).
+* Images new in `scripts/sweep.sh`: consul, etcd, mosquitto, gitea, ghost, kafka, cassandra, clickhouse, valkey, nginx, jenkins, dart, varnish, meilisearch, qdrant, loki, fluent-bit, telegraf, s6 nginx, drupal, nextcloud, neo4j, cockroach, n8n, numpy. All pass (66 of 66 images in all)
+; nextcloud needs 260 s, its start copies 30 000 files. MinIO cannot be pulled any more without a login.
+* Agent for Go's and CPython's own tests. **mmap hints below the arena were ignored**, so later mappings filled a hole that the program then replaced with MAP_FIXED: heap corruption in Go's `runtime` tests (3 of 3 runs, now 0 of 3). A free
+  hint is honoured anywhere (outside the arena at most 256 reservations, they are never released). CPU timers count cycles, not 15.6 ms ticks: a 3 s spin gives 306 SIGPROF, before 416. An exec'd program kept its parent's signal
+  stack; an open FIFO knows its inode; an EPOLLET edge reports all that is ready; a unix listener handed to a child goes on accepting; `int3` in Go programs.
+  Go 1.23 with `-short`: runtime, os, io, sync, time, encoding, net/http, crypto, testing all pass; without: all of runtime, os, time, sync, path/filepath, but `TestCPUProfileMultithreadMagnitude/parallel` in runtime/pprof fails (profile 47 to 74 % short; guess: SIGPROF
+  coalesces when several periods pass while all processors are busy).
+  CPython 3.12 on Alpine, about 45 modules: all pass but `test_fcntl_64_bit` (F_NOTIFY), test_socket (UDPLITE missing: 224 errors; not run again after the network fixes), two of test_ssl (Winsock drops data that is still queued when a reset comes), `test_stack_overflow` of
+  faulthandler (Windows cannot write its exception record on a full stack, so the handler on the other stack never runs), and three that also fail on real Alpine (musl, patched ctypes; the agent's judgement). multiprocessing: `test_misc` and `test_processes` ran into 200 s per file.
+
+### Session 14, third part: small files, arm64 crypto and speed, stack overflows
+
+**D149** Small files are in the layer's database (`engine-vfs/src/body.rs`). Each NTFS file that is created or opened costs 1 to 1.5 ms (virus scanner), a commit 0.3 ms, a read of the database 40 us.
+- *Image layers* have a table `small` with a second copy of each file up to 16 KiB beside its blob. Layers of older versions get it at the first `run` of the image (`upgrade`, `add_small`, into a copy of the database that is renamed over the old one, because
+  running containers have that open); the image record then says `"small": true`. n8n took 190 s once on a busy machine, python 5 s.
+- *New files* have their bytes in the inode record (`Data::Inline`, until now only for symlinks and links to lower layers) until they are larger than 16 KiB, one open file wrote for the third time (a commit per write is slower than a write to a file), or somebody needs a handle
+  (shared mapping, memfd): `Layer::spill` writes the file and changes the record to `Data::Upper` in one transaction. There is no way back. `Body` hides all this: `file()`, `small()`, `write_at()`, `resize()`.
+- An unlink must know that a small file is open, without a file handle to look for: each `Body` holds a named event (`Gate::hold`), handed on in fork and SCM_RIGHTS.
+- Layers with a size limit (tmpfs size=, `--storage-opt`) keep all files on disk: `Quota::measure` counts them there. `Overlay::create` (used by tests and set-up) also makes a file at once, only `create_to_open` does not.
+- A process keeps its metadata cache over its own commits (`Writer::changed`); before, each commit made the next path lookup go to the database (rsync: 6 commits a file).
+- Quiet machine, before and after: create 1474 -> 311 us, open+write of a small file 286 (create+write in one was 1867), `cp -r` 4300 -> 1300 a file, first read of an image's file 1089 -> 231, next ones 33, unlink 1419 -> 285, python with asyncio, http.server and sqlite3 1.0 s (under load 1.95 -> 1.42 s).
+**F116** A file that is replaced by rename while another process opens it gave ENOENT or EACCES (lookup and open are two steps, and the unlink opens the file alone for a moment). `openat` looks the name up again (`REPLACED`). The `fsem` fixture counts: 131 of 240 opens failed on the old build.
+**D150** Every process with a SIGSEGV or SIGBUS handler with SA_ONSTACK is watched by the supervisor as debugger (`watch_faults`, was: only Go), so that handlers run after a stack overflow; also with a MAP_GROWSDOWN mapping. That includes all Rust programs: 4 ms at start, 40 to 50 us a thread.
+  Single steps stay with the in-process handler (ptrace hung otherwise). cdb cannot attach to a watched process.
+**F117** Windows suspends a thread that waits for a processor only when it runs again: 11 ms for whoever sends it a signal, so timers of busy programs were far too slow (12 % of the SIGPROF, now 97 to 99 %). `cpu::interrupt` raises its priority first and always sets it back to normal
+  (what it read could come from another `interrupt` at the same time).
+* arm64 (agent): AES, SHA-1, SHA-256, PMULL, dot product in software, checked against FIPS 197, FIPS 180-4 and a GCM vector, and OpenSSL digests and ciphers against the amd64 container (not AES-GCM). Conditional branches do not end a block, CMP and B.cond are one step:
+  a python workload 47.9 -> 32.9 s. Indirect calls are no faster. `docker build --platform linux/arm64`, classic and BuildKit, tested with the real CLI; TARGETARCH and `FROM --platform=` too.
+* Syscalls (agent): MAP_GROWSDOWN, F_NOTIFY, membarrier GLOBAL (runs on each processor once), `*_STAT` with an id, FUTEX_CMP_REQUEUE between processes, kcmp EPERM as Docker's profile. LTP's kcmp01 to 03 skip only on ENOSYS, so they may now count as failures.
+- `copy_up` of a small file puts the bytes into the record too, read from the image layer's table: first write to an image file 7.7 -> 0.96 ms (compared with a build without small files).
+**F118** The gate failed once in `mqueue`: the parent was starved for more than 150 ms, so a message was there before its 30 ms alarm rang. No signal was lost (it came later). Both waits of the test are longer now. Git Bash itself can hang when it starts many processes on a loaded machine:
+  use `.harness/tmp/hang.py` style drivers (Python, `subprocess`) to look for hangs, not a shell loop.
+* The sweep's `fluentbit` failed once with a timeout: its limit of 40 s included the one-time copy of 23 198 small files of an image pulled before D149 (14 s on a quiet machine).
+* State `d8bc8a9`: gate `-Stage 6` ALL GREEN (142 steps), sweep 66 of 66; nextcloud 260 -> 149 s, n8n 39 s. Nothing pushed: no LTP, gVisor or real-Linux run of session 14 yet.
+
+### Session 14, fourth part (2026-12-24): large programs, commit on touch, arm64 JIT, credentials and seccomp
+
+**D151** Large programs are shown from the image file, not copied (`Object::image`, `GuestMemory::map_image`, `Inner::own`, `elf.rs untouched()`). A blob of an image never changes, so for files of 16 MiB and more the runs of 128 KiB and more without a patch are
+views of the file; the rest is copied. ClickHouse: 61 % of 276 MB of code in 190 such runs. Views of a PAGE_EXECUTE_WRITECOPY section, mapped PAGE_EXECUTE_READ, because Windows charges commit for a whole copy-on-write view at once. Who gets write access to such pages (mprotect)
+gets them as private memory first (`own`); another thread that faults meanwhile tries again (`fault_in`). Large private mappings of image files that are not executable work the same way (`memory.rs map_file`).
+- The patch plan of such a program is found by (blob hash, offset, length, entry points), so the code is not read to make a key. A container only names the blob; on a miss the supervisor reads it from the store itself, so nobody can plant a wrong plan (`broker::plan`, `plan::Part`).
+- Patches are prepared from the file's bytes before anything is mapped (`rewrite::prepare`, then `Patches::apply`).
+- PTRACE_POKE there needs VirtualProtectEx with PAGE_EXECUTE_WRITECOPY. shortcut: a child forked later sees the file's bytes again.
+- Median start, before -> after: ClickHouse 1200 -> 966 ms (least 694), node 611 -> 428, grafana 837 -> 661, loki 350 -> 289, mongod 1293 -> 1189. Commit of a ClickHouse process 472 -> 208 MB. After a change of plan.rs or rewrite.rs the first start of each program is slow (all plans are made anew).
+- `/proc/PID/maps` has offset, device, inode and path as Linux (`Vma::file`); programs were "[image]" before.
+**D152** Private mappings of 128 MiB and more are only reserved until they are touched (`Inner::untouched`, `touch`, `commit_lazily`), then committed 4 MiB at a time by a fault of guest code (`fault_in`) or a system call that uses the memory (`check`). Windows counts committed memory against RAM + pagefile whether it is
+used or not. So a program can map 8 TiB for writing (before: ENOMEM above the machine's limit), node 26 has 132 MB of commit instead of 639 (V8's 512 MB of RWX), and fork skips such ranges: a process with an empty 4 GiB mapping 1.7 s -> 20 ms.
+Not for smaller ones: Windows writes the record of a fault below the stack pointer, so no stack may be such memory, nor Go's 64 MiB arenas with the goroutine stacks. Memory that is executable but not writable is committed at once, as it has to be searched.
+shortcut: another process that reads such pages (process_vm_readv, /proc/PID/mem) gets an error, not zeros.
+A touch for which there is no memory (`--memory`, or Windows' limit) ends the process with SIGKILL, exit 137, as Linux's OOM killer (`mem::STARVED`); mappings below 128 MiB still get ENOMEM from mmap. dockerd's `OOMKilled` stays false.
+**D153** (agent) arm64: a baseline JIT to x86-64 for blocks that ran 50 times (`a64/jit.rs`, 32 MB of code per thread, `WINLINUX_NO_JIT=1` turns it off). x0-x3, x19, x20 and sp are in the same host registers in every block, so that links need no moves; everything without a form of its own calls the interpreter's
+`exec`. A NOP behind each load and store carries the distance to its fault stub: no side table. Code is never writable and executable at once. Against the interpreter: integer 4.2x, memory 5.7x, calls 8.2x; Python loops 8.5x, json 9.2x, regex 8.1x. Checked by running 150 random cases of each operation both ways.
+node 22 for arm64 (a JIT inside the JIT; all code is thrown away at each IC IVAU): 11.5 -> 9.4 s for a small script, so it does not lose, but gains little. Next: native `udiv`/`sdiv`, FP and SIMD (39 M helper calls in the Python run: FP 19 M, SIMD 11 M, division 7 M); drop only the pages that changed.
+**D154** (agent) Processes and permissions:
+- Credentials belong to the thread (`cred.rs`): one set, and entries of their own only for threads that differ.
+- `--cap-add`, `--cap-drop`, `--privileged`, `--security-opt seccomp=unconfined`, also through dockerd. NET_RAW, SETFCAP and WAKE_ALARM are enforced as well.
+- **Docker's default seccomp profile is on by default** (`seccomp::profile`, only the answers that differ): clone3 ENOSYS, unshare, mbind, pidfd_getfd without SYS_PTRACE EPERM ... Fixtures and conformance runs that need such calls use `seccomp=unconfined`, as the reference in CI does.
+- SIGKILL goes through the mailbox of the process, so that it lets go of its robust futexes (F110 solved); TerminateProcess after 1 s. The same for PI futexes with a dead owner.
+- A signal for the process goes to the main thread if that does not block it (`reserve_for_leader`), for about 20 ms, then to anybody.
+- `/proc/PID/fd/N` of another process can be opened, and pidfd_getfd works (`procask::file`), with the ptrace access check.
+- Left: robust locks stay held after a crash of the engine; `Seccomp:` in status says 0; root can list another user's /proc/PID/fd without SYS_PTRACE; custom seccomp profiles are refused by the CLI and ignored by dockerd.
+**F119** `winlinux run -i IMAGE node - < file` ended in an assertion of libuv: stdin that is redirected from a file was a pipe for fstat, but EPERM for epoll_ctl, and a nonblocking read gave end of file. It is a pipe everywhere now, as Docker's (found with node for arm64, but it was the same on x86-64).
+**F120** A test without an entrypoint: `--host-elf X node:22-alpine ARG` runs the image's entrypoint script; use `-v .../fixtures:/fx --entrypoint /fx/NAME` for fixtures that need another image's files.
+* State `4dc2ea2`: gate `-Stage 6` ALL GREEN (147 steps), sweep 66 of 66, `stress.sh 10` on seven fixtures without a failure. Nothing pushed: no LTP, gVisor or real-Linux run of session 14 yet.
+
+### Session 14, fifth part (2026-12-24): libraries shown from the image, cheap process starts
+
+**D155** Code of shared libraries of 16 MiB and more is shown from the image as programs are (`elf::map_library`, used by `map_file`): rustc -V takes 43 MB of commit instead of 242 and starts in 286 instead of 395 ms. A lower limit gave nothing for python, java, perl: opening a file with execute rights
+costs 10 ms and more (virus scanner). An access behind the end of a file, in a private mapping, is SIGBUS (`mem::BEYOND`, `memory::has_grown`); system calls get EFAULT there. shortcut: /proc/PID/maps shows that tail as a line of its own.
+**D156** The supervisor keeps up to 4 fork children ready for the whole container (`engine-vfs/src/spares.rs`), as many as there were forks in the last second; after 5 s without a fork all but one are let go. Before, each process that forked made one spare for itself (D91; `WINLINUX_NO_SPARE` is gone),
+so scripts that start many short processes hardly used any. A spare is chosen by its header and environment; the snapshot brings the standard handles of the parent. None are kept while the container is within 32 processes or 128 MB of its limits (`Launcher::has_room`): with `--pids-limit 5` the spares made forks fail.
+**D157** Patched code of image files below 16 MiB is shared by the processes of a container (`engine-cpu/src/prepared.rs`): the first one puts code and stubs into a named section, the next ones map it. This works because the layout is the same each time; the key has the blob's hash, the range, the address and the entry
+stub's address. The supervisor holds the sections (`broker::keep`), 256 MB at most, oldest go first; they are outside the container's memory limit. Read-only mappings of image files from 32 KiB on are views of the file, no copies. Programs from 32 KiB on are read through a mapping.
+Before -> after, busy machine, kafka's image (busybox linked with libcrypto): `( : )` 32-44 -> 21, `/bin/true` 47-56 -> 37, `echo | grep` 100-133 -> 67-82, `exec` chain 63-71 -> 36-59 ms.
+What is left of a `/bin/true`, before D157: exec 19-27 ms, the program's own start 25-35, the end of the Windows process 5.5-8 until the parent hears of it. Mounting takes the spare about 19 ms: 4 the upper database, 12.6 the layers. Next: tell the parent of the exit before Windows takes the process apart; open layers lazily.
+**D158** x86-64 programs get a vDSO (`engine-cpu/src/vdso.rs`, one page made by hand: ELF header, tables, code): `clock_gettime`, `gettimeofday`, `time` cost 40 ns instead of 800 (any system call: 600 to 750). The code calls the engine's `vdso::clock` on the guest's stack; that is safe because `interrupt` retries
+for a thread in host code. The address lies in the syscall entry page, so a fork child finds its own. When a tracer steps into it, the exception handler does the call itself. No `getcpu` (it has to respect the emulated affinity) and none for arm64. `--strace` no longer shows clock calls, as on Linux.
+
+### Session 14, last part (2026-12-24): reconstructed in session 15 from the commits, as the machine was lost
+
+* `28e99ff` (agent) arm64 JIT: native forms for division, FP, SIMD and exclusives; a change of code drops only the blocks it touches (D153's "next").
+* `ef63c84` (agent) dockerd: `pause` freezes the job object (`job.rs`); `OOMKilled`, the `oom` event and `memory.events`; custom seccomp profiles, `no-new-privileges`, `exec --privileged`; the real `Seccomp:` in /proc/PID/status; `--shm-size`;
+  `docker cp` without `tar` or `stat` in the image (`archive.rs`); log rotation and replay (`logfile.rs`). This closes three items of D154's "Left".
+* `2bed4d8` vDSO (D158). HANDOFF §7 still called it "not started".
+* `56a00f7` "all commits" (by the user, everything that lay in the directory): two unfinished pieces of work on fork and exec. `layer.rs`: opening a container's layer commits nothing when its root exists already (a commit waits for the disk).
+  `spares.rs`: spares are counted per key, so that forks with one key do not make the supervisor start spares for another. Also scratch files, among them a copy of winlinux.exe (`.harness/sweep/wl2.exe`, removed again in session 15; still in the history).
+* The last measurement (fork.sh, microseconds, before `56a00f7` -> with it, two rounds): `( : )` 26447 -> 24657, 27091 -> 23495; `/bin/true` 48786 -> 43935, 45967 -> 40479; `echo | grep` 75755 -> 75110, 81619 -> 75095; `exec` chain 51137 -> 51706, 47594 -> 50108.
+  So about 10 % for a fork, nothing for the rest. The other benchmark of that day (`pgb.sh`, a database, rounds and milliseconds: OLD 106/22792 and 119/28793, NOW 137/33838, 136/33367, 130/30034) is lost; if it is rounds per time, it shows no gain (4.65 and 4.13 a second -> 4.05, 4.08, 4.33).
+
+### Session 15 (2026-12-24, on a Linux machine): the virus scanner's finding
+
+**F121** Sophos on the company's machine reported `.harness/tmp/b1/winlinux.exe` as "Creds_4a (T1003.001)", malicious behaviour, during the fork benchmark, stopped it, and the local repository was gone afterwards. T1003.001 is MITRE's "OS credential dumping: LSASS memory". What the rule looks at is not public,
+so the cause is an inference, not a proof. winlinux never opened lsass, SAM or a credential store (`creds.rs` reads Docker's own `~/.docker/config.json` and calls the credential helper named there, for `pull`; nothing else). But it did ask for what such programs ask for:
+- `rusage::mem_of` opened each process of the table with QUERY_LIMITED | VM_READ (0x1010, the mask that public detection rules for credential dumping name), at every `ps` and `/proc/PID/stat`, only to ask how much memory it has;
+- every fork with 256 KiB of memory or more gave the child a VM_READ handle of its parent (D139), a vfork one with VM_WRITE and VM_OPERATION;
+- process ids came from a shared table without a check who has that id now: Windows gives ids of ended processes to others, so in bad luck the process opened was somebody else's;
+- `/proc/PID/mem`, `process_vm_readv/writev` and PTRACE_POKE used ReadProcessMemory and WriteProcessMemory; `scripts/stackscan.ps1` did so from PowerShell, for any process id;
+- the supervisor is a debugger of its own container's processes (D150). This stays.
+**D159** No process of ours opens another one's memory.
+- Its owner is asked instead (`procask.rs`, questions READ, WRITE, POKE, GIVE_BACK): its listener thread copies through the section of the question, checks the guest's own protections, and cannot be made to touch anything but guest memory. A page of D152 that was never touched now reads as zeros. The section is used again, so a debugger that peeks thousands of words makes one.
+- fork sends runs of 256 KiB and more through a section without a name of 64 MiB at most (`window.rs`), in rounds, each side with up to 4 threads; if there is no memory for it, through the pipe. This is a second copy.
+- `engine_vfs::peer::open` is the only OpenProcess. It can only look, wait, end and copy handles, and the last two only for programs that are ours (by the name of their image, while a handle keeps the id from being used again). The test `nobody_else_opens_processes` reads the sources of all crates.
+- `WINLINUX_NO_DEBUGGER=1` starts containers without the debugger, for machines where it is not allowed; Go programs that recover from nil pointers can then damage a stack, and no handler runs after a stack overflow.
+- The `gate` workflow turns on Windows' audit of kernel objects before the tests and lists afterwards who opened lsass.exe.
+- Nobody can promise that no scanner ever complains: the exe is not signed, loads foreign machine code and starts many processes. A signature and an exclusion by the machine's administrators are the honest way; do not try to look different to a scanner.
+**F122** Linux writes through `/proc/PID/mem` to read-only pages as well, ours gave EIO. The new fixture `crossmem` checks this, partial transfers at holes, a stopped owner and forks of 200 MB.
+* Without a Windows machine: `scripts/cross.sh` (mingw, Wine, Docker). Wine 9 has no private namespaces, so containers do not run there; 102 unit tests do (`tests/wine.txt`). The rest is the `gate` workflow: `init.ps1` now goes on after a failure with `GATE_KEEP_GOING=1`.

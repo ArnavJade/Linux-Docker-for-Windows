@@ -1,8 +1,11 @@
 //! Linux syscall personality on top of engine-cpu (execution) and engine-vfs (rootfs).
 //! One `Process` = one container init process (fork/threads arrive in S3).
 pub mod aio;
+pub mod arm64;
 pub mod bridge;
 pub mod cgroup;
+mod cred;
+mod dest;
 mod eventfd;
 pub mod events;
 mod files;
@@ -15,6 +18,7 @@ pub mod inotify;
 pub mod locks;
 mod memfd;
 pub mod memory;
+mod moves;
 pub mod mqueue;
 pub mod net;
 pub mod netlink;
@@ -22,9 +26,12 @@ pub mod perm;
 pub mod pidfd;
 pub mod pipe;
 pub mod ports;
+mod procask;
 pub mod procctl;
 pub mod procfs;
+pub mod procself;
 pub mod proctab;
+pub mod ptrace;
 pub mod pty;
 pub mod relay;
 pub mod ring;
@@ -32,6 +39,7 @@ pub mod rlimit;
 pub mod rusage;
 mod sched;
 pub mod seccomp;
+pub mod seccomp_profile;
 pub mod shm;
 pub mod sigbox;
 pub mod signal;
@@ -41,30 +49,82 @@ pub mod splice;
 pub mod sys;
 pub mod sysvipc;
 pub mod sysvshm;
+mod tcp;
 pub mod timer;
 pub mod tty;
+mod udp;
 pub mod unix;
 pub mod vfs;
 pub mod waiter;
+mod window;
 mod xattr;
 
 use engine_abi::KSigaction;
 use engine_abi::errno::*;
-use engine_abi::flags::{PROT_EXEC, PROT_READ, PROT_WRITE};
+use engine_abi::flags::{
+    AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID, PROT_EXEC, PROT_READ, PROT_WRITE,
+};
 pub use engine_cpu::ThreadCtx;
+use engine_cpu::a64::{self, Arm64Backend};
 use engine_cpu::elf::{self, brk_base_after, build_stack, load_elf};
+use engine_cpu::mem::FileId;
+use engine_cpu::section::Object;
 use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend};
 use engine_vfs::Overlay;
 use engine_vfs::overlay::Comps;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use vfs::{FdTable, FileKind, OpenFile, ProcInfo, Stdio, Target, VNode, Vfs, join};
 
 pub type R<T> = Result<T, i32>;
 
 /// Docker's default capability set (bit n = CAP_n).
 pub const DOCKER_CAPS: u64 = 0xa80425fb;
+/// The names of the capabilities, by number.
+pub const CAP_NAMES: [&str; 41] = [
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "DAC_READ_SEARCH",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+    "SETPCAP",
+    "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE",
+    "NET_BROADCAST",
+    "NET_ADMIN",
+    "NET_RAW",
+    "IPC_LOCK",
+    "IPC_OWNER",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_CHROOT",
+    "SYS_PTRACE",
+    "SYS_PACCT",
+    "SYS_ADMIN",
+    "SYS_BOOT",
+    "SYS_NICE",
+    "SYS_RESOURCE",
+    "SYS_TIME",
+    "SYS_TTY_CONFIG",
+    "MKNOD",
+    "LEASE",
+    "AUDIT_WRITE",
+    "AUDIT_CONTROL",
+    "SETFCAP",
+    "MAC_OVERRIDE",
+    "MAC_ADMIN",
+    "SYSLOG",
+    "WAKE_ALARM",
+    "BLOCK_SUSPEND",
+    "AUDIT_READ",
+    "PERFMON",
+    "BPF",
+    "CHECKPOINT_RESTORE",
+];
 /// CAP_LAST_CAP (CAP_CHECKPOINT_RESTORE) on current kernels.
 pub const CAP_LAST: u64 = 40;
 pub const CAP_SETPCAP: u64 = 1 << 8;
@@ -78,31 +138,52 @@ pub struct Caps {
     pub perm: u64,
     pub inh: u64,
     pub bnd: u64,
-    pub keep: bool,
+    /// The ambient set.
+    pub amb: u64,
+    /// Securebits: `SEC_*` and their locks (the bit above each).
+    pub sec: u32,
     pub nnp: bool,
+    /// The set the container was made with (--cap-add, --cap-drop, --privileged).
+    pub container: u64,
 }
 
-impl Default for Caps {
-    fn default() -> Self {
-        let c = DOCKER_CAPS;
+impl Caps {
+    /// Root's, in a container made with the set `c`.
+    pub fn of(c: u64) -> Caps {
         Caps {
             eff: c,
             perm: c,
             inh: 0,
             bnd: c,
-            keep: false,
+            amb: 0,
+            sec: 0,
             nnp: false,
+            container: c,
         }
     }
 }
 
+impl Default for Caps {
+    fn default() -> Self {
+        Caps::of(DOCKER_CAPS)
+    }
+}
+
+pub const SEC_NOROOT: u32 = 1;
+pub const SEC_NO_SETUID_FIXUP: u32 = 1 << 2;
+pub const SEC_KEEP_CAPS: u32 = 1 << 4;
+pub const SEC_NO_AMBIENT_RAISE: u32 = 1 << 6;
+
 /// [real, effective, saved] uid and gid + supplementary groups.
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Cred {
     pub uid: [u32; 3],
     pub gid: [u32; 3],
     pub groups: Vec<u32>,
     pub caps: Caps,
+    /// setfsuid, setfsgid: the ids files are accessed with. None = the effective ones, as
+    /// after every change of those.
+    pub fs: [Option<u32>; 2],
 }
 
 impl Cred {
@@ -125,8 +206,61 @@ impl Cred {
                 *c = v;
             }
         }
+        self.fs[gid as usize] = None;
         if !gid {
             self.uid_changed(old);
+        }
+        Ok(())
+    }
+
+    /// The user (group with `gid`) id files are accessed with.
+    pub fn fs_id(&self, gid: bool) -> u32 {
+        self.fs[gid as usize].unwrap_or(if gid { self.gid[1] } else { self.uid[1] })
+    }
+
+    /// setfsuid/setfsgid: the old id; an id the caller may not take changes nothing.
+    pub fn set_fs(&mut self, gid: bool, new: u32) -> u32 {
+        /// CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, LINUX_IMMUTABLE, MKNOD
+        const FILES: u64 = 0x0800_021f;
+        let old = self.fs_id(gid);
+        let mine = if gid { self.gid } else { self.uid };
+        if new == u32::MAX || !(self.may_set(gid) || mine.contains(&new) || new == old) {
+            return old;
+        }
+        self.fs[gid as usize] = Some(new);
+        if !gid && old == 0 && new != 0 {
+            self.caps.eff &= !FILES;
+        } else if !gid && old != 0 && new == 0 {
+            self.caps.eff |= self.caps.perm & FILES;
+        }
+        old
+    }
+
+    /// setreuid/setregid: without the capability the real id may become the real or
+    /// effective one, the effective id any of the three. The saved id follows the
+    /// effective one if the real one is set or the effective one is not the old real one.
+    pub fn set_re(&mut self, gid: bool, r: u32, e: u32) -> R<()> {
+        let old = if gid { self.gid } else { self.uid };
+        if !self.may_set(gid)
+            && (r != u32::MAX && !old[..2].contains(&r) || e != u32::MAX && !old.contains(&e))
+        {
+            return Err(EPERM);
+        }
+        let follows = r != u32::MAX || e != u32::MAX && e != old[0];
+        let before = self.uid;
+        let now = if gid { &mut self.gid } else { &mut self.uid };
+        if r != u32::MAX {
+            now[0] = r;
+        }
+        if e != u32::MAX {
+            now[1] = e;
+        }
+        if follows {
+            now[2] = now[1];
+        }
+        self.fs[gid as usize] = None;
+        if !gid {
+            self.uid_changed(before);
         }
         Ok(())
     }
@@ -134,8 +268,14 @@ impl Cred {
     /// capabilities(7) "Effect of user ID changes on capabilities".
     fn uid_changed(&mut self, old: [u32; 3]) {
         let c = &mut self.caps;
-        if old.contains(&0) && !self.uid.contains(&0) && !c.keep {
-            c.perm = 0;
+        if c.sec & SEC_NO_SETUID_FIXUP != 0 {
+            return;
+        }
+        if old.contains(&0) && !self.uid.contains(&0) {
+            c.amb = 0;
+            if c.sec & SEC_KEEP_CAPS == 0 {
+                (c.perm, c.eff) = (0, 0);
+            }
         }
         if old[1] == 0 && self.uid[1] != 0 {
             c.eff = 0;
@@ -148,14 +288,20 @@ impl Cred {
     /// (no file caps, see Caps); keepcaps is cleared.
     pub fn exec(&mut self) {
         let c = &mut self.caps;
-        if self.uid[0] == 0 || self.uid[1] == 0 {
-            c.perm = c.inh | c.bnd;
-            c.eff = if self.uid[1] == 0 { c.perm } else { 0 };
-        } else {
-            c.perm = 0;
-            c.eff = 0;
+        // a set-user/group-ID program gets no ambient capabilities
+        if self.uid[1] != self.uid[0] || self.gid[1] != self.gid[0] {
+            c.amb = 0;
         }
-        c.keep = false;
+        let root = c.sec & SEC_NOROOT == 0;
+        if root && (self.uid[0] == 0 || self.uid[1] == 0) {
+            c.perm = c.inh | c.bnd;
+            c.eff = if self.uid[1] == 0 { c.perm } else { c.amb };
+        } else {
+            c.perm = c.amb;
+            c.eff = c.amb;
+        }
+        c.sec &= !SEC_KEEP_CAPS;
+        self.fs = [None; 2];
     }
 }
 
@@ -179,7 +325,7 @@ pub struct Process {
     pub umask: AtomicU32,
     /// Credentials. shortcut: tracked and reported only; file permission checks are
     /// not enforced (every process acts as root on the overlay).
-    pub cred: Mutex<Cred>,
+    pub cred: cred::Creds,
     pub sig: Mutex<Signals>,
     pub hostname: Vec<u8>,
     /// prctl(PR_SET_PDEATHSIG) signal (0 = none); not inherited by fork.
@@ -192,16 +338,19 @@ pub struct Process {
     pub children: fork::Children,
     /// Opaque strings a forked child needs to re-mount the same rootfs (set by the CLI).
     pub mount_args: Vec<String>,
+    /// Memory that is to be given back to the parent.
+    pub loan: Mutex<Option<fork::Loan>>,
     pub futex: futex::Futexes,
     /// Live guest threads.
     pub threads: AtomicUsize,
-    pub next_tid: AtomicU32,
     /// Ends the whole host process when a non-main thread (or main with others
     /// alive) exits the group: docker code for init, win code for forked children.
     pub hard_exit: fn(Exit) -> !,
     /// Process-directed pending signals (bit sig-1) and their siginfo.
     pub sig_pending: std::sync::atomic::AtomicU64,
-    pub sig_info: Mutex<[Option<signal::SigInfo>; 65]>,
+    /// Those of them that the main thread takes (`reserve_for_leader`).
+    sig_reserved: std::sync::atomic::AtomicU64,
+    pub sig_info: Mutex<signal::Queue>,
     pub timers: timer::Timers,
     /// Live guest threads by tid (signal targeting, async injection).
     pub gthreads: Mutex<std::collections::BTreeMap<u32, signal::GThread>>,
@@ -269,6 +418,7 @@ impl Process {
             fds.insert(OpenFile::new(FileKind::Stdio(s), flags), false)
                 .unwrap();
         }
+        cgroup::set_oom_file(ov.store.container_dir(hostname).join(cgroup::OOM_FILE));
         Ok(Process {
             mem: Arc::new(GuestMemory::new()?),
             cpu: Box::new(NativeRewriterBackend),
@@ -281,7 +431,7 @@ impl Process {
             comm: Mutex::new(Vec::new()),
             environ: Mutex::new(Vec::new()),
             umask: AtomicU32::new(0o022),
-            cred: Mutex::new(Cred::default()),
+            cred: Default::default(),
             sig: Mutex::new(Signals {
                 actions: [KSigaction::default(); 65],
             }),
@@ -293,12 +443,14 @@ impl Process {
             ppid: 0,
             children: Default::default(),
             mount_args: Vec::new(),
+            loan: Default::default(),
             futex: Default::default(),
             threads: AtomicUsize::new(0),
-            next_tid: AtomicU32::new(1_000_000),
+
             hard_exit: exit_docker,
             sig_pending: Default::default(),
-            sig_info: Mutex::new([None; 65]),
+            sig_reserved: Default::default(),
+            sig_info: Default::default(),
             timers: Default::default(),
             gthreads: Default::default(),
             epoch: AtomicU32::new(0),
@@ -306,6 +458,15 @@ impl Process {
             aio: Default::default(),
             attrs: Default::default(),
         })
+    }
+
+    /// What runs this process's threads.
+    pub fn cpu(&self) -> &dyn CpuBackend {
+        if a64::active() {
+            &Arm64Backend
+        } else {
+            &*self.cpu
+        }
     }
 
     /// mkdir -p in the overlay (bypassing virtual mounts), for container setup.
@@ -326,7 +487,7 @@ impl Process {
     /// shortcut: a setgid parent directory's group is not inherited.
     pub fn owner(&self) -> (u32, u32) {
         let c = self.cred.lock().unwrap();
-        (c.uid[1], c.gid[1])
+        (c.fs_id(false), c.fs_id(true))
     }
 
     /// Creates an overlay node owned by this process's euid/egid.
@@ -382,8 +543,7 @@ impl Process {
         Ok(())
     }
 
-    /// chroot(2). shortcut: the root is remembered by path, so renaming the
-    /// directory afterwards detaches it, until nodes can be pinned.
+    /// chroot(2)
     pub fn set_root(&self, path: &[u8]) -> R<()> {
         match self.lookup(engine_abi::flags::AT_FDCWD, path, true)? {
             Target::Ov { comps, node } if node.inode.is_dir() => {
@@ -413,7 +573,29 @@ impl Process {
         let vsize = self.mem.vmas().iter().map(|(s, v)| v.end - s).sum();
         let (pgid, sid) = crate::proctab::my_ids(self);
         let row = crate::proctab::get(self.pid).unwrap_or_default();
-        let c = self.cred.lock().unwrap();
+        let state = |s: bool| if s { proctab::SLEEPING } else { 0 };
+        let tids: std::collections::BTreeMap<_, _> = (self.gthreads.lock().unwrap().iter())
+            .map(|(&t, e)| {
+                let t = vfs::Thread {
+                    tid: t,
+                    state: state(e.sig.asleep.load(Ordering::SeqCst)),
+                    blocked: e.sig.mask.load(Ordering::SeqCst),
+                    comm: e.sig.comm.lock().unwrap().clone(),
+                };
+                (t.tid, t)
+            })
+            .collect();
+        // bit N-1 of each: signal N is ignored, has a handler
+        let mut sigs = [0u64; 3];
+        for (n, a) in self.sig.lock().unwrap().actions.iter().enumerate().skip(1) {
+            match a.handler {
+                0 => {}
+                1 => sigs[1] |= 1 << (n - 1),
+                _ => sigs[2] |= 1 << (n - 1),
+            }
+        }
+        sigs[0] = tids.get(&self.pid).map_or(0, |t| t.blocked);
+        let c = self.cred.leader();
         let me = crate::proctab::Info {
             pid: self.pid,
             winpid: std::process::id(),
@@ -426,12 +608,12 @@ impl Process {
             start_ns: row.start_ns,
             comm: self.comm.lock().unwrap().clone(),
             cmdline: Vec::new(),
-            job: 0,   // a stopped process cannot read its own /proc
-            state: 0, // and one that reads is running
+            job: 0, // a stopped process cannot read its own /proc
+            state: tids.get(&self.pid).map_or(0, |t| t.state),
             cred: Some(c.clone()),
+            sigs,
             ..row
         };
-        drop(c);
         ProcInfo {
             me,
             vsize,
@@ -440,17 +622,41 @@ impl Process {
             environ: self.environ.lock().unwrap().clone(),
             hostname: self.hostname.clone(),
             fd_paths,
-            tids: self.gthreads.lock().unwrap().keys().copied().collect(),
+            tids,
             mem: self.mem.clone(),
             cwd: join(&self.cwd.lock().unwrap()),
             mounts,
         }
     }
 
+    /// PR_GET_NAME of thread `tid`.
+    pub fn comm_of(&self, tid: u32) -> Vec<u8> {
+        let own = match self.gthreads.lock().unwrap().get(&tid) {
+            Some(t) if tid != self.pid => t.sig.comm.lock().unwrap().clone(),
+            _ => Vec::new(),
+        };
+        if own.is_empty() {
+            return self.comm.lock().unwrap().clone();
+        }
+        own
+    }
+
+    /// PR_SET_NAME of thread `tid`: the main thread's is the name of the process.
+    /// shortcut: a thread cannot have an empty name.
+    pub fn set_comm(&self, tid: u32, name: &[u8]) {
+        if tid == self.pid {
+            *self.comm.lock().unwrap() = name.to_vec();
+            proctab::update(self);
+        } else if let Some(t) = self.gthreads.lock().unwrap().get(&tid) {
+            *t.sig.comm.lock().unwrap() = name.to_vec();
+        }
+    }
+
     /// Path of an open file as /proc/self/fd shows it.
     pub fn file_path(&self, f: &OpenFile) -> Vec<u8> {
         match &f.kind {
-            FileKind::Host { comps, node, .. } | FileKind::Empty { comps, node } => {
+            FileKind::Host { node, .. } | FileKind::Empty { node, .. } => {
+                let comps = &f.comps().unwrap_or_default();
                 let mut p = match memfd::name_of(comps) {
                     Some(n) => [b"/memfd:", n].concat(),
                     None => join(comps),
@@ -462,15 +668,18 @@ impl Process {
                 }
                 p
             }
-            FileKind::Dir { comps, .. } => join(comps),
+            FileKind::Dir { .. } => join(&f.comps().unwrap_or_default()),
             FileKind::Mem { path, .. } => path.clone(),
             FileKind::Dev(d) => format!("/dev/{}", format!("{d:?}").to_lowercase()).into_bytes(),
             FileKind::Stdio(_) if f.is_tty() => b"/dev/pts/0".to_vec(),
             FileKind::Stdio(s) => format!("pipe:[{}]", *s as u32 + 1).into_bytes(),
-            FileKind::Pipe(h) => format!("pipe:[{}]", h.id().unwrap_or(0)).into_bytes(),
+            FileKind::Pipe(h) => match f.fifo.get() {
+                Some((comps, _)) => join(comps),
+                None => format!("pipe:[{}]", h.id().unwrap_or(0)).into_bytes(),
+            },
             FileKind::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
             FileKind::Unix(u) => format!("socket:[{:p}]", u as *const _).into_bytes(),
-            FileKind::Socket(s) => format!("socket:[{}]", s.s).into_bytes(),
+            FileKind::Socket(s) => format!("socket:[{}]", s.s()).into_bytes(),
             FileKind::Netlink(n) => format!("socket:[{:p}]", n as *const _).into_bytes(),
             FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
             FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
@@ -495,6 +704,7 @@ impl Process {
         if path.is_empty() {
             return Err(ENOENT);
         }
+        moves::catch_up(self);
         // a scoped walk starts at `dirfd` even for an absolute path, and may not leave it
         let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
         let base = if path[0] == b'/' && !scoped {
@@ -504,19 +714,22 @@ impl Process {
         } else {
             let f = self.fds.lock().unwrap().get(dirfd)?;
             match &f.kind {
-                FileKind::Dir { comps, .. } => comps.clone(),
+                FileKind::Dir { .. } => f.comps().unwrap_or_default(),
                 _ => return Err(ENOTDIR),
             }
         };
         // The guard must be gone before the walk: proc_info() (virtual /proc, /dev
         // lookups) locks `cred` again. (Shadowing a guard does not drop it.)
-        let c = {
+        let (c, uid) = {
             let g = self.cred.lock().unwrap();
-            (!g.cap(crate::perm::CAP_DAC_OVERRIDE)).then(|| g.clone())
+            let c = (!g.cap(crate::perm::CAP_DAC_OVERRIDE)).then(|| g.clone());
+            (c, g.fs_id(false))
         };
-        let search = |i: &engine_vfs::inode::Inode| match &c {
-            Some(c) => c.may(i, crate::perm::MAY_EXEC),
-            None => Ok(()),
+        use engine_vfs::inode::Inode;
+        let may = |dir: &Inode, link: Option<&Inode>| match (link, &c) {
+            (Some(l), _) => perm::may_follow(uid, dir, l),
+            (None, Some(c)) => c.may(dir, perm::MAY_EXEC),
+            (None, None) => Ok(()),
         };
         let root = match scoped {
             true => base.clone(),
@@ -524,46 +737,128 @@ impl Process {
         };
         let info = || self.proc_info();
         self.vfs
-            .resolve_as(&root, &base, path, follow, &info, &search, resolve)
+            .resolve_as(&root, &base, path, follow, &info, &may, resolve)
     }
 
-    /// An executable's bytes, canonical path and inode (for set-id bits).
-    fn read_whole(&self, path: &[u8]) -> R<(Vec<u8>, Vec<u8>, engine_vfs::inode::Inode)> {
-        match self.lookup(engine_abi::flags::AT_FDCWD, path, true)? {
+    fn program(&self, node: &engine_vfs::Node, path: &[u8]) -> R<Program> {
+        let ov = &self.vfs.ov;
+        let path = String::from_utf8_lossy(path).into_owned();
+        let id = FileId {
+            dev: Overlay::device(node),
+            ino: node.st_ino(),
+            offset: 0,
+        };
+        if node.inode.size >= memory::SHOWN
+            && let Some(f) = memory::image_file(self, node)
+        {
+            return Ok(Program {
+                bytes: Box::new(f.bytes),
+                blob: Some(f.blob),
+                image: f.large,
+                path,
+                id,
+            });
+        }
+        Ok(Program {
+            bytes: Box::new(ov.read_data(node)?),
+            blob: None,
+            image: None,
+            path,
+            id,
+        })
+    }
+
+    /// An executable's bytes, canonical path and inode (for set-id bits). `flags`: as
+    /// execveat's.
+    fn read_whole(
+        &self,
+        dirfd: i32,
+        path: &[u8],
+        flags: u32,
+    ) -> R<(Program, Vec<u8>, engine_vfs::inode::Inode)> {
+        use engine_abi::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+        let of_node = |n| match n {
+            Ok((comps, node)) => Ok(Target::Ov { comps, node }),
+            Err(EPERM) => Err(EACCES), // not a regular file
+            Err(e) => Err(e),
+        };
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let target = match path {
+            b"" if flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD => {
+                of_node(self.fd_node(dirfd as u64))?
+            }
+            _ => match self.lookup(dirfd, path, follow)? {
+                Target::Virt {
+                    node: vfs::VNode::FdLink(fd, _),
+                    ..
+                } if follow => of_node(self.file_node(&*self.link_file(fd)?))?,
+                t => t,
+            },
+        };
+        match target {
             Target::Ov { comps, node } => {
+                if node.inode.is_symlink() {
+                    return Err(ELOOP);
+                }
                 if !node.inode.is_reg() {
                     return Err(EACCES);
                 }
                 self.may(&node.inode, crate::perm::MAY_EXEC)?;
-                let data = self.vfs.ov.read_data(&node)?;
+                let path = join(&comps);
+                let data = self.program(&node, &path)?;
                 use crate::inotify::*;
                 for mask in [IN_OPEN, IN_ACCESS, IN_CLOSE_NOWRITE] {
                     event_at(mask, &comps, node.st_ino(), false);
                 }
-                Ok((data, join(&comps), node.inode.clone()))
+                Ok((data, path, node.inode.clone()))
             }
             Target::OvMissing { .. } => Err(ENOENT),
             Target::Virt { .. } => Err(EACCES),
         }
     }
 
+    pub fn exec(&self, path: &[u8], argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> R<Box<ThreadCtx>> {
+        self.execveat(engine_abi::flags::AT_FDCWD, path, argv, envp, 0)
+    }
+
     /// execve: replaces the process image. Errors before the point of no return
     /// leave the old image intact.
-    pub fn exec(
+    pub fn execveat(
         &self,
+        dirfd: i32,
         path: &[u8],
         mut argv: Vec<Vec<u8>>,
         envp: Vec<Vec<u8>>,
+        flags: u32,
     ) -> R<Box<ThreadCtx>> {
-        let mut path = path.to_vec();
+        use engine_abi::flags::AT_FDCWD;
+        if argv.is_empty() {
+            argv.push(Vec::new()); // no program is started without argv[0] (Linux 5.18)
+        }
+        // what the program (and the interpreter of a script) gets as its name
+        let named = match path {
+            _ if dirfd == AT_FDCWD || path.starts_with(b"/") => path.to_vec(),
+            b"" => format!("/dev/fd/{dirfd}").into_bytes(),
+            _ => [format!("/dev/fd/{dirfd}/").as_bytes(), path].concat(),
+        };
+        let mut from = (dirfd, path.to_vec(), flags);
+        let mut path = named;
         let mut data;
         let mut canon;
         let mut ino;
         let mut depth = 0;
         loop {
-            (data, canon, ino) = self.read_whole(&path)?;
+            (data, canon, ino) = self.read_whole(from.0, &from.1, from.2)?;
             if !data.starts_with(b"#!") {
                 break;
+            }
+            // the interpreter could not open a descriptor that exec closes
+            let closing = |t: &FdTable| {
+                let e = t.fds.get(from.0 as usize);
+                e.is_some_and(|e| e.as_ref().is_some_and(|e| e.cloexec))
+            };
+            if path != from.1 && closing(&self.fds.lock().unwrap()) {
+                return Err(ENOENT);
             }
             depth += 1;
             if depth > 4 {
@@ -588,14 +883,23 @@ impl Process {
             na.extend(argv.into_iter().skip(1));
             argv = na;
             path = interp.to_vec();
+            from = (AT_FDCWD, path.clone(), 0);
         }
         if !data.starts_with(b"\x7fELF") {
             return Err(ENOEXEC);
         }
+        // The first program says what this process is; later ones must be the same.
+        let arm = elf::is_arm64(&data);
         let interp_data = match elf::check(&data)? {
+            _ if arm != a64::active() && !self.exe.lock().unwrap().is_empty() => {
+                return Err(ENOEXEC);
+            }
             Some(ip) => {
-                let d = self.read_whole(&ip)?.0;
+                let d = self.read_whole(AT_FDCWD, &ip, 0)?.0;
                 elf::check(&d).map_err(|_| ELIBBAD)?;
+                if elf::is_arm64(&d) != arm {
+                    return Err(ELIBBAD);
+                }
                 Some(d)
             }
             None => None,
@@ -603,16 +907,21 @@ impl Process {
         // Point of no return: end the other threads (Linux de_thread), then tear
         // down the old image they could still be running in.
         self.zap_other_threads();
+        self.cred.exec();
+        *self.loan.lock().unwrap() = None; // the parent goes on
         for (s, v) in self.mem.vmas() {
-            self.cpu.on_code_invalidate(s, v.end - s);
+            self.cpu().on_code_invalidate(s, v.end - s);
         }
         self.mem.clear();
+        if arm {
+            a64::activate();
+        }
         sysvshm::sync(self);
         timing("exec: files read");
-        let main = load_elf(&self.mem, &*self.cpu, &data, true)?;
+        let main = load_elf(&self.mem, self.cpu(), &data.source(), true)?;
         timing("exec: main ELF loaded + rewritten");
         let interp = match &interp_data {
-            Some(d) => Some(load_elf(&self.mem, &*self.cpu, d, false)?),
+            Some(d) => Some(load_elf(&self.mem, self.cpu(), &d.source(), false)?),
             None => None,
         };
         self.mem.set_brk_base(brk_base_after(&self.mem, main.hi));
@@ -648,7 +957,30 @@ impl Process {
                 }
             }
             c.exec();
+            // what the C library asks to know if it runs set-user-ID (and then does not
+            // trust LD_PRELOAD and the like)
+            let at = rsp + 8 * (argv.len() + envp.len() + 3) as u64;
+            self.attrs.auxv.store(at, Ordering::SeqCst);
+            let secure = c.uid[1] != c.uid[0] || c.gid[1] != c.gid[0];
+            let ids = [
+                (AT_UID, c.uid[0]),
+                (AT_EUID, c.uid[1]),
+                (AT_GID, c.gid[0]),
+                (AT_EGID, c.gid[1]),
+                (AT_SECURE, secure as u32),
+            ];
+            for i in 0..32 {
+                let k: u64 = guest::read_val(&self.mem, at + i * 16)?;
+                if let Some((_, v)) = ids.iter().find(|(id, _)| *id == k) {
+                    guest::write_val(&self.mem, at + i * 16 + 8, &(*v as u64))?;
+                }
+                if k == 0 {
+                    break;
+                }
+            }
         }
+        // the old image's signal stack is unmapped now
+        signal::ALTSTACK.set(signal::NO_ALTSTACK);
         self.timers.clear_posix();
         self.aio.clear();
         self.attrs.dumpable.store(true, Ordering::SeqCst);
@@ -661,6 +993,7 @@ impl Process {
             .iter()
             .flat_map(|a| a.iter().copied().chain([0]))
             .collect();
+        signal::thread_sig().comm.lock().unwrap().clear();
         *self.comm.lock().unwrap() = path
             .rsplit(|&c| c == b'/')
             .next()
@@ -674,6 +1007,10 @@ impl Process {
         let mut ctx = ThreadCtx::new();
         ctx.regs.rsp = rsp;
         ctx.regs.rip = interp.as_ref().unwrap_or(&main).entry;
+        if arm {
+            let vdso = signal::a64::trampoline(self)?;
+            ctx.a64 = Some(a64::State::new(a64::Regs::at(ctx.regs.rip, rsp, vdso)));
+        }
         Ok(ctx)
     }
 
@@ -711,6 +1048,7 @@ impl Process {
     /// Runs the guest's main thread until the process exits; returns how it ended.
     pub fn run(self: &Arc<Self>, ctx: Box<ThreadCtx>) -> Exit {
         TID.set(self.pid);
+        self.cred.set_leader(self.pid);
         self.threads.fetch_add(1, Ordering::SeqCst);
         crate::tty::attach(self);
         crate::sigbox::listen(self);
@@ -753,8 +1091,15 @@ impl Process {
         {
             e = Exit::Signal(s | 0x80); // WCOREDUMP for whoever waits
         }
+        self.vfs.ov.save_atimes();
         if self.pid == 1 {
             return e; // init: the container ends with it
+        }
+        // (after a crash of the engine itself the lock may be taken)
+        if let Ok(mut l) = self.loan.try_lock()
+            && let Some(l) = l.take()
+        {
+            l.give_back(self);
         }
         if let Some(to) = proctab::orphan(self.pid) {
             sigbox::notify_adopt(self, to);
@@ -777,10 +1122,41 @@ impl Process {
                 .is_ok_and(|n| self.may(&n.inode, perm::MAY_WRITE).is_ok())
     }
 
+    /// Kicks the other threads out of guest code; `ENDING` parks them there.
+    fn stop_others(&self) {
+        let me = TID.get();
+        for _ in 0..50 {
+            let mut retry = false;
+            let Ok(g) = self.gthreads.try_lock() else {
+                return;
+            };
+            for (_, e) in g.iter().filter(|(t, _)| **t != me) {
+                // SAFETY: entries are removed (under this lock) before their thread exits
+                // or frees its ctx, so handle and ctx are live.
+                let k =
+                    unsafe { engine_cpu::cpu::interrupt(e.handle as _, e.ctx as *mut ThreadCtx) };
+                retry |= k == engine_cpu::cpu::Kick::Retry;
+            }
+            drop(g);
+            if !retry {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// Ends the whole process from any thread (exit_group with other threads alive,
     /// fatal signal). Closes the fds first: Windows resets sockets left open at
     /// ExitProcess (peer sees RST and loses unread data) instead of sending FIN (B-G10).
     pub fn exit_now(&self, e: Exit) -> ! {
+        if ENDING.swap(true, Ordering::SeqCst) && !ENDER.get() {
+            // Another thread is at it, and its `e` counts. shortcut: 5 s for that, so that
+            // SIGKILL still ends a process whose exit hangs.
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+        ENDER.set(true);
+        // as on Linux, the threads stop before what they hold is let go of
+        self.stop_others();
         // Another thread may hold the table: give up after ~100 ms, never deadlock.
         for _ in 0..100 {
             let fds = match self.fds.try_lock() {
@@ -802,19 +1178,41 @@ impl Process {
     }
 
     /// Starts a guest thread (clone with CLONE_THREAD) on a new host thread.
-    pub fn spawn_thread(self: &Arc<Self>, ctx: Box<ThreadCtx>, tid: u32, clear_tid: u64) -> R<()> {
+    /// `trace`: see `ptrace::child_of`.
+    pub fn spawn_thread(
+        self: &Arc<Self>,
+        ctx: Box<ThreadCtx>,
+        tid: u32,
+        clear_tid: u64,
+        trace: ptrace::Start,
+    ) -> R<()> {
         let p = self.clone();
-        let mask = signal::mask();
+        let sig = Arc::new(signal::ThreadSig {
+            mask: signal::mask().into(),
+            comm: Mutex::new(self.comm_of(current_tid())),
+            ..Default::default()
+        });
         let epoch = EPOCH.get();
         self.threads.fetch_add(1, Ordering::SeqCst);
+        self.cred.born(tid);
+        // tgkill, /proc/PID/task ... know it as soon as clone returns
+        self.gthreads.lock().unwrap().insert(
+            tid,
+            signal::GThread {
+                handle: 0,
+                ctx: 0,
+                sig: sig.clone(),
+            },
+        );
         std::thread::Builder::new()
             .name(format!("guest-{tid}"))
             .stack_size(1 << 20)
             .spawn(move || {
                 TID.set(tid);
+                signal::begin_thread(sig);
                 CLEAR_TID.set(clear_tid);
                 EPOCH.set(epoch);
-                signal::init_thread(mask);
+                ptrace::inherit(trace);
                 match p.thread_loop(ctx) {
                     ThreadEnd::Thread(_) | ThreadEnd::Zapped(_) => p.thread_exit(),
                     ThreadEnd::Group(e) => p.exit_now(e),
@@ -822,7 +1220,9 @@ impl Process {
             })
             .map(|_| ())
             .map_err(|_| {
+                self.gthreads.lock().unwrap().remove(&tid);
                 self.threads.fetch_sub(1, Ordering::SeqCst);
+                self.cred.gone(tid);
                 EAGAIN
             })
     }
@@ -840,23 +1240,35 @@ impl Process {
         self.robust_exit();
         let ct = CLEAR_TID.get();
         if ct != 0 && guest::write_val(&self.mem, ct, &0u32).is_ok() {
-            self.futex.wake(ct, 1, !0);
+            sys::futex_wake(self, ct);
         }
+        self.cred.gone(TID.get());
         self.threads.fetch_sub(1, Ordering::SeqCst);
     }
 
     fn thread_loop(self: &Arc<Self>, mut ctx: Box<ThreadCtx>) -> ThreadEnd {
+        let end = self.guest_loop(&mut ctx);
+        match end {
+            ThreadEnd::Thread(c) => self.trace_exit(&mut ctx, (c & 0xff) << 8, true),
+            ThreadEnd::Zapped(_) => self.trace_exit(&mut ctx, 0, true),
+            ThreadEnd::Group(Exit::Code(c)) => self.trace_exit(&mut ctx, (c & 0xff) << 8, false),
+            ThreadEnd::Group(Exit::Signal(s)) => self.trace_exit(&mut ctx, s, false),
+        }
+        end
+    }
+
+    fn guest_loop(self: &Arc<Self>, ctx: &mut Box<ThreadCtx>) -> ThreadEnd {
         signal::bind_thread(self);
         let tid = TID.get();
         self.gthreads.lock().unwrap().insert(
             tid,
             signal::GThread {
                 handle: engine_cpu::cpu::current_thread_handle() as usize,
-                ctx: &mut *ctx as *mut ThreadCtx as usize,
+                ctx: &mut **ctx as *mut ThreadCtx as usize,
                 sig: signal::thread_sig(),
             },
         );
-        // Unregisters (under the lock) before `ctx` is freed: locals drop before args.
+        // Unregisters (under the lock) before the caller frees `ctx`.
         struct Unregister<'a>(&'a Process, u32);
         impl Drop for Unregister<'_> {
             fn drop(&mut self) {
@@ -864,19 +1276,55 @@ impl Process {
             }
         }
         let mut reg = Unregister(self, tid);
+        if ptrace::begin(self)
+            && let Some(sig) = self.deliver_pending(ctx)
+        {
+            return ThreadEnd::Group(Exit::Signal(sig as i32));
+        }
+        // While another thread ends the process this one must not go on: it would see its
+        // files closed (Go's sysmon then aborts, and that exit code could win).
+        let halt = || {
+            while ENDING.load(Ordering::Relaxed) {
+                std::thread::park();
+            }
+        };
         loop {
+            halt();
             if self.zapped() {
                 CLEAR_TID.set(0); // the old image's memory is going away
                 signal::thread_sig().robust.store(0, Ordering::SeqCst);
                 return ThreadEnd::Zapped(0);
             }
-            match self.cpu.run_thread(&mut ctx) {
+            if engine_cpu::mem::STARVED.load(Ordering::Relaxed) {
+                eprintln!("winlinux: out of memory, process {} killed", self.pid);
+                cgroup::count_oom();
+                return ThreadEnd::Group(Exit::Signal(signal::SIGKILL as i32));
+            }
+            // What comes after this look finds the thread in guest code, or tries again.
+            ctx.entering.store(true, Ordering::SeqCst);
+            if self.signal_pending() {
+                ctx.entering.store(false, Ordering::SeqCst);
+                if let Some(sig) = self.deliver_pending(ctx) {
+                    return ThreadEnd::Group(Exit::Signal(sig as i32));
+                }
+                continue;
+            }
+            self.trace_step(ctx); // (not before: a signal frame would keep the trap flag)
+            let stop = self.cpu().run_thread(ctx);
+            ctx.entering.store(false, Ordering::SeqCst);
+            match stop {
                 CpuStopReason::Syscall { mut nr, mut args } => {
-                    match seccomp::check(nr, ctx.regs.rip, &args) {
+                    halt();
+                    if ptrace::any() {
+                        (nr, args) = self.trace_entry(ctx, nr);
+                    }
+                    let arm = ctx.a64.is_some();
+                    // the x86-64 number of the same call
+                    let x86 = |nr| if arm { arm64::x86_nr(nr) } else { nr };
+                    match seccomp::check(arm, nr, x86(nr), ctx.regs.rip, &args) {
                         seccomp::Verdict::Allow => {}
                         seccomp::Verdict::Errno(e) => {
-                            ctx.regs.rax = (-(e as i64)) as u64;
-                            ctx.regs.r11 = ctx.regs.rflags;
+                            ctx.set_ret((-(e as i64)) as u64);
                             continue;
                         }
                         seccomp::Verdict::Trap(data) => {
@@ -894,7 +1342,7 @@ impl Process {
                             };
                             // forced: blocked or ignored SIGSYS kills, as on Linux
                             if signal::mask() & signal::bit(31) == 0
-                                && self.deliver(&mut ctx, info) == signal::Delivery::Handler
+                                && self.deliver(ctx, info) == signal::Delivery::Handler
                             {
                                 continue;
                             }
@@ -904,24 +1352,33 @@ impl Process {
                     }
                     signal::begin_call();
                     let flow = loop {
-                        match sys::dispatch(self, &mut ctx, nr, args) {
+                        let done = match nr as i64 {
+                            ptrace::NO_CALL => Flow::Ret(ctx.regs.rax),
+                            _ if arm => arm64::dispatch(self, ctx, nr, args),
+                            _ => sys::dispatch(self, ctx, nr, args),
+                        };
+                        match done {
                             Flow::Restart(n) => {
                                 let r = &ctx.regs;
                                 (nr, args) = (n, [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9]);
                             }
                             Flow::Ret(v) if v == (-(engine_abi::errno::EINTR as i64)) as u64 => {
                                 if !self.stopped_for() {
-                                    ctx.regs.rax = v;
-                                    ctx.regs.r11 = ctx.regs.rflags;
+                                    ctx.set_ret(v);
                                     let sp = ctx.regs.rsp;
-                                    signal::set_restart(nr, &args);
-                                    let d = self.deliver_pending(&mut ctx);
+                                    signal::set_restart(x86(nr), &args);
+                                    self.trace_restart(ctx, nr);
+                                    let d = self.deliver_pending(ctx);
                                     signal::set_restart(u64::MAX, &args); // clear
                                     if let Some(sig) = d {
                                         return ThreadEnd::Group(Exit::Signal(sig as i32));
                                     }
                                     if ctx.regs.rsp != sp || self.zapped() {
                                         break Flow::Resume; // into the handler
+                                    }
+                                    if ptrace::any() {
+                                        ctx.regs.rax = nr;
+                                        (nr, args) = self.trace_entry(ctx, nr);
                                     }
                                 }
                                 signal::redo();
@@ -931,15 +1388,18 @@ impl Process {
                     };
                     match flow {
                         Flow::Ret(v) => {
-                            ctx.regs.rax = v;
-                            ctx.regs.r11 = ctx.regs.rflags;
-                            if let Some(sig) = self.deliver_pending(&mut ctx) {
+                            ctx.set_ret(v);
+                            self.trace_done(ctx, nr);
+                            if let Some(sig) = self.deliver_pending(ctx) {
                                 return ThreadEnd::Group(Exit::Signal(sig as i32));
                             }
                         }
                         Flow::Restart(_) => unreachable!(),
                         Flow::Resume => {
-                            if let Some(sig) = self.deliver_pending(&mut ctx) {
+                            if nr == 15 {
+                                self.trace_done(ctx, nr); // rt_sigreturn, not a new handler
+                            }
+                            if let Some(sig) = self.deliver_pending(ctx) {
                                 return ThreadEnd::Group(Exit::Signal(sig as i32));
                             }
                         }
@@ -962,12 +1422,18 @@ impl Process {
                             TID.set(self.pid);
                             CLEAR_TID.set(0);
                             signal::thread_sig().robust.store(0, Ordering::SeqCst);
-                            ctx = new; // the old ctx is freed after the registry moved on
+                            *ctx = new; // the old ctx is freed after the registry moved on
+                            self.trace_exec(ctx, tid);
+                            if ptrace::any()
+                                && let Some(sig) = self.deliver_pending(ctx)
+                            {
+                                return ThreadEnd::Group(Exit::Signal(sig as i32));
+                            }
                         }
                     }
                 }
                 CpuStopReason::Interrupted => {
-                    if let Some(sig) = self.deliver_pending(&mut ctx) {
+                    if let Some(sig) = self.deliver_pending(ctx) {
                         return ThreadEnd::Group(Exit::Signal(sig as i32));
                     }
                 }
@@ -983,28 +1449,59 @@ impl Process {
                         _ => PROT_READ | PROT_WRITE | PROT_EXEC,
                     };
                     let past_eof = match code {
-                        0xC000_0005 => self.mem.fault_in(addr, need),
+                        0xC000_0005 => self.mem.fault_in(addr, need, rip),
                         _ => None,
                     };
+                    if engine_cpu::mem::STARVED.load(Ordering::Relaxed) {
+                        continue; // to its end
+                    }
+                    if code == 0xC000_0005 && past_eof.is_none() {
+                        let limit = rlimit::get(3).map_or(0, |r| r.rlim_cur); // RLIMIT_STACK
+                        if self.mem.grow_down(addr, limit) {
+                            continue;
+                        }
+                    }
                     let (sig, si_code) = match past_eof {
                         Some(true) => continue,
+                        Some(false) if memory::has_grown(self, addr) => continue,
                         Some(false) => (7, 2), // SIGBUS, BUS_ADRERR
                         None => signal::fault_signal(code, access),
+                    };
+                    let (si_code, si_addr) = match code {
+                        // #GP: no address is known (Windows says -1 for a non-canonical one)
+                        0xC000_0096 => (signal::SI_KERNEL, 0),
+                        0xC000_0005 if addr == !0 => (signal::SI_KERNEL, 0),
+                        0xC000_0005 if past_eof.is_none() && self.mem.vma_at(addr).is_some() => {
+                            (2, addr) // SEGV_ACCERR
+                        }
+                        // STATUS_FLOAT_MULTIPLE_*: an SSE exception, named by MXCSR
+                        0xC000_02B4 | 0xC000_02B5 => {
+                            let x = &ctx.xsave[24..28];
+                            let v = u32::from_le_bytes([x[0], x[1], x[2], x[3]]);
+                            (signal::fpe_code(v & !(v >> 7)), addr)
+                        }
+                        0x8000_0003 if ctx.a64.is_some() => (1, addr), // TRAP_BRKPT
+                        _ => (si_code, addr),
                     };
                     let info = signal::SigInfo {
                         signo: sig as i32,
                         code: si_code,
                         pid: 0,
                         status: 0,
-                        addr,
+                        addr: si_addr,
                         value: 0,
                         uid: 0,
                     };
+                    let Some(info) = self.trace_signal(ctx, info) else {
+                        continue;
+                    };
+                    let sig = info.signo as u32;
                     if signal::mask() & signal::bit(sig) == 0
-                        && self.deliver(&mut ctx, info) == signal::Delivery::Handler
+                        && self.deliver(ctx, info) == signal::Delivery::Handler
                     {
                         continue; // guest handler (SIGSEGV-based runtimes: JVM, Go, wasm)
                     }
+
                     let vma = |a: u64| {
                         self.mem
                             .vma_at(a)
@@ -1015,6 +1512,13 @@ impl Process {
                             })
                             .unwrap_or_else(|| "unmapped".into())
                     };
+                    if engine_cpu::a64::active()
+                        && code == 0xC000_001D
+                        && let Ok(i) = guest::read_val::<u32>(&self.mem, rip)
+                    {
+                        // programs also try such ones and handle the signal
+                        eprintln!("winlinux: unknown arm64 instruction {i:#010x}");
+                    }
                     eprintln!(
                         "winlinux: guest fault {code:#x} ({}) addr {addr:#x} [{}] at rip {rip:#x} [{}] (tid {})",
                         ["read", "write", "?", "?", "?", "?", "?", "?", "exec"]
@@ -1040,7 +1544,11 @@ enum ThreadEnd {
     Group(Exit),
 }
 
+/// A thread is in `exit_now`; `ENDER` on that thread.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
+    static ENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static CLEAR_TID: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static EPOCH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1055,10 +1563,62 @@ pub fn set_clear_tid(addr: u64) {
     CLEAR_TID.set(addr);
 }
 
+/// A program file.
+struct Program {
+    bytes: Box<dyn std::ops::Deref<Target = [u8]>>,
+    /// As in `memory::ImageFile`.
+    blob: Option<[u8; 32]>,
+    image: Option<Arc<Object>>,
+    path: String,
+    id: FileId,
+}
+
+impl Program {
+    fn source(&self) -> elf::Source<'_> {
+        elf::Source {
+            data: self,
+            name: &self.path,
+            id: self.id,
+            blob: self.blob.as_ref(),
+            image: self.image.as_ref(),
+        }
+    }
+}
+
+impl std::ops::Deref for Program {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 fn exit_docker(e: Exit) -> ! {
     crate::relay::drain();
     crate::tty::restore_console();
     std::process::exit(e.docker_code())
+}
+
+/// The supervisor becomes our debugger, so that a fault on a used-up stack reaches the
+/// handler on the other one (engine-vfs, faults.rs). Once for the process, also after exec.
+pub(crate) fn watch_faults() {
+    static WATCHED: AtomicBool = AtomicBool::new(false);
+    // shortcut: without the sandbox there is nobody to ask
+    if !engine_vfs::sandbox::active() || WATCHED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let [slot, in_guest, host_rsp, fault, code, moved] = engine_cpu::cpu::fault_entry();
+    let e = engine_vfs::faults::Entry {
+        slot,
+        in_guest,
+        host_rsp,
+        fault,
+        code,
+        moved,
+    };
+    if let Err(e) = e.ask() {
+        eprintln!("winlinux: a stack overflow will not reach its handler: errno {e}");
+    }
+    timing("faults watched");
 }
 
 /// Debug aid: with `WINLINUX_TIMING` set, prints `what` and the milliseconds since
@@ -1078,12 +1638,13 @@ pub fn timing(what: &str) {
     unsafe {
         let [c, e, k, u, now] = &mut t;
         GetProcessTimes(GetCurrentProcess(), c, e, k, u);
-        windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(now);
+        windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime(now);
     }
     let ft = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
     eprintln!(
-        "[timing {}] {what} +{:.1} ms",
+        "[timing {}] {what} +{:.1} ms, at {:.1}",
         std::process::id(),
-        (ft(&t[4]) - ft(&t[0])) as f64 / 1e4
+        (ft(&t[4]) - ft(&t[0])) as f64 / 1e4,
+        (ft(&t[4]) % 1_000_000_000) as f64 / 1e4
     );
 }
