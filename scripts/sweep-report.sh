@@ -11,11 +11,18 @@ mkdir -p why && rm -f why/*
 grep -v '^PASS' sweep-summary.txt | while read -r r n rest; do
   echo "## $r $n $rest"
   l=sweep-$n.log; [ "$r" = PULL-FAIL ] && l=sweep-$n.pull.log
+  # where the calls first differ from those on Linux
+  [ ! -s sweep-$n.why ] || clean < sweep-$n.why | head -24
   # what we do not implement, then what went wrong, then the end
   clean < "$l" | grep -E 'winlinux|not implemented|panicked' | sort | uniq -c | sort -rn | head -6
   clean < "$l" | grep -iE 'error|fatal|exception|cannot|denied|unsupported' | grep -v winlinux | head -6
   echo "  ..."; clean < "$l" | tail -8
 done > why.txt
+for f in sweep-*.why; do # of tests that passed, with TRACE=1
+  n=${f#sweep-}; n=${n%.why}
+  [ -s "$f" ] && grep -q "^PASS $n " sweep-summary.txt || continue
+  echo "## passed, compared: $n"; clean < "$f" | head -16
+done >> why.txt
 split -C 3600 -d why.txt why/
 i=0; for f in why/*; do
   [ -s "$f" ] && [ $i -lt 18 ] || break

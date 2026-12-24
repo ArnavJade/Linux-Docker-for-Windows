@@ -25,48 +25,35 @@ const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
 
 pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> Flow {
-    // Calls that may block: also log the entry so a hang shows where each thread sits.
-    if p.strace
+    let text = p.strace.then(|| crate::strace::call(p, nr, &a));
+    if let Some(t) = &text
         && matches!(
             nr,
-            0 | 7 | 23 | 35 | 43 | 45 | 46 | 47 | 61 | 202 | 230 | 232 | 270 | 271 | 281 | 288
+            0 | 7
+                | 23
+                | 35
+                | 43
+                | 45
+                | 46
+                | 47
+                | 61
+                | 202
+                | 230
+                | 232
+                | 247
+                | 270
+                | 271
+                | 281
+                | 288
         )
     {
-        let line = format!(
-            "[strace {}] {}({:#x}, {:#x}, {:#x}, {:#x}) ...\n",
-            crate::current_tid(),
-            engine_abi::sysno::name(nr).unwrap_or("?"),
-            a[0],
-            a[1],
-            a[2],
-            a[3]
-        );
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        // Calls that may block: also log the entry so a hang shows where each thread sits.
+        crate::strace::line(p, &format!("{t} ..."));
     }
     let r = call(p, ctx, nr, a);
     edges(p, nr, &a, &r);
-    if p.strace {
-        let name = engine_abi::sysno::name(nr).unwrap_or("?");
-        let ret = match &r {
-            Ok(Flow::Ret(v)) => format!("{:#x}", v),
-            Ok(Flow::Exit(c)) => format!("exit {c}"),
-            Ok(Flow::ThreadExit(c)) => format!("thread exit {c}"),
-            Ok(Flow::Killed(s)) => format!("killed by signal {s}"),
-            Ok(Flow::Exec(_)) => "0 (exec)".into(),
-            Ok(Flow::Resume) => "(sigreturn)".into(),
-            Ok(Flow::Restart(n)) => format!("(sigreturn, restart syscall {n})"),
-            Err(e) => format!("-{e} ({})", errno_name(*e)),
-        };
-        // One write per line: eprintln! issues several writes, which interleave across processes.
-        let line = format!(
-            "[strace {}] {name}({:#x}, {:#x}, {:#x}, {:#x}) = {ret}\n",
-            crate::current_tid(),
-            a[0],
-            a[1],
-            a[2],
-            a[3]
-        );
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    if let Some(t) = &text {
+        crate::strace::line(p, &format!("{t} = {}", crate::strace::result(&r)));
     }
     match r {
         Ok(f) => f,
@@ -80,23 +67,6 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
             Flow::Ret((-(EPIPE as i64)) as u64)
         }
         Err(e) => Flow::Ret((-(e as i64)) as u64),
-    }
-}
-
-fn errno_name(e: i32) -> &'static str {
-    match e {
-        ENOENT => "ENOENT",
-        EBADF => "EBADF",
-        EFAULT => "EFAULT",
-        EINVAL => "EINVAL",
-        ENOSYS => "ENOSYS",
-        ENOTTY => "ENOTTY",
-        EACCES => "EACCES",
-        EEXIST => "EEXIST",
-        ENOTDIR => "ENOTDIR",
-        EISDIR => "EISDIR",
-        ENOMEM => "ENOMEM",
-        _ => "",
     }
 }
 

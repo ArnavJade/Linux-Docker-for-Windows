@@ -37,6 +37,8 @@ jobs:
           cargo build --release -p cli-runner
       - name: Sweep
         timeout-minutes: 70
+        env:
+          TRACE: ${{ contains(github.event.head_commit.message, '[trace]') && '1' || '' }} # compare all of them with Linux
         run: CLEAN=1 bash scripts/sweep.sh -j 2 $(cat names.txt)
       - name: Report
         if: always()

@@ -5,6 +5,8 @@
 # `@PORT PATH [ARGS]` leaves the image's own command running and fetches that URL through -p.
 # SHARD=I/N runs every N-th test from the I-th. CLEAN=1 gives each test an own store and deletes
 # it. W=docker runs them in Docker on Linux, to see whether a test is right.
+# A test that fails runs once more with --strace, and diverge.py compares that with tests/record
+# (docs/FASTER.md): sweep-NAME.why. TRACE=1 does so for all tests, to see what differs anyway.
 export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")/.." || exit 1
 W=${W:-target/release/winlinux.exe} L=.harness/logs J=3 # W=docker: the reference
@@ -179,6 +181,21 @@ one() {
   s=$(date +%s)
   export WINLINUX_WARN=1
   NAME=; [ $W != docker ] || { NAME="--rm --name sweep-$n $DOCKER_OPTS"; docker rm -f sweep-$n >/dev/null 2>&1; }
+  go
+  [ -z "$NAME" ] || { docker rm -f sweep-$n >/dev/null 2>&1; [ -z "$CLEAN" ] || docker rmi -f "$img" >/dev/null 2>&1; }
+  r=FAIL; tr -d '\r' <"$log" | grep -qE "$pat" && r=PASS
+  took=$(($(date +%s) - s))s code=$rc
+  if [ $W != docker ] && [ -f tests/record/$n.gz ] && { [ $r = FAIL ] || [ -n "$TRACE" ]; }; then
+    log=$L/sweep-$n.trace NAME=--strace s=$(date +%s); go
+    P=python3; python3 -c '' 2>/dev/null || P=python # Windows' python3 may be a link to its shop
+    $P scripts/diverge.py tests/record/$n.gz $log >$L/sweep-$n.why 2>&1
+    gzip -f $log
+  fi
+  echo "$r $n rc=$code $took"
+}
+
+# Runs the test; its output goes to $log, its exit code to $rc.
+go() {
   if [[ $cmd == @* ]]; then
     read -r port path args <<<"${cmd#@}"
     hp=$((30000 + $(cksum <<<"$n" | cut -d' ' -f1) % 9000))
@@ -189,7 +206,7 @@ one() {
       grep -qE "$pat" $log.http && break
       sleep 1
     done
-    [ -z "$NAME" ] || docker rm -f sweep-$n >/dev/null 2>&1
+    [ $W != docker ] || docker rm -f sweep-$n >/dev/null 2>&1
     kill $pid 2>/dev/null; wait $pid 2>/dev/null; rc=-
     cat $log.http >>"$log" 2>/dev/null; rm -f $log.http
   elif [ -n "$cmd" ]; then
@@ -197,11 +214,8 @@ one() {
   else
     timeout "$to" $W run $NAME --network bridge $opts "$img" >"$log" 2>&1 </dev/null; rc=$?
   fi
-  [ -z "$NAME" ] || { docker rm -f sweep-$n >/dev/null 2>&1; [ -z "$CLEAN" ] || docker rmi -f "$img" >/dev/null 2>&1; }
-  r=FAIL; tr -d '\r' <"$log" | grep -qE "$pat" && r=PASS
-  echo "$r $n rc=$rc $(($(date +%s) - s))s"
 }
-export -f one; export W L CLEAN DOCKER_OPTS
+export -f one go; export W L CLEAN DOCKER_OPTS TRACE
 
 want=" $* "
 at=${SHARD%/*} of=${SHARD#*/} i=0

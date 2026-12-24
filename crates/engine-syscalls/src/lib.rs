@@ -46,6 +46,7 @@ pub mod signal;
 pub mod sigsend;
 mod sockopt;
 pub mod splice;
+mod strace;
 pub mod sys;
 pub mod sysvipc;
 pub mod sysvshm;
