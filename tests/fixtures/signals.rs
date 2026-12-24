@@ -68,11 +68,16 @@ fn handle(sig: i32, f: extern "C" fn(i32), flags: i32) {
 
 const BEFORE_EXEC: usize = 8123;
 
+/// Syscall numbers: gettid, tgkill, futex.
+const ARM: bool = cfg!(target_arch = "aarch64");
+const GETTID: i64 = if ARM { 178 } else { 186 };
+const TGKILL: i64 = if ARM { 131 } else { 234 };
+const FUTEX: i64 = if ARM { 98 } else { 202 };
 static WHO: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn on_who(_: i32) {
     // SAFETY: gettid; musl's own would tell the tid of the thread-local storage.
-    WHO.store(unsafe { syscall(186) as i32 }, SeqCst);
+    WHO.store(unsafe { syscall(GETTID) as i32 }, SeqCst);
 }
 
 /// A signal for the process goes to the main thread while that does not block it.
@@ -169,7 +174,7 @@ fn threads_from_the_start() {
             );
             let t = t as i32;
             assert!(t > 0);
-            assert_eq!(syscall(234, getpid() as i64, t as i64, 10i64), 0, "tgkill, round {i}");
+            assert_eq!(syscall(TGKILL, getpid() as i64, t as i64, 10i64), 0, "tgkill, round {i}");
             assert!(std::fs::metadata(format!("/proc/self/task/{t}")).is_ok(), "task, round {i}");
             let t0 = std::time::Instant::now();
             while WHO.load(SeqCst) == 0 {
@@ -179,7 +184,7 @@ fn threads_from_the_start() {
             assert_eq!(WHO.load(SeqCst), t);
             LET_GO.store(1, SeqCst);
             while NEW.load(SeqCst) != 0 {
-                syscall(202, NEW.as_ptr(), 0i64, -1i64, 0usize);
+                syscall(FUTEX, NEW.as_ptr(), 0i64, -1i64, 0usize);
             }
         }
     }
