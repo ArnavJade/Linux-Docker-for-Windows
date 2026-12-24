@@ -100,6 +100,7 @@ impl Key {
         let mut o = Object {
             handle,
             ino: 0,
+            id: 0,
             size: 0,
             write: false,
             exec: true,

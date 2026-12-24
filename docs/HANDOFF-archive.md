@@ -2494,3 +2494,33 @@ Before -> after, busy machine, kafka's image (busybox linked with libcrypto): `(
 What is left of a `/bin/true`, before D157: exec 19-27 ms, the program's own start 25-35, the end of the Windows process 5.5-8 until the parent hears of it. Mounting takes the spare about 19 ms: 4 the upper database, 12.6 the layers. Next: tell the parent of the exit before Windows takes the process apart; open layers lazily.
 **D158** x86-64 programs get a vDSO (`engine-cpu/src/vdso.rs`, one page made by hand: ELF header, tables, code): `clock_gettime`, `gettimeofday`, `time` cost 40 ns instead of 800 (any system call: 600 to 750). The code calls the engine's `vdso::clock` on the guest's stack; that is safe because `interrupt` retries
 for a thread in host code. The address lies in the syscall entry page, so a fork child finds its own. When a tracer steps into it, the exception handler does the call itself. No `getcpu` (it has to respect the emulated affinity) and none for arm64. `--strace` no longer shows clock calls, as on Linux.
+
+### Session 14, last part (2026-12-24): reconstructed in session 15 from the commits, as the machine was lost
+
+* `28e99ff` (agent) arm64 JIT: native forms for division, FP, SIMD and exclusives; a change of code drops only the blocks it touches (D153's "next").
+* `ef63c84` (agent) dockerd: `pause` freezes the job object (`job.rs`); `OOMKilled`, the `oom` event and `memory.events`; custom seccomp profiles, `no-new-privileges`, `exec --privileged`; the real `Seccomp:` in /proc/PID/status; `--shm-size`;
+  `docker cp` without `tar` or `stat` in the image (`archive.rs`); log rotation and replay (`logfile.rs`). This closes three items of D154's "Left".
+* `2bed4d8` vDSO (D158). HANDOFF §7 still called it "not started".
+* `56a00f7` "all commits" (by the user, everything that lay in the directory): two unfinished pieces of work on fork and exec. `layer.rs`: opening a container's layer commits nothing when its root exists already (a commit waits for the disk).
+  `spares.rs`: spares are counted per key, so that forks with one key do not make the supervisor start spares for another. Also scratch files, among them a copy of winlinux.exe (`.harness/sweep/wl2.exe`, removed again in session 15; still in the history).
+* The last measurement (fork.sh, microseconds, before `56a00f7` -> with it, two rounds): `( : )` 26447 -> 24657, 27091 -> 23495; `/bin/true` 48786 -> 43935, 45967 -> 40479; `echo | grep` 75755 -> 75110, 81619 -> 75095; `exec` chain 51137 -> 51706, 47594 -> 50108.
+  So about 10 % for a fork, nothing for the rest. The other benchmark of that day (`pgb.sh`, a database, rounds and milliseconds: OLD 106/22792 and 119/28793, NOW 137/33838, 136/33367, 130/30034) is lost; if it is rounds per time, it shows no gain (4.65 and 4.13 a second -> 4.05, 4.08, 4.33).
+
+### Session 15 (2026-12-24, on a Linux machine): the virus scanner's finding
+
+**F121** Sophos on the company's machine reported `.harness/tmp/b1/winlinux.exe` as "Creds_4a (T1003.001)", malicious behaviour, during the fork benchmark, stopped it, and the local repository was gone afterwards. T1003.001 is MITRE's "OS credential dumping: LSASS memory". What the rule looks at is not public,
+so the cause is an inference, not a proof. winlinux never opened lsass, SAM or a credential store (`creds.rs` reads Docker's own `~/.docker/config.json` and calls the credential helper named there, for `pull`; nothing else). But it did ask for what such programs ask for:
+- `rusage::mem_of` opened each process of the table with QUERY_LIMITED | VM_READ (0x1010, the mask that public detection rules for credential dumping name), at every `ps` and `/proc/PID/stat`, only to ask how much memory it has;
+- every fork with 256 KiB of memory or more gave the child a VM_READ handle of its parent (D139), a vfork one with VM_WRITE and VM_OPERATION;
+- process ids came from a shared table without a check who has that id now: Windows gives ids of ended processes to others, so in bad luck the process opened was somebody else's;
+- `/proc/PID/mem`, `process_vm_readv/writev` and PTRACE_POKE used ReadProcessMemory and WriteProcessMemory; `scripts/stackscan.ps1` did so from PowerShell, for any process id;
+- the supervisor is a debugger of its own container's processes (D150). This stays.
+**D159** No process of ours opens another one's memory.
+- Its owner is asked instead (`procask.rs`, questions READ, WRITE, POKE, GIVE_BACK): its listener thread copies through the section of the question, checks the guest's own protections, and cannot be made to touch anything but guest memory. A page of D152 that was never touched now reads as zeros. The section is used again, so a debugger that peeks thousands of words makes one.
+- fork sends runs of 256 KiB and more through a section without a name of 64 MiB at most (`window.rs`), in rounds, each side with up to 4 threads; if there is no memory for it, through the pipe. This is a second copy.
+- `engine_vfs::peer::open` is the only OpenProcess. It can only look, wait, end and copy handles, and the last two only for programs that are ours (by the name of their image, while a handle keeps the id from being used again). The test `nobody_else_opens_processes` reads the sources of all crates.
+- `WINLINUX_NO_DEBUGGER=1` starts containers without the debugger, for machines where it is not allowed; Go programs that recover from nil pointers can then damage a stack, and no handler runs after a stack overflow.
+- The `gate` workflow turns on Windows' audit of kernel objects before the tests and lists afterwards who opened lsass.exe.
+- Nobody can promise that no scanner ever complains: the exe is not signed, loads foreign machine code and starts many processes. A signature and an exclusion by the machine's administrators are the honest way; do not try to look different to a scanner.
+**F122** Linux writes through `/proc/PID/mem` to read-only pages as well, ours gave EIO. The new fixture `crossmem` checks this, partial transfers at holes, a stopped owner and forks of 200 MB.
+* Without a Windows machine: `scripts/cross.sh` (mingw, Wine, Docker). Wine 9 has no private namespaces, so containers do not run there; 102 unit tests do (`tests/wine.txt`). The rest is the `gate` workflow: `init.ps1` now goes on after a failure with `GATE_KEEP_GOING=1`.

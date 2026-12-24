@@ -1276,6 +1276,9 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         }
         45 => {
             let f = p.fd(a[0])?;
+            if !matches!(f.kind, FileKind::Socket(_)) {
+                return Err(ENOTSOCK); // before EFAULT
+            }
             let mut scrap = Vec::new();
             let buf = if discards(&f, a[3] as u32) {
                 scrap.resize((a[2] as usize).min(1 << 20), 0);

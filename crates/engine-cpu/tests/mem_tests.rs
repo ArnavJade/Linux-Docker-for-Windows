@@ -153,6 +153,7 @@ fn section(size: u64) -> Arc<Object> {
     Arc::new(Object {
         handle: h as usize,
         ino: 0,
+        id: 0,
         size,
         write: true,
         exec: false,
@@ -263,6 +264,20 @@ fn shared_view_splits_and_moves() {
     assert_eq!((page(d), page(a)), (99, 99));
     assert_eq!(m.remap(a, P, P, 2, a), Err(EINVAL));
     assert_eq!(m.remap(a + 5 * P, P, 2 * P, 1, 0), Err(EFAULT));
+}
+
+#[test]
+fn shared_pages_in_another_order() {
+    let m = mem();
+    let s = section(8 * P);
+    let a = m.map_shared(At::Any, 4 * P, RW, &s, 0, "s").unwrap();
+    fill_pages(a, 4);
+    for i in 0..4 {
+        m.show_other(a + i * P, P, (3 - i) * P).unwrap();
+    }
+    assert_eq!([0, 1, 2, 3].map(|i| page(a + i * P)), [4, 3, 2, 1]);
+    let b = m.map(0, P, RW, false, false, "").unwrap();
+    assert_eq!(m.show_other(b, P, 0), Err(EINVAL));
 }
 
 #[test]
@@ -477,7 +492,7 @@ fn image_is_shown_until_written() {
     assert_eq!(all(at), [2, 3, 0, 5, 6, 7, 8]);
     m.protect(at, 7 * PAGE, PROT_READ | PROT_EXEC).unwrap();
     assert!(m.check(at, 7 * PAGE, PROT_READ) && !m.check(at, 1, PROT_WRITE));
-    assert_eq!(m.shared_offset(at), None);
+    assert!(m.shared_at(at).is_none());
     assert_eq!(m.vma_at(at).unwrap().1.end, at + 7 * PAGE, "one mapping");
     // writing takes the pages out of the file, and no others
     m.protect(at + 4 * PAGE, 2 * PAGE, RW).unwrap();

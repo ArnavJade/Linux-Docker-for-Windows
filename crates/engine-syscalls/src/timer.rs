@@ -21,7 +21,8 @@ pub fn mono() -> Duration {
     Duration::from_nanos(engine_cpu::vdso::monotonic())
 }
 
-/// Converts an absolute time on `clock` to an Instant.
+/// Converts an absolute time on `clock` to an Instant; one that has passed too, as an
+/// interval timer counts what it has missed since then.
 pub fn abs_to_instant(clock: u32, t: Duration) -> Instant {
     let now = if clock == CLOCK_REALTIME {
         std::time::SystemTime::now()
@@ -30,7 +31,11 @@ pub fn abs_to_instant(clock: u32, t: Duration) -> Instant {
     } else {
         mono()
     };
-    Instant::now() + t.saturating_sub(now)
+    let i = Instant::now();
+    if t < now {
+        return i.checked_sub(now - t).unwrap_or(i); // (before the machine started)
+    }
+    i + (t - now)
 }
 
 /// Expirations since the last call; re-arms an interval timer past `now`.
@@ -235,11 +240,19 @@ impl Timers {
             .ok_or(EINVAL)
     }
 
+    /// A signal of timer `id` that counts `overrun` expirations goes to the program now.
+    pub fn delivered(&self, id: i32, overrun: i32) {
+        if let Some(t) = self.0.m.lock().unwrap().map.get_mut(&id) {
+            t.overrun = overrun as u32;
+        }
+    }
+
     /// POSIX timers do not survive execve (interval timers do).
     pub fn clear_posix(&self) {
         self.0.m.lock().unwrap().map.retain(|k, _| *k < 0);
     }
 
+    /// timer_getoverrun: of the signal that was delivered last.
     pub fn overrun(&self, id: i32) -> R<u32> {
         self.0
             .m
@@ -310,7 +323,7 @@ fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
                     value: t.value,
                     uid: 0,
                 };
-                fire.push((*id, t.tid, info));
+                fire.push((t.tid, info));
             }
         }
         // A time of day is kept to microseconds by spinning at its end; a CPU clock is only
@@ -323,13 +336,8 @@ fn fire_loop(sh: Arc<Shared>, weak: Weak<Process>) {
         drop(g);
         if !fire.is_empty() {
             let Some(p) = weak.upgrade() else { return };
-            for (id, tid, info) in fire {
-                let again = p.raise_timer(info, tid);
-                if let Some(t) = sh.m.lock().unwrap().map.get_mut(&id) {
-                    let n = info.status as u32;
-                    t.overrun = if again { t.overrun + n + 1 } else { n };
-                    t.overrun = t.overrun.min(i32::MAX as u32);
-                }
+            for (tid, info) in fire {
+                p.raise_timer(info, tid);
             }
         }
         if weak.strong_count() == 0 {

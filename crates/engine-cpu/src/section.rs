@@ -26,6 +26,8 @@ pub struct Object {
     pub handle: usize,
     /// Inode number of the file, 0 = a pagefile section.
     pub ino: u64,
+    /// Tells pagefile sections apart, in every process that has them (`new_id`).
+    pub id: u64,
     /// Bytes of the pagefile section.
     pub size: u64,
     pub write: bool,
@@ -52,6 +54,7 @@ impl Object {
         let o = (!h.is_null()).then(|| Object {
             handle: h as usize,
             ino: file_id(f),
+            id: 0,
             size: 0,
             write,
             exec: false,
@@ -180,6 +183,12 @@ impl Drop for Bytes {
             })
         };
     }
+}
+
+/// `Object::id` of a new pagefile section.
+pub fn new_id() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(std::process::id())
 }
 
 /// `Object::ino` of an open file.

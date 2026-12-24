@@ -49,6 +49,7 @@ limit_tests::cpus
 limit_tests::memory_suffixes
 limit_tests::sizes_of_filesystems
 mem::jit::tests::finds_calls_not_tables
+moves::tests::paths_follow
 mprotect_mixed_shared_private_applies_both
 net::tests::sockaddr_family_translation
 net::tests::tcp_loopback_roundtrip
@@ -82,6 +83,7 @@ runcfg::tests::env_order_and_dedup
 runcfg::tests::security_opt_and_privileged_choose_the_profile
 runcfg::tests::user_resolution
 rusage::tests::self_usage_is_live
+rusage::tests::times_grow_as_they_are_used
 seccomp::tests::libseccomp_style_filter
 seccomp::tests::rejects_bad_programs
 seccomp_profile::tests::rules_follow_arguments_and_capabilities

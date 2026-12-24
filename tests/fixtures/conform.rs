@@ -324,6 +324,26 @@ fn waits() {
     assert_eq!(sc(23, &[0, 0, 0, 0, tv.as_mut_ptr() as usize]), Ok(0));
     assert_eq!(tv, [0, 0]); // select writes back what is left
     assert_eq!(sc(23, &[usize::MAX, 0, 0, 0, tv.as_mut_ptr() as usize]), Err(EINVAL));
+    // ... but not with the personality STICKY_TIMEOUTS, pselect6 and ppoll neither
+    assert_eq!(sc(135, &[0x0400_0000]), Ok(0));
+    let (mut tv, mut ts) = ([0usize, 10_000], [0usize, 5_000_000]);
+    assert_eq!(sc(23, &[0, 0, 0, 0, tv.as_mut_ptr() as usize]), Ok(0));
+    assert_eq!(sc(270, &[0, 0, 0, 0, ts.as_mut_ptr() as usize, 0]), Ok(0));
+    assert_eq!(sc(271, &[0, 0, ts.as_mut_ptr() as usize, 0, 8]), Ok(0));
+    assert_eq!((tv, ts), ([0, 10_000], [0, 5_000_000]));
+    assert_eq!(sc(135, &[0]), Ok(0x0400_0000));
+    // timer slack: 0 sets the default, and a child's default is what its parent has
+    let slack = || sc(157, &[30]).unwrap();
+    let set = |v: usize| sc(157, &[29, v]);
+    let first = slack();
+    assert_eq!((set(70_000), slack()), (Ok(0), 70_000));
+    let st = child(|| {
+        assert_eq!((slack(), set(200)), (70_000, Ok(0)));
+        assert_eq!((slack(), set(0), slack()), (200, Ok(0), 70_000));
+        0
+    });
+    assert_eq!(st, 0);
+    assert_eq!((set(0), slack()), (Ok(0), first));
     let mut lim = [0usize; 2];
     sc(97, &[7, lim.as_mut_ptr() as usize]).unwrap();
     if lim[0] < 1 << 21 {
@@ -523,9 +543,6 @@ fn procfs() {
 
 /// One look each at calls whose checks or answers were wrong once.
 fn small() {
-    // kcmp of one file with itself: 0, or EPERM under Docker's default profile
-    let me = std::process::id() as usize;
-    assert!(matches!(sc(312, &[me, me, 0, 1, 1]), Ok(0) | Err(EPERM)));
     let bad = usize::MAX;
     let mut b = [0u64; 32];
     let at = b.as_mut_ptr() as usize;
@@ -879,6 +896,103 @@ fn profile() {
     assert_eq!(child(|| (sc(139, &[3]) != Err(1)) as i32), 0);
 }
 
+/// Errors in the order that Linux finds them, and rare requests.
+fn rare() {
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    const ENOTSOCK: i32 = 88;
+    const ENOTTY: i32 = 25;
+    const EMPTY: usize = usize::MAX; // no address at all
+    let p = |v: &mut [u64]| v.as_mut_ptr() as usize;
+    // kcmp: descriptions, not files
+    let me = std::process::id() as usize;
+    let (f, g) = (open("/etc/passwd", 0).unwrap(), open("/etc/passwd", 0).unwrap());
+    let d = f.try_clone().unwrap();
+    let [f, g, d] = [&f, &g, &d].map(|f| f.as_raw_fd() as usize);
+    let same = |a: usize, b: usize, ty: usize, x: usize, y: usize| sc(312, &[a, b, ty, x, y]);
+    assert_eq!((same(me, me, 0, f, d), same(me, me, 0, f, f)), (Ok(0), Ok(0)));
+    assert!(matches!(same(me, me, 0, f, g), Ok(1 | 2)));
+    assert_eq!((same(me, me, 0, f, 999), same(me, me, 99, 0, 0)), (Err(EBADF), Err(EINVAL)));
+    assert_eq!(same(me, 999_999, 0, f, f), Err(ESRCH));
+    assert_eq!(same(me, me, 1, 0, 0), Ok(0));
+    let st = child(|| {
+        let c = std::process::id() as usize;
+        assert_eq!(same(me, c, 0, f, d), Ok(0), "inherited");
+        assert!(matches!(same(me, c, 0, f, g), Ok(1 | 2)));
+        assert!((1..=4).all(|ty| matches!(same(me, c, ty, 0, 0), Ok(1 | 2))));
+        0
+    });
+    assert_eq!(st, 0);
+    // settimeofday looks at the time first
+    for t in [[0, 1_000_000], [0, u64::MAX]] {
+        assert_eq!(sc(164, &[t.as_ptr() as usize, 0]), Err(EINVAL));
+    }
+    // fgetxattr: the descriptor before the name's space, which nobody knows here
+    let path = open("/etc/passwd", 0o10000000).unwrap();
+    let name = c"tkey".as_ptr() as usize;
+    assert_eq!(sc(193, &[path.as_raw_fd() as usize, name, 0, 0]), Err(EBADF));
+    assert_eq!(sc(193, &[f, name, 0, 0]), Err(95));
+    // select reads the third set, too, and clears it
+    let zero = [0u64; 2];
+    let t = zero.as_ptr() as usize;
+    assert_eq!(sc(23, &[4, 0, 0, EMPTY, t]), Err(EFAULT));
+    assert_eq!(sc(23, &[64, 0, 0, p(&mut [1 << 60]), t]), Err(EBADF));
+    let mut set = [1u64 << f];
+    assert_eq!((sc(23, &[f + 1, 0, 0, p(&mut set), t]), set[0]), (Ok(0), 0));
+    // struct termio, the old short form
+    let mut b = [0u64; 8];
+    let ptmx = open("/dev/ptmx", 2).unwrap();
+    let tty = ptmx.as_raw_fd() as usize;
+    let io = |fd: usize, req: usize, at: usize| sc(16, &[fd, req, at]);
+    assert_eq!((io(tty, 0x5405, EMPTY), io(tty, 0x5406, EMPTY)), (Err(EFAULT), Err(EFAULT)));
+    assert_eq!(io(f, 0x5405, p(&mut b)), Err(ENOTTY));
+    let (mut long, mut after) = ([0u64; 8], [0u64; 8]);
+    assert_eq!((io(tty, 0x5401, p(&mut long)), io(tty, 0x5405, p(&mut b))), (Ok(0), Ok(0)));
+    let flags = |l: &[u64; 8]| [l[0] as u16, (l[0] >> 32) as u16, l[1] as u16, (l[1] >> 32) as u16];
+    let short = [0, 16, 32, 48].map(|s| (b[0] >> s) as u16);
+    assert_eq!(short, flags(&long));
+    b[0] ^= 8 << 48; // ECHO
+    assert_eq!((io(tty, 0x5406, p(&mut b)), io(tty, 0x5401, p(&mut after))), (Ok(0), Ok(0)));
+    long[1] ^= 8 << 32;
+    assert_eq!(after, long, "TCSETA");
+    // sockets: SIOCATMARK, SIOCGIFFLAGS, and recvfrom, which names nobody for a stream
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let s = l.accept().unwrap().0;
+    let u = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let [sfd, ufd] = [s.as_raw_fd() as usize, u.as_raw_fd() as usize];
+    b[0] = u64::MAX;
+    assert_eq!((io(sfd, 0x8905, p(&mut b)), b[0] as u32), (Ok(0), 0));
+    assert_eq!((io(sfd, 0x8905, EMPTY), io(ufd, 0x8905, p(&mut b))), (Err(EFAULT), Err(ENOTTY)));
+    assert_eq!((io(ufd, 0x8913, 0), io(ufd, 0x8914, 0)), (Err(EFAULT), Err(EFAULT)));
+    a.write_all(b"abcd").unwrap();
+    let mut len = [16u64];
+    assert_eq!(sc(45, &[sfd, p(&mut b), 2, 0, EMPTY, p(&mut len)]), Ok(2));
+    assert_eq!(len[0] as u32, 0);
+    assert_eq!(sc(45, &[f, 16, 2, 0, 0, 0]), Err(ENOTSOCK));
+    // keys: not there at all, or usable, but not forbidden without a profile
+    assert_ne!(sc(250, &[0, -3isize as usize, 0]), Err(EPERM));
+    // remap_file_pages: the pages of a shared mapping in another order
+    let file = open("/tmp/c/order", 0o1102).unwrap();
+    for i in 0..4u8 {
+        file.write_all_at(&[i + 1; 4096], i as u64 * 4096).unwrap();
+    }
+    let at = sc(9, &[0, 16384, 3, 1, file.as_raw_fd() as usize, 0]).unwrap() as usize;
+    for i in 0..4 {
+        assert_eq!(sc(216, &[at + i * 4096, 4096, 0, 3 - i, 0]), Ok(0));
+    }
+    // SAFETY: mapped above, four pages.
+    let page = |i: usize| unsafe { std::ptr::read_volatile((at + i * 4096) as *const u8) };
+    assert_eq!([0, 1, 2, 3].map(page), [4, 3, 2, 1]);
+    // SAFETY: as before.
+    unsafe { std::ptr::write_volatile((at + 4096) as *mut u8, 9) };
+    let mut one = [0];
+    file.read_exact_at(&mut one, 8192).unwrap();
+    assert_eq!(one, [9]);
+    assert_eq!(sc(216, &[at, 4096, 1, 0, 0]), Err(EINVAL));
+    let private = sc(9, &[0, 4096, 3, 0x22, usize::MAX, 0]).unwrap() as usize;
+    assert_eq!(sc(216, &[private, 4096, 0, 0, 0]), Err(EINVAL));
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("profile") {
         profile();
@@ -898,6 +1012,7 @@ fn main() {
         ("faults", faults),
         ("procfs", procfs),
         ("small", small),
+        ("rare", rare),
         ("signals", signals),
         ("grants", grants),
     ] {

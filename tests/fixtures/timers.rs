@@ -5,7 +5,8 @@
 // ESRCH for an unknown pid; async injection: tgkill to a thread spinning in pure
 // compute runs the handler on that thread, and a process-directed signal blocked by
 // main reaches a spinning thread; epoll EPOLLET edges on a pipe (Go's netpoller); the CPU
-// timers of more busy threads than there are processors (Go's profiler).
+// timers of more busy threads than there are processors (Go's profiler); overruns of timers
+// that start in the past.
 // Prints "timers OK" and exits 0.
 // The u8 pointer types are ABI-identical to the c_void ones libc declares.
 #![allow(suspicious_runtime_symbol_definitions)]
@@ -64,6 +65,7 @@ unsafe extern "C" {
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn usleep(us: u32) -> i32;
     fn pipe(fds: *mut [i32; 2]) -> i32;
+    fn close(fd: i32) -> i32;
     fn write(fd: i32, b: *const u8, n: usize) -> isize;
     fn _exit(c: i32) -> !;
     fn syscall(nr: i64, ...) -> i64;
@@ -229,6 +231,80 @@ fn clocks_and_sigio() {
     }
 }
 
+/// An absolute start that has passed: the expirations since then count as missed.
+fn started_long_ago() {
+    // SAFETY: plain libc calls with live structures.
+    unsafe {
+        let now = mono();
+        let (then, ms1) = (Ts { s: now.s - 1, ns: now.ns }, Ts { s: 0, ns: 1_000_000 });
+        // (a machine that has only just started has no such time)
+        if then.s < 0 {
+            return;
+        }
+        let fd = timerfd_create(1, 0);
+        assert_eq!(timerfd_settime(fd, 1, &[ms1, then], std::ptr::null_mut()), 0);
+        let n = read_u64(fd).1;
+        assert!((1000..60_000).contains(&n), "timerfd: {n}");
+        close(fd);
+
+        let mut set = [0u64; 16];
+        set[0] = 1 << (40 - 1);
+        sigprocmask(0, &set, std::ptr::null_mut());
+        let mut ev = SigEvent { value: 0, signo: 40, notify: 0, pad: [0; 6] };
+        let mut id = 0;
+        assert_eq!(timer_create(1, &mut ev, &mut id), 0);
+        let take = || {
+            let mut info = [0i32; 32];
+            let wait = Ts { s: 5, ns: 0 };
+            assert_eq!(syscall(128, &set, &mut info, &wait, 8usize), 40);
+            (info[5], syscall(225, id) as i32) // si_overrun, timer_getoverrun
+        };
+        assert_eq!(syscall(225, id), 0);
+        assert_eq!(timer_settime(id, 1, &[Ts { s: 0, ns: 100_000_000 }, then], std::ptr::null_mut()), 0);
+        let (a, b) = take();
+        assert!((10..600).contains(&a) && a == b, "overruns {a} {b}");
+        // more than the counter holds
+        assert_eq!(timer_settime(id, 1, &[Ts { s: 0, ns: 1 }, Ts { s: 0, ns: 1 }], std::ptr::null_mut()), 0);
+        usleep(20_000);
+        // an interval of 1 ns: stop it before the signal is looked at
+        let off = Ts::default();
+        let long = now.s > 3; // up for more than 2^31 ns
+        let got = take();
+        assert_eq!(timer_settime(id, 0, &[off, off], std::ptr::null_mut()), 0);
+        assert!(!long || got == (i32::MAX, i32::MAX), "overruns {got:?}");
+        assert_eq!(timer_delete(id), 0);
+        let none = Ts::default();
+        while syscall(128, &set, 0usize, &none, 8usize) == 40 {}
+        sigprocmask(1, &set, std::ptr::null_mut());
+    }
+}
+
+/// O_ASYNC: each write to a pipe is told, also one that follows the read of the last at once.
+fn sigio_each_write() {
+    // SAFETY: plain libc calls on valid local buffers.
+    unsafe {
+        let mut fd = [0i32; 2];
+        assert_eq!(pipe(&mut fd), 0);
+        handle(29, on_io as extern "C" fn(i32) as usize, 0);
+        assert_eq!(syscall(72, fd[0] as i64, 8i64, getpid() as i64), 0);
+        assert_eq!(syscall(72, fd[0] as i64, 4i64, 0x2000i64), 0);
+        for i in 0..50 {
+            IO.store(0, SeqCst);
+            assert_eq!(write(fd[1], b"x".as_ptr(), 1), 1);
+            let end = ms(mono()) + 2000;
+            while IO.load(SeqCst) == 0 {
+                assert!(ms(mono()) < end, "no SIGIO for write {i}");
+                std::hint::spin_loop();
+            }
+            let mut b = [0u8; 1];
+            assert_eq!(sys_read(fd[0], b.as_mut_ptr(), 1), 1);
+        }
+        assert_eq!(syscall(72, fd[0] as i64, 4i64, 0i64), 0);
+        close(fd[0]);
+        close(fd[1]);
+    }
+}
+
 static PROF: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn on_prof(_: i32) {
@@ -276,6 +352,8 @@ fn thread_cpu_timers() {
 fn main() {
     thread_cpu_timers();
     clocks_and_sigio();
+    sigio_each_write();
+    started_long_ago();
     // SAFETY: plain libc calls on valid local buffers throughout.
     unsafe {
         // 1. alarm + pause -> EINTR after the handler ran; alarm(0) returns the rest.
