@@ -202,17 +202,17 @@ Further, as before:
 
 0. **Only a person with access to the company's Sophos Central can say what exactly triggered Creds_4a** (threat graph of 2026-12-24 07:10): the cause we removed
    (D159, D161) is inferred. If it names another program or call, start there.
-1. `git switch claude/cool-ritchie-6u3351` (session 15, on top of `s14`; `main` is session 13), `git log --oneline -8`, `git status`. `.archify/` and
+1. `git switch main` (all of session 15 is merged), `git log --oneline -8`, `git status`. `.archify/` and
    `.harness/{sweep,ci-mem,ctr2}/` are leftovers that the last commit of `s14` added; nothing needs them. Run the quick gate, or `scripts/cross.sh clippy`, `test`, `fixtures`.
 2. Read the CI results of the last push (§10), first `gate`: it is what the Windows machine did. **Push in batches**, not to try something: a push that touches `crates/`
    starts 15 runners, and we do not want to be blocked for abuse. `[skip ci]`, `[sweep: NAMES]` and `[gate: REGEX]` in the message make it less (§10). What fails in `linux-reference` is a fault of the fixture, not of the engine.
 3. After each merge of a branch: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 6`.
-   Change `main` only when the user says so.
+   Change `main` only when the user says so (for session 15 the user did, 2026-12-24).
 4. Pin tests that passed in two rounds: 7184 cases of gVisor are in `tests/conformance/gvisor.txt` (`67cd97f` and `6de103a`). LTP is pinned up to `9519b1c`.
 5. Then the largest groups of failures (§11, "Work left by group") and §7.
 
 **Several agents at once** (worked in session 12): rules in `.harness/notes/agent-brief.md`; give each one its own area and
-`isolation: worktree`, and tell it to run `git merge --ff-only s14` first. Limits measured: 8 building agents bring this machine
+`isolation: worktree`, and tell it to run `git merge --ff-only main` first. Limits measured: 8 building agents bring this machine
 to 100 % CPU, a `git status` then takes minutes, and time-measuring tests lie. 4 or 5 are better. Merge each branch
 as soon as its first commit works: eight unmerged branches at the end are the price of not doing that.
 `init.ps1 -Stage 5` uses fixed names (port 23750, pipe `wl_gate`): only one at a time. Agents share one scratchpad folder:
@@ -262,6 +262,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `40b7b2a` | 912, nothing lost | everything green, the gate too; **sweep of 149 images: 148 pass in Docker on Linux, 135 of those here**; reasons of the 13 in the archive (F134 to F136) |
 | `7b0abb8` | broken by F137 | sweep: 60 pass, 59 fail, then stopped; etcd, aspnet, pandoc and syncthing pass now; the gate was stopped |
 | `6de103a` (gVisor only) | | **11,090 pass**, 859 fail, 33 hang, 1 crash, 784 skip, 644 not run |
+| `078bf66` (end of session 15) | **916**, 2 more when run again, 12 fail, 3 hang, 34 skip; nothing pinned lost | **everything green, the gate too**; containerd and all fixtures on real Linux pass; sweeps of named images before it: 19 of 19 pass |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -305,9 +306,10 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 
 | Branch | State |
 |---|---|
-| `main`, `s12` | everything of sessions 12 and 13 |
+| `main` | everything up to the end of session 15. The user merged `9519b1c` with pull request 1; the rest was merged after the full run of `078bf66` was green |
+| `s12` | sessions 12 and 13, is in `main` |
 | `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
-| `claude/cool-ritchie-6u3351` | session 15: `s14`, the virus scanner's finding (D159), the regressions of `s14` in CI. All workflows green at `40b7b2a`; `7b0abb8` is broken, fixed after it but not yet run on Windows (§9). Not merged into `main`: the user has not said so |
+| `claude/cool-ritchie-6u3351` | session 15, the same as `main` |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with
@@ -316,5 +318,5 @@ different layouts of the shared sections must not run in one container.
 **gVisor's failures** by group (round 3, `6de103a`): ports that are bound twice (SO_REUSEPORT, IPv4 next to IPv6), POSIX ACLs on tmpfs, `/proc`, ptrace and seccomp per thread,
 keys, packet sockets, multicast, IP_RECVERR, tty jobs, aio's ring.
 
-**Work left by group**: LTP (15 left): setns/clone of namespaces, ptrace08 to 10, epoll01 and inotify09 (hang), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02; clocks of other processes; Shared_Dirty in smaps; SIGBUS beyond the end
+**Work left by group**: LTP (15 left): setns/clone of namespaces, ptrace08 to 10, epoll01, inotify09 and timerfd_settime02 (hang; the last is a race test, not looked at yet), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02; clocks of other processes; Shared_Dirty in smaps; SIGBUS beyond the end
 of a private file mapping. Sockets: see REMAINING [10].

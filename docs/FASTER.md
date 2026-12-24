@@ -58,11 +58,12 @@ Rules:
 Look at each place it calls "missed" with `objdump`: so far all were data, or the distance of a jump (`e9 0f 05 00 00`). "torn" is always a mistake.
 
 ### E2. What do the images use, and do we have it?
-*Question:* how much can be found by comparing lists, without running anything on Windows? **Status: works for `/proc` and `/sys`; system calls and options not begun.**
+*Question:* how much can be found by comparing lists, without running anything on Windows? **Status: works.**
 `python3 scripts/diverge.py --files tests/record/*.gz` lists the files of `/proc` and `/sys` that the 109 recorded images find on Linux. `tests/kernel-files.txt` keeps those that do not
 depend on the machine, and the unit test `what_images_open` looks for each of them here (also under Wine). First use: 10 files were missing, one of them the reason why scylla ended.
 Lines with a `-` are known gaps that no image is known to need (CPU caches: .NET and scylla read them and go on without).
-*Next:* the same for (call, option, ioctl, socket option) against what `sys.rs` answers with ENOSYS or EINVAL.
+The images use 194 different system calls; all are implemented. Compared by hand, their options for prctl, fcntl, ioctl and sockets are too, but for four that only give hints: `SIOCETHTOOL` (.NET), `ioctl 0x8954` (squid),
+`F_SET_RW_HINT` (arango), `ARCH_REQ_XCOMP_PERM` (chroma, for AMX). So failures of *new* images will rarely be a missing call; expect wrong behaviour of one that exists.
 
 ### E3. Record Linux once, compare every Windows run
 *Question:* does the first difference between two traces name the cause? **Status: works.** scylla: the first Windows run with it named the refused mapping of 32 TiB as item 5 of 10, the second
@@ -115,10 +116,9 @@ A push looks only at its own commits: after one with `[skip ci]`, the next full 
 
 ## 4. Order
 
-1. E2 for system calls and options, from the recordings.
-2. The 40 tests without a recording, on a machine with internet.
-3. New images, five to ten at a time: record here, one `[sweep: ...]` on Windows, read the differences, fix by group.
-4. E4 only if there is still a need.
+1. The 40 tests without a recording, on a machine with internet.
+2. New images, five to ten at a time: record here, one `[sweep: ...]` on Windows, read the differences, fix by group.
+3. E4 only if there is still a need.
 
 What this cannot do: images that need a real Linux kernel (modules, eBPF, KVM, real mounts) will not run, however good the tools are. Passing all tests of `sweep.sh`
 also says little about images that are not in it: one command each was tried.
