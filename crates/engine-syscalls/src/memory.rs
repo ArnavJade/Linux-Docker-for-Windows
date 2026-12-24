@@ -474,6 +474,18 @@ pub fn mremap(p: &Process, a: [u64; 6]) -> R<Flow> {
     Ok(Flow::Ret(new))
 }
 
+/// remap_file_pages(2), which Linux also only emulates with a new mapping.
+pub fn remap_file_pages(p: &Process, a: [u64; 6]) -> R<Flow> {
+    let (addr, len) = (page_down(a[0]), page_down(a[1]));
+    let offset = a[3].checked_mul(mem::PAGE).ok_or(EINVAL)?;
+    if a[2] != 0 || offset.checked_add(len).is_none() {
+        return Err(EINVAL);
+    }
+    p.mem.show_other(addr, len, offset)?;
+    p.cpu().on_code_invalidate(addr, len);
+    ok()
+}
+
 /// msync(2): writes shared file views in the range back to their files.
 pub fn msync(p: &Process, addr: u64, len: u64, flags: u64) -> R<Flow> {
     const MS_ASYNC: u64 = 1;

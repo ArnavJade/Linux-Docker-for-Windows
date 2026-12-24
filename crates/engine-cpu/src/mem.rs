@@ -1197,6 +1197,23 @@ impl GuestMemory {
         Some((v.obj.clone(), v.offset + (addr - base)))
     }
 
+    /// remap_file_pages(2): shared file memory at `addr` shows its file from `offset` on.
+    pub fn show_other(&self, addr: u64, len: u64, offset: u64) -> Result<(), i32> {
+        let (start, v) = self.vma_at(addr).ok_or(EINVAL)?;
+        let obj = {
+            let m = self.inner.lock().unwrap();
+            let view = m.view_at(addr).filter(|(_, w)| !w.obj.image);
+            view.ok_or(EINVAL)?.1.obj.clone()
+        };
+        let end = addr.checked_add(len).ok_or(EINVAL)?;
+        if len == 0 || !v.shared || v.shm != 0 || start > addr || end > v.end {
+            return Err(EINVAL); // shortcut: Linux takes neighbours of the same file, too
+        }
+        self.map_shared(At::Fixed(addr), len, v.prot, &obj, offset, &v.name)?;
+        self.set_file(addr, end, FileId { offset, ..v.file });
+        Ok(())
+    }
+
     pub fn vma_at(&self, addr: u64) -> Option<(u64, Vma)> {
         let m = self.inner.lock().unwrap();
         m.vmas

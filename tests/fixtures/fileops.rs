@@ -483,6 +483,78 @@ fn dot_paths() {
     assert_eq!(rmdir("dots/in/"), 0);
 }
 
+fn cwd() -> String {
+    std::env::current_dir().unwrap().to_str().unwrap().to_string()
+}
+
+/// A working directory and an open directory stay the same ones when they are renamed.
+fn renamed_dirs() {
+    let rename = |a: &str, b: &str, fl: i64| {
+        sys!(316, -100i64, c(a).as_ptr(), -100i64, c(b).as_ptr(), fl)
+    };
+    let top = cwd();
+    let abs = |p: &str| format!("{top}/{p}");
+    std::fs::create_dir_all("mv/a/in").unwrap();
+    std::fs::create_dir_all("mv/x").unwrap();
+    std::fs::write("mv/a/in/file", "1").unwrap();
+    let dir = open("mv/a/in", O_RDONLY | O_DIRECTORY);
+    std::env::set_current_dir("mv/a/in").unwrap();
+    assert_eq!(rename("../../a", "../../b", 0), 0);
+    assert_eq!(cwd(), abs("mv/b/in"));
+    assert_eq!(std::fs::read("file").unwrap(), b"1");
+    let fd = sys!(257, dir, c"file".as_ptr(), O_RDONLY, 0i64);
+    assert!(fd >= 0, "openat below a renamed directory: {fd}");
+    sys!(3, fd);
+    // by another process, and exchanged with another directory
+    let mv = |a: &str, b: &str| {
+        let s = std::process::Command::new("/bin/mv").args([abs(a), abs(b)]).status();
+        assert!(s.unwrap().success());
+    };
+    mv("mv/b", "mv/c");
+    assert_eq!(cwd(), abs("mv/c/in"));
+    assert_eq!(rename(&abs("mv/c"), &abs("mv/x"), 2), 0);
+    assert_eq!(cwd(), abs("mv/x/in"));
+    // a child starts where its parent is, and what it renames moves the parent
+    let s = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat file && mv ../../x ../../y && cat file"])
+        .output()
+        .unwrap();
+    assert_eq!(s.stdout, b"11", "{}", String::from_utf8_lossy(&s.stderr));
+    assert_eq!(sys!(87, c"file".as_ptr()), 0, "unlink after the rename");
+    assert_eq!(sys!(81, dir), 0);
+    assert_eq!(cwd(), abs("mv/y/in"));
+    sys!(3, dir);
+    std::env::set_current_dir(&top).unwrap();
+}
+
+/// fs.protected_symlinks: who follows a link in a sticky directory that all may write to.
+fn sticky_links() {
+    use std::os::unix::fs::{PermissionsExt, lchown, symlink};
+    let on = std::fs::read("/proc/sys/fs/protected_symlinks").unwrap()[0] == b'1';
+    std::fs::create_dir("st").unwrap();
+    std::fs::create_dir("st/real").unwrap();
+    std::fs::write("st/real/f", "").unwrap();
+    for (name, to, uid) in [("own", "real/f", 0), ("other", "real/f", 1000), ("dir", "real", 1000)] {
+        symlink(to, format!("st/{name}")).unwrap();
+        lchown(format!("st/{name}"), Some(uid), Some(uid)).unwrap();
+    }
+    let try_open = |p: &str| match sys!(2, c(p).as_ptr(), O_RDONLY, 0i64) {
+        fd if fd >= 0 => sys!(3, fd),
+        e => e,
+    };
+    let mode = |m| std::fs::set_permissions("st", PermissionsExt::from_mode(m)).unwrap();
+    let no = if on { -13 } else { 0 };
+    for (m, want) in [(0o755, 0), (0o777, 0), (0o1755, 0), (0o1777, no)] {
+        mode(m);
+        assert_eq!(try_open("st/own"), 0, "{m:o}");
+        assert_eq!(try_open("st/other"), want, "{m:o}"); // root, too
+        assert_eq!(try_open("st/dir/f"), 0, "{m:o}: not at the end of the path");
+        assert_eq!(try_open("st/dir"), want, "{m:o}");
+    }
+    std::os::unix::fs::chown("st", Some(1000), None).unwrap();
+    assert_eq!(try_open("st/other"), 0, "of the directory's owner");
+}
+
 fn main() {
     let d = "/tmp/fileops";
     let _ = std::fs::remove_dir_all(d);
@@ -500,6 +572,11 @@ fn main() {
     unlinked();
     openat2();
     dot_paths();
+    // tests/run_fixtures.rs has no other programs and no process table
+    if std::path::Path::new("/bin/mv").exists() {
+        renamed_dirs();
+        sticky_links();
+    }
     std::env::set_current_dir("/").unwrap();
     std::fs::remove_dir_all(d).unwrap();
     println!("fileops OK");

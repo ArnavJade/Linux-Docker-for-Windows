@@ -267,6 +267,20 @@ fn shared_view_splits_and_moves() {
 }
 
 #[test]
+fn shared_pages_in_another_order() {
+    let m = mem();
+    let s = section(8 * P);
+    let a = m.map_shared(At::Any, 4 * P, RW, &s, 0, "s").unwrap();
+    fill_pages(a, 4);
+    for i in 0..4 {
+        m.show_other(a + i * P, P, (3 - i) * P).unwrap();
+    }
+    assert_eq!([0, 1, 2, 3].map(|i| page(a + i * P)), [4, 3, 2, 1]);
+    let b = m.map(0, P, RW, false, false, "").unwrap();
+    assert_eq!(m.show_other(b, P, 0), Err(EINVAL));
+}
+
+#[test]
 fn private_remap_keeps_unreadable_pages() {
     let m = mem();
     let a = m.map(0, 4 * P, RW, false, false, "").unwrap();
