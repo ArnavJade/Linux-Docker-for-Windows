@@ -96,7 +96,12 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   A process killed for lack of memory adds a byte to `containers/<cid>/oom` (`cgroup::OOM_FILE`): that is
   `memory.events`' `oom_kill`, and the daemon looks every 500 ms and at the end: `State.OOMKilled`, event `oom`.
   A Windows allocation that fails in the engine itself (not the guest's memory) is not counted.
-- HostConfig.CapAdd / CapDrop / Privileged -> the same flags; SecurityOpt `seccomp=unconfined` -> `--security-opt`.
+- HostConfig.CapAdd / CapDrop / Privileged -> the same flags.
+- HostConfig.SecurityOpt (moby's parseSecurityOpt; anything else is a 400 at create): `seccomp=unconfined|builtin` is
+  passed on; a custom profile (the CLI sends the file's text) is checked and written to `seccomp.json` for
+  `winlinux run --security-opt seccomp=FILE` (`seccomp_profile.rs`: moby's format, a table by syscall number, applied
+  instead of the default profile, to privileged containers too). Unlike moby, unknown keys are refused. `label=` and
+  `apparmor=` are ignored.
 - Build (`build.rs`, `dockerfile.rs`): `docker build`, `docker compose build` and buildx with its docker driver work without
   settings. `buildkit.rs` speaks BuildKit's protocol (gRPC over `POST /grpc` and `POST /session`, D140) and lets the
   same builder do the work as the classic API (`POST /build`, `DOCKER_BUILDKIT=0`). All instructions, multi-stage, `--target`, build args, ONBUILD, `ADD` of tar files. The

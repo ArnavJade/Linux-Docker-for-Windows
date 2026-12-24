@@ -1,6 +1,7 @@
 //! Container table: one `winlinux run` child per running container, its json-file log
 //! and the exit/wait/kill/remove state machine.
 use crate::http::now;
+use engine_syscalls::seccomp_profile::{Profile, security_opts};
 use engine_vfs::Store;
 use engine_vfs::store::{hex, sha256_bytes};
 use serde_json::{Value, json};
@@ -293,12 +294,18 @@ impl Container {
                 a.extend([flag.into(), c]);
             }
         }
-        // the docker CLI sends a profile file's content: those stay unapplied, as before
-        if strs(&hc["SecurityOpt"])
-            .iter()
-            .any(|o| o == "seccomp=unconfined")
-        {
-            a.extend(["--security-opt".into(), "seccomp=unconfined".into()]);
+        let opts = strs(&hc["SecurityOpt"]);
+        let opts = security_opts(opts.iter().map(String::as_str))?;
+        if let Some(mut seccomp) = opts.seccomp.map(String::from) {
+            // the docker CLI sends a profile file's content; `winlinux run` takes a file
+            if !matches!(&*seccomp, "unconfined" | "builtin") {
+                Profile::parse(&seccomp, 0)
+                    .map_err(|e| format!("Decoding seccomp profile failed: {e}"))?;
+                let file = self.dir.join("seccomp.json");
+                fs::write(&file, &seccomp).map_err(|e| format!("seccomp profile: {e}"))?;
+                seccomp = file.display().to_string();
+            }
+            a.extend(["--security-opt".into(), format!("seccomp={seccomp}")]);
         }
         if hc["Privileged"].as_bool() == Some(true) {
             a.push("--privileged".into());

@@ -3,6 +3,7 @@ use crate::http::*;
 use crate::images::{self, find_image, has_label};
 use crate::state::*;
 use crate::{build, buildkit, events, exec, extra, netvol};
+use engine_syscalls::seccomp_profile::security_opts;
 use engine_vfs::creds::Auth;
 use engine_vfs::registry::on_platform;
 use serde_json::{Value, json};
@@ -417,6 +418,10 @@ fn create(d: &Arc<Daemon>, req: &Req) -> io::Result<Resp> {
     let pin = engine_vfs::pin_image(&d.store, &rec)?;
     b.insert("_ImageRef".into(), json!(pin));
     b.entry("HostConfig").or_insert(json!({}));
+    let opts = strs(&b["HostConfig"]["SecurityOpt"]);
+    if let Err(e) = security_opts(opts.iter().map(String::as_str)) {
+        return err(400, e);
+    }
     let c = match d.create(
         name,
         &image,

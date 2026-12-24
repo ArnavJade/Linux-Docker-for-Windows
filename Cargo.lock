@@ -352,6 +352,7 @@ dependencies = [
  "engine-abi",
  "engine-cpu",
  "engine-vfs",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

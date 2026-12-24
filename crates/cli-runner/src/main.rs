@@ -118,7 +118,7 @@ enum Cmd {
         /// Every capability
         #[arg(long)]
         privileged: bool,
-        /// `seccomp=unconfined` lifts the default profile
+        /// `seccomp=unconfined|FILE` (default: Docker's profile), `no-new-privileges`
         #[arg(long)]
         security_opt: Vec<String>,
         /// Internal (winlinux-dockerd): force the container id / hostname
@@ -604,8 +604,10 @@ fn launch(
         let caps = spec["caps"].as_u64();
         let caps = caps.unwrap_or(engine_syscalls::DOCKER_CAPS);
         c.caps = engine_syscalls::Caps::of(caps);
-        if spec["confined"] != false {
-            engine_syscalls::seccomp::confine(caps);
+        match spec["seccomp"].as_str() {
+            Some(profile) => engine_syscalls::seccomp::confine_custom(profile, caps)?,
+            None if spec["confined"] != false => engine_syscalls::seccomp::confine(caps),
+            None => {}
         }
     }
     // Like runc: a bare command name is looked up in the container's PATH.
@@ -697,6 +699,20 @@ fn finish(p: Process, ctx: Box<engine_syscalls::ThreadCtx>) -> i32 {
     code
 }
 
+/// The custom seccomp profile: from the supervisor, else from the file.
+fn profile_text(given: &Value, file: Option<&str>) -> Result<Option<String>, String> {
+    match file {
+        Some(f) if given.is_null() => read_profile(f.as_ref()).map(Some),
+        Some(_) => Ok(given["seccomp"].as_str().map(String::from)),
+        None => Ok(None),
+    }
+}
+
+fn read_profile(file: &std::path::Path) -> Result<String, String> {
+    std::fs::read_to_string(file)
+        .map_err(|e| format!("opening seccomp profile ({}) failed: {e}", file.display()))
+}
+
 /// `docker run`: returns the container's exit status.
 fn run_container(
     store: &Store,
@@ -715,7 +731,7 @@ fn run_container(
     limits: Limits,
     cid: Option<String>,
     nw: Network,
-    (caps, confined): (u64, bool),
+    (caps, security): (u64, runcfg::Security),
 ) -> Result<i32, String> {
     let rec = load_image(store, image).map_err(|e| e.to_string())?;
     if !sandbox::active() {
@@ -733,6 +749,7 @@ fn run_container(
                 limits,
                 keep,
                 cid,
+                seccomp: security.profile.map(Into::into),
             },
         );
     }
@@ -837,7 +854,8 @@ fn run_container(
             .unwrap_or_default(),
         "user": user.unwrap_or_else(|| cfg["User"].as_str().unwrap_or("").to_string()),
         "caps": caps,
-        "confined": confined,
+        "confined": security.confined,
+        "seccomp": profile_text(&given, security.profile.as_deref())?,
     });
     // `winlinux exec` joins the container from this
     std::fs::write(store.container_dir(&id).join("run.json"), spec.to_string())
@@ -975,7 +993,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Err("minimum memory limit allowed is 6MB".into());
             }
             let caps = runcfg::cap_set(&cap_add, &cap_drop, privileged)?;
-            let confined = runcfg::confined(&security_opt)? && !privileged;
+            let security = runcfg::security(&security_opt, privileged)?;
             let limits = Limits {
                 storage: storage_opt,
                 memory,
@@ -1009,7 +1027,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 limits,
                 cid,
                 nw,
-                (caps, confined),
+                (caps, security),
             )
             .unwrap_or_else(fail_code);
             use std::io::Write;

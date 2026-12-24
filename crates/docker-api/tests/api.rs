@@ -2127,3 +2127,37 @@ fn oom_killed_is_reported() {
     let c = run(&d.create(json!({"Image": IMG, "Cmd": ["true"]})));
     assert_eq!(c["State"]["OOMKilled"].as_bool(), Some(false), "{c}");
 }
+
+#[test]
+#[ignore = "needs alpine:3.20"]
+fn seccomp_profiles() {
+    let d = Daemon::start();
+    let create = |opt: &str| {
+        json!({"Image": IMG, "Cmd": ["sh", "-c", "mkdir /x && echo made"],
+            "HostConfig": {"SecurityOpt": [opt]}})
+    };
+    // what the docker CLI sends for `--security-opt seccomp=FILE`
+    let profile = r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW","syscalls":
+        [{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO","errnoRet":13}]}"#;
+    let id = d.create(create(profile));
+    assert_eq!(
+        d.req("POST", &format!("/containers/{id}/start"), None).0,
+        204
+    );
+    let (_, w) = d.json("POST", &format!("/containers/{id}/wait"), None);
+    assert_eq!(w["StatusCode"].as_i64(), Some(1));
+    let (_, _, logs) = d.req("GET", &format!("/containers/{id}/logs?stderr=1"), None);
+    assert!(demux(&logs).1.contains("Permission denied"));
+    let id = d.create(create(
+        r#"seccomp={"defaultAction":"SCMP_ACT_ALLOW","sys":[]}"#,
+    ));
+    let (st, m) = d.json("POST", &format!("/containers/{id}/start"), None);
+    assert_eq!(st, 500);
+    let m = m["message"].as_str().unwrap();
+    assert!(
+        m.starts_with("Decoding seccomp profile failed: unknown key"),
+        "{m}"
+    );
+    let (st, _) = d.json("POST", "/containers/create", Some(&create("what=ever")));
+    assert_eq!(st, 400);
+}

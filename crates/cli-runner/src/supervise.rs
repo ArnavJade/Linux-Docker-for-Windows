@@ -26,6 +26,8 @@ pub struct Run {
     pub limits: Limits,
     pub keep: bool,
     pub cid: Option<String>,
+    /// The file of a custom seccomp profile.
+    pub seccomp: Option<PathBuf>,
 }
 
 pub fn run(store: &Store, r: Run) -> Result<i32, String> {
@@ -66,7 +68,9 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
         // a second handle: `job` goes to the launcher, which the broker keeps
         let kill = open_job(&id, JOB_OBJECT_TERMINATE).ok_or("container job")?;
         let dns = engine_syscalls::net::host_dns(); // not visible from inside
-        let settings = json!({"volumes": volumes, "net": net, "host_elf": elf, "dns": dns});
+        let seccomp = r.seccomp.as_deref().map(crate::read_profile).transpose()?;
+        let settings = json!({"volumes": volumes, "net": net, "host_elf": elf, "dns": dns,
+            "seccomp": seccomp});
         let b = Broker {
             launcher: Launcher::new(&id, job, &sids).map_err(at("sandbox"))?,
             mounts,
