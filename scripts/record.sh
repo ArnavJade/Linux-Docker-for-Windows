@@ -29,9 +29,9 @@ for n; do
   elif [ ${#args[@]} = 0 ]; then args=("${dc[@]}"); fi
   W=$(mktemp -d); chmod 777 "$W"; docker rm -f "rec-$n" >/dev/null 2>&1; s=$(date +%s)
   # shellcheck disable=SC2086
-  docker run --name "rec-$n" -d --cap-add SYS_PTRACE --user 0 -v "$T:/.st:ro" -v "$W:/.out" ${port:+-p 127.0.0.1::$port} $opts \
+  docker run --name "rec-$n" -d --cap-add SYS_PTRACE -v "$T:/.st:ro" -v "$W:/.out" ${port:+-p 127.0.0.1::$port} $opts \
     --entrypoint /.st/ld-linux-x86-64.so.2 "$img" --library-path /.st /.st/strace -f -tt -X raw -y -s 200 ${STRACE_OPTS:-} \
-    -u "$(docker image inspect -f '{{or .Config.User "root"}}' "$img" | cut -d: -f1)" -o /.out/t "${ep[@]}" "${args[@]}" >/dev/null 2>"$W/err" ||
+    -o /.out/t "${ep[@]}" "${args[@]}" >/dev/null 2>"$W/err" ||
     { echo "FAIL $n: $(tail -1 "$W/err")"; rc=1; continue; }
   while [ $(($(date +%s) - s)) -lt $((to * 2)) ] && [ "$(docker inspect -f '{{.State.Running}}' "rec-$n")" = true ]; do
     if [ -n "$port" ]; then
@@ -51,6 +51,7 @@ for n; do
   if [ -n "$KEEP" ] && [ $r = PASS ]; then
     L=tests/record/list.tsv; mkdir -p tests/record
     python3 scripts/diverge.py --condense "$O/$n.trace.gz" >tests/record/$n.gz
+    if [ $(stat -c %s tests/record/$n.gz) -gt 1000000 ]; then echo "$n: too large to keep"; rm tests/record/$n.gz; continue; fi
     { grep -v "^$n	" $L 2>/dev/null; printf '%s\t%s\t%s\t%s\n' "$n" "$code" "$(date -u +%F)" "$(sed -n 's/^digest\t//p' "$O/$n.meta")"; } | sort >$L.new; mv $L.new $L
   fi
   [ -z "${RMI:-}" ] || [ -n "$had" ] || docker rmi -f "$img" >/dev/null 2>&1

@@ -25,7 +25,7 @@ const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
 
 pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> Flow {
-    let text = p.strace.then(|| crate::strace::call(p, nr, &a));
+    let text = (p.strace && crate::strace::wanted()).then(|| crate::strace::call(p, nr, &a));
     if let Some(t) = &text
         && matches!(
             nr,

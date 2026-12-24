@@ -20,7 +20,7 @@ jobs:
   sweep:
     if: "github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[sweep:')"
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -36,7 +36,7 @@ jobs:
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target x86_64-unknown-linux-musl
           cargo build --release -p cli-runner
       - name: Sweep
-        timeout-minutes: 70
+        timeout-minutes: 25 # 12 images took 3; the report comes also after this
         env:
           TRACE: ${{ contains(github.event.head_commit.message, '[trace]') && '1' || '' }} # compare all of them with Linux
         run: CLEAN=1 bash scripts/sweep.sh -j 2 $(cat names.txt)

@@ -67,6 +67,20 @@ fn quoted(p: &Process, at: u64) -> Option<String> {
     Some(s)
 }
 
+/// May this process trace another call? `WINLINUX_STRACE_MAX`: so many each, for programs that
+/// poll without end.
+pub fn wanted() -> bool {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static MAX: OnceLock<u64> = OnceLock::new();
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    let max = MAX.get_or_init(|| {
+        let v = std::env::var("WINLINUX_STRACE_MAX").ok();
+        v.and_then(|v| v.parse().ok()).unwrap_or(u64::MAX)
+    });
+    DONE.fetch_add(1, Relaxed) < *max
+}
+
 /// The call as text. To be made before it runs: execve replaces the memory, close the descriptor.
 pub fn call(p: &Process, nr: u64, a: &[u64; 6]) -> String {
     let mut s = format!("{}(", engine_abi::sysno::name(nr).unwrap_or("?"));

@@ -186,9 +186,11 @@ one() {
   r=FAIL; tr -d '\r' <"$log" | grep -qE "$pat" && r=PASS
   took=$(($(date +%s) - s))s code=$rc
   if [ $W != docker ] && [ -f tests/record/$n.gz ] && { [ $r = FAIL ] || [ -n "$TRACE" ]; }; then
-    log=$L/sweep-$n.trace NAME=--strace s=$(date +%s); go
-    P=python3; python3 -c '' 2>/dev/null || P=python # Windows' python3 may be a link to its shop
-    $P scripts/diverge.py tests/record/$n.gz $log >$L/sweep-$n.why 2>&1
+    # a program that polls all the time (scylla) would fill the disk
+    export WINLINUX_STRACE_MAX=150000
+    log=$L/sweep-$n.trace NAME=--strace s=$(date +%s); [ "$to" -le 120 ] || to=120; go
+    P=python3; timeout 20 python3 -c '' </dev/null 2>/dev/null || P=python # Windows' python3 may be a link to its shop
+    timeout 300 $P scripts/diverge.py tests/record/$n.gz $log >$L/sweep-$n.why 2>&1 </dev/null
     gzip -f $log
   fi
   echo "$r $n rc=$code $took"
