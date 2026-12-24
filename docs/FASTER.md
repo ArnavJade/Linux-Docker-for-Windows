@@ -53,7 +53,8 @@ Rules:
 `crates/engine-cpu/tests/corpus.rs` plans the patches of 9240 programs and libraries out of 31 images in 33 s. It says which system calls are missed, and
 (since F137) which patches begin inside an instruction. With the mistake of `7b0abb8` put back it reports 50 such places, without it none. As a second opinion,
 1,315,971 patches were compared with `objdump`: all on a boundary (22 files over 60 MB left out).
-*Next:* a script that unpacks the images and makes the list, so that a new session can run it. Run it before every push that touches `crates/engine-cpu`.
+`bash scripts/corpus.sh [IMAGE...]` unpacks images and checks them (5 images, 2353 files: 26 s with the pull). Run it before every push that touches `crates/engine-cpu`.
+Look at each place it calls "missed" with `objdump`: so far all were data, or the distance of a jump (`e9 0f 05 00 00`). "torn" is always a mistake.
 
 ### E2. Which system calls do the images use, and do we have them?
 *Question:* how much can be found by comparing lists, without running anything on Windows? **Status: not started** (needs E3's recordings).
