@@ -457,6 +457,9 @@ pub fn munmap(p: &Process, addr: u64, len: u64) -> R<Flow> {
 pub fn mremap(p: &Process, a: [u64; 6]) -> R<Flow> {
     let new = p.mem.remap(a[0], a[1], a[2], a[3] as u32, a[4])?;
     let (from, to) = (new + page_up(a[1]), new + page_up(a[2]));
+    // what was in either place is not there any more
+    p.cpu().on_code_invalidate(a[0], page_up(a[1]));
+    p.cpu().on_code_invalidate(new, page_up(a[2]));
     // a private file mapping that grew shows more of its file
     if from < to
         && let Some((s, v)) = p.mem.vma_at(from)

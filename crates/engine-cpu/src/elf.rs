@@ -505,6 +505,9 @@ pub fn build_stack(
     main: &LoadedElf,
     interp: Option<&LoadedElf>,
 ) -> Result<u64, i32> {
+    let arm = crate::a64::active();
+    // shortcut: none for arm64, whose interpreter would need a form of its own
+    let vdso = (!arm).then(|| crate::vdso::map(mem)).transpose()?;
     let base = mem.map(
         0,
         STACK_SIZE + STACK_SLACK,
@@ -534,7 +537,6 @@ pub fn build_stack(
     };
     let envp_p = strs(envp);
     let argv_p = strs(argv);
-    let arm = crate::a64::active();
     let plat_p = push(if arm { b"aarch64" } else { b"x86_64" });
     let rnd_p = push(&random16()[..]); // 17 bytes incl. trailing NUL; first 16 are AT_RANDOM
     let (hwcap, min_sigstack) = if arm {
@@ -545,7 +547,7 @@ pub fn build_stack(
             1024 + crate::cpu::frame_xsave_size() as u64,
         )
     };
-    let auxv: Vec<(u64, u64)> = vec![
+    let mut auxv: Vec<(u64, u64)> = vec![
         (AT_HWCAP, hwcap),
         (AT_PAGESZ, PAGE),
         (AT_CLKTCK, 100),
@@ -567,6 +569,7 @@ pub fn build_stack(
         (AT_MINSIGSTKSZ, min_sigstack),
         (AT_NULL, 0),
     ];
+    auxv.splice(0..0, vdso.map(|at| (AT_SYSINFO_EHDR, at)));
     let mut words: Vec<u64> = vec![argv.len() as u64];
     words.extend(&argv_p);
     words.push(0);

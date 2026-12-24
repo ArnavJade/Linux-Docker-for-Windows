@@ -17,7 +17,7 @@ use engine_vfs::inode::{Data, Inode};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::SeqCst;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
@@ -103,9 +103,7 @@ fn ok(v: impl TryInto<u64>) -> R<Flow> {
 }
 
 fn now() -> Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
+    Duration::from_nanos(engine_cpu::vdso::realtime())
 }
 
 fn ts(d: Duration) -> Timespec {

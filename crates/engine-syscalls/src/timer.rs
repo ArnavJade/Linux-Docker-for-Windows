@@ -18,15 +18,7 @@ const CLOCK_REALTIME: u32 = 0;
 /// System-wide monotonic clock (time since boot), identical in every process of
 /// the container, unlike `Instant` which cannot be shared across processes.
 pub fn mono() -> Duration {
-    use windows_sys::Win32::System::Performance::*;
-    let (mut c, mut f) = (0i64, 0i64);
-    // SAFETY: plain Win32 queries into locals.
-    unsafe {
-        QueryPerformanceCounter(&mut c);
-        QueryPerformanceFrequency(&mut f);
-    }
-    let f = f.max(1) as u128;
-    Duration::from_nanos((c as u128 * 1_000_000_000 / f) as u64)
+    Duration::from_nanos(engine_cpu::vdso::monotonic())
 }
 
 /// Converts an absolute time on `clock` to an Instant.

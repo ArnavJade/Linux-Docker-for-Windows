@@ -10,6 +10,7 @@
 //! the entry path may use them. The guest red zone (128 bytes below RSP) is never
 //! written; the host side runs on the thread's own Windows stack.
 use crate::backend::GuestRegs;
+use crate::vdso;
 use iced_x86::{Decoder, DecoderOptions, Register};
 use std::arch::{asm, global_asm};
 use std::collections::HashSet;
@@ -373,7 +374,9 @@ fn g() -> &'static Globals {
         code.extend_from_slice(&disp.to_le_bytes());
         code.extend_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
         code.extend_from_slice(&(winlinux_syscall_entry as *const () as u64).to_le_bytes());
-        // SAFETY: page is a fresh 4 KiB RW allocation; code is < 32 bytes.
+        code.resize(vdso::CLOCK_AT, 0xCC);
+        code.extend_from_slice(&(vdso::clock as *const () as u64).to_le_bytes());
+        // SAFETY: page is a fresh 4 KiB RW allocation; code is < 100 bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
             let mut old = 0;
@@ -797,6 +800,13 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     // 3. Single step: one instruction of the guest may be many here.
     if code == EXCEPTION_SINGLE_STEP && ctx.step != 0 {
         c.EFlags &= !TRAP_FLAG as u32;
+        // the vDSO calls us, not a system call: all of it is part of the call instruction
+        if c.Rip == vdso::clock as *const () as u64 {
+            c.Rax = vdso::clock(c.Rdi);
+            // SAFETY: the return address that the call has just written.
+            c.Rip = unsafe { *(c.Rsp as *const u64) };
+            c.Rsp += 8;
+        }
         let enter = winlinux_enter_guest as *const () as u64;
         let entry = winlinux_syscall_entry as *const () as u64;
         if is_host_code(c.Rip) {

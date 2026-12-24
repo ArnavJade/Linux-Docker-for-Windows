@@ -9,6 +9,7 @@ pub mod plan;
 pub mod prepared;
 pub mod rewrite;
 pub mod section;
+pub mod vdso;
 
 pub use backend::{CpuBackend, CpuStopReason, GuestRegs, NativeRewriterBackend};
 pub use cpu::ThreadCtx;
