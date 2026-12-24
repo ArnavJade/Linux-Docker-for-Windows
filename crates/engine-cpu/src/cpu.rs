@@ -225,22 +225,32 @@ global_asm!(
     "jmp winlinux_exit_to_host",
 
     // Where the supervisor puts a thread whose guest code faulted (engine-vfs, faults.rs):
-    // rcx = ctx, rsp = its host_rsp, `fault` filled, vector registers as the guest left them.
+    // rcx = where in the board it left what it knows, rdx = where the TEB has our ctx, all
+    // else as the guest left it: its stack must not be touched.
     // Asks the VEH as Windows would, then goes on as it says. Not with NtContinue: without
     // floating point state in the context it loads xmm0 to xmm5 with what is on the kernel stack.
     ".globl winlinux_debug_entry",
     "winlinux_debug_entry:",
-    "mov rbx, rcx",
+    "mov rbx, gs:[rdx]",
+    "test rbx, rbx",
+    "jz 2f",
+    "cmp qword ptr [rbx + {in_guest}], 0",
+    "je 2f",
+    "mov rsp, [rbx + {host_rsp}]",
+    "mov rsi, rcx",
     "mov eax, -1", "mov edx, -1",
     "xsave64 [rbx + {xsave}]",
     "ldmxcsr [rsp+160]", "fnclex", "fldcw [rsp+164]",
     "sub rsp, 32",
+    "mov rcx, rbx", "mov rdx, rsi",
     "call {told}",
     "add rsp, 32",
     "mov r11, rbx",
     "test al, al",
     "jnz winlinux_resume",
     "jmp winlinux_exit_to_host",
+    "2:", // a fault of host code outside of all images: there is none that we know of
+    "ud2",
     told = sym debugged,
     resume = const 0x1480 + RESUME_SLOT * 8,
     host_rsp = const offset_of!(ThreadCtx, host_rsp),
@@ -269,9 +279,13 @@ unsafe extern "win64" {
 
 /// See `winlinux_debug_entry`: does the thread go on where the VEH says (with `ctx.regs`)? Or
 /// is it a stop for the host?
-unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) -> bool {
-    // SAFETY: the running thread's context; the supervisor has filled `fault`.
+unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx, place: usize) -> bool {
+    // SAFETY: the running thread's context; the supervisor has filled the place, and gives it
+    // to nobody else before the word behind the fault is 0.
     let handled = unsafe {
+        let from = (BOARD.load(Ordering::SeqCst) + place) as *const Fault;
+        (&raw mut (*ctx).fault).write(from.read());
+        (*from.add(1).cast::<AtomicU64>()).store(0, Ordering::SeqCst);
         let f = &raw mut (*ctx).fault;
         let mut info = EXCEPTION_POINTERS {
             ExceptionRecord: &raw mut (*f).record,
@@ -292,13 +306,13 @@ unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) -> bool {
     true
 }
 
+/// Where the supervisor tells of faults (engine-vfs, faults.rs `Board`), set before it does.
+pub static BOARD: AtomicUsize = AtomicUsize::new(0);
+
 /// What the supervisor needs to know of us: engine-vfs, faults.rs `Entry`.
-pub fn fault_entry() -> [u64; 6] {
+pub fn fault_entry() -> [u64; 3] {
     [
         0x1480 + g().tls_index as u64 * 8,
-        offset_of!(ThreadCtx, in_guest) as u64,
-        offset_of!(ThreadCtx, host_rsp) as u64,
-        offset_of!(ThreadCtx, fault) as u64,
         winlinux_debug_entry as *const () as u64,
         winlinux_async_entry as *const () as u64,
     ]
@@ -792,8 +806,10 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     // 0. A host copy of guest memory faulted (D-G13): make it return the error.
     // SAFETY: the OS passes valid pointers.
     let (rec0, c0) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
-    if rec0.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
-        && c0.Rip == winlinux_copy_insn as *const () as u64
+    if matches!(
+        rec0.ExceptionCode,
+        EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR
+    ) && c0.Rip == winlinux_copy_insn as *const () as u64
     {
         c0.Rip = winlinux_copy_fixup as *const () as u64;
         return CONTINUE_EXECUTION;

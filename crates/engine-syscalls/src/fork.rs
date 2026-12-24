@@ -1289,6 +1289,7 @@ pub fn child_main(
             *v = i.u64().map_err(e)?;
         }
         engine_cpu::a64::activate();
+        engine_vfs::faults::set_native(false);
         let regs = engine_cpu::a64::Regs::restore(&s);
         ctx.a64 = Some(engine_cpu::a64::State::new(regs));
     }

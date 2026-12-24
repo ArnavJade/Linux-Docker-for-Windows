@@ -1007,6 +1007,7 @@ impl Process {
         let mut ctx = ThreadCtx::new();
         ctx.regs.rsp = rsp;
         ctx.regs.rip = interp.as_ref().unwrap_or(&main).entry;
+        engine_vfs::faults::set_native(!arm);
         if arm {
             let vdso = signal::a64::trampoline(self)?;
             ctx.a64 = Some(a64::State::new(a64::Regs::at(ctx.regs.rip, rsp, vdso)));
@@ -1606,16 +1607,9 @@ pub(crate) fn watch_faults() {
     if !engine_vfs::sandbox::active() || WATCHED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let [slot, in_guest, host_rsp, fault, code, moved] = engine_cpu::cpu::fault_entry();
-    let e = engine_vfs::faults::Entry {
-        slot,
-        in_guest,
-        host_rsp,
-        fault,
-        code,
-        moved,
-    };
-    if let Err(e) = e.ask() {
+    let [slot, code, moved] = engine_cpu::cpu::fault_entry();
+    let e = engine_vfs::faults::Entry { slot, code, moved };
+    if let Err(e) = e.ask(|board| engine_cpu::cpu::BOARD.store(board, Ordering::SeqCst)) {
         eprintln!("winlinux: a stack overflow will not reach its handler: errno {e}");
     }
     timing("faults watched");

@@ -104,6 +104,13 @@ jobs:
           $first = (Get-WinEvent -LogName Security -Oldest -MaxEvents 1).TimeCreated
           Write-Host "::notice title=opened lsass.exe since $first::$text%0A(nobody else)"
           if ($ours) { Write-Host "::error title=we opened lsass.exe::$($ours | Sort-Object -Unique)"; exit 1 }
+      # what programs that steal passwords from memory call (D161)
+      - name: Our programs cannot read the memory of others
+        if: always() && steps.gate.outcome != 'skipped'
+        shell: bash
+        run: |
+          bad=$(grep -aoE '(Read|Write)ProcessMemory|Nt(Read|Write)VirtualMemory|MiniDumpWriteDump|CreateRemoteThread|SeDebugPrivilege' target/release/*.exe | sort -u)
+          [ -z "$bad" ] || { echo "::error title=calls to other processes' memory::${bad//$'\n'/%0A}"; exit 1; }
       - name: Microsoft Defender on our programs
         if: always()
         continue-on-error: true

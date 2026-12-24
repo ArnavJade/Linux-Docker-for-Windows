@@ -12,7 +12,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D161, F134.
+> `docs/HANDOFF-archive.md`. Next free numbers: D162, F134.
 
 ## 1. Goal
 
@@ -34,7 +34,7 @@ All tickets but S6-03 (conformance, goes on) are done. Status per ticket:
 | Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection and real-time queues, job control, sessions, /proc (also of other processes: `procask.rs`), rlimits, timers (also on CPU time), ptrace (real `strace -f` and `gdb` work, D142) |
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console, SysV shared memory (D133), semaphores and queues, POSIX message queues, Linux AIO; guest pipes are our own rings (`ring.rs`) |
 | Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
-| Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, `--cap-add/--cap-drop/--privileged`, seccomp filters, Docker's default profile (D154) or your own, no-new-privileges, chroot; no process has a handle to read or write the memory of another (D159) |
+| Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, `--cap-add/--cap-drop/--privileged`, seccomp filters, Docker's default profile (D154) or your own, no-new-privileges, chroot; no process has a handle to read or write the memory of another (D159, D161) |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, pause (`job.rs`), OOMKilled, log rotation (`logfile.rs`), networks, volumes, healthchecks, restart policies, plain `docker build` and `compose build` over BuildKit's protocol (D140), here-documents, secrets, `RUN --mount`) |
 | containerd | `containerd-shim-winlinux-v1` and snapshotter: `ctr run` works with containerd 2.0.7 and 2.4.3 on GitHub's Windows runner (`docs/S5-containerd.md`) |
 
@@ -89,7 +89,7 @@ arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch
   while you sleep: it delays the close.
 - **Never open another process for its memory** (D159): ask it (`procask.rs`), or share a section (`window.rs`). Handles of other
   processes only through `engine_vfs::peer::open`; a test in peer.rs looks for everything else. Never touch lsass, SAM, the registry's
-  security hives, other users' files or browsers' data. No script asks WMI for `Win32_Process`: Windows then opens every process with the right to read its memory, lsass.exe too (F126). The exception is the debugger of `faults.rs`, for processes of our own container (`WINLINUX_NO_DEBUGGER=1`: without).
+  security hives, other users' files or browsers' data. No script asks WMI for `Win32_Process`: Windows then opens every process with the right to read its memory, lsass.exe too (F126). The debugger of `faults.rs` (processes of our own container) has no right to their memory either (D161); `WINLINUX_NO_DEBUGGER=1`: without it. None of our exes may import ReadProcessMemory or WriteProcessMemory: the gate looks.
 - A helper thread must not keep an `Arc<Process>` (F24).
 - A passing fixture only shows that engine and test agree. Linux is the reference: read the CI
   result after each push (F78).

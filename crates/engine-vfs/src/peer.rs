@@ -4,7 +4,7 @@
 //! as soon as its process is gone. So whoever wants to do more than look or wait gets only a
 //! process that runs this program, and nobody gets the right to read or write the memory of
 //! another process: the engine does not need it, and it is what programs that steal
-//! passwords from memory ask for. (The exception is the debugger in faults.rs.)
+//! passwords from memory ask for. The debugger in faults.rs has no such right either (D161).
 use crate::sandbox::Owned;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -19,6 +19,8 @@ pub const WAIT: u32 = PROCESS_SYNCHRONIZE;
 pub const END: u32 = PROCESS_TERMINATE;
 /// To copy handles from it and to it.
 pub const HANDLES: u32 = PROCESS_DUP_HANDLE;
+/// To hear of its faults, and what kind of memory it has where (faults.rs).
+pub const DEBUG: u32 = PROCESS_SUSPEND_RESUME | PROCESS_QUERY_INFORMATION;
 
 /// Our programs: they work with each other.
 const OURS: [&str; 4] = [
@@ -29,10 +31,14 @@ const OURS: [&str; 4] = [
 ];
 
 /// A handle of process `pid` for `access`, which are constants of this module. None: it has
-/// ended, may not be opened, or (for `END` and `HANDLES`) is a program that is not ours.
+/// ended, may not be opened, or (for all but `LOOK` and `WAIT`) is a program that is not ours.
 pub fn open(pid: u32, access: u32) -> Option<Owned> {
-    assert_eq!(access & !(LOOK | WAIT | END | HANDLES), 0, "peer: access");
-    if access & (END | HANDLES) == 0 {
+    assert_eq!(
+        access & !(LOOK | WAIT | END | HANDLES | DEBUG),
+        0,
+        "peer: access"
+    );
+    if access & !(LOOK | WAIT) == 0 {
         return by_id(pid, access);
     }
     // while this handle is open the id cannot be given to another process
@@ -100,6 +106,7 @@ mod tests {
         assert!(open(other.id(), LOOK | WAIT).is_some());
         assert!(open(other.id(), END).is_none());
         assert!(open(other.id(), HANDLES).is_none());
+        assert!(open(other.id(), DEBUG).is_none());
         drop(other.stdin.take()); // it ends
         other.wait().unwrap();
     }
@@ -129,16 +136,20 @@ mod tests {
             "MiniDump",
             "SeDebugPrivilege",
         ];
-        // the debugger of the container's own processes; the test that the sandbox refuses all
-        // this; a page of our own
-        let allowed = ["peer.rs", "faults.rs", "supervise.rs", "mem.rs"];
+        // the test that the sandbox refuses all this; the debugger of our own processes, which
+        // gets by without their memory
+        let allowed = |file: &str, word: &str| match file {
+            "peer.rs" | "supervise.rs" => true,
+            "faults.rs" => word == "DebugActiveProcess",
+            _ => false,
+        };
         let mut found = Vec::new();
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         walk(crates, &mut |p, text| {
             let name = p.file_name().unwrap().to_str().unwrap();
             for (i, l) in text.lines().enumerate() {
                 let code = l.split("//").next().unwrap();
-                if !allowed.contains(&name) && WORDS.iter().any(|w| code.contains(w)) {
+                if WORDS.iter().any(|w| code.contains(w) && !allowed(name, w)) {
                     found.push(format!("{}:{}: {l}", p.display(), i + 1));
                 }
             }

@@ -137,7 +137,7 @@ fn connect() -> io::Result<File> {
     }
 }
 
-fn handle_value(m: &Msg, i: usize) -> Res<u64> {
+pub(crate) fn handle_value(m: &Msg, i: usize) -> Res<u64> {
     let b = m.get(i).and_then(|b| b[..].try_into().ok()).ok_or(EIO)?;
     Ok(u64::from_le_bytes(b))
 }
@@ -297,7 +297,8 @@ fn connection(mut f: File, b: &Arc<Broker>) -> io::Result<()> {
             Some(b"faults") => (m.get(1).and_then(|e| faults::Entry::from_bytes(e)))
                 .ok_or(EINVAL)
                 .and_then(|e| faults::watch(pid, e))
-                .map(|()| vec![]),
+                .and_then(|s| s.iter().map(|s| give(&client, s.0)).collect())
+                .map(|h: Vec<u64>| h.iter().map(|h| h.to_le_bytes().to_vec()).collect()),
             Some(_) => answer(b, &client, &m),
         };
         match r {

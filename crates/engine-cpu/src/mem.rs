@@ -1331,14 +1331,11 @@ fn allows(addr: u64, need: u32) -> bool {
         || need & PROT_EXEC != 0 && has & 0xf0 != 0
 }
 
-/// Can the host read this page? (ReadProcessMemory probes without faulting.)
+/// Can the host read this page?
 fn readable(page: u64) -> bool {
-    let (mut byte, mut n) = (0u8, 0);
-    // SAFETY: reads one byte of our own process into a local.
-    unsafe {
-        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-        ReadProcessMemory(-1isize as _, page as _, (&raw mut byte).cast(), 1, &mut n) != 0
-    }
+    let mut byte = 0u8;
+    // SAFETY: one byte into a local; a fault makes it say no.
+    unsafe { crate::cpu::copy_guest(&mut byte, page as *const u8, 1) }
 }
 
 /// State of the page at `addr` and where the run of pages like it ends.
