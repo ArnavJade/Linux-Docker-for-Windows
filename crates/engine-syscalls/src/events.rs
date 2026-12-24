@@ -178,7 +178,7 @@ impl Epoll {
 }
 
 /// What makes a new edge for EPOLLET on the read (0) and write (1) side.
-fn edges_of(f: &OpenFile) -> [u32; 2] {
+pub(crate) fn edges_of(f: &OpenFile) -> [u32; 2] {
     match &f.kind {
         FileKind::Pipe(h) => h.edges(),
         FileKind::EventFd(e) => [e.writes(), f.edges()[1]],
