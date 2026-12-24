@@ -2507,7 +2507,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         164 => {
             if a[0] != 0 {
                 let tv: Timeval = read_val(m, a[0])?;
-                if !(0..1_000_000).contains(&tv.tv_usec) || tv.tv_sec < 0 {
+                // (the largest second: what fits in ns, less 30 years)
+                let sec = 0..i64::MAX / 1_000_000_000 - 30 * 365 * 24 * 3600;
+                if !(0..1_000_000).contains(&tv.tv_usec) || !sec.contains(&tv.tv_sec) {
                     return Err(EINVAL);
                 }
             }
@@ -3329,15 +3331,23 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             })?)
         }
         436 => crate::files::close_range(p, a),
+        // setns: only what is a namespace can be refused for its rights
+        308 => {
+            let ns = |f: &OpenFile| match &f.kind {
+                FileKind::PidFd(_) => true,
+                FileKind::Mem { path, .. } => path.windows(4).any(|w| w == b"/ns/"),
+                _ => false,
+            };
+            Err(if ns(&*p.fd(a[0])?) { EPERM } else { EINVAL })
+        }
         // What takes a capability that Docker does not grant: syslog, acct, swapon/off, reboot,
         // set{host,domain}name, iopl, ioperm, modules, quotactl, clock_settime, kexec, perf,
-        // fanotify, bpf, userfaultfd, mounts, pivot_root, setns (callers such as unshare(1)
+        // fanotify, bpf, userfaultfd, mounts, pivot_root (callers such as unshare(1)
         // expect EPERM). Keys and io_uring: see `seccomp::profile`.
         103
         | 155
         | 163
         | 165..=173
-        | 308
         | 175
         | 176
         | 179
