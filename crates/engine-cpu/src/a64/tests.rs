@@ -1181,6 +1181,53 @@ fn compiled_loops_can_be_interrupted() {
     }
 }
 
+/// One thread changes a function over and over while another calls it: after ISB the caller
+/// runs code at least as new as the number it read before, and the blocks of the loop around
+/// the call, on the same page, stay.
+#[test]
+fn code_changed_by_another_thread() {
+    const LAST: u32 = 2000;
+    let mut words = vec![
+        0x88df_fca6, // ldar w6, [x5]
+        0xd503_3fdf, // isb
+        0x9400_000e, // bl f
+        0x6b06_001f, // cmp w0, w6
+        0x5400_0083, // b.lo fail
+        0x6b07_00df, // cmp w6, w7
+        0x54ff_ff41, // b.ne loop
+        0xd400_0001, // svc #0
+        0x9280_0000, // fail: mov x0, #-1
+        0xd400_0001, // svc #0
+    ];
+    words.resize(16, 0);
+    words.extend([0x5280_0000, 0xd65f_03c0]); // f: mov w0, #0; ret
+    for compile in [false, true] {
+        let flag = std::sync::atomic::AtomicU32::new(0);
+        let (code, mut s, mut cache) = program(&words, &[(7, LAST as u64)], compile);
+        s.regs.x[5] = flag.as_ptr() as u64;
+        let f = code.at + 0x40;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for k in 1..=LAST {
+                    // SAFETY: the first word of f, in the page of `code`.
+                    let insn = unsafe { &*(f as *const std::sync::atomic::AtomicU32) };
+                    insn.store(0x5280_0000 | k << 5, Ordering::SeqCst); // mov w0, #k
+                    super::invalidate(f, 64);
+                    flag.store(k, Ordering::SeqCst);
+                    for _ in 0..1000 {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            let stop = super::blocks(&mut s, &mut cache);
+            assert!(matches!(stop, CpuStopReason::Syscall { .. }), "{stop:?}");
+        });
+        assert_eq!(s.regs.x[0], LAST as u64, "compile {compile}");
+        let around = cache.map[&code.at];
+        assert_eq!(cache.blocks[around as usize].code != 0, compile);
+    }
+}
+
 /// A full buffer says so, and is as good as new after `clear`.
 #[test]
 fn compiled_code_is_thrown_away_when_full() {

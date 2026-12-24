@@ -1,7 +1,7 @@
 //! linux/arm64 guests: an AArch64 (A64, little endian, EL0) interpreter, and for the blocks
 //! that run often a compiler to x86-64 (jit.rs). Guest and host share one address space.
-//! Blocks of instructions are decoded once per thread and thrown away, with their code, when
-//! code changes (`invalidate`: IC IVAU, munmap, new executable memory).
+//! Blocks of instructions are decoded once per thread. When code changes (`invalidate`: IC
+//! IVAU, munmap, new executable memory) each thread throws away those of the range.
 mod crypto;
 pub mod decode;
 mod exec;
@@ -18,7 +18,7 @@ use crate::mem::GuestMemory;
 use decode::{Insn, Op, SP};
 use std::arch::asm;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -244,23 +244,71 @@ impl State {
     }
 }
 
-/// Decoded code has changed: every thread decodes anew.
+// How no thread runs stale code. A guest that has changed code does IC IVAU and DSB; another
+// thread may go on with the old code until it synchronizes its context (ISB, or a system call
+// or signal). `invalidate` has logged the range and moved CHANGES by the time the IC IVAU is
+// done. A thread reads CHANGES before every block it enters from the dispatcher, and compiled
+// code before every backward or indirect jump; ISB always leaves for the dispatcher. So after
+// its ISB a thread sees the number and drops its blocks of the range before it looks one up.
+//
+// Against decoding at the same time: a page is in DECODED, under the lock, before a thread
+// reads it, and leaves it only when a range covering all of it is logged, which every thread
+// applies to all of its blocks, also those decoded in between. So a change either finds the
+// page there and is logged, or comes before the thread's registration, and then it reads the
+// new bytes. A thread that still takes such a page for registered has the log entry ahead of
+// it, which drops what it decodes meanwhile and makes it register again.
+
+/// The number of the latest invalidation.
 static CHANGES: AtomicU64 = AtomicU64::new(0);
-/// The pages (address >> 12) that some thread has decoded from.
-static DECODED: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+static DECODED: Mutex<Decoded> = Mutex::new(Decoded {
+    pages: BTreeSet::new(),
+    log: VecDeque::new(),
+});
+/// Ranges kept; a thread that is further behind drops everything.
+const LOG: usize = 1 << 14;
+
+struct Decoded {
+    /// The pages (address >> 12) that some thread has decoded from.
+    pages: BTreeSet<u64>,
+    /// Ranges [from, to) of the latest invalidations, number CHANGES last.
+    log: VecDeque<(u64, u64)>,
+}
+
+/// The pages that [from, to) covers as a whole.
+fn whole_pages(from: u64, to: u64) -> std::ops::Range<u64> {
+    let first = from.div_ceil(1 << 12);
+    first..(to >> 12).max(first)
+}
 
 /// [addr, addr+len) was unmapped, newly made executable, or written and `IC IVAU`ed. Most
 /// such ranges never held code that was decoded, and then nothing happens.
 pub fn invalidate(addr: u64, len: u64) {
-    let mut pages = DECODED.lock().unwrap();
-    let range = addr >> 12..(addr.saturating_add(len)).div_ceil(1 << 12);
-    let hit: Vec<u64> = pages.range(range).copied().collect();
-    if !hit.is_empty() {
-        for p in hit {
-            pages.remove(&p);
-        }
-        CHANGES.fetch_add(1, Ordering::SeqCst);
+    let end = addr.saturating_add(len);
+    let mut decoded = DECODED.lock().unwrap();
+    let touched = addr >> 12..end.div_ceil(1 << 12);
+    if decoded.pages.range(touched).next().is_none() {
+        return;
     }
+    let gone: Vec<u64> = decoded
+        .pages
+        .range(whole_pages(addr, end))
+        .copied()
+        .collect();
+    for page in gone {
+        decoded.pages.remove(&page);
+    }
+    if decoded.log.len() == LOG {
+        decoded.log.pop_front();
+    }
+    decoded.log.push_back((addr, end));
+    CHANGES.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The same for a change of mappings, which is of whole pages.
+fn invalidate_pages(addr: u64, len: u64) {
+    let from = addr & !0xfff;
+    let to = addr.saturating_add(len).saturating_add(0xfff) & !0xfff;
+    invalidate(from, to - from);
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -300,12 +348,18 @@ struct Cache {
     fast: Vec<(u64, u32)>,
     map: HashMap<u64, u32, BuildHasherDefault<PcHash>>,
     blocks: Vec<Block>,
+    /// Slots of `blocks` that were dropped.
+    free: Vec<u32>,
+    /// The blocks with instructions on a page.
+    on_page: BTreeMap<u64, Vec<u32>>,
     /// Pages found executable, in DECODED since then.
-    pages: HashSet<u64>,
+    pages: BTreeSet<u64>,
     jit: Option<jit::Jit>,
 }
 
+#[derive(Default)]
 struct Block {
+    pc: u64,
     insns: Box<[Insn]>,
     /// Interpreted runs, counted up to `jit::HOT`.
     runs: u32,
@@ -320,7 +374,9 @@ impl Cache {
             fast: vec![(!0, 0); FAST],
             map: HashMap::default(),
             blocks: Vec::new(),
-            pages: HashSet::new(),
+            free: Vec::new(),
+            on_page: BTreeMap::new(),
+            pages: BTreeSet::new(),
             jit: compile.then(jit::Jit::new).flatten(),
         }
     }
@@ -329,10 +385,78 @@ impl Cache {
         self.fast.fill((!0, 0));
         self.map.clear();
         self.blocks.clear();
+        self.free.clear();
+        self.on_page.clear();
         self.pages.clear();
         if let Some(jit) = &mut self.jit {
             jit.clear();
         }
+    }
+
+    /// Applies the invalidations since the last time. Only the dispatcher calls it, when no
+    /// compiled code of this thread is running.
+    fn catch_up(&mut self) {
+        let ranges: Option<Vec<(u64, u64)>> = {
+            let decoded = DECODED.lock().unwrap();
+            let now = CHANGES.load(Ordering::SeqCst);
+            let missed = (now - self.changes) as usize;
+            self.changes = now;
+            let log = &decoded.log;
+            (missed <= log.len()).then(|| log.range(log.len() - missed..).copied().collect())
+        };
+        match ranges {
+            Some(ranges) => ranges.iter().for_each(|&(from, to)| self.forget(from, to)),
+            None => self.clear(),
+        }
+    }
+
+    /// Drops what was decoded from [from, to).
+    fn forget(&mut self, from: u64, to: u64) {
+        if from >= to {
+            return;
+        }
+        let mut gone: Vec<u32> = self
+            .on_page
+            .range(from >> 12..=(to - 1) >> 12)
+            .flat_map(|(_, blocks)| blocks)
+            .copied()
+            .filter(|&i| {
+                let b = &self.blocks[i as usize];
+                b.pc < to && b.pc + 4 * b.insns.len() as u64 > from
+            })
+            .collect();
+        gone.sort_unstable();
+        gone.dedup();
+        for i in gone {
+            self.drop_block(i);
+        }
+        let pages: Vec<u64> = self.pages.range(whole_pages(from, to)).copied().collect();
+        for page in pages {
+            self.pages.remove(&page);
+        }
+    }
+
+    fn drop_block(&mut self, i: u32) {
+        let block = std::mem::take(&mut self.blocks[i as usize]);
+        let pc = block.pc;
+        for page in pc >> 12..=(pc + 4 * block.insns.len() as u64 - 1) >> 12 {
+            if let Some(blocks) = self.on_page.get_mut(&page) {
+                blocks.retain(|&k| k != i);
+                if blocks.is_empty() {
+                    self.on_page.remove(&page);
+                }
+            }
+        }
+        self.map.remove(&pc);
+        let slot = (pc >> 2) as usize % FAST;
+        if self.fast[slot].0 == pc {
+            self.fast[slot] = (!0, 0);
+        }
+        // its instructions go with it: nothing enters its code after this
+        if let Some(jit) = &mut self.jit {
+            jit.forget(pc);
+        }
+        self.free.push(i);
     }
 
     /// May code be run at `addr`? Its page is registered before it is read.
@@ -341,7 +465,7 @@ impl Cache {
         if self.pages.contains(&page) {
             return true;
         }
-        DECODED.lock().unwrap().insert(page);
+        DECODED.lock().unwrap().pages.insert(page);
         let ok = executable(addr);
         if ok {
             self.pages.insert(page);
@@ -412,12 +536,25 @@ impl Cache {
                 break;
             }
         }
-        let i = self.blocks.len() as u32;
-        self.blocks.push(Block {
+        let block = Block {
+            pc,
             insns: block.into(),
             runs: 0,
             code: 0,
-        });
+        };
+        let i = match self.free.pop() {
+            Some(i) => {
+                self.blocks[i as usize] = block;
+                i
+            }
+            None => {
+                self.blocks.push(block);
+                self.blocks.len() as u32 - 1
+            }
+        };
+        for page in pc >> 12..=(at - 1) >> 12 {
+            self.on_page.entry(page).or_default().push(i);
+        }
         self.map.insert(pc, i);
         Ok(i)
     }
@@ -458,10 +595,8 @@ fn blocks(s: &mut State, cache: &mut Cache) -> CpuStopReason {
             s.kick.store(false, Ordering::SeqCst);
             return CpuStopReason::Interrupted;
         }
-        let changes = CHANGES.load(Ordering::Acquire);
-        if changes != cache.changes {
-            cache.clear();
-            cache.changes = changes;
+        if CHANGES.load(Ordering::Acquire) != cache.changes {
+            cache.catch_up();
         }
         let r = &mut s.regs;
         let at = r.pc;
@@ -548,12 +683,12 @@ pub struct Arm64Backend;
 
 impl CpuBackend for Arm64Backend {
     fn on_exec_mapping(&self, _mem: &GuestMemory, addr: u64, len: u64) -> Result<(), String> {
-        invalidate(addr, len);
+        invalidate_pages(addr, len);
         Ok(())
     }
 
     fn on_code_invalidate(&self, addr: u64, len: u64) {
-        invalidate(addr, len);
+        invalidate_pages(addr, len);
     }
 
     fn run_thread(&self, ctx: &mut ThreadCtx) -> CpuStopReason {

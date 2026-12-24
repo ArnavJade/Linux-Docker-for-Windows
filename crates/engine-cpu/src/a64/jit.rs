@@ -1,8 +1,9 @@
 //! A baseline JIT for the blocks that run often: A64 to x86-64, one instruction at a time.
 //! The guest's registers stay in `Regs` (r15 points to it), except the few of `PINNED`, which
 //! are in host registers while compiled code runs. What it has no code for calls the
-//! interpreter's `exec`. `WINLINUX_NO_JIT=1` turns it off. Each thread has its own code,
-//! thrown away with its decoded blocks and when the buffer is full.
+//! interpreter's `exec`. `WINLINUX_NO_JIT=1` turns it off. Each thread has its own code. A
+//! block's code is unlinked when the block is dropped; its room is used again only when the
+//! buffer is full and all of it goes.
 //!
 //! Compiled code keeps: r15 = `Regs`, r14 = the thread's kick flag, r13 = the `CHANGES` it was
 //! made under. It leaves with a status in eax and `Regs::pc` set. A jump that goes backward or
@@ -265,7 +266,7 @@ enum Stub {
 struct Block<'a> {
     a: Asm,
     stubs: Vec<(usize, Stub)>,
-    /// Jumps (position of the displacement) to guest addresses that have no code yet.
+    /// Jumps (position of the displacement) to other blocks, by their guest addresses.
     links: Vec<(usize, u64)>,
     /// Jumps of the current instruction to where `exec` does all of it instead: what the
     /// compiled form cannot do exactly. Nothing may be written before them.
@@ -274,6 +275,13 @@ struct Block<'a> {
     slow_paths: Vec<(Vec<usize>, &'a Insn, u64, usize)>,
     jit: &'a Jit,
     start: u64,
+}
+
+struct Compiled {
+    /// Its part of the buffer.
+    at: std::ops::Range<usize>,
+    /// The guest addresses it has jumps to.
+    to: Vec<u64>,
 }
 
 pub struct Jit {
@@ -288,9 +296,10 @@ pub struct Jit {
     /// SSE4.2 and what it includes: without, those forms go to `exec`.
     sse4: bool,
     /// Guest address of a block to its code.
-    code: HashMap<u64, u64>,
-    /// Guest address to the jumps in the buffer that wait for its code.
-    waiting: HashMap<u64, Vec<usize>>,
+    code: HashMap<u64, Compiled>,
+    /// Guest address to the jumps in the buffer that go there: (where the displacement is,
+    /// the stub they go to while there is no code).
+    links: HashMap<u64, Vec<(usize, u64)>>,
 }
 
 impl Drop for Jit {
@@ -343,7 +352,7 @@ impl Jit {
             go: 0,
             table: vec![[0; 2]; TABLE].into_boxed_slice().try_into().unwrap(),
             code: HashMap::new(),
-            waiting: HashMap::new(),
+            links: HashMap::new(),
             sse4: std::arch::is_x86_feature_detected!("sse4.2"),
         };
         let mut a = Asm {
@@ -377,7 +386,7 @@ impl Jit {
     pub fn clear(&mut self) {
         self.used = self.fixed;
         self.code.clear();
-        self.waiting.clear();
+        self.links.clear();
         self.table.fill([0, self.go]);
     }
 
@@ -421,8 +430,27 @@ impl Jit {
         Some(at)
     }
 
+    /// The block at `pc` is gone: nothing leads into its code any more.
+    pub fn forget(&mut self, pc: u64) {
+        let Some(gone) = self.code.remove(&pc) else {
+            return;
+        };
+        let entry = &mut self.table[(pc >> 2) as usize % TABLE];
+        if entry[0] == pc {
+            *entry = [0, self.go];
+        }
+        for to in gone.to {
+            if let Some(sites) = self.links.get_mut(&to) {
+                sites.retain(|(site, _)| !gone.at.contains(site));
+            }
+        }
+        for &(site, stub) in self.links.get(&pc).into_iter().flatten() {
+            self.patch(site, stub);
+        }
+    }
+
     /// The displacement at `site` now jumps to `to`.
-    fn patch(&mut self, site: usize, to: u64) {
+    fn patch(&self, site: usize, to: u64) {
         let d = to.wrapping_sub(self.base as u64 + site as u64 + 4) as u32;
         self.protect(site, 4, PAGE_READWRITE);
         // SAFETY: four bytes of code written before, writable now.
@@ -451,7 +479,7 @@ impl Jit {
         let Block {
             mut a,
             stubs,
-            mut links,
+            links,
             ..
         } = b;
         for (pos, stub) in stubs {
@@ -471,19 +499,27 @@ impl Jit {
                 }
             }
         }
-        // a jump with no code to go to yet goes to a stub of its own, until there is
-        for &mut (pos, to) in &mut links {
+        // a jump to another block has a stub of its own, for while that has no code
+        let mut sites = Vec::with_capacity(links.len());
+        for &(pos, to) in &links {
             a.land(pos);
+            let stub = a.at + a.code.len() as u64;
             a.imm(RAX, to);
             a.jmp_to(self.go);
+            if let Some(code) = self.code.get(&to) {
+                a.bind(pos, self.base as u64 + code.at.start as u64);
+            }
+            sites.push((pos, to, stub));
         }
         let offset = self.used;
         self.write(&a.code)?;
-        self.code.insert(pc, start);
-        for (pos, to) in links {
-            self.waiting.entry(to).or_default().push(offset + pos);
+        for &(pos, to, stub) in &sites {
+            self.links.entry(to).or_default().push((offset + pos, stub));
         }
-        for site in self.waiting.remove(&pc).unwrap_or_default() {
+        let to = links.into_iter().map(|l| l.1).collect();
+        let at = offset..self.used;
+        self.code.insert(pc, Compiled { at, to });
+        for &(site, _) in self.links.get(&pc).into_iter().flatten() {
             self.patch(site, start);
         }
         Some(start)
@@ -601,8 +637,6 @@ impl<'a> Block<'a> {
         if to == self.start {
             let at = self.a.at;
             self.a.jmp_to(at);
-        } else if let Some(&code) = self.jit.code.get(&to) {
-            self.a.jmp_to(code);
         } else {
             let p = self.a.jmp();
             self.links.push((p, to));
