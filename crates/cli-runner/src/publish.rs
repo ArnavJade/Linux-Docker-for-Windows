@@ -1,6 +1,7 @@
 //! `-p [HOSTIP:][HOSTPORT:]PORT[/tcp|udp]`: a user-space port proxy (like docker-proxy)
 //! from the Windows host to the container's own loopback address (engine-syscalls
 //! bridge.rs). It runs in the `winlinux run` process, so it ends with the container.
+use engine_syscalls::ports::Side;
 use std::collections::HashMap;
 use std::io;
 use std::net::{
@@ -69,9 +70,7 @@ fn target(udp: bool, to: SocketAddr) -> Option<SocketAddr> {
     let IpAddr::V4(ip) = to.ip() else {
         return None;
     };
-    engine_syscalls::ports::real(udp, ip, to.port())
-        .filter(|&(_, loopback)| !loopback)
-        .map(|(p, _)| (ip, p).into())
+    engine_syscalls::ports::real(udp, ip, to.port(), Side::Own).map(|p| (ip, p).into())
 }
 
 /// Opens the host side of `ports` and forwards to `to` in background threads.
@@ -219,7 +218,7 @@ mod tests {
         // container port 80, served by another Windows port
         let guest = |udp, a: SocketAddr| {
             let ip = std::net::Ipv4Addr::new(127, 31, 255, 249);
-            let reg = engine_syscalls::ports::register(udp, ip, 80, a.port(), false);
+            let reg = engine_syscalls::ports::register(udp, ip, 80, a.port(), Side::Any);
             (reg, SocketAddr::from((ip, 80)))
         };
         let echo = TcpListener::bind("127.31.255.249:0").unwrap();

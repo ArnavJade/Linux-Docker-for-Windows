@@ -297,7 +297,7 @@ pub fn new_layer(
 }
 
 /// Turns the writable layer of container `cid` into an image layer. What every
-/// container gets at its start (/dev, hosts, resolv.conf, hostname) stays out, as do sockets.
+/// container gets at its start (/dev, .dockerenv, hosts, resolv.conf, hostname) stays out, as do sockets.
 pub fn commit_container(store: &Store, cid: &str) -> io::Result<String> {
     new_layer(store, |w| container_layer(store, cid, w))
 }
@@ -340,7 +340,7 @@ fn container_layer(store: &Store, cid: &str, w: &mut Writer) -> io::Result<()> {
             }
             for (name, c) in up.list(ino)? {
                 let generated = match name.as_slice() {
-                    b"dev" | b"proc" | b"sys" => ino == ROOT_INO,
+                    b"dev" | b"proc" | b"sys" | b".dockerenv" => ino == ROOT_INO,
                     b"hosts" | b"resolv.conf" | b"hostname" => Some(ino) == etc,
                     _ => false,
                 };

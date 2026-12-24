@@ -503,6 +503,12 @@ fn low_half_is_free() {
     ] {
         assert!(at > LOW, "{what} at {at:#x}");
     }
+    // a wish with MAP_32BIT (SBCL ends without it)
+    let low = mmap(0x5000_0000, 256, RWX, PRIVATE | ANON | 0x4040, -1, 0);
+    assert_eq!(low, 0x5000_0000);
+    let next = mmap(0x5000_0000, 256, RWX, PRIVATE | ANON | 0x4040, -1, 0);
+    assert!(next != low && (0x1_0000..0x8000_0000).contains(&next), "{next:#x}");
+    assert_eq!((munmap(low, 256), munmap(next, 256)), (0, 0));
     const NOREPLACE: i64 = 0x10_0000;
     let place = |at, n| assert_eq!(mmap(at, n, RW, PRIVATE | ANON | NOREPLACE, -1, 0), at);
     let (heap, image) = (0x3000_0000_0000, 0x3fff_8540_0000);

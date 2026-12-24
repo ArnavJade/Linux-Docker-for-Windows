@@ -1555,8 +1555,22 @@ impl Process {
         let mut s = format!(
             "winlinux:   rax {:x} rbx {:x} rcx {:x} rdx {:x} rsi {:x} rdi {:x} rbp {:x} rsp {:x}\n\
              winlinux:   r8 {:x} r9 {:x} r10 {:x} r11 {:x} r12 {:x} r13 {:x} r14 {:x} r15 {:x}\n",
-            r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp, //
-            r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15
+            r.rax,
+            r.rbx,
+            r.rcx,
+            r.rdx,
+            r.rsi,
+            r.rdi,
+            r.rbp,
+            r.rsp, //
+            r.r8,
+            r.r9,
+            r.r10,
+            r.r11,
+            r.r12,
+            r.r13,
+            r.r14,
+            r.r15
         );
         let word = |a: u64| guest::read_val::<u64>(&self.mem, a).ok();
         let mut by_frame = Vec::new();
@@ -1572,7 +1586,11 @@ impl Process {
             fp = up;
         }
         // code without frame pointers: what on the stack looks like a way back
-        let code = |a: u64| self.mem.vma_at(a).is_some_and(|(_, v)| v.prot & PROT_EXEC != 0);
+        let code = |a: u64| {
+            self.mem
+                .vma_at(a)
+                .is_some_and(|(_, v)| v.prot & PROT_EXEC != 0)
+        };
         let on_stack = (0..512).filter_map(|i| word(r.rsp.wrapping_add(i * 8)));
         let on_stack: Vec<u64> = on_stack.filter(|&a| code(a)).take(24).collect();
         for (what, list) in [("called from", by_frame), ("on the stack", on_stack)] {

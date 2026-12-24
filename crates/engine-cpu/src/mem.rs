@@ -118,7 +118,8 @@ pub enum At {
     /// There if it is free, else anywhere.
     Hint(u64),
     /// MAP_32BIT
-    Low,
+    /// Below 2 GiB, there if it is free (MAP_32BIT).
+    Low(u64),
     /// MAP_FIXED
     Fixed(u64),
     /// MAP_FIXED_NOREPLACE
@@ -532,7 +533,12 @@ impl Inner {
                 }
                 a
             }
-            At::Low => {
+            At::Low(a)
+                if a.saturating_add(len) <= 0x8000_0000 && self.hint_free(page_down(a), len) =>
+            {
+                page_down(a)
+            }
+            At::Low(_) => {
                 let mut a = 0x4000_0000;
                 while a + len <= 0x8000_0000 {
                     if !self.overlaps(a, a + len) && self.ensure_reserved(a, a + len).is_ok() {

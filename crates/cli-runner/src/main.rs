@@ -896,7 +896,8 @@ fn run_container(
     if cmd.is_empty() {
         return Err("No command specified".into());
     }
-    // Like Docker: generated resolv.conf / hosts / hostname (host network namespace).
+    // Like Docker: generated resolv.conf / hosts / hostname (host network namespace), and the
+    // empty file by which programs know that they are in a container.
     let mut dns = nw.dns.clone();
     if dns.is_empty() {
         dns = match given.get("dns") {
@@ -910,6 +911,7 @@ fn run_container(
     let resolv: String = dns.iter().map(|d| format!("nameserver {d}\n")).collect();
     let hosts = nw.hosts(&host)?;
     for (path, data) in [
+        ("/.dockerenv", String::new()),
         ("/etc/resolv.conf", resolv),
         ("/etc/hosts", hosts),
         ("/etc/hostname", format!("{host}\n")),

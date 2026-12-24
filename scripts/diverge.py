@@ -10,8 +10,8 @@ LINUX: tests/record/NAME.gz of scripts/record.sh, or a trace (strace -f -X raw -
 1. calls with an outcome (success, or which error) that the same call never had on Linux. "The same" is
    its name, the paths in it, what kind of file it is about, and the option it asks for; not the thread,
    as the work of Go or Java programs moves between threads.
-2. programs that end in another way or never do, with the call that they are still in; for one that should not have ended,
-   what it did last and what it said.
+2. programs that end in another way or never do: for one that should not have ended, what it did last and what it said;
+   for one that should have, what each of its threads is in and did before.
 3. programs that ran on one side only.
 Not shown: calls that only one side made, unless they fail (-v); those that differ by nature (NOISE).
 Ends with 1 if anything was found."""
@@ -220,6 +220,20 @@ def before_end(threads, th, n=14):
     return text + "".join(f"\n    last: {c.th.tid} {cut(c.line)}" for c in last)
 
 
+def still(threads, th, n=5):
+    """What each thread of the process of `th` waits for, and what it did before."""
+    root = {th.tid}
+    for t in threads:
+        if t.parent and t.parent.tid in root and not t.execs:
+            root.add(t.tid)
+    alive = [t for t in threads if t.tid in root and not t.end]
+    text = ""
+    for t in alive[:8]:
+        text += "".join(f"\n    {t.tid} did: {cut(c.line)}" for c in t.calls[-n:])
+        text += f"\n    {t.tid} is in: {cut(t.open) if t.open else 'its own code'}"
+    return text + (f"\n    and {len(alive) - 8} more threads" if len(alive) > 8 else "")
+
+
 def files(paths):
     seen = set()
     for path in paths:
@@ -267,9 +281,8 @@ def main():
         b = pool[c].pop(0)
         # "none" on linux: it was stopped when the test had its answer
         if execs and end != b.end and end:
-            at = f", still in {cut(b.open)}" if b.open and not b.end else ""
-            last = before_end(B, b) if b.end else f"\n    last of ours: {cut(b.calls[-1].line) if b.calls else '-'}"
-            ends.append(f"{' < '.join(c)}\n    end on linux: {end}; ours: {b.end or 'none'}{at}{last}")
+            last = before_end(B, b) if b.end else still(B, b)
+            ends.append(f"{' < '.join(c)}\n    end on linux: {end}; ours: {b.end or 'none'}{last}")
         elif execs and not end and b.end:
             ends.append(f"{' < '.join(c)}\n    goes on on linux; ours: {b.end}{before_end(B, b)}")
     for c, l in pool.items():

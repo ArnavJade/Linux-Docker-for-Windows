@@ -415,15 +415,22 @@ pub fn with_port(mut a: Vec<u8>, port: u16) -> Vec<u8> {
 /// Destination sockaddr (connect, sendto) -> Windows side.
 pub fn dest(a: Vec<u8>, udp: bool) -> R<Vec<u8>> {
     let Some(n) = net() else { return Ok(a) };
+    let side = match crate::ports::Side::of(&a) {
+        // 0.0.0.0 and `::` as a destination are the loopback address
+        crate::ports::Side::Any if a[0] == 2 => crate::ports::Side::Loopback4,
+        crate::ports::Side::Any => crate::ports::Side::Loopback6,
+        s => s,
+    };
     let a = dest_in(n, a)?;
     let Some(ip) = ip_of(&a).filter(|&ip| is_container(ip)) else {
         return Ok(a);
     };
-    match crate::ports::real(udp, ip, port_of(&a)) {
-        Some((_, true)) if ip != n.host_ip() => Err(ECONNREFUSED), // on its 127.0.0.1 only
-        Some((real, _)) => Ok(with_port(a, real)),
-        None if udp => Ok(a), // an unnamed socket's port: not registered
-        None => Err(ECONNREFUSED),
+    let port = port_of(&a);
+    match crate::ports::real(udp, ip, port, side) {
+        Some(real) => Ok(with_port(a, real)),
+        // an unnamed socket's port: not registered
+        None if udp && crate::ports::sides(udp, ip, port).next().is_none() => Ok(a),
+        None => Err(ECONNREFUSED), // or only on another address
     }
 }
 
@@ -457,6 +464,26 @@ fn dest_in(n: &Net, a: Vec<u8>) -> R<Vec<u8>> {
 pub fn peer(a: Vec<u8>, udp: bool) -> Vec<u8> {
     match (net(), ip_of(&a)) {
         (Some(n), Some(ip)) => with_ip(guest_port(a, udp), n.peer(ip)),
+        _ => a,
+    }
+}
+
+/// getpeername: as `peer`, but a socket of this same container has the address that it was bound
+/// to, not always 127.0.0.1.
+pub fn called(raw: Vec<u8>, udp: bool) -> Vec<u8> {
+    use crate::ports::Side;
+    let a = peer(raw.clone(), udp);
+    let Some(n) = net().filter(|n| ip_of(&raw) == Some(n.host_ip())) else {
+        return a;
+    };
+    let side = crate::ports::sides(udp, n.host_ip(), port_of(&a)).find(|s| s.1 == port_of(&raw));
+    match side {
+        Some((Side::Own, _)) => with_ip(a, n.ip),
+        Some((Side::Loopback6, _)) if a[0] != 2 => {
+            let mut a = a;
+            a[8..24].copy_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+            a
+        }
         _ => a,
     }
 }

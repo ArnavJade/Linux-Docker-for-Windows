@@ -103,7 +103,7 @@ pub fn mmap(p: &Process, a: [u64; 6]) -> R<Flow> {
     } else if flags & MAP_FIXED != 0 {
         At::Fixed(addr)
     } else if flags & MAP_32BIT != 0 {
-        At::Low
+        At::Low(addr)
     } else {
         At::Hint(addr)
     };
