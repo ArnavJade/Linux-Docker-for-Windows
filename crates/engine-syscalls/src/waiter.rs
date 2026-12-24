@@ -224,9 +224,20 @@ pub fn sleep_or_look(
         v[all] = timer(t);
         all += 1;
     }
+    // As on Linux, a program whose time has come goes before those that only compute: Windows
+    // would let them finish their time slices first. (The engine's own threads set their own.)
+    let ahead = until.is_some() && crate::signal::bound().is_some();
+    let rank = |p| {
+        if ahead {
+            // SAFETY: the pseudo-handle of this thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), p) };
+        }
+    };
     crate::proctab::sleeping(true);
+    rank(THREAD_PRIORITY_HIGHEST);
     // SAFETY: `all` live handles.
     let r = unsafe { WaitForMultipleObjects(all as u32, v.as_ptr(), 0, INFINITE) };
+    rank(THREAD_PRIORITY_NORMAL);
     crate::proctab::sleeping(false);
     match r as usize {
         i @ 1.. if i <= n => Some(i - 1),
