@@ -20,6 +20,8 @@ a64::tests::sha_fips180
 a64::tests::simd
 a64::tests::simd_load_store
 a_large_mapping_is_committed_when_touched
+acl::tests::list_and_mode_go_together
+acl::tests::only_complete_lists
 arm64::tests::numbers
 bridge::tests::pools_avoid_the_hosts_networks
 copy_guest_survives_concurrent_unmap
@@ -37,6 +39,7 @@ exec_sweep_policy
 fork::tests::changed_runs
 fork::tests::runs_leave_out_zeros_and_skipped_pages
 fpos::tests::shared_position_survives_adopt
+functions::tests::reads_the_table_of_functions
 futex::tests::requeue_then_timeout
 futex::tests::wait_wake_timeout
 futex::tests::wake_op_encoding
@@ -45,6 +48,7 @@ hostfs::tests::parse
 hostfs::tests::requests_stay_inside_the_mounts
 inode::tests::decodes_v1
 inode::tests::roundtrip
+judge::tests::code_is_told_from_data
 limit_tests::cpus
 limit_tests::memory_suffixes
 limit_tests::sizes_of_filesystems

@@ -90,8 +90,9 @@ fn find(read: Read, off: u64, len: u64) -> Option<Vec<(u32, u32)>> {
     };
     let frames = all.iter().find(named).filter(|s| s.ty != SHT_NOBITS)?;
     let mut out = Vec::new();
-    entries(&whole(frames, MAX_FRAMES)?, frames.addr, |at, n| {
-        let from = at.max(start);
+    entries(&whole(frames, MAX_FRAMES)?, frames.addr, |at, n, signal| {
+        let early = signal && at >= start && starts_early(read, off + (at - start));
+        let from = (at + u64::from(early)).max(start);
         let to = at.saturating_add(n).min(start.saturating_add(len));
         if from < to && at != 0 {
             out.push(((from - start) as u32, (to - start) as u32));
@@ -109,10 +110,19 @@ fn find(read: Read, off: u64, len: u64) -> Option<Vec<(u32, u32)>> {
     Some(out)
 }
 
-/// Calls `f` with the address and length of each function of the table `b`, which is at `addr`.
+/// glibc's entry for `__restore_rt` begins one byte before the function, as old unwinders look
+/// up the address before the one they return to. Others for signal frames (OCaml's) do not.
+fn starts_early(read: Read, at: u64) -> bool {
+    let mut b = [0; 10];
+    // mov rax, 15 (rt_sigreturn); syscall
+    read(at, &mut b) && b[1..] == [0x48, 0xC7, 0xC0, 15, 0, 0, 0, 0x0F, 5]
+}
+
+/// Calls `f` with the address and length of each function of the table `b`, which is at `addr`,
+/// and whether it is where a signal handler returns to.
 /// Ends at the first thing it does not understand.
-fn entries(b: &[u8], addr: u64, mut f: impl FnMut(u64, u64)) -> Option<()> {
-    let (mut at, mut last) = (0, (usize::MAX, 0));
+fn entries(b: &[u8], addr: u64, mut f: impl FnMut(u64, u64, bool)) -> Option<()> {
+    let (mut at, mut last) = (0, (usize::MAX, (0, false)));
     loop {
         // length, the distance back to the CIE (0 = this is one), start, size
         let mut body = at + 4;
@@ -135,16 +145,18 @@ fn entries(b: &[u8], addr: u64, mut f: impl FnMut(u64, u64)) -> Option<()> {
             if last.0 != cie {
                 last = (cie, encoding(b, cie)?);
             }
-            let (from, w) = pointer(b, body + 4, last.1, addr)?;
-            let (n, _) = pointer(b, body + 4 + w, last.1 & 7, addr)?;
-            f(from, n);
+            let (how, signal) = last.1;
+            let (from, w) = pointer(b, body + 4, how, addr)?;
+            let (n, _) = pointer(b, body + 4 + w, how & 7, addr)?;
+            f(from, n, signal);
         }
         at = next;
     }
 }
 
-/// How the CIE at `at` says that its functions' addresses are written ('R' of its augmentation).
-fn encoding(b: &[u8], at: usize) -> Option<u8> {
+/// How the CIE at `at` says that its functions' addresses are written ('R' of its augmentation),
+/// and whether they are signal frames ('S').
+fn encoding(b: &[u8], at: usize) -> Option<(u8, bool)> {
     let mut i = at + if u32_at(b, at)? == 0xffff_ffff { 12 } else { 4 };
     let version = *b.get(i + 4)?;
     i += 5;
@@ -152,8 +164,9 @@ fn encoding(b: &[u8], at: usize) -> Option<u8> {
     let what = &b[i..i + n];
     i += n + 1;
     if what.first() != Some(&b'z') {
-        return what.is_empty().then_some(0);
+        return what.is_empty().then_some((0, false));
     }
+    let signal = what.contains(&b'S');
     // code and data alignment, the return address register, the length of what follows
     let skip = |i: &mut usize| {
         while b.get(*i)? & 0x80 != 0 {
@@ -172,14 +185,14 @@ fn encoding(b: &[u8], at: usize) -> Option<u8> {
     skip(&mut i)?;
     for c in &what[1..] {
         match c {
-            b'R' => return b.get(i).copied(),
+            b'R' => return Some((*b.get(i)?, signal)),
             b'L' => i += 1,
             b'P' => i += 1 + pointer(b, i + 1, *b.get(i)?, 0)?.1,
             b'S' | b'B' => {}
             _ => return None,
         }
     }
-    Some(0)
+    Some((0, signal))
 }
 
 /// The value at `at` in one of DWARF's encodings, and its length. `addr`: of the table.
@@ -264,6 +277,26 @@ mod tests {
         assert_eq!(functions(&read, 0x1010, 0x100), [(0, 0x10), (0xf0, 0x100)]);
         assert_eq!(functions(&read, 0x3000, 0x100), []);
         assert_eq!(functions(&|_, _| false, 0x1000, 0x100), []);
+        // glibc's __restore_rt at 0x1201, and a signal frame that begins where it says
+        let mut b = vec![0x14, 0, 0, 0, 0, 0, 0, 0, 1];
+        b.extend(b"zRS\0");
+        b.extend([1, 0x78, 16, 1, 0x1b, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(b.len(), 0x18);
+        for (at, n) in [(0x40_1200u64, 10u32), (0x40_1300, 10)] {
+            let here = b.len();
+            let from = at.wrapping_sub(0x40_0800 + here as u64 + 8) as u32;
+            for v in [16, here as u32 + 4, from, n, 0] {
+                b.extend(v.to_le_bytes());
+            }
+        }
+        let mut g = file(&b);
+        g[0x1200..0x120a].copy_from_slice(&[0, 0x48, 0xC7, 0xC0, 15, 0, 0, 0, 0x0F, 5]);
+        let read = |at: u64, b: &mut [u8]| {
+            let part = g.get(at as usize..).and_then(|f| f.get(..b.len()));
+            part.map(|p| b.copy_from_slice(p)).is_some()
+        };
+        let all = [(0x201, 0x20a), (0x300, 0x30a)];
+        assert_eq!(functions(&read, 0x1000, 0x800), all);
         // whatever is in the table, it ends
         let mut f = f.clone();
         for i in 0..b.len() {
