@@ -36,26 +36,32 @@ jobs:
         id: gate
         timeout-minutes: 90
         shell: powershell
-        run: powershell -NoProfile -File scripts/init.ps1 -Stage 6 | Tee-Object gate.txt; exit $LASTEXITCODE
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          # "[gate: REGEX]" in the message of the last commit: only the steps that match
+          if ($env:MESSAGE -match '\[gate: ([^\]]+)\]') { $env:GATE_ONLY = $Matches[1] }
+          powershell -NoProfile -File scripts/init.ps1 -Stage 6 | Tee-Object gate.txt; exit $LASTEXITCODE
       - name: Failures
         if: always() && steps.gate.outcome != 'success'
         shell: bash
         run: |
+          set +e # a grep that finds nothing must not end this
           # Annotations can be read through the API without a login; logs cannot.
           say() { # LEVEL TITLE, text on stdin
             echo "::$1 title=$2::$(sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"
           }
           iconv -f UTF-16 -t UTF-8 gate.txt > g.txt 2> /dev/null || cp gate.txt g.txt
-          sort -u g.txt .harness/logs/shard-*.txt 2> /dev/null | tr -d '\r\000' > all.txt
+          sort -u g.txt .harness/logs/shard-*.txt .harness/logs/step-*.hangs 2> /dev/null | tr -d '\r\000' > all.txt
           { grep '^FAIL' all.txt; cat .harness/logs/step-*.hangs | tr -d '\r'; } 2> /dev/null | cut -c1-150 | head -c 3800 | say error failed
           # where each part of the gate was when it ended
           tail -n 2 .harness/logs/shard-*.txt | tr -d '\r\000' | say notice "last steps"
           # the end of each log of a failed step (PowerShell writes UTF-16)
-          mkdir -p why; for n in $(sed -n 's/^FAIL \([^ ]*\) .*/\1/p' all.txt | sort -u); do
+          mkdir -p why; for n in $(sed -n 's/^\(FAIL\|HANG\) \([^ ]*\) .*/\2/p' all.txt | sort -u); do
             l=.harness/logs/$n.log; [ -e "$l" ] || continue
             iconv -f UTF-16 -t UTF-8 "$l" > l.txt 2> /dev/null || cp "$l" l.txt
             echo "## $n"
-            tr -d '\r\000' < l.txt | grep -E '^(error|test .*FAILED|failures:)|panicked|assert|winlinux:' -A2 | cut -c1-250 | head -24
+            tr -d '\r\000' < l.txt | grep -E '^(error|test .*FAILED|failures:)|panicked|assert|winlinux:' -A2 | cut -c1-250 | head -40 || true
             echo "  ..."; tr -d '\r\000' < l.txt | tail -5 | cut -c1-250
           done > why.txt
           split -C 3600 -d why.txt why/

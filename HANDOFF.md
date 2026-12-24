@@ -269,6 +269,9 @@ if the annotations do not hold the reason. Never ask for a token or a password.
 | `containerd` | push to `main`, `claude/**`, `wip/containerd` | `scripts/containerd-test.sh` with two versions of containerd, about 5 min |
 | `gvisor` | push to `wip/gvisor`, or by hand | gVisor's syscall tests, 1 to 3 hours |
 
+**To look at a few failed steps only**, end the commit message with `[gate: s3-inet|s5-.*-tests]` (a regex of step names): the gate then builds, pulls and runs only those (about 15 instead of 45 minutes), and LTP's ten runners stay off.
+The next push without it runs everything.
+
 A new push to the same branch cancels the LTP run in progress: wait for the results before you push again.
 
 ## 11. State of the branches (session 15)

@@ -9,6 +9,7 @@
   processes (-Serial: one after another). Dependent and timing-sensitive steps (bind
   mounts, limits, dockerd) stay together, in order, in shard 1.
   Verbose output goes to .harness/logs/; only summaries are printed.
+  GATE_ONLY=REGEX: besides the builds only the steps whose names match, and the pulls.
   With GATE_KEEP_GOING=1 (the "gate" workflow) a failed step does not end the run: all of
   them are listed at the end, which is red all the same.
 #>
@@ -59,6 +60,7 @@ function Stop-Gate($name) {
 function Test-Skip($name) {
   if (-not $Shard) { return $false }
   $prep = $name -match '^(fmt|clippy|build-.*|unit-tests|pull-.*)$'
+  if ($env:GATE_ONLY -and $name -ne 's5-' -and $name -notmatch '^(build-|pull-)' -and $name -notmatch $env:GATE_ONLY) { return $true }
   if ($Shard -eq 'prep') { return -not $prep }
   if ($prep) { return $true }
   if ($name -match '^(s3-bind|s4-|s5-)') { return $Shard -ne '1' }
@@ -336,9 +338,10 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       $kids = @()
       for ($i = 0; $i -lt 100 -and $kids.Count -lt 10; $i++) {
         Start-Sleep -Milliseconds 200
-        $all = Get-CimInstance Win32_Process -Filter "Name='winlinux.exe'"
+        # (not Win32_Process: for that one Windows opens every process to read its memory, lsass.exe too)
+        $all = Get-CimInstance Win32_PerfRawData_PerfProc_Process -Filter "Name like 'winlinux%'"
         $kids = @(); $q = @($p.Id)
-        while ($q.Count) { $n = @($all | Where-Object { $q -contains $_.ParentProcessId -and $_.ProcessId -ne $p.Id }); $q = @($n | ForEach-Object { $_.ProcessId }); $kids += $q }
+        while ($q.Count) { $n = @($all | Where-Object { $q -contains $_.CreatingProcessID -and $_.IDProcess -ne $p.Id }); $q = @($n | ForEach-Object { [int]$_.IDProcess }); $kids += $q }
       }
       if ($kids.Count -lt 10) { "FAIL only $($kids.Count) descendants"; return }
       $sw = [Diagnostics.Stopwatch]::StartNew()
