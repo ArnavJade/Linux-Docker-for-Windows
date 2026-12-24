@@ -175,12 +175,16 @@ impl Layer {
             gate: None,
             cache: Default::default(),
         };
-        l.write(|w| {
-            if w.inode(ROOT_INO)?.is_none() {
-                w.put_inode(ROOT_INO, &Inode::dir(0o755))?;
-            }
-            Ok(())
-        })?;
+        // each process of a container opens its layer, and a commit waits for the disk
+        // (an error: a new database without tables)
+        if !matches!(l.inode(ROOT_INO), Ok(Some(_))) {
+            l.write(|w| {
+                if w.inode(ROOT_INO)?.is_none() {
+                    w.put_inode(ROOT_INO, &Inode::dir(0o755))?;
+                }
+                Ok(())
+            })?;
+        }
         drop(held);
         l.gate = Some(gate);
         Ok(l)

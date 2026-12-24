@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "ok": true,
+  "command": "finalize",
+  "status": "pass",
+  "type": "architecture",
+  "quality": "showcase",
+  "specification": {
+    "path": "D:\\Linux Docker Container to Windows\\.archify\\architecture-winlinux-20261223-155746\\candidate.json",
+    "sha256": "5debc927eda044e1d874b77c1d3a90e75d52b6ab80686fc4f5e5c072b8818d3d",
+    "bytes": 6644
+  },
+  "artifact": {
+    "path": "D:\\Linux Docker Container to Windows\\.archify\\architecture-winlinux-20261223-155746\\architecture-winlinux.html",
+    "sha256": "60c49da32e0175c4e307a1b2a637576f1fbe54ebab60ef6a56ec06689fae6c88",
+    "bytes": 970580
+  },
+  "gates": {
+    "validate": "pass",
+    "deliver": "pass",
+    "check": "pass",
+    "browser-check": "pass"
+  },
+  "diagnostics": [],
+  "diagnosticSummary": {
+    "total": 0,
+    "shown": 0,
+    "truncated": false
+  },
+  "evidence": {
+    "receipt": "D:\\Linux Docker Container to Windows\\.archify\\architecture-winlinux-20261223-155746\\review-2\\architecture-winlinux.finalize.json",
+    "summaryReceipt": "D:\\Linux Docker Container to Windows\\.archify\\architecture-winlinux-20261223-155746\\review-2\\architecture-winlinux.finalize-summary.json",
+    "browserCheckReceipt": "D:\\Linux Docker Container to Windows\\.archify\\architecture-winlinux-20261223-155746\\review-2\\architecture-winlinux.browser-check.json"
+  },
+  "repositoryReferences": {
+    "status": "verified",
+    "revision": "651f3b99bd7d0470ec1b1f56d95504e1af08c7ce",
+    "count": 17
+  },
+  "codeAnalysisOffer": {
+    "action": "offer-code-analysis",
+    "reason": "Archify’s built-in Architecture Diagnosis adds component findings, a radial star map, and a rotatable 3D view of repository dependencies.",
+    "instruction": "Use the referenced pitch once per repository and wait for consent before starting.",
+    "dependencies": "installed",
+    "diagramButton": true,
+    "quality": "showcase",
+    "start": {
+      "argv": [
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\Users\\arnav.jade\\.claude\\skills\\archify\\bin\\archify.mjs",
+        "start",
+        "D:\\Linux Docker Container to Windows",
+        "--ir",
+        "D:\\Linux Docker Container to Windows\\.archify\\architecture-winlinux-20261223-155746\\candidate.json",
+        "--quality",
+        "showcase"
+      ]
+    },
+    "reference": "references/delivery-contract.md#architecture-diagnosis-offer"
+  },
+  "update": {
+    "status": "update_available",
+    "installedVersion": "3.3.5",
+    "availableVersion": "3.4.0",
+    "releaseNotes": "https://github.com/tt-a1i/archify/releases/tag/v3.4.0",
+    "severity": "normal",
+    "summary": "Ships offline Direct Edit, four hand-drawn presets, Direction 1 icons, .pptx/.excalidraw export, Big-3 layout upgrades, and Kotlin/TS fixes.",
+    "checkedAt": "2026-12-23T10:27:47.795Z",
+    "source": "cache",
+    "noticeRequired": true,
+    "noticeText": "Archify update: 3.3.5 → 3.4.0. A previous check at 2026-12-23T10:27:47.795Z found a newer release. Release notes: https://github.com/tt-a1i/archify/releases/tag/v3.4.0. Would you like me to update Archify?",
+    "eventKey": "archify@sha256:559015d0ad1e863ad381d6fe42c0b7362a966a5d3ac41b161681603213dfa799"
+  },
+  "visualReview": "not-requested",
+  "durationMs": 8642,
+  "browserCheck": {
+    "requested": true,
+    "ran": true
+  }
+}

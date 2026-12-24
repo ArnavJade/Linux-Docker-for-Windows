@@ -82,11 +82,12 @@ const IDLE: Duration = Duration::from_secs(5);
 struct State {
     /// What they were started with, oldest first.
     ready: Vec<(Vec<u8>, Child)>,
-    starting: usize,
+    /// The keys of those on their way.
+    starting: Vec<Vec<u8>>,
     /// Somebody waits to let them go.
     watched: bool,
     /// The latest forks.
-    asked: Vec<Instant>,
+    asked: Vec<(Vec<u8>, Instant)>,
 }
 
 /// The spares of one container.
@@ -95,7 +96,7 @@ pub struct Spares(Mutex<State>);
 
 impl Spares {
     /// A child that was started with `key`, if there is one. `more` makes others: as many
-    /// as there were forks in the last second. Without `room` for them in the container's
+    /// as there were forks with this key in the last second. Without `room` for them in the container's
     /// limits there are none.
     pub fn take(
         self: &Arc<Self>,
@@ -111,20 +112,23 @@ impl Spares {
         let i = s.ready.iter().position(|(k, _)| k == key);
         let found = i.map(|i| s.ready.remove(i).1);
         let now = Instant::now();
-        s.asked.retain(|t| now - *t < Duration::from_secs(1));
-        s.asked.push(now);
+        s.asked.retain(|(_, t)| now - *t < Duration::from_secs(1));
+        s.asked.push((key.to_vec(), now));
         if !room {
             s.ready.clear();
             return found;
         }
-        let want = s.asked.len().min(MAX);
-        let have = s.ready.iter().filter(|(k, _)| k == key).count() + s.starting;
+        let want = s.asked.iter().filter(|(k, _)| k == key).count().min(MAX);
+        let have = s.ready.iter().filter(|(k, _)| k == key).count()
+            + s.starting.iter().filter(|k| *k == key).count();
         let more = Arc::new(more);
         for _ in have..want {
-            let (me, key, more) = (self.clone(), key.to_vec(), more.clone());
+            let (me, k, more) = (self.clone(), key.to_vec(), more.clone());
             // no thread to be had: no spare
-            let t = std::thread::Builder::new().spawn(move || me.add(key, &*more));
-            s.starting += t.is_ok() as usize;
+            let t = std::thread::Builder::new().spawn(move || me.add(k, &*more));
+            if t.is_ok() {
+                s.starting.push(key.to_vec());
+            }
         }
         found
     }
@@ -133,7 +137,8 @@ impl Spares {
         let c = start(); // a failure (process limit, memory) is told by the next real fork
         {
             let mut s = self.0.lock().unwrap();
-            s.starting -= 1;
+            let i = s.starting.iter().position(|k| *k == key);
+            s.starting.swap_remove(i.expect("pushed under the lock"));
             s.ready.extend(c.ok().map(|c| (key, c)));
             let extra = s.ready.len().saturating_sub(MAX);
             s.ready.drain(..extra);
@@ -144,7 +149,7 @@ impl Spares {
         loop {
             std::thread::sleep(IDLE);
             let mut s = self.0.lock().unwrap();
-            if s.asked.last().is_none_or(|t| t.elapsed() >= IDLE) {
+            if s.asked.last().is_none_or(|(_, t)| t.elapsed() >= IDLE) {
                 let extra = s.ready.len().saturating_sub(1);
                 s.ready.drain(..extra);
                 s.watched = false;
