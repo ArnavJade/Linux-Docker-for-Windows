@@ -8,8 +8,9 @@ pub struct Attrs {
     pub dumpable: AtomicBool,
     /// personality(2)
     pub persona: AtomicU32,
-    /// PR_SET_TIMERSLACK, PR_SET_THP_DISABLE: only read back. shortcut: not inherited
-    pub slack: AtomicU64,
+    /// PR_SET_TIMERSLACK: the value and the default. Only read back.
+    pub slack: [AtomicU64; 2],
+    /// PR_SET_THP_DISABLE: only read back. shortcut: not inherited
     pub no_thp: AtomicBool,
     /// Where execve put the auxiliary vector.
     pub auxv: AtomicU64,
@@ -20,7 +21,7 @@ impl Default for Attrs {
         Attrs {
             dumpable: true.into(),
             persona: 0.into(),
-            slack: 50_000.into(),
+            slack: [50_000.into(), 50_000.into()],
             no_thp: false.into(),
             auxv: 0.into(),
         }

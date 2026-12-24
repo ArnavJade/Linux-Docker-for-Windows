@@ -1120,7 +1120,8 @@ fn edges(p: &Process, nr: u64, a: &[u64; 6], r: &R<Flow>) {
 
 /// select, pselect6 and ppoll leave the time that is left where they found the timeout.
 fn leave_rest(p: &Process, since: std::time::Instant, at: u64, micros: bool) {
-    if at == 0 {
+    const STICKY_TIMEOUTS: u32 = 0x400_0000;
+    if at == 0 || p.attrs.persona.load(SeqCst) & STICKY_TIMEOUTS != 0 {
         return;
     }
     let Ok([s, part]) = read_val::<[i64; 2]>(&p.mem, at) else {
@@ -2687,7 +2688,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             crate::signal::sigaltstack(p, a[0], a[1], ctx.regs.rsp)?;
             ok(0)
         }
-        // personality: kept and handed on. shortcut: no bit of it changes anything
+        // personality: kept and handed on. shortcut: only STICKY_TIMEOUTS changes anything
         135 => {
             let new = a[0] as u32;
             let old = &p.attrs.persona;
@@ -2860,12 +2861,17 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             // SET, GET_TIMERSLACK (ns; 0 = the default). shortcut: kept, not used, and per
             // process
             29 => {
-                let v = if a[1] == 0 { 50_000 } else { a[1] };
-                p.attrs.slack.store(v, SeqCst);
+                let [now, default] = &p.attrs.slack;
+                let v = if a[1] == 0 {
+                    default.load(SeqCst)
+                } else {
+                    a[1]
+                };
+                now.store(v, SeqCst);
                 ok(0)
             }
-            30 => ok(p.attrs.slack.load(SeqCst)),
-            // GET, SET_TSC: rdtsc always works
+            30 => ok(p.attrs.slack[0].load(SeqCst)),
+            // GET, SET_TSC: rdtsc always works (only the kernel can forbid it: CR4.TSD)
             25 => {
                 write_val(m, a[1], &1u32)?;
                 ok(0)
@@ -3092,8 +3098,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let sig = match a[0] as u32 {
                 0 => crate::signal::thread_sig(),
                 t => {
-                    let all = p.gthreads.lock().unwrap();
-                    all.get(&t).ok_or(ESRCH)?.sig.clone()
+                    let own = p.gthreads.lock().unwrap().get(&t).map(|t| t.sig.clone());
+                    // shortcut: of another process only whether we may ask
+                    own.ok_or_else(|| match crate::proctab::get(t) {
+                        Some(i) if !crate::procself::may_access(p, &i) => EPERM,
+                        _ => ESRCH,
+                    })?
                 }
             };
             write_val(m, a[2], &24u64)?;

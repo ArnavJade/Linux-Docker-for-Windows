@@ -716,6 +716,7 @@ fn write_snapshot<T: Write>(
     o.u64(p.attrs.dumpable.load(Ordering::SeqCst) as u64)?;
     o.u64(p.attrs.persona.load(Ordering::SeqCst) as u64)?;
     o.u64(p.attrs.auxv.load(Ordering::SeqCst))?;
+    o.u64(p.attrs.slack[0].load(Ordering::SeqCst))?;
     o.bytes(&p.environ.lock().unwrap())?;
     {
         let s = p.sig.lock().unwrap();
@@ -1243,6 +1244,12 @@ pub fn child_main(
         .persona
         .store(i.u64().map_err(e)? as u32, Ordering::SeqCst);
     p.attrs.auxv.store(i.u64().map_err(e)?, Ordering::SeqCst);
+    let slack = i.u64().map_err(e)?;
+    // the parent's value is the child's value and default
+    p.attrs
+        .slack
+        .iter()
+        .for_each(|s| s.store(slack, Ordering::SeqCst));
     *p.environ.lock().unwrap() = i.bytes().map_err(e)?;
     {
         let mut s = p.sig.lock().unwrap();
