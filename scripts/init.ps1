@@ -102,7 +102,7 @@ function Invoke-Expect($name, $pattern, [scriptblock]$cmd) {
 Invoke-Step 'fmt' { cargo fmt --all --check }
 Invoke-Step 'clippy' { cargo clippy --workspace --all-targets -- -D warnings }
 Invoke-Step 'build-fixtures' { powershell -NoProfile -File scripts/build-fixtures.ps1 }
-Invoke-Step 'unit-tests' { cargo test --workspace }
+Invoke-Step 'unit-tests' { cargo test --workspace --no-fail-fast }
 
 if ($Stage -ge 0) {
   Invoke-Step 'build-release' { cargo build --release -p cli-runner -p docker-api }
