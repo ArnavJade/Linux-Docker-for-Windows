@@ -572,3 +572,26 @@ fn a_large_mapping_is_committed_when_touched() {
     assert!(m.check(to + 299 * MB, MB, PROT_READ));
     m.clear();
 }
+
+/// Scylla maps 32 TiB, keeps an aligned part of it and maps its memory into that. The arena
+/// is smaller. (Less here: Wine has something of its own further up.)
+#[test]
+fn more_than_the_arena_holds() {
+    const T: u64 = 1 << 40;
+    let m = mem();
+    let a = m.map(0, 20 * T, PROT_NONE, false, false, "").unwrap();
+    let at = (a + 4 * T - 1) & !(4 * T - 1);
+    if at > a {
+        m.unmap(a, at - a).unwrap();
+    }
+    m.unmap(at + 4 * T, a + 16 * T - at).unwrap();
+    let b = at + 0x200_0000;
+    let rw = PROT_READ | PROT_WRITE;
+    assert_eq!(m.map(b, 0x600_0000, rw, true, false, "").unwrap(), b);
+    bytes(b + 0x500_0000, 1)[0] = 7;
+    assert_eq!(bytes(b + 0x500_0000, 1)[0], 7);
+    // what was given back is there for others
+    m.unmap(at, 4 * T).unwrap();
+    assert_eq!(m.map(0, 20 * T, PROT_NONE, false, false, "").unwrap(), a);
+    m.unmap(a, 20 * T).unwrap();
+}

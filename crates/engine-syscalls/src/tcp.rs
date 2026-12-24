@@ -455,6 +455,11 @@ impl Sock {
     /// chose its port (a listener keeps any port, its connections hold it on Linux). The next
     /// call reports `err`.
     pub(crate) fn renew(&self, err: i32) {
+        self.renew_at(err, None);
+    }
+
+    /// `at`: the address to have instead (another port if that one is taken).
+    pub(crate) fn renew_at(&self, err: i32, at: Option<Vec<u8>>) {
         let listener = self.conn.get() == LISTENING;
         let domain = if self.is_v6() { 10 } else { 2 };
         let Ok(new) = Sock::new(domain, self.ty, 0) else {
@@ -470,7 +475,11 @@ impl Sock {
         self.base.store(0, SeqCst);
         abort(old);
         self.replay();
-        if let Some(name) = name {
+        if let Some(at) = at {
+            if self.bind_port(at.clone(), false).is_err() {
+                let _ = self.bind_port(with_port(at, 0), false);
+            }
+        } else if let Some(name) = name {
             if listener || asked != Some(0) {
                 // SAFETY: valid socket and sockaddr buffer.
                 unsafe { ws::bind(self.s(), name.as_ptr() as _, name.len() as i32) };

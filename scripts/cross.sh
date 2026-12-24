@@ -14,7 +14,10 @@ T=x86_64-pc-windows-gnu
 cmd=${1:-build}; shift
 case $cmd in
 build) exec cargo build --release --target $T -p cli-runner -p docker-api -p containerd-shim "$@" ;;
-clippy) exec cargo clippy --workspace --all-targets --target $T "$@" -- -D warnings ;;
+clippy)
+  cargo clippy --workspace --all-targets --target $T "$@" -- -D warnings || exit 1
+  # alone, as the gate builds some: a feature of windows-sys may be missing that another crate asks for
+  for c in crates/*/; do cargo check -q --target $T -p "$(basename $c)" || exit 1; done ;;
 wine) # the runner: with the session's own environment Wine 9 ends in "free(): invalid pointer"
   keep=(); while IFS= read -r v; do keep+=("$v"); done < <(env | grep -E '^(WINLINUX|RUST|CARGO)_')
   exec env -i PATH=/usr/bin:/bin HOME="$HOME" WINEPREFIX="$HOME/.wine-winlinux" WINEDEBUG=-all "${keep[@]}" \

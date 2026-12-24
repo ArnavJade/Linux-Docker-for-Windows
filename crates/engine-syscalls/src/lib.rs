@@ -821,6 +821,11 @@ impl Process {
     }
 
     pub fn exec(&self, path: &[u8], argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> R<Box<ThreadCtx>> {
+        if self.strace {
+            // the first program: no call of a guest's starts it
+            let path = String::from_utf8_lossy(path);
+            strace::line(self, &format!("execve({path:?}) = 0 (exec)"));
+        }
         self.execveat(engine_abi::flags::AT_FDCWD, path, argv, envp, 0)
     }
 

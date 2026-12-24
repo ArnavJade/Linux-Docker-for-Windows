@@ -687,6 +687,14 @@ impl Sock {
                     self.dgram.sending();
                 }
                 let (tp, tl) = to.map_or((std::ptr::null(), 0), |t| (t.as_ptr(), t.len() as i32));
+                let from = to.filter(|t| self.on_wildcard(t));
+                let own = from.and_then(|_| crate::udp::from_own());
+                if let Some(own) = own {
+                    let n = self.send_with(buf, to, &[ctl, &own].concat());
+                    if n >= 0 {
+                        return Ok(n as usize);
+                    }
+                }
                 let n = if ctl.is_empty() {
                     // SAFETY: buffers are valid for the given lengths.
                     unsafe { ws::sendto(self.s(), buf.as_ptr(), len, wflags, tp as _, tl) }
@@ -1198,6 +1206,10 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             }
             if !addr.is_empty() && is_loopback(&addr) {
                 s.bind_own(false); // the peer sees which container calls
+                if s.on_wildcard(&addr) {
+                    s.leave_wildcard();
+                    f.waiters.notify();
+                }
             }
             if s.ty == 1 && is_loopback(&addr) {
                 // Linux fails a connect to a closed local port at once; Windows retries

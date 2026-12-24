@@ -117,6 +117,27 @@ impl Sock {
         Ok(())
     }
 
+    /// Bridge network: is this socket on Windows' 0.0.0.0, and `to` a container? What it sends
+    /// there comes from 127.0.0.1 then, which stands for the host.
+    pub(crate) fn on_wildcard(&self, to: &[u8]) -> bool {
+        let container = |a: &[u8]| ip_of(a).is_some_and(crate::bridge::is_container);
+        self.ty == 2
+            && crate::bridge::net().is_some()
+            && container(to)
+            && self
+                .raw_name(false)
+                .is_ok_and(|a| port_of(&a) != 0 && ip_of(&a).is_some_and(|i| i.is_unspecified()))
+    }
+
+    /// Takes a new Windows socket with the same port on the container's own address.
+    /// shortcut: datagrams that nobody has read yet are lost, as they may be in any network.
+    pub(crate) fn leave_wildcard(&self) {
+        let (Some(n), Ok(name)) = (crate::bridge::net(), self.raw_name(false)) else {
+            return;
+        };
+        self.renew_at(0, Some(crate::bridge::with_ip(name, n.host_ip())));
+    }
+
     /// Looks for an error among what there is to read, and keeps it for the next call.
     /// Is there a datagram?
     pub(crate) fn sift(&self) -> bool {
@@ -419,6 +440,15 @@ impl Sock {
             _ => -1,
         }
     }
+}
+
+/// The control message (IN_PKTINFO) that sends a datagram from the container's own address.
+pub(crate) fn from_own() -> Option<Vec<u8>> {
+    let ip = crate::bridge::net()?.host_ip();
+    let mut out = Vec::new();
+    let info = [ip.octets(), [0; 4]].concat();
+    put_cmsg(usize::MAX, 0, PKTINFO, &info, &mut out);
+    Some(out)
 }
 
 /// (level, type, data) of each control message; Windows lays them out as Linux does.

@@ -314,7 +314,7 @@ impl Process {
             return false;
         };
         match node {
-            VNode::FdLink(fd, _) if follow => self.link_file(fd).is_ok_and(|f| no_owner(&f.kind)),
+            VNode::FdLink(fd, _) if follow => self.link_file(fd).is_ok_and(|f| no_owner(&f)),
             VNode::Dev(_) | VNode::Ptmx | VNode::Pts(_) => true,
             _ => false,
         }
@@ -2414,7 +2414,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         90 | 92 | 260 | 268 | 452 if p.ownerless(nr, &a) => p
             .may_change_any(matches!(nr, 92 | 260))
             .map(|_| Flow::Ret(0)),
-        91 if !p.fd(a[0])?.is_path() && no_owner(&p.fd(a[0])?.kind) => ok(0),
+        91 if !p.fd(a[0])?.is_path() && no_owner(&*p.fd(a[0])?) => ok(0),
         90 | 91 | 268 | 452 => {
             let fl = if nr == 452 { a[3] as u32 } else { 0 };
             if fl & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
@@ -2464,7 +2464,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 93 if p.fd(a[0])?.is_path() => return Err(EBADF),
                 // shortcut: a pipe, socket or stdio stream stores no owner
                 93 if matches!(p.fd(a[0])?.kind, FileKind::Socket(_) | FileKind::Unix(_))
-                    || no_owner(&p.fd(a[0])?.kind) =>
+                    || no_owner(&*p.fd(a[0])?) =>
                 {
                     return ok(0);
                 }
@@ -3931,9 +3931,10 @@ pub(crate) fn swap_mask(p: &Process, ptr: u64, size: u64) -> R<Option<u64>> {
 }
 
 /// Files of the kernel that keep no owner and no mode here.
-fn no_owner(k: &FileKind) -> bool {
+fn no_owner(f: &OpenFile) -> bool {
     use FileKind::*;
-    matches!(k, Pipe(_) | Stdio(_) | Dev(_) | Pty(_))
+    // an open FIFO has those of its name
+    f.fifo.get().is_none() && matches!(f.kind, Pipe(_) | Stdio(_) | Dev(_) | Pty(_))
 }
 
 /// Undoes `swap_mask`. On EINTR the temporary mask stays in force until the
