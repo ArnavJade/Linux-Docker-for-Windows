@@ -158,7 +158,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 - Files over 16 KiB, or written more than twice by one descriptor, still cost 1 to 1.5 ms each to create or open (NTFS, virus scanner); the rest is a commit of 0.3 ms per change (D149).
 - B1 fork + exec about 28 ms, 0.12 s with 300 MB of memory (D139) [4]; B14 `fs:` stubs 2.8 times slower [9]
 - Next for exec: tell the parent of the exit before Windows takes the process apart (5 to 8 ms) [4]
-- D159 costs (CI, against `56a00f7`): 0.7 to 1.2 ms per fork of 5 to 8 ms, and 27 to 47 ms more for a fork with 300 MB (39 -> 65, 45 -> 80, 76 -> 122 ms)
+- D159 costs (CI, against `56a00f7`): 0.7 to 1.2 ms per fork of 5 to 8 ms, and 27 to 47 ms more for a fork with 300 MB (39 -> 65, 45 -> 80, 76 -> 122 ms). Smaller windows, or both sides copying at once, give only 6 % of that back (measured 2026-12-24); it takes copy-on-write between the processes
 
 **Correctness, larger**
 - Large shared libraries with code (libjvm, libLLVM) are copied by each process; programs are not any more [9]
@@ -239,6 +239,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `3a56564` | **911**, 16 fail, 2 hang, 38 skip | containerd and all fixtures on real Linux pass |
 | `a99fbd6` | **912**, nothing lost | containerd and all fixtures on real Linux pass; the first gate that ran to its end: all steps but three (see the archive) |
 | `d801378`, `fca2a0a` | **914**, nothing lost (`epoll_pwait03` passed only when run again) | containerd and all fixtures on real Linux pass; gate of `fca2a0a`: all steps but `s3-restart-fixture` |
+| `b5e00d6` | 912, nothing lost (`epoll_wait02`, `epoll_pwait03` only when run again) | **everything green, the gate too (ALL GREEN, first time in CI)** |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -283,7 +284,7 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 |---|---|
 | `main`, `s12` | everything of sessions 12 and 13 |
 | `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
-| `claude/cool-ritchie-6u3351` | session 15: `s14`, the virus scanner's finding (D159), the regressions of `s14` in CI |
+| `claude/cool-ritchie-6u3351` | session 15: `s14`, the virus scanner's finding (D159), the regressions of `s14` in CI. All workflows green at `b5e00d6`; not merged into `main` |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with
