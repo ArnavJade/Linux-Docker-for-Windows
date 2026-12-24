@@ -652,6 +652,10 @@ impl Process {
             drop(s);
             me.trap.store(true, SeqCst); // the end of the group stop is told as well
         }
+        // no longer traced: nobody to tell, and `signal_pending` must not see it for ever
+        if any() {
+            signal::thread_sig().trap.store(false, SeqCst);
+        }
     }
 }
 

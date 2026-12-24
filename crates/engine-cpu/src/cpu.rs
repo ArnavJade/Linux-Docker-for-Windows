@@ -44,6 +44,8 @@ pub struct ThreadCtx {
     pub xsave: [u8; XSAVE_SIZE],
     /// From the supervisor (engine-vfs, faults.rs): the record and context of a fault.
     fault: Fault,
+    /// The thread has looked for signals and goes into guest code: `interrupt` tries again.
+    pub entering: std::sync::atomic::AtomicBool,
     /// Of an arm64 thread: it is interpreted, and only `regs.rsp` and `regs.rip` of the
     /// above mirror it.
     pub a64: Option<Box<crate::a64::State>>,
@@ -692,7 +694,11 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
         let r = if GetThreadContext(thread, &mut c.0) == 0 {
             Kick::Retry
         } else if std::ptr::read_volatile(&(*ctx).in_guest) == 0 {
-            Kick::InHost
+            // about to enter, after it has looked for signals?
+            match (*ctx).entering.load(std::sync::atomic::Ordering::SeqCst) {
+                true => Kick::Retry,
+                false => Kick::InHost,
+            }
         } else if is_host_code(c.0.Rip) || in_stub(c.0.Rip) {
             // enter/exit asm, the VEH, an exception dispatch, or a rewriter stub that may
             // hold a guest register in the TEB scratch slot (D-G24)

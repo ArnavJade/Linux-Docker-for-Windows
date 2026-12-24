@@ -1181,21 +1181,32 @@ impl Process {
         trace: ptrace::Start,
     ) -> R<()> {
         let p = self.clone();
-        let mask = signal::mask();
-        let comm = self.comm_of(current_tid());
+        let sig = Arc::new(signal::ThreadSig {
+            mask: signal::mask().into(),
+            comm: Mutex::new(self.comm_of(current_tid())),
+            ..Default::default()
+        });
         let epoch = EPOCH.get();
         self.threads.fetch_add(1, Ordering::SeqCst);
         self.cred.born(tid);
+        // tgkill, /proc/PID/task ... know it as soon as clone returns
+        self.gthreads.lock().unwrap().insert(
+            tid,
+            signal::GThread {
+                handle: 0,
+                ctx: 0,
+                sig: sig.clone(),
+            },
+        );
         std::thread::Builder::new()
             .name(format!("guest-{tid}"))
             .stack_size(1 << 20)
             .spawn(move || {
                 TID.set(tid);
+                signal::begin_thread(sig);
                 CLEAR_TID.set(clear_tid);
                 EPOCH.set(epoch);
                 ptrace::inherit(trace);
-                signal::init_thread(mask);
-                *signal::thread_sig().comm.lock().unwrap() = comm;
                 match p.thread_loop(ctx) {
                     ThreadEnd::Thread(_) | ThreadEnd::Zapped(_) => p.thread_exit(),
                     ThreadEnd::Group(e) => p.exit_now(e),
@@ -1203,6 +1214,7 @@ impl Process {
             })
             .map(|_| ())
             .map_err(|_| {
+                self.gthreads.lock().unwrap().remove(&tid);
                 self.threads.fetch_sub(1, Ordering::SeqCst);
                 self.cred.gone(tid);
                 EAGAIN
@@ -1282,8 +1294,19 @@ impl Process {
                 cgroup::count_oom();
                 return ThreadEnd::Group(Exit::Signal(signal::SIGKILL as i32));
             }
-            self.trace_step(ctx);
-            match self.cpu().run_thread(ctx) {
+            // What comes after this look finds the thread in guest code, or tries again.
+            ctx.entering.store(true, Ordering::SeqCst);
+            if self.signal_pending() {
+                ctx.entering.store(false, Ordering::SeqCst);
+                if let Some(sig) = self.deliver_pending(ctx) {
+                    return ThreadEnd::Group(Exit::Signal(sig as i32));
+                }
+                continue;
+            }
+            self.trace_step(ctx); // (not before: a signal frame would keep the trap flag)
+            let stop = self.cpu().run_thread(ctx);
+            ctx.entering.store(false, Ordering::SeqCst);
+            match stop {
                 CpuStopReason::Syscall { mut nr, mut args } => {
                     halt();
                     if ptrace::any() {

@@ -88,7 +88,9 @@ impl Default for ThreadSig {
 pub const NO_ALTSTACK: (u64, u64, i32) = (0, 0, SS_DISABLE);
 
 thread_local! {
-    static TSIG: Arc<ThreadSig> = Arc::new(ThreadSig::default());
+    static TSIG: Arc<ThreadSig> = GIVEN.take().unwrap_or_default();
+    /// What `begin_thread` was given for this thread.
+    static GIVEN: Cell<Option<Arc<ThreadSig>>> = const { Cell::new(None) };
     /// sigaltstack: (sp, size, flags)
     pub static ALTSTACK: Cell<(u64, u64, i32)> = const { Cell::new(NO_ALTSTACK) };
     /// rt_sigsuspend: the mask to restore after the handler (saved in the frame).
@@ -351,7 +353,8 @@ impl SigInfo {
 
 /// A live guest thread, for signal targeting and async injection.
 pub struct GThread {
-    /// Real thread handle (SUSPEND_RESUME | GET/SET_CONTEXT), closed on drop.
+    /// Real thread handle (SUSPEND_RESUME | GET/SET_CONTEXT), closed on drop; 0 like `ctx`
+    /// until a new thread runs.
     pub handle: usize,
     /// The ThreadCtx it runs; updated before an old one is freed (execve).
     pub ctx: usize,
@@ -360,8 +363,10 @@ pub struct GThread {
 
 impl Drop for GThread {
     fn drop(&mut self) {
-        // SAFETY: handle from cpu::current_thread_handle, owned by this entry.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle as _) };
+        if self.handle != 0 {
+            // SAFETY: handle from cpu::current_thread_handle, owned by this entry.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle as _) };
+        }
     }
 }
 
@@ -962,12 +967,16 @@ pub fn raise_thread(sig: u32) {
     TSIG.with(|t| t.pending.fetch_or(bit(sig), Ordering::SeqCst));
 }
 
-/// Fork child / new thread: reset per-thread state (altstack is not inherited by
-/// threads; the mask is).
+/// Fork child: reset per-thread state (the altstack follows, the mask is kept).
 pub fn init_thread(mask: u64) {
     set_mask(mask);
     TSIG.with(|t| t.pending.store(0, Ordering::SeqCst));
     ALTSTACK.set(NO_ALTSTACK);
+}
+
+/// First thing in a new guest thread: its signal state, by which others know it already.
+pub fn begin_thread(sig: Arc<ThreadSig>) {
+    GIVEN.set(Some(sig));
 }
 
 pub const SI_KERNEL: i32 = 0x80;
