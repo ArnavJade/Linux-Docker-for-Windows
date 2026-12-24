@@ -299,7 +299,9 @@ pub fn register(p: &Process) {
                 // and the counter of `new_tid` follows that
                 tids: &*(extra.as_ptr().add(SLOTS) as *const AtomicU32),
                 // and `moves.rs`'s log that
-                moves: &*(v.Value as *const u8).add(rows + size_of::<AtomicU32>()).cast(),
+                moves: &*(v.Value as *const u8)
+                    .add(rows + size_of::<AtomicU32>())
+                    .cast(),
                 mine: AtomicU32::new(u32::MAX),
             })
         }

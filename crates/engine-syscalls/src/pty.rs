@@ -956,6 +956,8 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
         return None; // FIONBIO FIONCLEX FIOCLEX FIOASYNC: generic fd ioctls
     }
     let m = &p.mem;
+    let long = crate::tty::long_form(req);
+    let req = long.unwrap_or(req);
     Some((|| -> R<u64> {
         if matches!(
             req,
@@ -965,8 +967,15 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
         }
         match req {
             TCGETS => write_val(m, arg, &t.lock().termios)?,
+            crate::tty::TCGETA => {
+                let now = t.lock().termios;
+                crate::guest::write(m, arg, &crate::tty::short(&now))?
+            }
             TCSETS | TCSETSW | TCSETSF => {
-                let new: Termios = read_val(m, arg)?;
+                let new: Termios = match long {
+                    Some(_) => crate::tty::with_short(t.lock().termios, read_val(m, arg)?),
+                    None => read_val(m, arg)?,
+                };
                 let mut s = t.lock();
                 if req == TCSETSF {
                     s.inq.tail = s.inq.head;

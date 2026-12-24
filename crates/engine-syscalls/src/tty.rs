@@ -188,6 +188,41 @@ pub fn get() -> Termios {
     }
 }
 
+/// struct termio, the short form of struct termios: four u16 flags, c_line, c_cc[8].
+pub(crate) const TCGETA: u32 = 0x5405;
+
+/// The TCSETS* that TCSETA, TCSETAW and TCSETAF are the short forms of.
+pub(crate) fn long_form(req: u32) -> Option<u32> {
+    (0x5406..=0x5408).contains(&req).then(|| req - 4)
+}
+
+pub(crate) fn short(t: &Termios) -> [u8; 17] {
+    let mut b = [0; 17];
+    let flags = [t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag];
+    for (d, f) in b.chunks_mut(2).zip(flags) {
+        d.copy_from_slice(&(f as u16).to_le_bytes());
+    }
+    b[8] = t.c_line;
+    b[9..].copy_from_slice(&t.c_cc[..8]);
+    b
+}
+
+/// `t` with what a struct termio says; the upper halves of the flags stay.
+pub(crate) fn with_short(mut t: Termios, b: [u8; 17]) -> Termios {
+    let flags = [
+        &mut t.c_iflag,
+        &mut t.c_oflag,
+        &mut t.c_cflag,
+        &mut t.c_lflag,
+    ];
+    for (f, s) in flags.into_iter().zip(b.chunks(2)) {
+        *f = *f & !0xffff | u16::from_le_bytes([s[0], s[1]]) as u32;
+    }
+    t.c_line = b[8];
+    t.c_cc[..8].copy_from_slice(&b[9..]);
+    t
+}
+
 /// TCSETS*: store and apply to the console.
 pub fn set(t: &Termios) {
     if let Some(&p) = TERM.get() {

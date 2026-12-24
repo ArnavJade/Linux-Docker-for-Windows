@@ -719,13 +719,16 @@ impl Process {
         };
         // The guard must be gone before the walk: proc_info() (virtual /proc, /dev
         // lookups) locks `cred` again. (Shadowing a guard does not drop it.)
-        let c = {
+        let (c, uid) = {
             let g = self.cred.lock().unwrap();
-            (!g.cap(crate::perm::CAP_DAC_OVERRIDE)).then(|| g.clone())
+            let c = (!g.cap(crate::perm::CAP_DAC_OVERRIDE)).then(|| g.clone());
+            (c, g.fs_id(false))
         };
-        let search = |i: &engine_vfs::inode::Inode| match &c {
-            Some(c) => c.may(i, crate::perm::MAY_EXEC),
-            None => Ok(()),
+        use engine_vfs::inode::Inode;
+        let may = |dir: &Inode, link: Option<&Inode>| match (link, &c) {
+            (Some(l), _) => perm::may_follow(uid, dir, l),
+            (None, Some(c)) => c.may(dir, perm::MAY_EXEC),
+            (None, None) => Ok(()),
         };
         let root = match scoped {
             true => base.clone(),
@@ -733,7 +736,7 @@ impl Process {
         };
         let info = || self.proc_info();
         self.vfs
-            .resolve_as(&root, &base, path, follow, &info, &search, resolve)
+            .resolve_as(&root, &base, path, follow, &info, &may, resolve)
     }
 
     fn program(&self, node: &engine_vfs::Node, path: &[u8]) -> R<Program> {

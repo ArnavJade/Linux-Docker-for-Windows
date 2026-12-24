@@ -9,17 +9,22 @@ use engine_abi::errno::*;
 const XATTR_CREATE: u64 = 1;
 const XATTR_REPLACE: u64 = 2;
 
-/// The attribute name at `at`; one of an unknown space is no name.
+/// The attribute name at `at`.
 pub fn name(m: &engine_cpu::mem::GuestMemory, at: u64) -> R<Vec<u8>> {
     let name = cstr(m, at, 256)?;
     if name.is_empty() || name.len() > 255 {
         return Err(ERANGE);
     }
+    Ok(name)
+}
+
+/// Attributes of other spaces do not exist; said after the file has been found.
+pub fn known(name: &[u8]) -> R<()> {
     let known = [&b"user."[..], b"trusted.", b"security.", b"system."];
     if !known.iter().any(|k| name.starts_with(k)) {
         return Err(EOPNOTSUPP);
     }
-    Ok(name)
+    Ok(())
 }
 
 pub fn change(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
@@ -38,6 +43,7 @@ pub fn change(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
     };
     let variant = nr - if remove { 197 } else { 188 };
     let (comps, node) = crate::sys::xattr_node(p, variant, a[0])?;
+    known(&name)?;
     if node.layer == engine_vfs::hostfs::HOST {
         return Err(EOPNOTSUPP);
     }

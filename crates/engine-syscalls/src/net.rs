@@ -578,7 +578,10 @@ impl Sock {
             let k = n.min(buf.len());
             buf[..k].copy_from_slice(&w[..k]);
         }
-        if let Some(f) = from {
+        // a stream says who sent it only when asked (getpeername)
+        if let Some(f) = from
+            && self.ty != 1
+        {
             *f = from_win(crate::bridge::peer(
                 addr[..(alen.max(0) as usize).min(128)].to_vec(),
                 self.ty == 2,

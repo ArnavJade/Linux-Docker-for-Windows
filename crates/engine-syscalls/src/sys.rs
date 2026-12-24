@@ -743,6 +743,15 @@ impl Process {
                 write_val(&self.mem, arg, &crate::tty::get())?;
                 ok(0)
             }
+            crate::tty::TCGETA if tty => {
+                write(&self.mem, arg, &crate::tty::short(&crate::tty::get()))?;
+                ok(0)
+            }
+            r if tty && crate::tty::long_form(r).is_some() => {
+                let new = read_val(&self.mem, arg)?;
+                crate::tty::set(&crate::tty::with_short(crate::tty::get(), new));
+                ok(0)
+            }
             TCSETS | TCSETSW | TCSETSF if tty => {
                 crate::tty::set(&read_val::<Termios>(&self.mem, arg)?);
                 ok(0)
@@ -794,6 +803,11 @@ impl Process {
                 let ns = s.dgram.stamp()?;
                 let frac = ns % 1_000_000_000 / if req == 0x8906 { 1000 } else { 1 };
                 write_val(&self.mem, arg, &[ns / 1_000_000_000, frac])?;
+                ok(0)
+            }
+            // SIOCATMARK. shortcut: never at the mark, Winsock says something else
+            0x8905 if matches!(&f.kind, FileKind::Socket(s) if s.ty == 1) => {
+                write_val(&self.mem, arg, &0i32)?;
                 ok(0)
             }
             // TIOCOUTQ (SIOCOUTQ)
@@ -1607,9 +1621,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                             .collect()
                     }
                 };
-                let (rin, win) = (load(a[1])?, load(a[2])?);
+                let (rin, win, ein) = (load(a[1])?, load(a[2])?, load(a[3])?);
                 for fd in 0..nfds {
-                    for set in [&rin, &win] {
+                    for set in [&rin, &win, &ein] {
                         if set.get(fd / 64).is_some_and(|w| w >> (fd % 64) & 1 != 0) {
                             p.fd(fd as u64)?;
                         }
@@ -1620,10 +1634,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 };
                 let fds: Vec<_> = (0..nfds)
                     .map(|fd| {
-                        (
-                            fd as i32,
-                            has(&rin, fd) as u32 | (has(&win, fd) as u32) << 2,
-                        )
+                        let ev = has(&rin, fd) as u32
+                            | (has(&ein, fd) as u32) << 1
+                            | (has(&win, fd) as u32) << 2;
+                        (fd as i32, ev)
                     })
                     .filter(|(_, ev)| *ev != 0)
                     .collect();
@@ -1632,7 +1646,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                     let mut outs = Vec::new();
                     let ready = p.poll_fds(&fds, set);
                     // HUP makes a file readable, ERR both
-                    for (set, ev, bits) in [(a[1], 1, 0x19), (a[2], 4, 0xc)] {
+                    for (set, ev, bits) in [(a[1], 1, 0x19), (a[2], 4, 0xc), (a[3], 2, 2)] {
                         if set == 0 {
                             continue;
                         }
@@ -1652,11 +1666,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                             for (w, v) in out.iter().enumerate() {
                                 write_val(m, set + w as u64 * 8, v)?;
                             }
-                        }
-                    }
-                    if n > 0 && a[3] != 0 {
-                        for w in 0..words {
-                            write_val(m, a[3] + w as u64 * 8, &0u64)?;
                         }
                     }
                     Ok(n)
@@ -2932,6 +2941,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         191..=193 => {
             let name = crate::xattr::name(m, a[1])?;
             let node = xattr_node(p, nr - 191, a[0])?.1;
+            crate::xattr::known(&name)?;
             if name.starts_with(b"user.") {
                 p.may(&node.inode, crate::perm::MAY_READ)?;
             }

@@ -710,7 +710,7 @@ impl Vfs {
         follow: bool,
         pi: &dyn Fn() -> ProcInfo,
     ) -> R<Target> {
-        self.resolve_as(&[], base, path, follow, pi, &|_| Ok(()), 0)
+        self.resolve_as(&[], base, path, follow, pi, &|_, _| Ok(()), 0)
     }
 
     /// `resolve` below the chroot `root`, with a search-permission check on every
@@ -722,7 +722,7 @@ impl Vfs {
         path: &[u8],
         follow: bool,
         pi: &dyn Fn() -> ProcInfo,
-        search: &dyn Fn(&engine_vfs::inode::Inode) -> R<()>,
+        may: &dyn Fn(&engine_vfs::inode::Inode, Option<&engine_vfs::inode::Inode>) -> R<()>,
         resolve: u64,
     ) -> R<Target> {
         use engine_vfs::overlay::{
@@ -749,15 +749,10 @@ impl Vfs {
         let mut base = base.to_vec();
         let mut root = root;
         for _ in 0..8 {
-            match self.ov.resolve_as(
-                root,
-                &base,
-                &path,
-                follow,
-                &Self::is_mount,
-                search,
-                resolve,
-            )? {
+            match self
+                .ov
+                .resolve_as(root, &base, &path, follow, &Self::is_mount, may, resolve)?
+            {
                 Resolved::Found { comps, node } => return Ok(Target::Ov { comps, node }),
                 Resolved::Missing { parent, name, .. } => {
                     return Ok(Target::OvMissing { parent, name });
