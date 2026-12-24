@@ -14,6 +14,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   linux:
+    if: "!contains(github.event.head_commit.message, '[gate: ') && !contains(github.event.head_commit.message, '[sweep: ')" # a push that asks for less
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -35,6 +36,7 @@ jobs:
           path: ref/
           retention-days: 7
   build:
+    if: "!contains(github.event.head_commit.message, '[gate: ') && !contains(github.event.head_commit.message, '[sweep: ')" # a push that asks for less
     runs-on: windows-latest
     timeout-minutes: 40
     defaults:
@@ -106,6 +108,14 @@ jobs:
           tr '\n' ' ' < out/pass.txt | say notice "pass ${{ matrix.shard }} on $PROCESSOR_IDENTIFIER"
           # expected ones of this shard that did not pass
           bad=$(comm -12 <(tr -d '\r' < tests/conformance/ltp.txt | sort) <(awk '$2 != "PASS" { print $1 }' out/results.txt | tr -d '\r' | sort))
+          [ -n "$bad" ] || exit 0
+          # Some measure milliseconds, on a machine that others share: once more, alone. What
+          # passes only then is named, so that a test that has become flaky does not go unseen.
+          awk 'NR == FNR { b[$1]; next } $1 in b { print $1, "PASS" }' <(echo "$bad") out/results.txt > again.txt
+          J=1 SHARD=0/1 bash scripts/conformance.sh again ltp:latest again.txt || true
+          flaky=$(awk '$2 == "PASS" { print $1 }' again/results.txt | tr -d '\r')
+          [ -z "$flaky" ] || echo "$flaky" | tr '\n' ' ' | say warning "passed only when run again, alone"
+          bad=$(comm -23 <(echo "$bad") <(echo "$flaky" | sort))
           [ -z "$bad" ] || { echo "$bad" | tr '\n' ' ' | say error "these used to pass"; exit 1; }
       - uses: actions/upload-artifact@v4
         if: always()

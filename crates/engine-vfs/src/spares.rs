@@ -90,14 +90,39 @@ struct State {
     asked: Vec<(Vec<u8>, Instant)>,
 }
 
+/// How many more to start for `key`: together with those there are, as many as there were
+/// forks with it lately (`asked`: the key of each). Keys share the `MAX` places, and none takes
+/// that of a spare which another one is about to use: programs that fork by turns would
+/// start processes only to end each other's.
+fn wanted(key: &[u8], asked: &[&[u8]], ready: &[&[u8]], starting: &[&[u8]]) -> usize {
+    let count = |keys: &[&[u8]]| keys.iter().filter(|k| **k == key).count();
+    let keys = asked
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let want = count(asked).min((MAX / keys.max(1)).max(1));
+    let taken = starting.len() + ready.iter().filter(|k| asked.contains(k)).count();
+    let more = want.saturating_sub(count(ready) + count(starting));
+    more.min(MAX.saturating_sub(taken))
+}
+
+/// Which of `ready` has to go: the oldest that nobody asked for lately, else the oldest.
+fn victim(asked: &[&[u8]], ready: &[&[u8]]) -> usize {
+    let unused = ready.iter().position(|k| !asked.contains(k));
+    unused.unwrap_or(0)
+}
+
+fn keys<T>(list: &[(Vec<u8>, T)]) -> Vec<&[u8]> {
+    list.iter().map(|(k, _)| &k[..]).collect()
+}
+
 /// The spares of one container.
 #[derive(Default)]
 pub struct Spares(Mutex<State>);
 
 impl Spares {
-    /// A child that was started with `key`, if there is one. `more` makes others: as many
-    /// as there were forks with this key in the last second. Without `room` for them in the container's
-    /// limits there are none.
+    /// A child that was started with `key`, if there is one. `more` makes others (`wanted`).
+    /// Without `room` for them in the container's limits there are none.
     pub fn take(
         self: &Arc<Self>,
         key: &[u8],
@@ -118,11 +143,10 @@ impl Spares {
             s.ready.clear();
             return found;
         }
-        let want = s.asked.iter().filter(|(k, _)| k == key).count().min(MAX);
-        let have = s.ready.iter().filter(|(k, _)| k == key).count()
-            + s.starting.iter().filter(|k| *k == key).count();
+        let starting: Vec<_> = s.starting.iter().map(|k| &k[..]).collect();
+        let n = wanted(key, &keys(&s.asked), &keys(&s.ready), &starting);
         let more = Arc::new(more);
-        for _ in have..want {
+        for _ in 0..n {
             let (me, k, more) = (self.clone(), key.to_vec(), more.clone());
             // no thread to be had: no spare
             let t = std::thread::Builder::new().spawn(move || me.add(k, &*more));
@@ -140,8 +164,10 @@ impl Spares {
             let i = s.starting.iter().position(|k| *k == key);
             s.starting.swap_remove(i.expect("pushed under the lock"));
             s.ready.extend(c.ok().map(|c| (key, c)));
-            let extra = s.ready.len().saturating_sub(MAX);
-            s.ready.drain(..extra);
+            while s.ready.len() > MAX {
+                let i = victim(&keys(&s.asked), &keys(&s.ready));
+                s.ready.remove(i);
+            }
             if std::mem::replace(&mut s.watched, true) {
                 return;
             }
@@ -156,5 +182,27 @@ impl Spares {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_share_the_places() {
+        let (a, b): (&[u8], &[u8]) = (b"a", b"b");
+        assert_eq!(wanted(a, &[a], &[], &[]), 1);
+        assert_eq!(wanted(a, &[a; 9], &[a], &[a]), 2);
+        assert_eq!(wanted(a, &[a; 9], &[b; 4], &[]), 4); // nobody needs those
+        // two that fork by turns
+        assert_eq!(wanted(b, &[a, a, a, b], &[a; 4], &[]), 0);
+        assert_eq!(wanted(a, &[a, a, a, a, b], &[a; 3], &[]), 0);
+        assert_eq!(wanted(b, &[a, a, b, b], &[a; 2], &[]), 2);
+        // more than there are places: what is started is kept
+        let many: [&[u8]; 6] = [b"1", b"2", b"3", b"4", b"5", b"6"];
+        assert_eq!(wanted(many[5], &many, &many[..3], &[]), 1);
+        assert_eq!(wanted(many[5], &many, &many[..3], &many[3..4]), 0);
+        assert_eq!((victim(&[a], &[a, b, a]), victim(&[a], &[a, a])), (1, 0));
     }
 }

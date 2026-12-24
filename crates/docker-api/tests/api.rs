@@ -536,7 +536,13 @@ fn restart_policies_after_a_daemon_restart() {
     std::thread::sleep(Duration::from_secs(3));
     for (k, (id, want)) in ids.iter().enumerate() {
         let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
-        assert_eq!(c["State"]["Status"], *want, "container {k}");
+        let logs = format!("/containers/{id}/logs?stdout=1&stderr=1");
+        let said = demux(&d.req("GET", &logs, None).2);
+        let (n, code) = (&c["RestartCount"], &c["State"]["ExitCode"]);
+        assert_eq!(
+            c["State"]["Status"], *want,
+            "container {k}: restarts {n}, exit {code}, {said:?}"
+        );
     }
 }
 
@@ -1015,12 +1021,13 @@ fn containers_die_with_the_daemon() {
     d.req("POST", &format!("/containers/{id}/start"), None);
     let (_, c) = d.json("GET", &format!("/containers/{id}/json"), None);
     let pid = c["State"]["Pid"].as_u64().unwrap();
+    // (not tasklist: it asks WMI, which opens every process to read its memory)
     let alive = || {
-        let filter = format!("PID eq {pid}");
-        let o = Command::new("tasklist")
-            .args(["/NH", "/FI", &filter])
-            .output();
-        String::from_utf8_lossy(&o.unwrap().stdout).contains("winlinux")
+        use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let h = engine_vfs::peer::open(pid as u32, engine_vfs::peer::WAIT);
+        // SAFETY: a live handle.
+        h.is_some_and(|h| unsafe { WaitForSingleObject(h.0, 0) } == WAIT_TIMEOUT)
     };
     assert!(alive());
     d.child.kill().unwrap(); // as a crash: no chance to clean up
@@ -1102,6 +1109,23 @@ fn run_sleeper(d: &Daemon, extra: Value) -> String {
         204
     );
     id
+}
+
+/// Waits for the "up" of a script that has set its traps: before that, a signal that pid 1
+/// has no handler for is lost, on Linux as well.
+fn is_up(d: &Daemon, id: &str) {
+    let t = Instant::now();
+    loop {
+        let (_, _, b) = d.req("GET", &format!("/containers/{id}/logs?stdout=1"), None);
+        if demux(&b).0.contains("up") {
+            return;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the script does not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn unix_now() -> u64 {
@@ -1552,7 +1576,7 @@ fn networks_and_volumes() {
     assert_eq!(b["IPAM"]["Config"][0]["Subnet"], "172.17.0.0/16");
     assert_eq!(d.req("DELETE", "/networks/bridge", None).0, 403);
     assert_eq!(d.json("GET", "/networks/nosuch", None).0, 404);
-    // user network: subnet 172.18, labels, duplicate name
+    // user network: the first free subnet (another daemon may have 172.18), labels, duplicate name
     let (st, n) = d.json(
         "POST",
         "/networks/create",
@@ -1566,13 +1590,11 @@ fn networks_and_volumes() {
         409
     );
     let (_, i) = d.json("GET", &format!("/networks/{}", &nid[..12]), None);
-    assert_eq!(
-        (
-            i["IPAM"]["Config"][0]["Subnet"].as_str(),
-            i["Labels"]["a"].as_str()
-        ),
-        (Some("172.18.0.0/16"), Some("b"))
-    );
+    assert_eq!(i["Labels"]["a"], "b");
+    let subnet = i["IPAM"]["Config"][0]["Subnet"].as_str().unwrap();
+    let pool = subnet.strip_suffix(".0.0/16").unwrap();
+    let nth: u8 = pool.strip_prefix("172.").unwrap().parse().unwrap();
+    assert!((18..=31).contains(&nth) && nth != 30, "{subnet}");
     let (_, l) = d.json(
         "GET",
         "/networks?filters=%7B%22label%22%3A%5B%22a%3Db%22%5D%7D",
@@ -1586,10 +1608,11 @@ fn networks_and_volumes() {
     );
     let (_, ci) = d.json("GET", &format!("/containers/{c}/json"), None);
     let ep = &ci["NetworkSettings"]["Networks"]["wlnet1"];
-    assert_eq!(ep["IPAddress"], "172.18.0.2");
+    assert_eq!(ep["IPAddress"], format!("{pool}.0.2"));
     assert!(ep["Aliases"].as_array().unwrap().iter().any(|a| a == "web"));
     let (_, i) = d.json("GET", "/networks/wlnet1", None);
-    assert_eq!(i["Containers"][c.as_str()]["IPv4Address"], "172.18.0.2/16");
+    let cidr = format!("{pool}.0.2/16");
+    assert_eq!(i["Containers"][c.as_str()]["IPv4Address"], cidr);
     assert_eq!(d.req("DELETE", "/networks/wlnet1", None).0, 403, "in use");
     assert_eq!(
         d.req(
@@ -1603,7 +1626,7 @@ fn networks_and_volumes() {
     let (_, ci) = d.json("GET", &format!("/containers/{c}/json"), None);
     assert_eq!(
         ci["NetworkSettings"]["Networks"]["bridge"]["IPAddress"],
-        "172.18.0.2", // one address per container
+        format!("{pool}.0.2"), // one address per container
     );
     assert_eq!(
         d.req(
@@ -1919,9 +1942,9 @@ fn restart_policy_health_stop_signal() {
     // always: restarts after a crash, but `stop` ends it for good
     let id = run_sleeper(
         &d,
-        json!({"Cmd": ["sh", "-c", "trap 'exit 0' TERM; while :; do sleep 0.1; done"], "HostConfig": {"RestartPolicy": {"Name": "always"}}}),
+        json!({"Cmd": ["sh", "-c", "trap 'exit 0' TERM; echo up; while :; do sleep 0.1; done"], "HostConfig": {"RestartPolicy": {"Name": "always"}}}),
     );
-    std::thread::sleep(Duration::from_secs(1));
+    is_up(&d, &id);
     assert_eq!(
         d.req("POST", &format!("/containers/{id}/stop?t=20"), None)
             .0,
@@ -1937,9 +1960,9 @@ fn restart_policy_health_stop_signal() {
     // StopSignal from the config: SIGUSR1 handler exits 9
     let id = run_sleeper(
         &d,
-        json!({"Cmd": ["sh", "-c", "trap 'exit 9' USR1; while :; do sleep 0.1; done"], "StopSignal": "SIGUSR1"}),
+        json!({"Cmd": ["sh", "-c", "trap 'exit 9' USR1; echo up; while :; do sleep 0.1; done"], "StopSignal": "SIGUSR1"}),
     );
-    std::thread::sleep(Duration::from_secs(1));
+    is_up(&d, &id);
     assert_eq!(
         d.req("POST", &format!("/containers/{id}/stop?t=20"), None)
             .0,

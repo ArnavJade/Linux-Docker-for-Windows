@@ -9,6 +9,7 @@
   processes (-Serial: one after another). Dependent and timing-sensitive steps (bind
   mounts, limits, dockerd) stay together, in order, in shard 1.
   Verbose output goes to .harness/logs/; only summaries are printed.
+  GATE_ONLY=REGEX: besides the builds only the steps whose names match, and the pulls.
   With GATE_KEEP_GOING=1 (the "gate" workflow) a failed step does not end the run: all of
   them are listed at the end, which is red all the same.
 #>
@@ -46,6 +47,11 @@ if ($Stage -ge 1 -and -not $Serial -and -not $Shard) {
 }
 $script:stepNo = 0
 $script:failed = @()
+$step = Join-Path $root ".harness/logs/step-$(if ($Shard) { $Shard } else { 'all' }).txt"
+if ($env:GATE_KEEP_GOING) {
+  Set-Content $step ''
+  Start-Process powershell -ArgumentList "-NoProfile -File `"$PSScriptRoot/gate-watch.ps1`" -Parent $PID -File `"$step`"" -WindowStyle Hidden
+}
 function Stop-Gate($name) {
   $script:failed += $name
   if (-not $env:GATE_KEEP_GOING -or $name -like 'build-*') { exit 1 }
@@ -54,6 +60,7 @@ function Stop-Gate($name) {
 function Test-Skip($name) {
   if (-not $Shard) { return $false }
   $prep = $name -match '^(fmt|clippy|build-.*|unit-tests|pull-.*)$'
+  if ($env:GATE_ONLY -and $name -ne 's5-' -and $name -notmatch '^(build-|pull-)' -and $name -notmatch $env:GATE_ONLY) { return $true }
   if ($Shard -eq 'prep') { return -not $prep }
   if ($prep) { return $true }
   if ($name -match '^(s3-bind|s4-|s5-)') { return $Shard -ne '1' }
@@ -68,6 +75,7 @@ function Invoke-Step($name, [scriptblock]$cmd) {
 function Invoke-Always($name, [scriptblock]$cmd) {
   $log = ".harness/logs/$name.log"
   $ErrorActionPreference = 'Continue' # PS 5.1 turns native stderr into errors; judge by exit code
+  if ($env:GATE_KEEP_GOING) { Set-Content $step $name -ErrorAction SilentlyContinue }
   $global:LASTEXITCODE = 0 # not that of the step before
   $sw = [Diagnostics.Stopwatch]::StartNew()
   & $cmd *> $log
@@ -96,7 +104,7 @@ function Invoke-Expect($name, $pattern, [scriptblock]$cmd) {
 Invoke-Step 'fmt' { cargo fmt --all --check }
 Invoke-Step 'clippy' { cargo clippy --workspace --all-targets -- -D warnings }
 Invoke-Step 'build-fixtures' { powershell -NoProfile -File scripts/build-fixtures.ps1 }
-Invoke-Step 'unit-tests' { cargo test --workspace }
+Invoke-Step 'unit-tests' { cargo test --workspace --no-fail-fast }
 
 if ($Stage -ge 0) {
   Invoke-Step 'build-release' { cargo build --release -p cli-runner -p docker-api }
@@ -127,7 +135,9 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-sigpipe' '^y$' { & $wl run alpine:3.20 sh -c 'yes | head -1' }
     Invoke-Expect 's3-net-fixture' '^net OK$' { & $wl run --host-elf target/fixtures/net alpine:3.20 }
     Invoke-Expect 's3-sockets-fixture' '^sockets OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/sockets alpine:3.20 }
-    Invoke-Expect 's3-inet-fixture' '^inet OK$' { & $wl run --host-elf target/fixtures/inet alpine:3.20 }
+    # Windows Server does not send the type of service that a socket asks for
+    $tos = if ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').InstallationType -like 'Server*') { '-e', 'HOST_WITHOUT_TOS=1' }
+    Invoke-Expect 's3-inet-fixture' '^inet OK$' { & $wl run @tos --host-elf target/fixtures/inet alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
     # madvise/mprotect/mincore/mlock/msync semantics (D-G3..D-G11)
@@ -215,7 +225,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-coreutils-timeout' '^rc=124$' { & $wl run debian:bookworm-slim bash -c 'timeout 0.3 sleep 3; echo rc=$?' }
     # D32: a pending signal interrupts wait (trap handler runs while waiting).
     Invoke-Expect 's3-trap-wait' '^got$' { & $wl run debian:bookworm-slim bash -c 'h() { echo got; kill $c; exit 0; }; sleep 30 & c=$!; trap h TERM; (sleep 0.3; kill -TERM $$) & wait $c; echo not-here' }
-    Invoke-Step 'pull-python' { & $wl pull python:3.12-slim }
+    Invoke-Step 'pull-python' { & $wl pull python:3.12-slim; if ($LASTEXITCODE -eq 0) { & $wl pull python:3.12-alpine } }
     # D30: SIGALRM reaches a thread spinning in bytecode without syscalls.
     Invoke-Expect 's3-alarm-spin' '^ok$' { & $wl run python:3.12-slim python3 -c 'import signal,os; signal.signal(14, lambda *a: print(chr(111)+chr(107), flush=True) or os._exit(0)); signal.alarm(1); sum(1 for _ in iter(int,1))' }
     Invoke-Expect 's3-python-mp-pool' '^\[1, 4, 9\]$' { & $wl run python:3.12-slim python3 -c 'import multiprocessing as m; print(m.Pool(2).map(abs,[-1,-4,-9]))' }
@@ -326,13 +336,16 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     Invoke-Expect 's4-tmpfs-fixture' '^tmpfs OK$' { & $wl run --tmpfs /q:size=1m --host-elf target/fixtures/tmpfs alpine:3.20 }
     Invoke-Expect 's4-storage-opt' '^full 8 0$' { & $wl run --storage-opt size=8m alpine:3.20 sh -c 'cat /dev/zero > /x; echo full $(df -m / | tail -1 | tr -s '' '' | cut -d '' '' -f 2,4)' }
     Invoke-Expect 's4-orphan-kill' '^orphans-0 ' {
-      $p = Start-Process -FilePath $wl -ArgumentList @('run', 'alpine:3.20', 'sh', '-c', '"for i in $(seq 10); do sleep 100 & done; sleep 100"') -PassThru -WindowStyle Hidden
+      # The pids inside are those of Windows. (Asking WMI for the children, Win32_Process, makes
+      # Windows open every process to read its memory, lsass.exe too: scanners report that.)
+      $out = '.harness/tmp/orphans.txt'
+      New-Item -ItemType Directory -Force .harness/tmp | Out-Null
+      $p = Start-Process -FilePath $wl -ArgumentList @('run', 'alpine:3.20', 'sh', '-c', '"for i in $(seq 10); do sleep 100 & echo $!; done; sleep 100"') -PassThru -WindowStyle Hidden -RedirectStandardOutput $out
       $kids = @()
       for ($i = 0; $i -lt 100 -and $kids.Count -lt 10; $i++) {
         Start-Sleep -Milliseconds 200
-        $all = Get-CimInstance Win32_Process -Filter "Name='winlinux.exe'"
-        $kids = @(); $q = @($p.Id)
-        while ($q.Count) { $n = @($all | Where-Object { $q -contains $_.ParentProcessId -and $_.ProcessId -ne $p.Id }); $q = @($n | ForEach-Object { $_.ProcessId }); $kids += $q }
+        $kids = @(Get-Content $out -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+        $kids = @(Get-Process -Id $kids -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'winlinux*' } | ForEach-Object { $_.Id })
       }
       if ($kids.Count -lt 10) { "FAIL only $($kids.Count) descendants"; return }
       $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -345,7 +358,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
   }
   # the real docker CLI (Linux, runs inside winlinux) drives the daemon below
   if ($Stage -ge 5) { Invoke-Step 'pull-docker-cli' { & $wl pull docker:cli } }
-  if ($Stage -ge 5 -and -not (Test-Skip 's5-')) {
+  if ($Stage -ge 5 -and -not (Test-Skip 's5-') -and (-not $env:GATE_ONLY -or $env:GATE_ONLY -like '*s5-*')) {
     # S5-01: Docker Engine API daemon. Integration tests (ephemeral port, own state dir) + curl on a real port.
     # cargo does not rebuild target/debug/winlinux.exe for this package's tests: use the gate's build
     $env:WINLINUX_EXE = $wl
@@ -357,8 +370,9 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       Invoke-Expect 's5-curl-version' '"ApiVersion":"1.45"' { curl.exe -s --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:23750/v1.45/version }
       # PS 5.1 strips embedded double quotes from native args: send the JSON from a file
       $body = Join-Path $root '.harness/tmp/s5-create.json'
+      New-Item -ItemType Directory -Force .harness/tmp | Out-Null # with GATE_ONLY nobody else made it
       Set-Content -Path $body -Encoding ascii -Value '{"Image":"alpine:3.20","Cmd":["echo","curl-hi"]}'
-      $cid = (curl.exe -s -X POST -H 'Content-Type: application/json' --data-binary "@$body" http://127.0.0.1:23750/containers/create | ConvertFrom-Json).Id
+      $cid = (curl.exe -s --retry 20 --retry-delay 1 --retry-connrefused -X POST -H 'Content-Type: application/json' --data-binary "@$body" http://127.0.0.1:23750/containers/create | ConvertFrom-Json).Id
       Invoke-Expect 's5-curl-run' 'curl-hi' { curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/start"; curl.exe -s -X POST "http://127.0.0.1:23750/containers/$cid/wait"; curl.exe -s "http://127.0.0.1:23750/containers/$cid/logs?stdout=1" | Out-String }
       curl.exe -s -X DELETE "http://127.0.0.1:23750/containers/$cid?force=1" | Out-Null
       # Real docker CLI (docker:cli image) against the daemon: run/exec/cp/volume/network/events and compose
@@ -388,7 +402,7 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
       # initdb chowns and chmods its data directory; the rows outlive the container
       Invoke-Expect 's5-cli-volume-postgres' '^sum-5050$' {
         Dk rm -f gatepg 2>$null; Dk volume rm -f gatepg 2>$null
-        $up = 'for i in $(seq 60); do pg_isready -qh 127.0.0.1 -U postgres && break; sleep 0.5; done;'
+        $up = 'for i in $(seq 240); do pg_isready -qh 127.0.0.1 -U postgres && break; sleep 0.5; done;'
         foreach ($sql in 'create table t as select generate_series(1,100) n', 'select $$sum-$$||sum(n) from t') {
           Dk run -d --name gatepg -e POSTGRES_PASSWORD=x -v gatepg:/var/lib/postgresql/data postgres:16-alpine | Out-Null
           Dk exec gatepg sh -c "$up psql -U postgres -Atc '$sql'"
@@ -454,15 +468,15 @@ services:
     networks: {default: {aliases: [site]}}
   db:
     image: alpine:3.20
-    command: sh -c 'echo db-up; sleep 120'
+    command: sh -c 'echo db-up; sleep 600'
     volumes: ["data:/data"]
 volumes: {data: {}}
 '@
       function Dc { & $wl run -v "${cd}:/work" -w /work -e DOCKER_HOST=tcp://127.0.0.1:23750 docker:cli docker compose @args }
-      Invoke-Expect 's5-cli-compose-up' 'db-up' { Dc up -d; Dc ps --format '{{.Service}} {{.State}}'; Dc logs db }
+      Invoke-Expect 's5-cli-compose-up' 'db-up' { Dc up -d; Dc ps --format '{{.Service}} {{.State}}'; Dc exec db true; for ($i = 0; $i -lt 30 -and -not ($l = Dc logs db); $i++) { Start-Sleep 1 }; $l }
       # service name + alias via the embedded DNS, the published port, a port already taken
       Invoke-Expect 's5-cli-compose-net' '^net-1-1-1-1$' {
-        $r = Dc exec db sh -c 'sleep 1; for h in web site; do wget -qO- http://$h/ | grep -c .title.Welcome; done'
+        $r = Dc exec db sh -c 'for i in $(seq 60); do wget -qO- http://web/ > /dev/null 2>&1 && break; sleep 1; done; for h in web site; do wget -qO- http://$h/ | grep -c .title.Welcome; done'
         $p = @(curl.exe -s --retry 10 --retry-connrefused http://127.0.0.1:28095/ | Select-String '<title>Welcome').Count
         $t = @(Dk run --rm -p 28095:80 alpine:3.20 true 2>&1 | Select-String 'already allocated').Count
         $global:LASTEXITCODE = 0

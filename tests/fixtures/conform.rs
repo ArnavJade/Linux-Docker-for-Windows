@@ -330,6 +330,14 @@ fn waits() {
     assert_eq!(sc(23, &[0, 0, 0, 0, tv.as_mut_ptr() as usize]), Ok(0));
     assert_eq!(sc(270, &[0, 0, 0, 0, ts.as_mut_ptr() as usize, 0]), Ok(0));
     assert_eq!(sc(271, &[0, 0, ts.as_mut_ptr() as usize, 0, 8]), Ok(0));
+    // the size of a signal mask counts only if there is one
+    let mask = 0u64;
+    let mask = &raw const mask as usize;
+    let sized = [mask, 128];
+    let (time, sized) = (ts.as_mut_ptr() as usize, sized.as_ptr() as usize);
+    assert_eq!(sc(271, &[0, 0, time, mask, 128]), Err(EINVAL));
+    assert_eq!(sc(271, &[0, 0, time, 0, 128]), Ok(0));
+    assert_eq!(sc(270, &[0, 0, 0, 0, time, sized]), Err(EINVAL));
     assert_eq!((tv, ts), ([0, 10_000], [0, 5_000_000]));
     assert_eq!(sc(135, &[0]), Ok(0x0400_0000));
     // timer slack: 0 sets the default, and a child's default is what its parent has
@@ -608,6 +616,7 @@ fn small() {
     assert_eq!(sc(318, &[at, 8, 6]), Err(EINVAL));
     assert_eq!(sc(157, &[39, 1, 0, 0, 0]), Err(EINVAL));
     assert_eq!(sc(157, &[47, 1, 99, 0, 0]), Err(EINVAL));
+    assert_eq!(sc(157, &[35, 0, 0, 0, 0]), Err(EPERM)); // PR_SET_MM
     assert_eq!(sc(157, &[29, 1234, 0, 0, 0]), Ok(0));
     assert_eq!(sc(157, &[30, 0, 0, 0, 0]), Ok(1234));
     assert_eq!(sc(158, &[0x1011, 0]), Ok(1));
@@ -926,6 +935,26 @@ fn rare() {
     for t in [[0, 1_000_000], [0, u64::MAX]] {
         assert_eq!(sc(164, &[t.as_ptr() as usize, 0]), Err(EINVAL));
     }
+    // so it does with one that does not fit in nanoseconds
+    assert_eq!(sc(164, &[[1u64 << 40, 0].as_ptr() as usize, 0]), Err(EINVAL));
+    // setns: the descriptor before the right to do it
+    assert_eq!((sc(308, &[999, 0]), sc(308, &[f, 0])), (Err(EBADF), Err(EINVAL)));
+    let ns = open("/proc/self/ns/uts", 0).unwrap();
+    let kind = |k| sc(308, &[ns.as_raw_fd() as usize, k]);
+    assert_eq!([0, 0x400_0000, 0x2_0000].map(kind), [Err(EPERM), Err(EPERM), Err(EINVAL)]);
+    let ns = open("/proc/self/ns/user", 0).unwrap();
+    assert_eq!(sc(308, &[ns.as_raw_fd() as usize, 0]), Err(EINVAL), "our own user namespace");
+    // clock_settime: the clock and the time come first as well
+    for (clock, t) in [(1, [1, 0]), (0, [u64::MAX, 0]), (0, [0, 1_000_000_000])] {
+        assert_eq!(sc(227, &[clock, t.as_ptr() as usize]), Err(EINVAL));
+    }
+    // /dev/random knows how much it knows, and takes no orders
+    let r = open("/dev/urandom", 0).unwrap();
+    let mut left = [0u64];
+    assert_eq!(sc(16, &[r.as_raw_fd() as usize, 0x8004_5200, p(&mut left)]), Ok(0));
+    let known = std::fs::read_to_string("/proc/sys/kernel/random/entropy_avail").unwrap();
+    assert_eq!(left[0].to_string(), known.trim());
+    assert_eq!(sc(16, &[r.as_raw_fd() as usize, 0x5204, 0]), Err(1));
     // fgetxattr: the descriptor before the name's space, which nobody knows here
     let path = open("/etc/passwd", 0o10000000).unwrap();
     let name = c"tkey".as_ptr() as usize;

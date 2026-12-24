@@ -17,7 +17,7 @@ use crate::gate::{Gate, GateGuard};
 use crate::quota::Quota;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering::SeqCst;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const INODES: TableDefinition<u64, &[u8]> = TableDefinition::new("inodes");
 /// (parent ino, raw name bytes) -> child ino; WHITEOUT marks an overlay tombstone.
@@ -34,6 +34,8 @@ pub(crate) fn dberr(e: impl std::error::Error + Send + Sync + 'static) -> io::Er
 
 enum Db {
     Ro(ReadOnlyDatabase),
+    /// An image layer, opened when it is first read.
+    Later(PathBuf, OnceLock<ReadOnlyDatabase>),
     Rw(Database),
     /// Only while the layer is dropped.
     Closed,
@@ -96,6 +98,16 @@ fn open_db(
     crate::sandbox::open_in(dir, name.as_ref(), options, !scratch)
 }
 
+/// Was the process killed that made this database? redb writes the magic number last, when all
+/// else is on the disk, and refuses a file without it: the container would never start again.
+/// Nothing can have been stored in it yet. (Other wrong contents stay an error.)
+fn unfinished(db: &std::fs::File) -> io::Result<bool> {
+    use std::os::windows::fs::FileExt;
+    let mut magic = [0; 9];
+    let n = db.seek_read(&mut magic, 0)?;
+    Ok(n > 0 && magic == [0; 9])
+}
+
 fn quota_of(db: &Path, files: Option<&PathBuf>) -> io::Result<Option<Arc<Quota>>> {
     let (Some(dir), Some(files)) = (db.parent(), files) else {
         return Ok(None);
@@ -105,13 +117,36 @@ fn quota_of(db: &Path, files: Option<&PathBuf>) -> io::Result<Option<Arc<Quota>>
 
 impl Layer {
     pub fn open_ro(path: &Path) -> io::Result<Layer> {
-        Ok(Layer {
-            db: Db::Ro(ReadOnlyDatabase::open(path).map_err(dberr)?),
+        let l = Self::open_later(path);
+        l.open()?;
+        Ok(l)
+    }
+
+    /// `open_ro` that opens the file when it is needed; what then goes wrong is the error of
+    /// that call, and the next one tries again.
+    pub fn open_later(path: &Path) -> Layer {
+        Layer {
+            db: Db::Later(path.to_path_buf(), OnceLock::new()),
             upper_dir: None,
             gate: None, // immutable: no writer to exclude
             quota: None,
             cache: Default::default(),
-        })
+        }
+    }
+
+    /// Opens a layer of `open_later`, if it is not open yet.
+    pub(crate) fn open(&self) -> io::Result<()> {
+        if let Db::Later(path, db) = &self.db
+            && db.get().is_none()
+        {
+            // a second thread may do the same now: the file is only read, and one of the two goes
+            // (a layer that is not there is not "no such file" for the one who looks for a file)
+            let file = std::fs::File::open(path).map_err(dberr)?;
+            let file = Unchanging(FileBackend::new(file));
+            let new = Builder::new().open_read_only_with_backend(file);
+            let _ = db.set(new.map_err(dberr)?);
+        }
+        Ok(())
     }
 
     /// Opens a layer that others may be writing to, for reading.
@@ -160,6 +195,9 @@ impl Layer {
                 let rw = std::fs::OpenOptions::new().read(true).write(true).clone();
                 open_db(path, &rw, scratch)?
             };
+            if unfinished(&file)? {
+                file.set_len(0)?;
+            }
             b.create_with_backend(WriteThrough(FileBackend::new(file)))
         } else {
             b.create(path) // image import: one big commit, synced once
@@ -196,8 +234,10 @@ impl Layer {
     }
 
     fn rtx(&self) -> io::Result<ReadTransaction> {
+        self.open()?;
         match &self.db {
             Db::Ro(d) => d.begin_read(),
+            Db::Later(_, d) => d.get().expect("just opened").begin_read(),
             Db::Rw(d) => d.begin_read(),
             Db::Closed => unreachable!(),
         }
@@ -214,7 +254,7 @@ impl Layer {
     ) -> io::Result<T> {
         let commits = self.gate.as_ref().map(Gate::commits);
         // a writable layer without a gate is one that is being imported
-        let cached = commits.is_some() || matches!(self.db, Db::Ro(_));
+        let cached = commits.is_some() || matches!(self.db, Db::Ro(_) | Db::Later(..));
         let n = commits.map_or(0, |c| c.load(SeqCst));
         if cached && n.is_multiple_of(2) {
             let c = self.cache.lock().unwrap();
@@ -462,6 +502,51 @@ impl redb::StorageBackend for WriteThrough {
     }
     fn query_lock_range(&self, s: Bd, e: Bd) -> B<bool> {
         self.0.query_lock_range(s, e)
+    }
+}
+
+/// The file of an image layer. Nobody ever writes to it (it is made under another name), so
+/// nobody has to be kept out. redb's locks did that all the same: a process that `docker
+/// pause` froze while it had one stopped every container with a layer of that image.
+#[derive(Debug)]
+struct Unchanging(FileBackend);
+
+impl redb::StorageBackend for Unchanging {
+    fn len(&self) -> B<u64> {
+        self.0.len()
+    }
+    fn read(&self, offset: u64, out: &mut [u8]) -> B<()> {
+        self.0.read(offset, out)
+    }
+    fn set_len(&self, _: u64) -> B<()> {
+        Err(redb::BackendError::Unsupported)
+    }
+    fn sync_data(&self) -> B<()> {
+        Ok(())
+    }
+    fn write(&self, _: u64, _: &[u8]) -> B<()> {
+        Err(redb::BackendError::Unsupported)
+    }
+    fn close(&self) -> B<()> {
+        self.0.close()
+    }
+    fn try_lock_range(&self, _: Bd, _: Bd) -> B<bool> {
+        Ok(true)
+    }
+    fn try_lock_shared_range(&self, _: Bd, _: Bd) -> B<bool> {
+        Ok(true)
+    }
+    fn lock_range(&self, _: Bd, _: Bd) -> B<()> {
+        Ok(())
+    }
+    fn lock_shared_range(&self, _: Bd, _: Bd) -> B<()> {
+        Ok(())
+    }
+    fn unlock_range(&self, _: Bd, _: Bd) -> B<()> {
+        Ok(())
+    }
+    fn query_lock_range(&self, _: Bd, _: Bd) -> B<bool> {
+        Ok(false)
     }
 }
 

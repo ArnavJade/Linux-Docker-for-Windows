@@ -62,11 +62,12 @@ fn peek(pid: i32, at: usize) -> u64 {
     v
 }
 
+#[track_caller]
 fn wait(pid: i32) -> (i32, i32) {
     let mut st = 0;
     // SAFETY: valid pointer.
     let p = unsafe { waitpid(pid, &mut st, WALL) };
-    assert!(p > 0, "wait for {pid}");
+    assert!(p > 0, "wait for {pid}: {}", std::io::Error::last_os_error());
     (p, st)
 }
 
@@ -438,13 +439,26 @@ extern "C" fn getpid_plus(x: i64) -> i64 {
 /// A tracer that ends leaves its tracees alone, or takes them with it (EXITKILL).
 fn orphans() {
     for (options, ends) in [(0usize, 0), (1 << 20, 9)] {
+        let ms = std::time::Duration::from_millis;
         let pid = child(|| {
-            std::thread::sleep(std::time::Duration::from_millis(700));
+            // where Yama (ptrace_scope 1) lets only ancestors trace: anybody may trace this one
+            // SAFETY: prctl with numbers only; EINVAL without Yama.
+            unsafe { syscall(157, 0x59616d61i64, -1i64, 0i64, 0i64, 0i64) };
+            // long enough for a slow machine, where the tracer is to end it
+            std::thread::sleep(ms(if options == 0 { 700 } else { 30_000 }));
             0
         });
         let tracer = child(|| {
-            pt(SEIZE, pid, 0, options).unwrap();
-            0
+            for _ in 0..30 {
+                match pt(SEIZE, pid, 0, options) {
+                    Err(1) => std::thread::sleep(ms(10)), // it has not said so yet
+                    r => {
+                        r.unwrap();
+                        return 0;
+                    }
+                }
+            }
+            1
         });
         assert_eq!(wait(tracer), (tracer, 0));
         assert_eq!(wait(pid), (pid, ends));

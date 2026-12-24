@@ -91,8 +91,7 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
         let code = start(store, &b.launcher, &id, &r.env).and_then(wait);
         // from here on the watcher does not touch the job
         *done.lock().unwrap() = true;
-        // SAFETY: a job handle we own; ends what init left behind (docker semantics).
-        unsafe { TerminateJobObject(kill.0, 137) };
+        b.launcher.end(137); // what init left behind (docker semantics)
         code
     })();
     drop(owner); // the unshared lock file would block the delete
@@ -366,7 +365,7 @@ mod tests {
             }],
             settings: "7".into(),
             net: Vec::new,
-            plan: |_, _, _| Some(b"plan".to_vec()),
+            plan: |_, _, _, _, _| Some(b"plan".to_vec()),
             spares: Default::default(),
             kept: Default::default(),
         };
@@ -394,6 +393,8 @@ mod tests {
         let query = open_job(&job, JOB_OBJECT_QUERY).unwrap();
         assert_eq!(sandbox::volumes_of(&query).unwrap(), sids); // what `exec` gives its process
         let code = wait(p.process).unwrap();
+        b.launcher.end(0);
+        assert!(b.launcher.spawn(args, &env, std, &[]).is_err());
         std::fs::remove_dir_all(&base).unwrap();
         assert_eq!(code, 0, "see the output of the probe above");
     }
@@ -418,8 +419,8 @@ mod tests {
         std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
         // a request larger than a pipe's buffer; one that lies about its length
         let code = vec![0x90; 5 << 20];
-        assert_eq!(broker::plan(&[], &code, &[]).unwrap(), b"plan");
-        assert_eq!(broker::plan(&[], &[], &[1; 48]), None, "no such blob");
+        assert_eq!(broker::plan(&[], &code, &[], &[]).unwrap(), b"plan");
+        assert_eq!(broker::plan(&[], &[], &[1; 48], &[]), None, "no such blob");
         let mut liar = std::fs::File::options();
         let liar = liar.read(true).write(true);
         let mut liar = liar.open(r"\\.\pipe\winlinux-broker-box1").unwrap();

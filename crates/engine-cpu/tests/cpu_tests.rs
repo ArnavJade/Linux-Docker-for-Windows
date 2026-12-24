@@ -30,7 +30,7 @@ fn code(
     f(&mut a).unwrap();
     let bytes = a.assemble(addr).unwrap();
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len()) };
-    let st = rewrite_region(m, addr, bytes.len() as u64).unwrap();
+    let st = rewrite_region(m, addr, bytes.len() as u64, &[(0, bytes.len() as u32)]).unwrap();
     m.protect(addr, 0x10000, PROT_READ | PROT_EXEC).unwrap();
     (addr, st)
 }
@@ -333,6 +333,12 @@ fn interrupt_never_stops_inside_fs_stub() {
         Ok(())
     });
     assert_eq!(st.fs_patched, 1);
+    // next to busy programs both threads would get a turn only a few times a second
+    // SAFETY: the pseudo handle of this process.
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    }
     let mut t = thread(entry);
     t.regs.fs_base = tls;
     let tp = &mut *t as *mut ThreadCtx as usize;
@@ -343,7 +349,9 @@ fn interrupt_never_stops_inside_fs_stub() {
         while !d2.load(std::sync::atomic::Ordering::Relaxed) {
             // SAFETY: `me` runs `tp` until `done`; the test joins before dropping it.
             let _ = unsafe { engine_cpu::cpu::interrupt(me as _, tp as *mut ThreadCtx) };
-            std::thread::yield_now();
+            // As those who send signals. Without it the thread is often suspended again before
+            // it has run at all: a few stops a second on a busy machine.
+            std::thread::sleep(std::time::Duration::from_micros(100));
         }
     });
     let disp = engine_cpu::cpu::scratch_slot_disp() as u64;

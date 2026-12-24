@@ -282,15 +282,14 @@ impl GuestMemory {
         (m.locked(), m.lock_new)
     }
 
-    /// Touches every page of [lo, hi) that can be read, so that it is in memory.
+    /// Touches the pages of [lo, hi), so that they are in memory. As on Linux, a mapping is
+    /// left at the first that cannot be read: etcd maps 10 GB of a file of 16 KB.
     pub fn populate(&self, lo: u64, hi: u64) {
         let mut m = self.inner.lock().unwrap();
         let _ = m.touch(lo, hi);
         for (_, a, b, v) in m.pieces(lo, hi) {
             if v.page_prot() != PROT_NONE {
-                (a..b).step_by(PAGE as usize).for_each(|p| {
-                    readable(p);
-                });
+                (a..b).step_by(PAGE as usize).all(readable);
             }
         }
     }

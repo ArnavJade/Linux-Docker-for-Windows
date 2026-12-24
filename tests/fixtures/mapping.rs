@@ -458,9 +458,37 @@ fn behind_the_file() {
     let b = sys(9, [0, 10, R, PRIVATE, fd as i64, 0]);
     assert_eq!(get(b + 4000), 7);
     assert_eq!((munmap(a, 6), munmap(b, 1)), (0, 0));
+    // etcd's database: MAP_POPULATE goes only as far as the file does, which then grows
+    let big = 10 << 18;
+    let since = std::time::Instant::now();
+    let a = mmap(0, big, R, SHARED | 0x8000, fd, 0);
+    assert!(a > 0 && since.elapsed().as_secs() < 5, "{a} {:?}", since.elapsed());
+    assert_eq!((madvise(a, big, 1), get(a), get(a + 3 * PG)), (0, 7, 8));
+    f.write_all_at(&[6; PG as usize], 50 * PG as u64).unwrap();
+    assert_eq!((get(a + 50 * PG), munmap(a, big)), (6, 0));
+}
+
+/// pkey_alloc says ENOSPC without the CPU's keys, not ENOSYS; key -1 is mprotect.
+fn pkeys() {
+    unsafe extern "C" {
+        fn syscall(nr: i64, ...) -> i64;
+    }
+    let errno = || std::io::Error::last_os_error().raw_os_error().unwrap();
+    // SAFETY: plain calls; the page is our own.
+    unsafe {
+        let key = syscall(330, 0u64, 0u64);
+        assert!(key > 0 || errno() == 28, "pkey_alloc: {key}, errno {}", errno());
+        assert!(syscall(330, 1u64, 0u64) == -1 && errno() == 22);
+        assert!(syscall(331, 77u64) == -1 && errno() == 22);
+        let page = syscall(9, 0u64, 4096u64, 0u64, 0x22u64, -1i64, 0u64);
+        assert!(page > 0);
+        assert_eq!(syscall(329, page, 4096u64, 3u64, -1i64), 0);
+        *(page as *mut u8) = 1;
+    }
 }
 
 fn main() {
+    pkeys();
     behind_the_file();
     hints();
     huge();

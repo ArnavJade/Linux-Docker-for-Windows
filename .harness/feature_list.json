@@ -515,7 +515,7 @@
    "verify_commands": [],
    "passes": false,
    "verified_commit": null,
-   "notes": "LTP 812 of 967, gVisor 7200 cases pass, 2404 fail (67cd97f); HANDOFF 10, 11"
+   "notes": "LTP 916 of 967 and gate ALL GREEN at 078bf66, 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a); sweep of 149 images in CI (40b7b2a: 135 of 148); 7b0abb8 broke 58 (F137), fixed; the causes of all 13 are known and fixed (F134-F139); 109 images recorded on Linux (D166); next: docs/FASTER.md; HANDOFF 9, 10"
   }
  ]
 }

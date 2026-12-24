@@ -1,0 +1,132 @@
+//! `--strace`: a line for each system call, made so that `scripts/diverge.py` can lay it beside
+//! a recording from Linux (`strace -X raw -y`): `[strace PID TID] name(arguments) = result`.
+use crate::{Flow, Process, R, guest};
+use std::fmt::Write;
+
+/// Text that an argument points at is cut here.
+const MAX: usize = 200;
+
+/// Which arguments are paths.
+fn paths(nr: u64) -> &'static [usize] {
+    match nr {
+        // open stat lstat access execve truncate chdir mkdir rmdir creat unlink readlink chmod
+        // chown lchown utime mknod statfs chroot umount2, xattrs by path, utimes, inotify's rm
+        2 | 4 | 6 | 21 | 59 | 76 | 80 | 83..=85 | 87 | 89 | 90 | 92 | 94 => &[0],
+        132 | 133 | 137 | 161 | 166 | 235 => &[0],
+        188 | 189 | 191 | 192 | 197 | 198 => &[0, 1],
+        190 | 193 | 199 => &[1],
+        194 | 195 => &[0],
+        // rename link symlink mount pivot_root
+        82 | 86 | 88 | 155 | 165 => &[0, 1],
+        // inotify_add_watch openat mkdirat mknodat fchownat futimesat newfstatat unlinkat
+        // readlinkat fchmodat faccessat utimensat name_to_handle_at execveat statx openat2
+        // faccessat2 fchmodat2
+        254 | 257..=263 | 267..=269 | 280 | 303 | 322 | 332 | 437 | 439 | 452 => &[1],
+        // renameat linkat symlinkat renameat2
+        264 | 265 | 316 => &[1, 3],
+        266 => &[0, 2],
+        319 => &[0], // memfd_create
+        _ => &[],
+    }
+}
+
+/// Is the first argument a file descriptor (or a directory's)?
+fn has_fd(nr: u64) -> bool {
+    matches!(nr,
+        0 | 1 | 3 | 5 | 8 | 16..=20 | 32 | 33 | 40 | 42..=52 | 54 | 55 | 72..=75 | 77 | 78 | 81
+        | 91 | 93 | 138 | 187 | 190 | 193 | 196 | 199 | 217 | 221 | 232 | 233 | 254 | 257..=265
+        | 267..=269 | 275..=277 | 280 | 281 | 285..=288 | 292 | 295 | 296 | 299 | 306 | 307 | 322
+        | 326..=328 | 332 | 437 | 439 | 452)
+}
+
+/// How many arguments are of interest.
+fn count(nr: u64) -> usize {
+    match nr {
+        12 | 3 | 32 | 57 | 58 | 60 | 231 | 80 | 84 | 87 | 95 => 1,
+        15 | 24 | 34 | 39 | 102 | 104 | 107 | 108 | 110 | 111 | 112 | 186 => 0,
+        5 | 4 | 6 | 11 | 21 | 22 | 33 | 82 | 83 | 86 | 88 | 90 | 91 => 2,
+        0 | 1 | 2 | 7 | 8 | 10 | 16 | 42 | 43 | 49 | 59 | 72 | 92 | 93 | 217 => 3,
+        9 | 44 | 45 | 56 | 202 | 232 | 270 | 271 | 281 => 6,
+        _ => 5,
+    }
+}
+
+fn quoted(p: &Process, at: u64) -> Option<String> {
+    let mut b = guest::cstr(&p.mem, at, 4096).ok()?;
+    let more = b.len() > MAX;
+    b.truncate(MAX);
+    let mut s = String::from("\"");
+    for c in b {
+        match c {
+            b'"' | b'\\' => s.extend(['\\', c as char]),
+            0x20..=0x7e => s.push(c as char),
+            _ => _ = write!(s, "\\{c:o}"),
+        }
+    }
+    s.push_str(if more { "\"..." } else { "\"" });
+    Some(s)
+}
+
+/// May this process trace another call? `WINLINUX_STRACE_MAX`: so many each, for programs that
+/// poll without end.
+pub fn wanted() -> bool {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static MAX: OnceLock<u64> = OnceLock::new();
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    let max = MAX.get_or_init(|| {
+        let v = std::env::var("WINLINUX_STRACE_MAX").ok();
+        v.and_then(|v| v.parse().ok()).unwrap_or(u64::MAX)
+    });
+    DONE.fetch_add(1, Relaxed) < *max
+}
+
+/// The call as text. To be made before it runs: execve replaces the memory, close the descriptor.
+pub fn call(p: &Process, nr: u64, a: &[u64; 6]) -> String {
+    let mut s = format!("{}(", engine_abi::sysno::name(nr).unwrap_or("?"));
+    for (i, v) in a.iter().enumerate().take(count(nr)) {
+        s.push_str(if i > 0 { ", " } else { "" });
+        if paths(nr).contains(&i)
+            && let Some(q) = quoted(p, *v)
+        {
+            s.push_str(&q);
+        } else if i == 0 && has_fd(nr) {
+            _ = write!(s, "{}", *v as i32);
+            // `try_lock`: a line of a trace is no reason to wait for another thread
+            let f = p.fds.try_lock().ok().and_then(|t| t.get(*v as i32).ok());
+            if let Some(f) = f {
+                let name = p.file_path(&f);
+                _ = write!(s, "<{}>", String::from_utf8_lossy(&name));
+            }
+        } else {
+            _ = write!(s, "{v:#x}");
+        }
+    }
+    s.push(')');
+    s
+}
+
+/// One write for each line: else those of several processes mix.
+pub fn line(p: &Process, text: &str) {
+    line_of(p, crate::current_tid(), text);
+}
+
+pub fn line_of(p: &Process, tid: u32, text: &str) {
+    let line = format!("[strace {} {tid}] {text}\n", p.pid);
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+}
+
+pub fn result(r: &R<Flow>) -> String {
+    match r {
+        Ok(Flow::Ret(v)) if (*v as i64) < 0 && *v as i64 > -4096 => format!("-{}", -(*v as i64)),
+        Ok(Flow::Ret(v)) if *v < 1 << 31 => v.to_string(),
+        Ok(Flow::Ret(v)) => format!("{v:#x}"),
+        Ok(Flow::Exit(c)) => format!("exit {c}"),
+        Ok(Flow::ThreadExit(c)) => format!("thread exit {c}"),
+        Ok(Flow::Killed(s)) => format!("killed by signal {s}"),
+        Ok(Flow::Exec(_)) => "0 (exec)".into(),
+        Ok(Flow::Resume) => "(sigreturn)".into(),
+        Ok(Flow::Restart(n)) => format!("(sigreturn, restart syscall {n})"),
+        Err(e) => format!("-{e}"),
+    }
+}

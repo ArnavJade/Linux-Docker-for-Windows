@@ -1,6 +1,7 @@
 name: linux-reference
 on:
   push:
+    paths: ["tests/fixtures/**", "scripts/build-fixtures.ps1", ".github/workflows/linux-reference.yml"]
   workflow_dispatch:
 permissions:
   contents: read

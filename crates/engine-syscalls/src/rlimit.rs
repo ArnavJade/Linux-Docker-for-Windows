@@ -44,7 +44,7 @@ pub const DEFAULTS: [Rlimit; NLIMITS] = [
     l(INF, INF),         // CORE
     l(INF, INF),         // RSS
     l(INF, INF),         // NPROC
-    l(NR_OPEN, NR_OPEN), // NOFILE
+    l(1024, 512 << 10),  // NOFILE: Docker's of today; older ones gave NR_OPEN
     l(8 << 20, 8 << 20), // MEMLOCK
     l(INF, INF),         // AS
     l(INF, INF),         // LOCKS

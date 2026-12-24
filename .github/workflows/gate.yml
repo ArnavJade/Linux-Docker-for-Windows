@@ -5,15 +5,18 @@ name: gate
 on:
   push:
     branches: [main, "claude/**"]
-    paths: ["crates/**", "Cargo.lock", "tests/fixtures/**", "scripts/init.ps1", ".github/workflows/gate.yml"]
+    paths: ["crates/**", "Cargo.lock", "tests/fixtures/**", "scripts/init.ps1", "scripts/gate-watch.ps1", ".github/workflows/gate.yml"]
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: gate-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   gate:
+    # "[sweep: NAMES]" asks for a few images only, unless steps of the gate are named as well
+    if: "!contains(github.event.head_commit.message, '[sweep: ') || contains(github.event.head_commit.message, '[gate: ')"
     runs-on: windows-latest
     timeout-minutes: 120
     env:
@@ -35,24 +38,33 @@ jobs:
         id: gate
         timeout-minutes: 90
         shell: powershell
-        run: powershell -NoProfile -File scripts/init.ps1 -Stage 6 | Tee-Object gate.txt; exit $LASTEXITCODE
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          # "[gate: REGEX]" in the message of the last commit: only the steps that match
+          if ($env:MESSAGE -match '\[gate: ([^\]]+)\]') { $env:GATE_ONLY = $Matches[1] }
+          powershell -NoProfile -File scripts/init.ps1 -Stage 6 | Tee-Object gate.txt; exit $LASTEXITCODE
       - name: Failures
         if: always() && steps.gate.outcome != 'success'
         shell: bash
         run: |
+          set +e # a grep that finds nothing must not end this
           # Annotations can be read through the API without a login; logs cannot.
           say() { # LEVEL TITLE, text on stdin
             echo "::$1 title=$2::$(sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"
           }
           iconv -f UTF-16 -t UTF-8 gate.txt > g.txt 2> /dev/null || cp gate.txt g.txt
-          sort -u g.txt .harness/logs/shard-*.txt 2> /dev/null | tr -d '\r\000' > all.txt
-          grep '^FAIL' all.txt | cut -c1-150 | say error failed
+          # (cat goes on without a file that is not there, sort does not)
+          cat g.txt .harness/logs/shard-*.txt .harness/logs/step-*.hangs 2> /dev/null | tr -d '\r\000' | sort -u > all.txt
+          { grep '^FAIL' all.txt; cat .harness/logs/step-*.hangs | tr -d '\r'; } 2> /dev/null | cut -c1-150 | head -c 3800 | say error failed
+          # where each part of the gate was when it ended
+          tail -n 2 .harness/logs/shard-*.txt | tr -d '\r\000' | say notice "last steps"
           # the end of each log of a failed step (PowerShell writes UTF-16)
-          mkdir -p why; for n in $(sed -n 's/^FAIL \([^ ]*\) .*/\1/p' all.txt | sort -u); do
+          mkdir -p why; for n in $(sed -n 's/^\(FAIL\|HANG\) \([^ ]*\) .*/\2/p' all.txt | sort -u); do
             l=.harness/logs/$n.log; [ -e "$l" ] || continue
             iconv -f UTF-16 -t UTF-8 "$l" > l.txt 2> /dev/null || cp "$l" l.txt
             echo "## $n"
-            tr -d '\r\000' < l.txt | grep -E '^(error|test .*FAILED|failures:)|panicked|assert|winlinux:' -A2 | cut -c1-250 | head -24
+            tr -d '\r\000' < l.txt | grep -E '^(error|test .*FAILED|failures:)|panicked|assert|winlinux:' -A2 | cut -c1-250 | head -40 || true
             echo "  ..."; tr -d '\r\000' < l.txt | tail -5 | cut -c1-250
           done > why.txt
           split -C 3600 -d why.txt why/
@@ -60,6 +72,24 @@ jobs:
             [ $i -lt 18 ] || break
             say $(echo notice warning | cut -d' ' -f$((i / 9 + 1))) "why $(basename $f)" < $f; i=$((i + 1))
           done
+      # for comparison: the last build before session 15 (its run keeps it until 2026-12-31)
+      - uses: actions/download-artifact@v4
+        if: always()
+        continue-on-error: true
+        with:
+          name: winlinux
+          path: old
+          run-id: 51533863683
+          github-token: ${{ github.token }}
+      - name: Speed
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          old=old/winlinux.exe; [ -e $old ] || old=
+          bash scripts/bench.sh $old target/release/winlinux.exe 2> bench.err > bench.txt || true
+          echo "::notice title=microseconds::$(cat bench.txt <(tail -3 bench.err) | tr -d '\r' | awk '{printf "%s%%0A", $0}')"
       - name: Who opened lsass.exe
         if: always()
         shell: pwsh
@@ -68,14 +98,21 @@ jobs:
           Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4656, 4663 } -ErrorAction SilentlyContinue | ForEach-Object {
             $d = @{}; ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $d[$_.Name] = $_.'#text' }
             if ($d.ObjectName -notlike '*lsass.exe') { return }
-            $who = Split-Path -Leaf $d.ProcessName
+            $who = $d.ProcessName -replace '.*\\([^\\]+\\[^\\]+)$', '$1'
             $n["$who $($d.AccessMask)"]++
-            if ($d.ProcessName -match 'winlinux|\\target\\') { $ours += $who }
+            if ($d.ProcessName -match 'winlinux|\\target\\' -and $d.ProcessName -notlike '*\old\*') { $ours += $who }
           }
           $text = ($n.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join '%0A'
           $first = (Get-WinEvent -LogName Security -Oldest -MaxEvents 1).TimeCreated
           Write-Host "::notice title=opened lsass.exe since $first::$text%0A(nobody else)"
           if ($ours) { Write-Host "::error title=we opened lsass.exe::$($ours | Sort-Object -Unique)"; exit 1 }
+      # what programs that steal passwords from memory call (D161)
+      - name: Our programs cannot read the memory of others
+        if: always() && steps.gate.outcome != 'skipped'
+        shell: bash
+        run: |
+          bad=$(grep -aoE '(Read|Write)ProcessMemory|Nt(Read|Write)VirtualMemory|MiniDumpWriteDump|CreateRemoteThread|SeDebugPrivilege' target/release/*.exe | sort -u || true)
+          [ -z "$bad" ] || { echo "::error title=calls to other processes' memory::${bad//$'\n'/%0A}"; exit 1; }
       - name: Microsoft Defender on our programs
         if: always()
         continue-on-error: true

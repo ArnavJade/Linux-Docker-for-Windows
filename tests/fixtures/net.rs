@@ -58,6 +58,26 @@ fn main() {
     let (n, from) = u2.recv_from(&mut ub).unwrap();
     assert_eq!((&ub[..n], from), (&b"dgram"[..], u1.local_addr().unwrap()));
 
+    // a sender on 0.0.0.0 is seen as 127.0.0.1 there, not as the host (unbound answers only
+    // 127.0.0.0/8), and gets the answer
+    for connects in [false, true] {
+        let u3 = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let (port, to) = (u3.local_addr().unwrap().port(), u2.local_addr().unwrap());
+        if connects {
+            u3.connect(to).unwrap();
+            assert_eq!(u3.local_addr().unwrap(), SocketAddr::from(([127, 0, 0, 1], port)));
+            u3.send(b"ask").unwrap();
+        } else {
+            u3.send_to(b"ask", to).unwrap();
+        }
+        let (n, from) = u2.recv_from(&mut ub).unwrap();
+        assert_eq!((&ub[..n], from), (&b"ask"[..], SocketAddr::from(([127, 0, 0, 1], port))));
+        u2.send_to(b"answer", from).unwrap();
+        u3.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        let (n, from) = u3.recv_from(&mut ub).unwrap();
+        assert_eq!((&ub[..n], from), (&b"answer"[..], to));
+    }
+
     // IPv6 listener is dual-stack like Linux (v6only=0): an IPv4 client reaches it
     if let Ok(l6) = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)) {
         let port = l6.local_addr().unwrap().port();

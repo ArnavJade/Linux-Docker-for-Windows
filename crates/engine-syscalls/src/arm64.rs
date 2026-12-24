@@ -120,15 +120,12 @@ fn stat(s: &Stat) -> [u64; 16] {
 fn answer(p: &Process, x: u64, a: &[u64; 6], r: R<u64>) -> Flow {
     let v = r.unwrap_or_else(|e| -(e as i64) as u64);
     if p.strace {
-        eprintln!(
-            "[strace {}] {}({:#x}, {:#x}, {:#x}, {:#x}) = {v:#x} (arm64)",
-            crate::current_tid(),
+        let t = format!(
+            "{}({:#x?}) = {v:#x} (arm64)",
             sysno::name(x).unwrap_or("?"),
-            a[0],
-            a[1],
-            a[2],
-            a[3]
+            &a[..4]
         );
+        crate::strace::line(p, &t.replace('\n', ""));
     }
     Flow::Ret(v)
 }

@@ -19,52 +19,41 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
+/// The seconds that the clock can be set to: what fits in nanoseconds, less 30 years.
+const SETTABLE: std::ops::Range<i64> = 0..i64::MAX / 1_000_000_000 - 30 * 365 * 24 * 3600;
 const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
 
 pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> Flow {
-    // Calls that may block: also log the entry so a hang shows where each thread sits.
-    if p.strace
+    let text = (p.strace && crate::strace::wanted()).then(|| crate::strace::call(p, nr, &a));
+    if let Some(t) = &text
         && matches!(
             nr,
-            0 | 7 | 23 | 35 | 43 | 45 | 46 | 47 | 61 | 202 | 230 | 232 | 270 | 271 | 281 | 288
+            0 | 7
+                | 23
+                | 35
+                | 43
+                | 45
+                | 46
+                | 47
+                | 61
+                | 202
+                | 230
+                | 232
+                | 247
+                | 270
+                | 271
+                | 281
+                | 288
         )
     {
-        let line = format!(
-            "[strace {}] {}({:#x}, {:#x}, {:#x}, {:#x}) ...\n",
-            crate::current_tid(),
-            engine_abi::sysno::name(nr).unwrap_or("?"),
-            a[0],
-            a[1],
-            a[2],
-            a[3]
-        );
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        // Calls that may block: also log the entry so a hang shows where each thread sits.
+        crate::strace::line(p, &format!("{t} ..."));
     }
     let r = call(p, ctx, nr, a);
     edges(p, nr, &a, &r);
-    if p.strace {
-        let name = engine_abi::sysno::name(nr).unwrap_or("?");
-        let ret = match &r {
-            Ok(Flow::Ret(v)) => format!("{:#x}", v),
-            Ok(Flow::Exit(c)) => format!("exit {c}"),
-            Ok(Flow::ThreadExit(c)) => format!("thread exit {c}"),
-            Ok(Flow::Killed(s)) => format!("killed by signal {s}"),
-            Ok(Flow::Exec(_)) => "0 (exec)".into(),
-            Ok(Flow::Resume) => "(sigreturn)".into(),
-            Ok(Flow::Restart(n)) => format!("(sigreturn, restart syscall {n})"),
-            Err(e) => format!("-{e} ({})", errno_name(*e)),
-        };
-        // One write per line: eprintln! issues several writes, which interleave across processes.
-        let line = format!(
-            "[strace {}] {name}({:#x}, {:#x}, {:#x}, {:#x}) = {ret}\n",
-            crate::current_tid(),
-            a[0],
-            a[1],
-            a[2],
-            a[3]
-        );
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    if let Some(t) = &text {
+        crate::strace::line(p, &format!("{t} = {}", crate::strace::result(&r)));
     }
     match r {
         Ok(f) => f,
@@ -78,23 +67,6 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
             Flow::Ret((-(EPIPE as i64)) as u64)
         }
         Err(e) => Flow::Ret((-(e as i64)) as u64),
-    }
-}
-
-fn errno_name(e: i32) -> &'static str {
-    match e {
-        ENOENT => "ENOENT",
-        EBADF => "EBADF",
-        EFAULT => "EFAULT",
-        EINVAL => "EINVAL",
-        ENOSYS => "ENOSYS",
-        ENOTTY => "ENOTTY",
-        EACCES => "EACCES",
-        EEXIST => "EEXIST",
-        ENOTDIR => "ENOTDIR",
-        EISDIR => "EISDIR",
-        ENOMEM => "ENOMEM",
-        _ => "",
     }
 }
 
@@ -323,6 +295,31 @@ impl Process {
         }
     }
 
+    /// Is this a chmod or chown by path of something that keeps no owner and no mode here,
+    /// though Linux lets one change them: a device of /dev, or a pipe or stdio stream
+    /// (`/dev/stdout`)?
+    fn ownerless(&self, nr: u64, a: &[u64; 6]) -> bool {
+        let (dir, path, fl) = match nr {
+            90 | 92 => (AT_FDCWD as u64, a[0], 0),
+            268 => (a[0], a[1], 0),
+            452 => (a[0], a[1], a[3]),
+            260 => (a[0], a[1], a[4]),
+            _ => return false,
+        };
+        let follow = fl as u32 & AT_SYMLINK_NOFOLLOW == 0;
+        let found = self
+            .path_arg(path)
+            .and_then(|path| self.lookup(dir as i32, &path, follow));
+        let Ok(Target::Virt { node, .. }) = found else {
+            return false;
+        };
+        match node {
+            VNode::FdLink(fd, _) if follow => self.link_file(fd).is_ok_and(|f| no_owner(&f)),
+            VNode::Dev(_) | VNode::Ptmx | VNode::Pts(_) => true,
+            _ => false,
+        }
+    }
+
     /// (parent, name) of a path whose last component must be in the overlay.
     fn parent_of(&self, dirfd: u64, pathp: u64) -> R<(Vec<Vec<u8>>, Vec<u8>, bool)> {
         let path = self.path_arg(pathp)?;
@@ -483,8 +480,9 @@ impl Process {
                     return Err(EISDIR);
                 }
                 self.may_dir(&parent)?;
-                let m = mode & !self.umask.load(Ordering::Relaxed);
-                let node = match self.vfs.create_file(&parent, &name, m, self.owner()) {
+                let umask = self.umask.load(Ordering::Relaxed);
+                let made = (self.vfs).create_file(&parent, &name, mode, umask, self.owner());
+                let node = match made {
                     // another process created it since the lookup: plain O_CREAT opens it
                     Err(EEXIST) if !excl => return self.openat(dirfd, pathp, flags, mode, resolve),
                     r => r?,
@@ -737,6 +735,17 @@ impl Process {
             )
         {
             return crate::netlink::ifreq_ioctl(self, req, arg).map(Flow::Ret);
+        }
+        if matches!(f.kind, FileKind::Dev(Dev::Random)) {
+            return match req {
+                0x8004_5200 => {
+                    write_val(&self.mem, arg, &256u32)?; // RNDGETENTCNT, as in /proc/sys
+                    ok(0)
+                }
+                // RNDADDTOENTCNT, RNDADDENTROPY, RNDZAPENTCNT, RNDCLEARPOOL, RNDRESEEDCRNG
+                0x4004_5201 | 0x4008_5203 | 0x5204 | 0x5206 | 0x5207 => Err(EPERM),
+                _ => Err(ENOTTY),
+            };
         }
         match req {
             TCGETS if tty => {
@@ -1380,7 +1389,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         7 | 271 => {
             let since = std::time::Instant::now();
-            let old = if nr == 271 { swap_mask(p, a[3])? } else { None };
+            let old = if nr == 271 {
+                swap_mask(p, a[3], a[4])?
+            } else {
+                None
+            };
             let r = (|| -> R<Flow> {
                 let timeout = if nr == 7 {
                     (a[2] as i32 >= 0).then(|| Duration::from_millis(a[2] as i32 as u64))
@@ -1424,6 +1437,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         8 => p.lseek(a[0], a[1] as i64, a[2] as u32),
         9 => memory::mmap(p, a),
         10 => memory::mprotect(p, a[0], a[1], a[2] as u32),
+        // memory protection keys, as on a CPU without them (redis asks): there is only key -1
+        329 if a[3] as i32 == -1 => memory::mprotect(p, a[0], a[1], a[2] as u32),
+        330 if a[0] == 0 && a[1] & !3 == 0 => Err(ENOSPC),
+        329..=331 => Err(EINVAL),
         29 => ok(crate::sysvshm::shmget(p, a[0] as i32, a[1], a[2])?),
         30 => ok(crate::sysvshm::shmat(p, a[0] as i32, a[1], a[2])?),
         31 => ok(crate::sysvshm::shmctl(p, a[0] as i32, a[1], a[2])?),
@@ -1591,12 +1608,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         23 | 270 => {
             let since = std::time::Instant::now();
-            let ss = if nr == 270 && a[5] != 0 {
-                read_val::<[u64; 2]>(m, a[5])?[0]
+            let [set, size] = if nr == 270 && a[5] != 0 {
+                read_val(m, a[5])?
             } else {
-                0
+                [0; 2]
             };
-            let old = swap_mask(p, ss)?;
+            let old = swap_mask(p, set, size)?;
             let r = (|| -> R<Flow> {
                 if (a[0] as i32) < 0 {
                     return Err(EINVAL);
@@ -2262,7 +2279,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 return Err(EEXIST);
             }
             p.may_dir(&parent)?;
-            let mut i = Inode::dir(mode as u32 & !p.umask.load(Ordering::Relaxed));
+            let mut i = Inode::dir(mode as u32);
+            i.umask = p.umask.load(Ordering::Relaxed);
             i.mtime = crate::vfs::now_secs();
             p.create(&parent, &name, i)?;
             ok(0)
@@ -2296,7 +2314,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 &parent,
                 &name,
                 Inode {
-                    mode: kind | (mode & 0o7777 & !p.umask.load(Ordering::Relaxed)),
+                    mode: kind | (mode & 0o7777),
+                    umask: p.umask.load(Ordering::Relaxed),
                     nlink: 1,
                     mtime: crate::vfs::now_secs(),
                     rdev: if kind == S_IFCHR || kind == S_IFBLK {
@@ -2395,6 +2414,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         89 => p.readlinkat(AT_FDCWD as u64, a[0], a[1], a[2]),
         267 => p.readlinkat(a[0], a[1], a[2], a[3]),
+        // shortcut: what has no owner here forgets a new one, and a new mode
+        90 | 92 | 260 | 268 | 452 if p.ownerless(nr, &a) => p
+            .may_change_any(matches!(nr, 92 | 260))
+            .map(|_| Flow::Ret(0)),
+        91 if !p.fd(a[0])?.is_path() && no_owner(&*p.fd(a[0])?) => ok(0),
         90 | 91 | 268 | 452 => {
             let fl = if nr == 452 { a[3] as u32 } else { 0 };
             if fl & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
@@ -2427,9 +2451,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             {
                 return Err(EPERM);
             }
-            p.vfs
-                .ov
-                .set_meta_node(&comps, &node, |i| i.mode = (i.mode & S_IFMT) | bits)?;
+            p.vfs.ov.set_meta_node(&comps, &node, |i| {
+                i.mode = (i.mode & S_IFMT) | bits;
+                engine_vfs::acl::follow_mode(i);
+            })?;
             crate::inotify::attrib(&comps);
             ok(0)
         }
@@ -2442,13 +2467,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 ),
                 93 if p.fd(a[0])?.is_path() => return Err(EBADF),
                 // shortcut: a pipe, socket or stdio stream stores no owner
-                93 if matches!(
-                    p.fd(a[0])?.kind,
-                    FileKind::Pipe(_)
-                        | FileKind::Socket(_)
-                        | FileKind::Unix(_)
-                        | FileKind::Stdio(_)
-                ) =>
+                93 if matches!(p.fd(a[0])?.kind, FileKind::Socket(_) | FileKind::Unix(_))
+                    || no_owner(&*p.fd(a[0])?) =>
                 {
                     return ok(0);
                 }
@@ -2507,7 +2527,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         164 => {
             if a[0] != 0 {
                 let tv: Timeval = read_val(m, a[0])?;
-                if !(0..1_000_000).contains(&tv.tv_usec) || tv.tv_sec < 0 {
+                if !(0..1_000_000).contains(&tv.tv_usec) || !SETTABLE.contains(&tv.tv_sec) {
                     return Err(EINVAL);
                 }
             }
@@ -2818,6 +2838,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 p.attrs.dumpable.store(a[1] == 1, Ordering::SeqCst);
                 ok(0)
             }
+            35 if a[3..5] == [0; 2] => Err(EPERM), // SET_MM takes CAP_SYS_RESOURCE
             36 => {
                 crate::proctab::set_state(crate::proctab::SUBREAPER, a[1] != 0);
                 ok(0)
@@ -2949,6 +2970,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let name = crate::xattr::name(m, a[1])?;
             let node = xattr_node(p, nr - 191, a[0])?.1;
             crate::xattr::known(&name)?;
+            if name.starts_with(b"system.") && node.inode.is_symlink() {
+                return Err(EOPNOTSUPP);
+            }
             if name.starts_with(b"user.") {
                 p.may(&node.inode, crate::perm::MAY_READ)?;
             }
@@ -2996,6 +3020,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(t)
         }
         202 => futex(p, a),
+        449 => futex_waitv(p, a),
         78 | 217 => p.getdents(a[0], a[1], a[2], nr == 78),
         218 => {
             crate::set_clear_tid(a[0]);
@@ -3140,7 +3165,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         233 => crate::events::ctl(p, a),
         232 | 281 | 441 => {
-            let old = if nr == 232 { None } else { swap_mask(p, a[4])? };
+            let old = if nr == 232 {
+                None
+            } else {
+                swap_mask(p, a[4], a[5])?
+            };
             let r = (|| -> R<Flow> {
                 let (evs, max) = (a[1], a[2] as i32);
                 // the timeout and the count are checked before the fd, as Linux
@@ -3329,19 +3358,54 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             })?)
         }
         436 => crate::files::close_range(p, a),
+        // setns: only a namespace of the kind named can be refused for its rights
+        308 => {
+            let types = [
+                (&b"time"[..], 0x80),
+                (b"mnt", 0x2_0000),
+                (b"cgroup", 0x200_0000),
+                (b"uts", 0x400_0000),
+                (b"ipc", 0x800_0000),
+                (b"user", 0x1000_0000),
+                (b"pid", 0x2000_0000),
+                (b"net", 0x4000_0000),
+            ];
+            let want = a[1] as u32;
+            let fits = match &p.fd(a[0])?.kind {
+                FileKind::PidFd(_) => want != 0 && want & !0x7e02_0080 == 0,
+                // an opened /proc/PID/ns/NAME has the path "NAME:[inode]"; nobody may enter
+                // the user namespace that they are in
+                FileKind::Mem { path, .. } => types.iter().any(|(n, ty)| {
+                    let rest = path.strip_prefix(*n);
+                    rest.is_some_and(|r| r.starts_with(b":["))
+                        && *n != b"user"
+                        && [0, *ty].contains(&want)
+                }),
+                _ => false,
+            };
+            Err(if fits { EPERM } else { EINVAL })
+        }
+        // clock_settime: the clock and the time before the right to set it
+        227 => {
+            let id = a[0] as i32;
+            if id > 0 {
+                return Err(EINVAL);
+            }
+            let t: Timespec = read_val(m, a[1])?;
+            let fits = (0..1_000_000_000).contains(&t.tv_nsec) && SETTABLE.contains(&t.tv_sec);
+            Err(if fits || id < 0 { EPERM } else { EINVAL })
+        }
         // What takes a capability that Docker does not grant: syslog, acct, swapon/off, reboot,
-        // set{host,domain}name, iopl, ioperm, modules, quotactl, clock_settime, kexec, perf,
-        // fanotify, bpf, userfaultfd, mounts, pivot_root, setns (callers such as unshare(1)
+        // set{host,domain}name, iopl, ioperm, modules, quotactl, kexec, perf,
+        // fanotify, bpf, userfaultfd, mounts, pivot_root (callers such as unshare(1)
         // expect EPERM). Keys and io_uring: see `seccomp::profile`.
         103
         | 155
         | 163
         | 165..=173
-        | 308
         | 175
         | 176
         | 179
-        | 227
         | 246
         | 298
         | 300
@@ -3354,7 +3418,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         | 442
         | 443 => Err(EPERM),
         _ => {
-            if p.strace || std::env::var_os("WINLINUX_WARN").is_some() {
+            // libc does without rseq
+            if p.strace || nr != 334 && std::env::var_os("WINLINUX_WARN").is_some() {
                 eprintln!(
                     "winlinux: unimplemented syscall {} ({nr})",
                     engine_abi::sysno::name(nr).unwrap_or("?")
@@ -3702,6 +3767,56 @@ fn futex(p: &Process, a: [u64; 6]) -> R<Flow> {
     }
 }
 
+/// futex_waitv(waiters, how many, 0, absolute timeout, its clock).
+fn futex_waitv(p: &Process, a: [u64; 6]) -> R<Flow> {
+    use std::sync::atomic::AtomicU32;
+    const SIZE_U32: u32 = 2;
+    const PRIVATE: u32 = 128;
+    let (list, n) = (a[0], a[1] as u32 as u64);
+    if a[2] as u32 != 0 || list == 0 || !(1..=128).contains(&n) {
+        return Err(EINVAL);
+    }
+    let deadline = match a[4] as u32 {
+        _ if a[3] == 0 => None,
+        clock @ 0..=1 => {
+            let t = read_ts(p, a[3])?;
+            let now = if clock == 0 {
+                now()
+            } else {
+                crate::timer::mono()
+            };
+            Some(std::time::Instant::now() + t.saturating_sub(now))
+        }
+        _ => return Err(EINVAL),
+    };
+    let mut wants = Vec::with_capacity(n as usize);
+    for i in 0..n {
+        let at = list.checked_add(i * 24).ok_or(EFAULT)?;
+        // value, address, flags with the reserved word above them
+        let [val, addr, flags] = read_val::<[u64; 3]>(&p.mem, at)?;
+        if flags & !u64::from(SIZE_U32 | PRIVATE) != 0 || flags as u32 & SIZE_U32 == 0 {
+            return Err(EINVAL);
+        }
+        wants.push((addr, val as u32, flags as u32 & PRIVATE != 0));
+    }
+    let want = |&(addr, val, private): &(u64, u32, bool)| {
+        if addr & 3 != 0 {
+            return Err(EINVAL);
+        }
+        slice(&p.mem, addr, 4)?;
+        Ok(crate::futex::Want {
+            key: crate::futex::key(addr, private),
+            // SAFETY: aligned and mapped (checked above), accessed atomically.
+            word: unsafe { AtomicU32::from_ptr(addr as *mut u32) },
+            val,
+            cross: cross(p, addr).filter(|_| !private),
+        })
+    };
+    let wants = wants.iter().map(want).collect::<R<Vec<_>>>()?;
+    let i = (p.futex).wait_any(&wants, deadline, &|| p.signal_pending())?;
+    ok(i as u64)
+}
+
 /// Not a Linux errno: the file was replaced while it was opened (`openat`).
 const REPLACED: i32 = -1225;
 
@@ -3806,14 +3921,24 @@ fn watch_parent_death(p: &Arc<Process>) {
 
 /// ppoll/pselect6/epoll_pwait: installs the caller's temporary signal mask
 /// (`ptr` = guest sigset, 0 = none) for the duration of the wait.
-pub(crate) fn swap_mask(p: &Process, ptr: u64) -> R<Option<u64>> {
+pub(crate) fn swap_mask(p: &Process, ptr: u64, size: u64) -> R<Option<u64>> {
     if ptr == 0 {
         return Ok(None);
+    }
+    if size != 8 {
+        return Err(EINVAL);
     }
     let tmp: u64 = read_val(&p.mem, ptr)?;
     let old = crate::signal::mask();
     crate::signal::set_mask(tmp);
     Ok(Some(old))
+}
+
+/// Files of the kernel that keep no owner and no mode here.
+fn no_owner(f: &OpenFile) -> bool {
+    use FileKind::*;
+    // an open FIFO has those of its name
+    f.fifo.get().is_none() && matches!(f.kind, Pipe(_) | Stdio(_) | Dev(_) | Pty(_))
 }
 
 /// Undoes `swap_mask`. On EINTR the temporary mask stays in force until the

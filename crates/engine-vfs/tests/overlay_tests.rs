@@ -1055,6 +1055,53 @@ fn old_layers_get_small_files() {
     assert_eq!(b.small(<[u8]>::to_vec).unwrap().unwrap(), b"abc");
 }
 
+/// The layers of a fork child: opened when they are needed, or when there is time.
+#[test]
+fn layers_opened_later() {
+    let s = tmp_store();
+    let tars = [
+        tar_bytes(&[E::Dir("d"), E::File("d/a", b"below"), E::File("d/b", b"b")]),
+        tar_bytes(&[E::Dir("d"), E::File("d/a", b"above")]),
+    ];
+    let dbs = [s.layer_db_path("later0"), s.layer_db_path("later1")];
+    for (t, db) in tars.iter().zip(&dbs) {
+        extract_tar(&s, &t[..], db).unwrap();
+    }
+    let mount = |name: &str| {
+        let up = Layer::open_rw(&s.tmp_path(name), Some(s.tmp_path(&format!("{name}-d"))));
+        let lower = dbs.iter().rev().map(|db| Layer::open_later(db)).collect();
+        Overlay::new(s.clone(), up.unwrap(), lower)
+    };
+    let o = mount("u1");
+    let both = |o: &Overlay| {
+        std::thread::scope(|t| {
+            for _ in 0..4 {
+                t.spawn(|| {
+                    assert_eq!(
+                        (read(o, "/d/a"), read(o, "/d/b")),
+                        (b"above".into(), b"b".into())
+                    )
+                });
+            }
+        })
+    };
+    both(&o);
+    // a layer that cannot be opened is an error of the calls that need it, not "no such file"
+    let (idle, late) = (mount("u2"), mount("u3"));
+    idle.open_layers(|| false);
+    drop(o);
+    let away = s.tmp_path("away");
+    std::fs::rename(&dbs[0], &away).unwrap();
+    late.open_layers(|| true);
+    for o in [&idle, &late] {
+        assert_eq!(res(o, "/d/b").err(), Some(5)); // EIO
+    }
+    std::fs::rename(&away, &dbs[0]).unwrap();
+    both(&idle);
+    both(&late);
+    assert!(Layer::open_ro(&away).is_err());
+}
+
 /// An unlinked file that is still open keeps its record and data until `release`.
 #[test]
 fn unlinked_open_file_stays_until_its_last_close() {
@@ -1162,4 +1209,66 @@ fn hard_link_to_a_lower_layer() {
         .into_iter()
         .find(|e| e.header().entry_type().is_hard_link());
     assert_eq!(link.unwrap().link_name_bytes().unwrap().as_ref(), b"d/a");
+}
+
+/// A process of a paused container may have a lock on the file of an image layer: others who
+/// read the layer do not wait for it.
+#[test]
+fn image_layers_are_read_without_locks() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
+    let db = std::env::temp_dir().join(format!("winlinux-nolock-{}.redb", std::process::id()));
+    drop(Layer::open_rw(&db, None).unwrap());
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&db)
+        .unwrap();
+    // redb's lock bytes are from 1 << 62 on
+    // SAFETY: a live handle, and a zeroed OVERLAPPED with the offset.
+    unsafe {
+        let mut at: windows_sys::Win32::System::IO::OVERLAPPED = std::mem::zeroed();
+        at.Anonymous.Anonymous.OffsetHigh = 1 << 30;
+        let ok = LockFileEx(
+            f.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1024,
+            0,
+            &mut at,
+        );
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = db.clone();
+    std::thread::spawn(move || {
+        let l = Layer::open_ro(&path).unwrap();
+        tx.send(l.inode(engine_vfs::layer::ROOT_INO).unwrap())
+            .unwrap();
+    });
+    let root = rx.recv_timeout(std::time::Duration::from_secs(10));
+    assert!(root.expect("waits for the lock").is_some());
+    drop(f);
+    std::fs::remove_file(&db).unwrap();
+}
+
+/// A container that was killed while its layer was being made starts again; a layer with
+/// other contents is not thrown away.
+#[test]
+fn unfinished_layer_is_made_again() {
+    let s = tmp_store();
+    let (db, dir) = (s.tmp_path("half.redb"), s.tmp_path("half"));
+    let open = || Layer::open_rw(&db, Some(dir.clone()));
+    for size in [5, 1 << 20] {
+        std::fs::write(&db, vec![0u8; size]).unwrap();
+        let l = open().unwrap();
+        assert!(l.inode(engine_vfs::layer::ROOT_INO).unwrap().is_some());
+        l.write(|w| w.put_inode(7, &engine_vfs::inode::Inode::dir(0o700)))
+            .unwrap();
+        drop(l);
+        assert!(open().unwrap().inode(7).unwrap().is_some(), "kept");
+    }
+    std::fs::write(&db, vec![b'x'; 1 << 20]).unwrap();
+    assert!(open().is_err());
+    assert_eq!(std::fs::metadata(&db).unwrap().len(), 1 << 20);
 }

@@ -1,0 +1,43 @@
+# Experiments on a Windows machine, for a session without one: builds once and runs
+# scripts/probe.sh, which holds the question of the day. Only a change of that file starts it.
+# The answer is the log and the annotation; it is never red because of what it finds.
+name: probe
+on:
+  push:
+    branches: ["claude/**"]
+    paths: ["scripts/probe.sh"]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: probe-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal -c llvm-tools --target x86_64-unknown-linux-musl
+          cargo build --release -p cli-runner
+      # the last build before session 15 (56a00f7), kept until 2026-12-31
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: winlinux
+          path: old
+          run-id: 51533863683
+          github-token: ${{ github.token }}
+      - name: Probe
+        timeout-minutes: 30
+        run: bash scripts/probe.sh > probe.txt 2>&1 || true
+      - name: Answer
+        if: always()
+        run: |
+          tr -d '\r\000' < probe.txt
+          echo "::notice title=probe::$(tr -d '\r\000' < probe.txt | grep '^##' | cut -c1-300 | head -c 3800 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"

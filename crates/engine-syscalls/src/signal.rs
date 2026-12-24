@@ -165,7 +165,8 @@ pub fn set_restart(nr: u64, args: &[u64; 6]) {
         // sendmsg recvmsg wait4 fcntl(F_SETLKW) flock waitid accept4 preadv pwritev;
         // open openat openat2 (FIFO opens wait for a partner: ERESTARTSYS)
         0 | 1 | 2 | 16..=20 | 40 | 43..=47 | 61 | 73 | 247 | 257 | 288 | 295 | 296 | 437 => true,
-        242 | 243 => true, // mq_timedsend mq_timedreceive (their timeouts are absolute)
+        // mq_timedsend mq_timedreceive futex_waitv (their timeouts are absolute)
+        242 | 243 | 449 => true,
         72 => args[1] == 7 || args[1] == 38, // F_SETLKW, F_OFD_SETLKW
         // futex WAIT / WAIT_BITSET without a timeout (with one: EINTR, like Linux)
         202 => matches!(args[1] & 0x7f, 0 | 9) && args[3] == 0,

@@ -46,6 +46,7 @@ pub mod signal;
 pub mod sigsend;
 mod sockopt;
 pub mod splice;
+mod strace;
 pub mod sys;
 pub mod sysvipc;
 pub mod sysvshm;
@@ -515,7 +516,9 @@ impl Process {
                 return Ok(());
             }
             Target::OvMissing { parent, name } => {
-                let node = self.vfs.create_file(&parent, &name, 0o644, self.owner())?;
+                let node = self
+                    .vfs
+                    .create_file(&parent, &name, 0o644, 0, self.owner())?;
                 let mut comps = parent;
                 comps.push(name);
                 self.vfs.open_node(comps, node, O_WRONLY)?
@@ -818,6 +821,12 @@ impl Process {
     }
 
     pub fn exec(&self, path: &[u8], argv: Vec<Vec<u8>>, envp: Vec<Vec<u8>>) -> R<Box<ThreadCtx>> {
+        if self.strace {
+            // the first program: no call of a guest's starts it
+            let path = String::from_utf8_lossy(path);
+            // its first thread has the process's number, and is not this one yet
+            strace::line_of(self, self.pid, &format!("execve({path:?}) = 0 (exec)"));
+        }
         self.execveat(engine_abi::flags::AT_FDCWD, path, argv, envp, 0)
     }
 
@@ -1007,6 +1016,7 @@ impl Process {
         let mut ctx = ThreadCtx::new();
         ctx.regs.rsp = rsp;
         ctx.regs.rip = interp.as_ref().unwrap_or(&main).entry;
+        engine_vfs::faults::set_native(!arm);
         if arm {
             let vdso = signal::a64::trampoline(self)?;
             ctx.a64 = Some(a64::State::new(a64::Regs::at(ctx.regs.rip, rsp, vdso)));
@@ -1204,6 +1214,7 @@ impl Process {
                 sig: sig.clone(),
             },
         );
+        ptrace::start(self, tid, &sig, trace);
         std::thread::Builder::new()
             .name(format!("guest-{tid}"))
             .stack_size(1 << 20)
@@ -1212,7 +1223,6 @@ impl Process {
                 signal::begin_thread(sig);
                 CLEAR_TID.set(clear_tid);
                 EPOCH.set(epoch);
-                ptrace::inherit(trace);
                 match p.thread_loop(ctx) {
                     ThreadEnd::Thread(_) | ThreadEnd::Zapped(_) => p.thread_exit(),
                     ThreadEnd::Group(e) => p.exit_now(e),
@@ -1606,16 +1616,9 @@ pub(crate) fn watch_faults() {
     if !engine_vfs::sandbox::active() || WATCHED.swap(true, Ordering::SeqCst) {
         return;
     }
-    let [slot, in_guest, host_rsp, fault, code, moved] = engine_cpu::cpu::fault_entry();
-    let e = engine_vfs::faults::Entry {
-        slot,
-        in_guest,
-        host_rsp,
-        fault,
-        code,
-        moved,
-    };
-    if let Err(e) = e.ask() {
+    let [slot, code, moved] = engine_cpu::cpu::fault_entry();
+    let e = engine_vfs::faults::Entry { slot, code, moved };
+    if let Err(e) = e.ask(|board| engine_cpu::cpu::BOARD.store(board, Ordering::SeqCst)) {
         eprintln!("winlinux: a stack overflow will not reach its handler: errno {e}");
     }
     timing("faults watched");

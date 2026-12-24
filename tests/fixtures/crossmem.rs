@@ -166,6 +166,18 @@ fn vm_calls() {
         assert_eq!(vm(WRITEV, c, &[(t, 5)], &[(m + PG, 5)]), Err(14)); // read-only
         assert_eq!(vm(WRITEV, c, &[(t + 4, 1)], &[(m + 3 * PG, 1)]), Ok(1));
         assert_eq!(vm(READV, 0x3fff_fff0, &[(own, 1)], &[(m, 1)]), Err(3));
+        // a thread's number
+        let (tell, told) = std::sync::mpsc::channel();
+        let (end, ended) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            tell.send(unsafe { syscall(186) }).unwrap();
+            ended.recv().unwrap_err()
+        });
+        let tid = told.recv().unwrap();
+        assert_eq!(vm(READV, tid as _, &[(own, 5)], &[(t, 5)]), Ok(5));
+        assert_eq!(&b[..5], text);
+        drop(end);
+        thread.join().unwrap();
         // the same through the file, which also writes to read-only pages
         let path = format!("/proc/{c}/mem");
         let f = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();

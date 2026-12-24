@@ -289,9 +289,9 @@ fn to_int_of(c: &mut Regs, a: u64, d: bool, signed: bool, bits: u32, mode: u8, f
         c.fpsr |= IOC;
         return 0;
     }
-    let x = x * (2.0f64).powi(fbits as i32);
+    let x = x * pow2(fbits as i32);
     let r = integral(x, mode);
-    let two = |n: u32| (2.0f64).powi(n as i32);
+    let two = |n: u32| pow2(n as i32);
     let (lo, hi) = if signed {
         (-two(bits - 1), two(bits - 1))
     } else {
@@ -313,9 +313,14 @@ fn to_int_of(c: &mut Regs, a: u64, d: bool, signed: bool, bits: u32, mode: u8, f
     }
 }
 
+/// 2^e of a normal number. `powi` calls the C library, whose flags depend on the processor.
+pub fn pow2(e: i32) -> f64 {
+    f64::from_bits(((e + 1023) as u64) << 52)
+}
+
 /// SCVTF / UCVTF from a `bits` wide integer with `fbits` of fraction.
 pub fn from_int(v: u64, signed: bool, bits: u32, d: bool, fbits: u32) -> u64 {
-    let scale = (2.0f64).powi(-(fbits as i32));
+    let scale = pow2(-(fbits as i32));
     if d {
         let v = black_box(v);
         let x = match (signed, bits) {
@@ -342,7 +347,7 @@ pub fn half_to(h: u16, d: bool) -> u64 {
     let sign = ((h >> 15) as u64) << 63;
     let (e, m) = ((h >> 10) & 0x1f, (h & 0x3ff) as u64);
     let wide = match e {
-        0 => sign | (m as f64 * (2.0f64).powi(-24)).to_bits(),
+        0 => sign | (m as f64 * pow2(-24)).to_bits(),
         31 => sign | 0x7ff << 52 | m << 42 | if m != 0 { 1 << 51 } else { 0 },
         _ => sign | (e as u64 + 1023 - 15) << 52 | m << 42,
     };
@@ -372,7 +377,7 @@ pub fn to_half(c: &mut Regs, v: u64, d: bool) -> u16 {
         m => m,
     };
     let exp = |a: f64| (a.to_bits() >> 52) as i32 - 1023;
-    let quantum = (2.0f64).powi(exp(a).max(-14) - 10);
+    let quantum = pow2(exp(a).max(-14) - 10);
     let r = integral(a / quantum, mode) * quantum;
     if r != a {
         c.fpsr |= IXC;
@@ -386,11 +391,11 @@ pub fn to_half(c: &mut Regs, v: u64, d: bool) -> u16 {
                 0x7c00
             };
     }
-    if r < (2.0f64).powi(-14) {
-        return sign | (r * (2.0f64).powi(24)) as u16;
+    if r < pow2(-14) {
+        return sign | (r * pow2(24)) as u16;
     }
     let e = exp(r);
-    let m = (r * (2.0f64).powi(10 - e)) as u16 - 1024;
+    let m = (r * pow2(10 - e)) as u16 - 1024;
     sign | ((e + 15) as u16) << 10 | m
 }
 

@@ -399,6 +399,18 @@ impl Container<'_> {
     }
 }
 
+/// After a failure the shim must not stay: it would keep the output of `cargo test` open.
+impl Drop for Container<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self.call("Kill", self.me().num(3, 9));
+            let _ = self.call("Wait", self.me());
+            let _ = self.call("Delete", self.me());
+            let _ = self.call("Shutdown", self.me());
+        }
+    }
+}
+
 fn sh(script: &str) -> Value {
     json!({"args": ["/bin/sh", "-c", script], "cwd": "/", "env": ["PATH=/bin:/usr/bin", "V=1 2"]})
 }
@@ -473,10 +485,15 @@ fn containers() {
     exec(&cs[0], "x3", false, ["", "", ""], sh("exec sleep 100"));
     let pids = cs[0].call("Pids", cs[0].me()).unwrap();
     assert!(Msg::parse(&pids).unwrap().all(1).count() >= 1);
-    term(&cs[0], "x2", 15).unwrap();
+    let end = |x: &str, sig| {
+        if let Err(e) = term(&cs[0], x, sig) {
+            panic!("{x} ended with {}: {e:?}", cs[0].wait(x));
+        }
+    };
+    end("x2", 15);
     assert_eq!(cs[0].wait("x2"), 143);
     assert_eq!(cs[0].status("x3"), 2);
-    term(&cs[0], "x3", 9).unwrap();
+    end("x3", 9);
     assert_eq!(cs[0].wait("x3"), 137);
     assert_eq!(code(cs[0].call("Delete", cs[0].me())), FAILED_PRECONDITION);
 

@@ -221,7 +221,9 @@ impl Sock {
                 // shortcut: close() does not wait for the peer's acknowledgement (closesocket of a
                 // non-blocking socket fails if it should); only 0 seconds, a reset, is passed on
                 let on = if v[4..] == [0; 4] { on } else { 0 };
-                self.win_set(0xffff, 0x80, &[on.to_le_bytes(), [0; 2]].concat())?;
+                if self.ty == 1 {
+                    self.win_set(0xffff, 0x80, &[on.to_le_bytes(), [0; 2]].concat())?;
+                }
                 self.keep(level, name, v);
                 return Ok(());
             }
@@ -283,6 +285,7 @@ impl Sock {
         };
         let v = match (level, name) {
             _ if boolean(level, name) => (v != 0) as i32,
+            (IP, 33) | (IPV6, 18) if v == -1 => 1, // the default
             // IP_TOS is a byte; TCP keeps the ECN bits to itself
             (IP, 1) => v & if self.ty == 1 { 0xfc } else { 0xff },
             (IPV6, 67) if v == -1 => 0,
@@ -342,8 +345,8 @@ impl Sock {
         }
         if let Some((w, n)) = Sock::winsock(level, name) {
             let r = self.win_set(w, n, &v.to_le_bytes());
-            // hints: Windows takes fewer values
-            if !matches!((level, name), (IP, 1) | (IPV6, 67)) {
+            // hints: Windows takes fewer values, and on an IPv6 socket nothing for IPv4
+            if !matches!((level, name), (IP, 1) | (IPV6, 67)) && (level != IP || !self.is_v6()) {
                 r?;
             }
         }

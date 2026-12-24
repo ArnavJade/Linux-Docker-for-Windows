@@ -700,7 +700,13 @@ pub fn run(s: &mut State) -> CpuStopReason {
 pub struct Arm64Backend;
 
 impl CpuBackend for Arm64Backend {
-    fn on_exec_mapping(&self, _mem: &GuestMemory, addr: u64, len: u64) -> Result<(), String> {
+    fn on_exec_mapping(
+        &self,
+        _mem: &GuestMemory,
+        addr: u64,
+        len: u64,
+        _known: &[(u32, u32)],
+    ) -> Result<(), String> {
         invalidate_pages(addr, len);
         Ok(())
     }

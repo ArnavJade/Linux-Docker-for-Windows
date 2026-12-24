@@ -20,6 +20,8 @@ static CHILDREN: std::sync::Mutex<Rusage> = std::sync::Mutex::new([0; 18]);
 thread_local! {
     /// The child this thread reaped last (wait4's rusage argument).
     static LAST: std::cell::Cell<Rusage> = const { std::cell::Cell::new([0; 18]) };
+    /// What this thread has used.
+    static THREAD: std::cell::Cell<Told> = const { std::cell::Cell::new(Told { user: 0, kernel: 0 }) };
 }
 
 pub fn last_reaped() -> Rusage {
@@ -46,6 +48,50 @@ fn cpu_times(h: HANDLE, thread: bool) -> (u64, u64) {
         }
     }
     (ft(u), ft(k))
+}
+
+/// User and kernel time that were told before, in 100 ns units. Windows counts the two in steps
+/// of 15.6 ms, but the cycles of both exactly: so the kernel's share follows Windows' count, but
+/// neither grows by more than was really used since the last look.
+#[derive(Clone, Copy, Default)]
+struct Told {
+    user: u64,
+    kernel: u64,
+}
+
+impl Told {
+    /// `total` used by now, of which Windows counts `kernel` for itself.
+    fn update(&mut self, total: u64, kernel: u64) -> (u64, u64) {
+        let new = total.saturating_sub(self.user + self.kernel);
+        let k = new.min(kernel.saturating_sub(self.kernel));
+        self.kernel += k;
+        self.user += new - k;
+        (self.user, self.kernel)
+    }
+}
+
+/// What this process has used in all.
+static PROCESS: std::sync::Mutex<Told> = std::sync::Mutex::new(Told { user: 0, kernel: 0 });
+
+/// As `cpu_times`, exact.
+fn exact_times(h: HANDLE, thread: bool, told: &mut Told) -> (u64, u64) {
+    let (u, k) = cpu_times(h, thread);
+    match cycles(h, thread) {
+        0 => (u, k), // not told for this process
+        c => told.update((c as f64 / tsc_hz() * 1e7) as u64, k),
+    }
+}
+
+fn cycles(h: HANDLE, thread: bool) -> u64 {
+    let mut c = 0;
+    // SAFETY: a valid process or thread handle of the caller and a local out-pointer.
+    unsafe {
+        match thread {
+            true => QueryThreadCycleTime(h, &mut c),
+            false => QueryProcessCycleTime(h, &mut c),
+        }
+    };
+    c
 }
 
 /// Memory counters of a process handle (zeroed on failure).
@@ -91,10 +137,15 @@ pub fn rusage(who: i32) -> Option<Rusage> {
     // SAFETY: pseudo-handles of this process / thread.
     let (proc_h, thr_h) = unsafe { (GetCurrentProcess(), GetCurrentThread()) };
     match who {
-        0 => fill(&mut r, cpu_times(proc_h, false), &mem(proc_h)),
+        0 => {
+            let t = exact_times(proc_h, false, &mut PROCESS.lock().unwrap());
+            fill(&mut r, t, &mem(proc_h));
+        }
         1 => {
             let m = mem(proc_h);
-            fill(&mut r, cpu_times(thr_h, true), &m);
+            let mut told = THREAD.get();
+            fill(&mut r, exact_times(thr_h, true, &mut told), &m);
+            THREAD.set(told);
             r[8] = 0; // shortcut: faults are only counted per process
         }
         -1 => r = *CHILDREN.lock().unwrap(),
@@ -106,14 +157,9 @@ pub fn rusage(who: i32) -> Option<Rusage> {
 /// CPU time (user + kernel) of this process, or of its thread with this handle. Counted in
 /// cycles: GetProcessTimes moves in steps of 15.6 ms, too coarse for a profiler's timers.
 pub fn cpu_time(thread: Option<HANDLE>) -> Duration {
-    let mut c = 0;
-    // SAFETY: a valid process or thread handle of the caller and a local out-pointer.
-    unsafe {
-        match thread {
-            Some(h) => QueryThreadCycleTime(h, &mut c),
-            None => QueryProcessCycleTime(GetCurrentProcess(), &mut c),
-        }
-    };
+    // SAFETY: the pseudo-handle of this process.
+    let me = || unsafe { GetCurrentProcess() };
+    let c = cycles(thread.unwrap_or_else(me), thread.is_some());
     Duration::from_secs_f64(c as f64 / tsc_hz())
 }
 
@@ -144,7 +190,7 @@ pub fn cpu_secs() -> u64 {
 /// rusage for wait4's 4th argument.
 pub fn reaped(h: HANDLE) -> Rusage {
     let mut r = [0; 18];
-    fill(&mut r, cpu_times(h, false), &mem(h));
+    fill(&mut r, exact_times(h, false, &mut Told::default()), &mem(h));
     LAST.set(r);
     let mut c = CHILDREN.lock().unwrap();
     let usec = |s: i64, u: i64| s * 1_000_000 + u;
@@ -180,6 +226,16 @@ pub fn times() -> ([i64; 4], u64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn times_grow_as_they_are_used() {
+        let mut t = super::Told::default();
+        assert_eq!(t.update(10, 0), (10, 0));
+        assert_eq!(t.update(20, 156), (10, 10)); // a step of Windows: not more than was used
+        assert_eq!(t.update(300, 156), (144, 156));
+        assert_eq!(t.update(290, 156), (144, 156)); // never back
+        assert_eq!(super::Told::default().update(300, 100), (200, 100)); // one look at the end
+    }
+
     #[test]
     fn self_usage_is_live() {
         let t0 = std::time::Instant::now();

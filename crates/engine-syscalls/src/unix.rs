@@ -1079,9 +1079,9 @@ impl Unix {
                 Target::OvMissing { parent, name } => (parent, name),
                 _ => return Err(EADDRINUSE),
             };
-            let umask = p.umask.load(Ordering::Relaxed);
             let inode = Inode {
-                mode: S_IFSOCK | (self.mode.load(Ordering::Relaxed) & !umask),
+                mode: S_IFSOCK | self.mode.load(Ordering::Relaxed),
+                umask: p.umask.load(Ordering::Relaxed),
                 nlink: 1,
                 data: Data::Inline(name.clone().into_bytes()),
                 ..Default::default()
@@ -2080,6 +2080,9 @@ impl Unix {
             .as_ref()
             .map_or(0, |h| put_h(h.raw()))
             .to_le_bytes());
+        // keeps the queue, and so the word that somebody listens, until the other one serves it
+        let queue = st.pump.as_ref().and_then(|p| p.conns.as_ref());
+        put(&queue.map_or(0, |q| put_h(q._map.raw())).to_le_bytes());
         o
     }
 
@@ -2104,6 +2107,7 @@ impl Unix {
             timeo,
             mut opts,
             token,
+            queue,
         ] = parts[..]
         else {
             return None;
@@ -2149,6 +2153,8 @@ impl Unix {
             }
         }
         // a listener accepts in every process that holds it, also once the others closed it
+        let queue = u64::from_le_bytes(queue.try_into().ok()?);
+        let _queue = (queue != 0).then(|| Handle(get_h(queue) as _));
         if u.ty != DGRAM {
             u.pump();
         }

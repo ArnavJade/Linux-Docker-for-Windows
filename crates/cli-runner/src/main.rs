@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use engine_syscalls::Process;
 use engine_vfs::overlay::{Resolved, split};
 use engine_vfs::sandbox::{self, Owned};
-use engine_vfs::{Store, load_image, mount_container};
+use engine_vfs::{Store, load_image, mount_container, mount_forked};
 use serde_json::{Value, json};
 use std::process::ExitCode;
 
@@ -173,13 +173,18 @@ enum Cmd {
 }
 
 /// Mount spec a forked child needs: [store root, image, container id, -v specs...].
-fn mount_from_args(a: &[String]) -> Result<engine_vfs::Overlay, String> {
+fn mount_from_args(a: &[String], forked: bool) -> Result<engine_vfs::Overlay, String> {
     let [root, image, id, vols @ ..] = a else {
         return Err("bad mount args".into());
     };
     let store = Store::new(root).map_err(|e| e.to_string())?;
     let rec = load_image(&store, image).map_err(|e| e.to_string())?;
-    let mut ov = mount_container(&store, &rec, id).map_err(|e| e.to_string())?;
+    let mount = if forked {
+        mount_forked
+    } else {
+        mount_container
+    };
+    let mut ov = mount(&store, &rec, id).map_err(|e| e.to_string())?;
     for v in vols {
         match open_mount(&store, v)? {
             Mount::Host(m, _) => ov.add_mount(m),
@@ -295,7 +300,7 @@ fn add_volumes(p: &mut Process, vols: &[String], seed: bool) -> Result<(), Strin
                 .map_err(|e| format!("{v}: errno {e}"))?;
             if matches!(p.vfs.ov.lookup(&dir, name), Ok(None)) {
                 p.vfs
-                    .create_file(&parent, name, 0o644, (0, 0))
+                    .create_file(&parent, name, 0o644, 0, (0, 0))
                     .map_err(|e| format!("{v}: errno {e}"))?;
             }
         } else {
@@ -705,7 +710,7 @@ fn exec_container(
     }
     set_hostname(spec["hostname"].as_str().unwrap_or(cid));
     let args = strs(&spec["mount_args"]);
-    let mut p = Process::new(mount_from_args(&args)?, cid, strace)?;
+    let mut p = Process::new(mount_from_args(&args, false)?, cid, strace)?;
     p.mount_args = args;
     p.pid = std::process::id();
     if let Some(op) = &archive {
@@ -856,12 +861,23 @@ fn run_container(
     p.mount_args.extend(volumes.iter().chain(&tmpfs).cloned());
     add_volumes(&mut p, &volumes, true)?;
     add_volumes(&mut p, &tmpfs, false)?;
+    // The daemon gives each `VOLUME` of the image a volume; without it they are in the container
+    // itself, where the image may have no such directory.
+    for at in cfg["Volumes"]
+        .as_object()
+        .into_iter()
+        .flat_map(|v| v.keys())
+    {
+        let comps = at.split('/').filter(|c| !c.is_empty()).map(str::as_bytes);
+        p.ensure_dir(&comps.collect::<Vec<_>>(), 0o755)
+            .map_err(|e| format!("volume {at}: mkdir: errno {e}"))?;
+    }
     if let Some(h) = &host_elf {
         let data = std::fs::read(h).map_err(|e| format!("{}: {e}", h.display()))?;
         let name = h.file_name().unwrap().to_string_lossy().into_owned();
         let node = p
             .vfs
-            .create_file(&[], name.as_bytes(), 0o755, (0, 0))
+            .create_file(&[], name.as_bytes(), 0o755, 0, (0, 0))
             .map_err(|e| format!("copy {name}: errno {e}"))?;
         let to = p
             .vfs
@@ -1020,7 +1036,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let _ = split; // re-exported helper kept for path tooling
         }
         Cmd::Fork { handle } => {
-            let exit = engine_syscalls::fork::child_main(handle, mount_from_args)?;
+            let exit = engine_syscalls::fork::child_main(handle, |a| mount_from_args(a, true))?;
             std::process::exit(exit.win_code() as i32);
         }
         Cmd::Run {

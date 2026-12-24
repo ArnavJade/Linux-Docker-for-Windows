@@ -51,8 +51,15 @@ impl Cred {
     /// `generic_permission`: one class (owner, group, other) decides, then caps.
     pub fn may(&self, i: &Inode, mask: u32) -> R<()> {
         let mode = i.mode;
-        let bits = if self.fs_id(false) == i.uid {
+        let uid = self.fs_id(false);
+        // a list whose mask is empty gives nothing
+        let listed = || engine_vfs::acl::allows(i, uid, |g| self.in_group(g), mask);
+        let bits = if uid == i.uid {
             mode >> 6
+        } else if mode & 0o070 != 0
+            && let Some(yes) = listed()
+        {
+            yes as u32 * 7
         } else if self.in_group(i.gid) {
             mode >> 3
         } else {
@@ -149,6 +156,13 @@ impl Process {
             }
         }
         Ok(())
+    }
+
+    /// May the caller change the owner (`owner`) or the mode of what is not its own?
+    pub fn may_change_any(&self, owner: bool) -> R<()> {
+        let c = self.creds();
+        let may = c.cap(if owner { CAP_CHOWN } else { CAP_FOWNER });
+        may.then_some(()).ok_or(EPERM)
     }
 
     /// chmod and explicit utimes: the owner or CAP_FOWNER (EPERM).

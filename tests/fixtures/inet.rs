@@ -692,7 +692,8 @@ fn families() {
     }
     for (family, proto) in [(2, 1), (17, 0x300)] {
         let raw = r(unsafe { socket(family, 3, proto) });
-        assert!(raw >= 0 || raw == -1, "raw socket: {raw}"); // EPERM
+        // EPERM, or a kernel without packet sockets
+        assert!(raw >= 0 || raw == -1 || family == 17 && raw == NOFAMILY, "raw socket: {raw}");
     }
     let any = Fd::new(DGRAM);
     ok(bind(&any, &[0; 16])); // AF_UNSPEC for 0.0.0.0
@@ -836,11 +837,13 @@ fn control() {
     ok(b.send(3));
     let info = [[1, 0, 0, 0], [127, 0, 0, 1], [127, 0, 0, 1]].concat();
     let int = |v: i32| v.to_ne_bytes().to_vec();
+    // Windows Server sends every datagram with 0; the gate says so where it runs on one
+    let sent = |tos| if std::env::var_os("HOST_WITHOUT_TOS").is_some() { 0 } else { tos };
     let all = |ttl, tos| {
         vec![
             (0, 8, info.clone()),
             (0, 2, int(ttl)),
-            (0, 1, vec![tos]),
+            (0, 1, vec![sent(tos) as u8]),
             (0, 20, sa(a.port()).to_vec()),
         ]
     };
@@ -906,7 +909,7 @@ fn control() {
         assert_eq!(a.poll(IN, 2000), IN);
         info[..16].fill(0);
         info[15] = 1;
-        let want = vec![(41, 50, info), (41, 52, int(42)), (41, 67, int(0x20))];
+        let want = vec![(41, 50, info), (41, 52, int(42)), (41, 67, int(sent(0x20)))];
         assert_eq!(take(&a, 200, 0), (3, 0, want));
     }
 }
@@ -992,6 +995,17 @@ fn multicast() {
     ] {
         assert_eq!(opt(&s, 32, &v), e);
     }
+    // IP_MULTICAST_TTL (-1: the default) and _LOOP, on an IPv6 socket too; SO_LINGER
+    let six = has_v6().then(|| Fd(ok(unsafe { socket(10, DGRAM, 0) })));
+    for s in [Some(Fd::new(DGRAM)), six].iter().flatten() {
+        for (name, v, back) in [(33, 0, 0), (33, 255, 255), (33, -1, 1), (34, 0, 0), (34, 1, 1)] {
+            assert_eq!((s.set(0, name, v), s.get(0, name)), (0, back), "{name}: {v}");
+        }
+        let (on, mut got, mut l) = ([1i32, 5], [0i32; 2], 8u32);
+        ok(unsafe { setsockopt(s.0, 1, 13, on.as_ptr().cast(), 8) });
+        ok(unsafe { getsockopt(s.0, 1, 13, got.as_mut_ptr().cast(), &mut l) });
+        assert_eq!(got, on);
+    }
     // joining and leaving: per interface
     assert_eq!(opt(&s, 36, &mreqn(LO, 0)), -99);
     assert_eq!(opt(&s, 35, &mreqn([255, 255, 0, 255], 0)), -19); // ENODEV
@@ -1024,13 +1038,14 @@ fn multicast() {
 }
 
 fn main() {
+    // first: the hundreds of names that closed_at_once leaves may be given to its clients too
+    left_names();
     listeners();
     connects();
     closed_at_once();
     full_queue();
     half_closed();
     resets();
-    left_names();
     options();
     families();
     datagrams();

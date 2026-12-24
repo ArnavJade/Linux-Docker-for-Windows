@@ -1116,12 +1116,23 @@ pub fn child_main(
     crate::timing("fork child: snapshot header read");
     let ov = mount(&args)?;
     crate::timing("fork child: container mounted");
-    for n in STD {
+    // a spare has time for the rest
+    let nothing_yet = || {
+        let pipe = i.0.get_ref().as_raw_handle() as HANDLE;
+        i.0.buffer().is_empty() && crate::pipe::available(pipe) == Some(0)
+    };
+    ov.open_layers(nothing_yet);
+    // SAFETY: trivially safe query.
+    let was = STD.map(|n| unsafe { GetStdHandle(n) });
+    for (k, n) in STD.into_iter().enumerate() {
         let h = i.u64().map_err(e)? as HANDLE;
         // SAFETY: a handle the parent put into this process, instead of the one of the start,
-        // which is the supervisor's (`docker exec` has others). No thread uses it yet.
+        // which is the supervisor's (`docker exec` has others). No thread uses it yet. Two may
+        // be the same: once closed, the value can be that of another handle from the parent.
         unsafe {
-            CloseHandle(GetStdHandle(n));
+            if !was[..k].contains(&was[k]) {
+                CloseHandle(was[k]);
+            }
             SetStdHandle(n, h);
         }
     }
@@ -1278,6 +1289,7 @@ pub fn child_main(
             *v = i.u64().map_err(e)?;
         }
         engine_cpu::a64::activate();
+        engine_vfs::faults::set_native(false);
         let regs = engine_cpu::a64::Regs::restore(&s);
         ctx.a64 = Some(engine_cpu::a64::State::new(regs));
     }
@@ -1552,6 +1564,7 @@ pub fn wait(
 ) -> R<(u32, i32)> {
     let c = &p.children;
     let _reg = c.w.join();
+    let mut asked = false;
     loop {
         crate::ptrace::adopt(p);
         let hit = |tid, tgid| match sel {
@@ -1624,8 +1637,9 @@ pub fn wait(
         }
         if !any {
             drop(m);
-            // an orphan whose notice is still on the way
-            if adopt(p) {
+            // an orphan whose notice is still on the way, or that another thread was just taking
+            if adopt(p) || !asked {
+                asked = true;
                 continue;
             }
             return Err(ECHILD);
@@ -1716,7 +1730,11 @@ fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
 /// Takes the processes reparented to us (we are a subreaper, init, or the parent of a
 /// CLONE_PARENT clone) as children. True if there were any.
 pub fn adopt(p: &Arc<Process>) -> bool {
+    // whoever comes second finds them among the children
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one = ONE.lock().unwrap();
     let rows = crate::proctab::take_orphans(p.pid);
+    let mut new = Vec::new();
     for i in &rows {
         let h = if i.zombie() {
             std::ptr::null_mut()
@@ -1735,10 +1753,13 @@ pub fn adopt(p: &Arc<Process>) -> bool {
             by: 0,
         });
         p.children.m.lock().unwrap().insert(i.pid, ch.clone());
-        if gone {
-            child_ended(p, &ch, i.status);
-        } else {
-            watch_child(p, ch);
+        new.push((ch, gone.then_some(i.status)));
+    }
+    drop(one); // `child_ended` may adopt, too
+    for (ch, ended) in new {
+        match ended {
+            Some(code) => child_ended(p, &ch, code),
+            None => watch_child(p, ch),
         }
     }
     !rows.is_empty()

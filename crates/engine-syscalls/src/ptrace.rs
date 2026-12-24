@@ -269,19 +269,22 @@ fn bind(p: &Arc<Process>, sig: &ThreadSig, l: Arc<Link>) {
     ANY.store(true, SeqCst);
 }
 
-/// The calling thread is traced from now on, and first stops.
-fn start(p: &Arc<Process>, tracer: u32, options: u32, seized: bool) {
-    let tid = crate::current_tid();
+/// Our thread `tid`, whose state is `sig`, is traced from now on, and first stops. A new
+/// thread's maker says so before clone returns: the process may end before the thread runs.
+pub fn start(p: &Arc<Process>, tid: u32, sig: &ThreadSig, how: Start) {
+    let (tracer, options, seized) = how;
+    if tracer == 0 {
+        return;
+    }
     let Some(l) = Link::open(&p.hostname, tid, true) else {
         return;
     };
     if !l.claim(tracer, p.pid, options, seized) {
         return;
     }
-    let me = signal::thread_sig();
-    bind(p, &me, Arc::new(l));
+    bind(p, sig, Arc::new(l));
     if seized {
-        me.trap.store(true, SeqCst);
+        sig.trap.store(true, SeqCst);
     } else {
         _ = p.raise_tid_info(tid, SIGSTOP, Some(SigInfo::user(SIGSTOP, 0)));
     }
@@ -320,18 +323,15 @@ pub fn child_of(flags: u64) -> Start {
     (sh.tracer.load(SeqCst), sh.options.load(SeqCst), l.seized())
 }
 
-/// `child_of` of the thread or process that made this thread.
+/// `child_of` of the process that made this one.
 pub fn inherit(from: Start) {
     START.set(from);
 }
 
 /// The calling thread is about to run its first instruction; true = it is traced.
 pub fn begin(p: &Arc<Process>) -> bool {
-    let (tracer, options, seized) = START.take();
-    if tracer != 0 {
-        start(p, tracer, options, seized);
-    }
-    tracer != 0
+    start(p, crate::current_tid(), &signal::thread_sig(), START.take());
+    mine().is_some()
 }
 
 /// Ends the tracing, or with PTRACE_O_EXITKILL this process, when the tracer ends.

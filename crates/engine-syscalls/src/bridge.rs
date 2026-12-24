@@ -428,7 +428,7 @@ pub fn dest(a: Vec<u8>, udp: bool) -> R<Vec<u8>> {
 }
 
 /// 127.B.C.D of some container.
-fn is_container(ip: Ipv4Addr) -> bool {
+pub(crate) fn is_container(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 127 && POOLS.contains(&o[1])
 }

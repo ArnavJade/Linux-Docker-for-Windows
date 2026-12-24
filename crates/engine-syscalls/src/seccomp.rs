@@ -83,8 +83,8 @@ fn profile(x86: u64, args: &[u64; 6]) -> Option<i32> {
         237..=239 | 450 => lacks(CAP_SYS_NICE),
         // kcmp pidfd_getfd process_madvise
         312 | 438 | 440 => lacks(CAP_SYS_PTRACE),
-        // lookup_dcookie unshare lsm_get_self_attr lsm_set_self_attr lsm_list_modules
-        212 | 272 | 459..=461 => lacks(CAP_SYS_ADMIN),
+        // lookup_dcookie unshare setns lsm_get_self_attr lsm_set_self_attr lsm_list_modules
+        212 | 272 | 308 | 459..=461 => lacks(CAP_SYS_ADMIN),
         // clone with a new namespace
         56 => args[0] & 0x7e02_0000 != 0 && lacks(CAP_SYS_ADMIN),
         // clone3, whose flags a filter cannot see: the C library goes on with clone

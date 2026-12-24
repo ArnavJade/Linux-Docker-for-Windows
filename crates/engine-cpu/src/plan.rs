@@ -8,7 +8,11 @@
 //! A wrong plan corrupts the programs of every container that loads the code. Sandboxed
 //! containers can therefore only read the cache; the supervisor makes the entries (`ask`,
 //! `serve`) from the bytes it is sent, under a key it computes itself.
+//!
+//! Data that looks like code must not be patched: `functions.rs`, `judge.rs`.
 //! shortcut: entries (a few KB each) are never pruned, until the directory gets large.
+use crate::functions::{Read, functions};
+use crate::judge::Judge;
 use crate::rewrite::{build_stub, is_fs_site, plan_window};
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction};
 use sha2::{Digest, Sha256};
@@ -19,9 +23,12 @@ use std::sync::{Mutex, OnceLock};
 /// Cache directory; unset = no cache.
 pub static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Set in a sandbox, where the cache is read-only: sends (entry points, code) to the
-/// supervisor's `serve` and returns its answer. The third is the `Part` or empty.
+/// supervisor's `serve` and returns its answer. The third is the `Part` or empty, the last the
+/// functions if there is none.
 pub static ASK: OnceLock<Ask> = OnceLock::new();
-pub type Ask = fn(&[u8], &[u8], &[u8]) -> Option<Vec<u8>>;
+pub type Ask = fn(&[u8], &[u8], &[u8], &[u8]) -> Option<Vec<u8>>;
+/// Tells where the functions are in the code (`functions::functions`).
+pub type Known<'a> = &'a dyn Fn() -> Vec<(u32, u32)>;
 /// Where code comes from: hash of a blob of the store, offset and length in it. Such code
 /// has a key without being read, and is not sent: the supervisor reads the blob itself.
 pub type Part = [u8; 48];
@@ -45,8 +52,15 @@ pub struct Plan {
     pub patches: Vec<(u32, u8)>,
 }
 
-/// The plan for `code` at `start`, from the cache if possible. `from`: where the code is from.
-pub fn plan(code: &[u8], start: u64, targets: &HashSet<u64>, from: Option<Part>) -> Plan {
+/// The plan for `code` at `start`, from the cache if possible. `from`: where the code is from;
+/// that file then has the functions that `known` tells.
+pub fn plan(
+    code: &[u8],
+    start: u64,
+    targets: &HashSet<u64>,
+    known: Known,
+    from: Option<Part>,
+) -> Plan {
     let mut t: Vec<u32> = targets
         .iter()
         .filter_map(|t| t.checked_sub(start))
@@ -54,18 +68,24 @@ pub fn plan(code: &[u8], start: u64, targets: &HashSet<u64>, from: Option<Part>)
         .map(|t| t as u32)
         .collect();
     t.sort_unstable();
-    let own = || analyse(code, start, &t, usize::MAX).expect("no limit");
+    let own = || analyse(code, start, &t, &known(), usize::MAX).expect("no limit");
     let Some(dir) = CACHE_DIR.get().filter(|_| code.len() >= MIN_CACHED) else {
         return own();
     };
     let t: Vec<u8> = t.iter().flat_map(|t| t.to_le_bytes()).collect();
     let from = from.as_ref().map_or(&[][..], |p| p);
-    let file = dir.join(key(if from.is_empty() { code } else { from }, &t));
+    // the file of a `Part` decides about its functions, so they are looked up only if needed
+    let mut k = Vec::new();
+    if from.is_empty() {
+        let both = known().into_iter().flat_map(|(a, b)| [a, b]);
+        k.extend(both.flat_map(u32::to_le_bytes));
+    }
+    let file = dir.join(key(if from.is_empty() { code } else { from }, &t, &k));
     if let Some(p) = load(&file, code) {
         return p;
     }
     if let Some(ask) = ASK.get() {
-        return ask(&t, if from.is_empty() { code } else { &[] }, from)
+        return ask(&t, if from.is_empty() { code } else { &[] }, from, &k)
             .and_then(|b| decode(&b, code))
             .unwrap_or_else(own);
     }
@@ -75,9 +95,15 @@ pub fn plan(code: &[u8], start: u64, targets: &HashSet<u64>, from: Option<Part>)
 }
 
 /// The supervisor's side of `ASK`: a cache entry for `code`, which may be hostile; `from` is
-/// empty or the `Part` it was read from. One at a time and with bounded memory, since this
+/// empty or the `Part` it was read from, and `read` reads that file. One at a time and with bounded memory, since this
 /// runs outside the container's limits.
-pub fn serve(targets: &[u8], code: &[u8], from: &[u8]) -> Option<Vec<u8>> {
+pub fn serve(
+    targets: &[u8],
+    code: &[u8],
+    from: &[u8],
+    known: &[u8],
+    read: Read,
+) -> Option<Vec<u8>> {
     /// Instructions around patch sites, 40 bytes each; mongod has about 2 million.
     const MAX_KEPT: usize = 8 << 20;
     /// Entries one container can add.
@@ -88,15 +114,36 @@ pub fn serve(targets: &[u8], code: &[u8], from: &[u8]) -> Option<Vec<u8>> {
         return None;
     };
     let t: Vec<u32> = t.iter().map(|t| u32::from_le_bytes(*t)).collect();
+    let (k, []) = known.as_chunks() else {
+        return None;
+    };
+    let mut k: Vec<u32> = k.iter().map(|t| u32::from_le_bytes(*t)).collect();
     if !(MIN_CACHED..u32::MAX as usize).contains(&code.len()) || !t.is_sorted() {
         return None;
     }
+    if !k.is_sorted()
+        || !k.len().is_multiple_of(2)
+        || k.last().is_some_and(|e| *e as usize > code.len())
+    {
+        return None;
+    }
     let mut stored = STORED.lock().unwrap_or_else(|e| e.into_inner());
-    let file = dir.join(key(if from.is_empty() { code } else { from }, targets));
+    let file = dir.join(key(
+        if from.is_empty() { code } else { from },
+        targets,
+        known,
+    ));
     if let Some(p) = load(&file, code) {
         return Some(encode(&p)); // another container's
     }
-    let b = encode(&analyse(code, 1 << 32, &t, MAX_KEPT)?);
+    if let Some((_, at)) = from.split_first_chunk::<32>() {
+        // not what the container says: all containers get this entry
+        let offset = u64::from_le_bytes(*at.first_chunk()?);
+        let all = functions(read, offset, code.len() as u64);
+        k = all.into_iter().flat_map(|(a, b)| [a, b]).collect();
+    }
+    let k: Vec<(u32, u32)> = k.as_chunks().0.iter().map(|&[a, b]| (a, b)).collect();
+    let b = encode(&analyse(code, 1 << 32, &t, &k, MAX_KEPT)?);
     if *stored < MAX_STORED {
         *stored += 1;
         store(&file, &b);
@@ -145,56 +192,82 @@ impl Targets {
     }
 }
 
-/// `entries`: offsets of known entry points. None = more than `max_kept` instructions to
+/// `entries`: offsets of known entry points. `known`: where functions are, ascending; what is
+/// elsewhere may be data. None = more than `max_kept` instructions to
 /// remember.
-fn analyse(code: &[u8], start: u64, entries: &[u32], max_kept: usize) -> Option<Plan> {
+fn analyse(
+    code: &[u8],
+    start: u64,
+    entries: &[u32],
+    known: &[(u32, u32)],
+    max_kept: usize,
+) -> Option<Plan> {
     /// `plan_window` looks at most 3 instructions to either side of a site.
     const AROUND: usize = 4;
     let mut targets = Targets {
         start,
         bits: vec![0; code.len().div_ceil(64)],
     };
-    for t in entries {
+    for t in entries.iter().chain(known.iter().map(|(a, _)| a)) {
         targets.insert(start + *t as u64);
     }
     let mut p = Plan::default();
-    // The instructions around the sites, in order, and which of them are sites.
+    // The instructions around the sites, in order, and which of them are sites (and code).
     let (mut ins, mut sites) = (Vec::new(), Vec::new());
     let (mut before, mut after) = (VecDeque::with_capacity(AROUND + 1), 0);
-    for i in sweep(code, start) {
-        if matches!(
-            i.flow_control(),
-            FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch | FlowControl::Call
-        ) {
-            targets.insert(i.near_branch_target());
-        }
-        let is_sys = i.code() == Code::Syscall;
-        if is_sys || is_fs_site(&i) {
-            *(if is_sys {
-                &mut p.syscalls
+    // each function by itself, and each gap between two
+    let mut at = 0;
+    let end = (code.len() as u32, code.len() as u32);
+    let parts = known.iter().chain([&end]).flat_map(|&(a, b)| {
+        let gap = (std::mem::replace(&mut at, b), a, false);
+        [gap, (a, b, true)]
+    });
+    for (from, to, function) in parts.filter(|(a, b, _)| a < b) {
+        let mut judge = (!function).then(Judge::default);
+        let code = &code[from as usize..to as usize];
+        for i in sweep(code, start + from as u64) {
+            if matches!(
+                i.flow_control(),
+                FlowControl::ConditionalBranch
+                    | FlowControl::UnconditionalBranch
+                    | FlowControl::Call
+            ) {
+                targets.insert(i.near_branch_target());
+            }
+            let site = (i.code() == Code::Syscall || is_fs_site(&i)).then_some(sites.len());
+            if site.is_some() {
+                ins.extend(before.drain(..));
+                sites.push((ins.len(), function));
+                after = AROUND + 1;
+                if ins.len() > max_kept {
+                    return None;
+                }
+            }
+            if let Some(j) = &mut judge {
+                j.next(&i, site, |s: usize| sites[s].1 = true);
+            }
+            if after > 0 {
+                after -= 1;
+                ins.push(i);
             } else {
-                &mut p.fs_sites
-            }) += 1;
-            ins.extend(before.drain(..));
-            sites.push(ins.len());
-            after = AROUND + 1;
-            if ins.len() > max_kept {
-                return None;
+                before.push_back(i);
+                if before.len() > AROUND {
+                    before.pop_front();
+                }
             }
         }
-        if after > 0 {
-            after -= 1;
-            ins.push(i);
-        } else {
-            before.push_back(i);
-            if before.len() > AROUND {
-                before.pop_front();
-            }
+        if let Some(j) = judge {
+            j.finish(|s| sites[s].1 = true);
         }
     }
     let mut covered_until = 0u64; // windows must not overlap
-    for idx in sites {
+    for idx in sites.into_iter().filter(|s| s.1).map(|s| s.0) {
         let i: &Instruction = &ins[idx];
+        if i.code() == Code::Syscall {
+            p.syscalls += 1;
+        } else {
+            p.fs_sites += 1;
+        }
         if i.ip() < covered_until {
             continue; // inside the previous window: its stub handles this site too
         }
@@ -213,15 +286,20 @@ fn analyse(code: &[u8], start: u64, entries: &[u32], max_kept: usize) -> Option<
     Some(p)
 }
 
-/// `targets`: the offsets of the entry points, ascending, as bytes. `code` or its `Part`,
-/// which is too short to be the code of anything cached (`MIN_CACHED`).
-fn key(code: &[u8], targets: &[u8]) -> String {
+/// `targets`: the offsets of the entry points, ascending, as bytes; `known`: the functions,
+/// likewise. `code` or its `Part`, which is too short to be the code of anything cached
+/// (`MIN_CACHED`); a `Part` goes without `known`.
+fn key(code: &[u8], targets: &[u8], known: &[u8]) -> String {
     let mut h = Sha256::new();
     // a change to the analysis makes new keys
     h.update(include_str!("plan.rs"));
     h.update(include_str!("rewrite.rs"));
+    h.update(include_str!("judge.rs"));
+    h.update(include_str!("functions.rs"));
     h.update((targets.len() as u64 / 4).to_le_bytes());
     h.update(targets);
+    h.update((known.len() as u64).to_le_bytes());
+    h.update(known);
     h.update(code);
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -290,13 +368,18 @@ mod tests {
         let mut code = vec![0xB8, 1, 0, 0, 0, 0x0F, 0x05, 0xC3, 0x0F, 0x05, 0xC3];
         code.extend([0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0, 0xC3]);
         let base = 0x10_0000;
-        let analyse = |c: &[u8], at, t: &[u32]| analyse(c, at, t, usize::MAX).unwrap();
+        let analyse = |c: &[u8], at, t: &[u32]| {
+            let all = [(0, c.len() as u32)];
+            analyse(c, at, t, &all, usize::MAX).unwrap()
+        };
         let p = analyse(&code, base, &[8]);
         assert_eq!((p.syscalls, p.fs_sites), (2, 1));
         assert_eq!(p.patches, [(0, 7), (8, 0), (11, 9)]);
         // the same code elsewhere: same plan; another entry point: other key
         assert_eq!(analyse(&code, 1 << 32, &[8]), p);
-        assert_ne!(key(&code, &8u32.to_le_bytes()), key(&code, &[]));
+        let eight = 8u32.to_le_bytes();
+        assert_ne!(key(&code, &eight, &[]), key(&code, &[], &[]));
+        assert_ne!(key(&code, &eight, &[]), key(&code, &[], &eight));
         // far more code between the sites than is remembered
         let mut far = code.clone();
         far.extend([0x90; 100]);
@@ -305,7 +388,7 @@ mod tests {
         let first = [(0, 7), (8, 0), (11, 9)];
         let second = first.map(|(o, l)| (o + code.len() as u32 + 100, l));
         assert_eq!(p.patches, [first, second].concat());
-        assert_eq!(super::analyse(&far, base, &[8, 129], 3), None);
+        assert_eq!(super::analyse(&far, base, &[8, 129], &[], 3), None);
 
         // a table, then `sub rsp, 0x48; mov rax, fs:[0x28]`: the sweep is out of step here
         let mut code = vec![1, 2, 3, 8, 9, 0x0A, 0x0B];
@@ -313,6 +396,20 @@ mod tests {
         code.extend([0x64, 0x48, 0x8B, 0x04, 0x25, 0x28, 0, 0, 0, 0xC3]);
         let p = analyse(&code, base, &[]);
         assert_eq!(p.patches, [(11, 9)], "the 0x48 before is not part of it");
+
+        // constants that decode as `fs:` and `syscall`, a function in the middle that uses the
+        // register its caller has loaded, constants again
+        let table = [0x64, 0x8B, 0x03, 0x0F, 5, 0, 0, 0x64, 0x8B, 0x0B, 0, 0];
+        let function = [0x64, 0x48, 0x8B, 0x03, 0x48, 0x89, 0xC1, 0xC3];
+        let mixed = [&table[..], &function, &table].concat();
+        let with = |known: &[(u32, u32)]| super::analyse(&mixed, base, &[], known, usize::MAX);
+        let want = Plan {
+            syscalls: 0,
+            fs_sites: 1,
+            patches: vec![(12, 7)],
+        };
+        assert_eq!(with(&[(12, 20)]), Some(want));
+        assert_eq!(with(&[]), Some(Plan::default()));
 
         let f = std::env::temp_dir().join(format!("wl-plan-{}", std::process::id()));
         store(&f, &encode(&p));

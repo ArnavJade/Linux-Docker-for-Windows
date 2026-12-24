@@ -124,22 +124,39 @@ fn main() {
         // SAFETY: valid timespec for both arguments; poll without fds only waits.
         unsafe {
             let mut d = [0, 500_000_000];
-            let ok = nanosleep(&mut d, &mut d) == 0 && poll(std::ptr::null(), 0, 500) == 0;
-            let ms = t0.elapsed().as_millis();
-            _exit(if ok && (1000..1350).contains(&ms) { 0 } else { 1 + (ms / 100) as i32 });
+            let slept = nanosleep(&mut d, &mut d) == 0;
+            let ends = [t0.elapsed().as_millis() as u64, {
+                let ok = slept && poll(std::ptr::null(), 0, 500) == 0;
+                if ok { t0.elapsed().as_millis() as u64 } else { 0 }
+            }];
+            write(w, ends.as_ptr().cast(), 16);
+            _exit(0);
         }
     }
+    let t0 = Instant::now();
+    let mut stops = vec![];
     for wait in [200, 500] {
         std::thread::sleep(Duration::from_millis(wait));
         // SAFETY: our own child.
         unsafe { kill(pid, 19) }; // SIGSTOP
+        let from = t0.elapsed().as_millis() as u64;
         std::thread::sleep(Duration::from_millis(100));
         // SAFETY: our own child.
         unsafe { kill(pid, 18) }; // SIGCONT
+        stops.push(from..t0.elapsed().as_millis() as u64);
     }
     // SAFETY: valid child pid and out-pointer.
     assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
-    assert_eq!(st, 0, "a call ended early or late: about {} ms", (st >> 8) * 100);
+    let mut ends = [0u64; 2];
+    // SAFETY: valid fd and buffer.
+    assert_eq!((st, unsafe { read(r, ends.as_mut_ptr().cast(), 16) }), (0, 16));
+    // What ends while the child is stopped ends when it goes on (on a busy machine we may be
+    // late with that ourselves).
+    let end = |at: u64| stops.iter().find(|s| s.contains(&at)).map_or(at, |s| s.end);
+    let sleep = end(500);
+    for (is, least, due) in [(ends[0], 500, sleep), (ends[1], 1000, end(sleep + 500))] {
+        assert!((least..due + 350).contains(&is), "{is} ms, not {due}: {ends:?}, stopped {stops:?}");
+    }
 
     println!("restart OK");
 }

@@ -49,7 +49,14 @@ pub enum CpuStopReason {
 
 pub trait CpuBackend: Send + Sync {
     /// Prepare freshly written executable guest memory [addr, addr+len) (must be writable now).
-    fn on_exec_mapping(&self, mem: &GuestMemory, addr: u64, len: u64) -> Result<(), String>;
+    /// `known`: where functions are there for certain, as offsets (functions.rs).
+    fn on_exec_mapping(
+        &self,
+        mem: &GuestMemory,
+        addr: u64,
+        len: u64,
+        known: &[(u32, u32)],
+    ) -> Result<(), String>;
     /// Guest unmapped or overwrote code (no-op for the native rewriter).
     fn on_code_invalidate(&self, addr: u64, len: u64);
     /// Run guest code on the calling OS thread until a syscall or fault.
@@ -59,8 +66,14 @@ pub trait CpuBackend: Send + Sync {
 pub struct NativeRewriterBackend;
 
 impl CpuBackend for NativeRewriterBackend {
-    fn on_exec_mapping(&self, mem: &GuestMemory, addr: u64, len: u64) -> Result<(), String> {
-        crate::rewrite::rewrite_region(mem, addr, len).map(|_| ())
+    fn on_exec_mapping(
+        &self,
+        mem: &GuestMemory,
+        addr: u64,
+        len: u64,
+        known: &[(u32, u32)],
+    ) -> Result<(), String> {
+        crate::rewrite::rewrite_region(mem, addr, len, known).map(|_| ())
     }
 
     fn on_code_invalidate(&self, _addr: u64, _len: u64) {}

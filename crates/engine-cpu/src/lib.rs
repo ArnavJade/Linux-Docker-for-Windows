@@ -4,6 +4,8 @@ pub mod a64;
 pub mod backend;
 pub mod cpu;
 pub mod elf;
+pub mod functions;
+mod judge;
 pub mod mem;
 pub mod plan;
 pub mod prepared;

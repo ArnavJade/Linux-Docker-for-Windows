@@ -39,6 +39,9 @@ pub struct Inode {
     /// Upper inodes made by copy-up: the lower object's st_ino, kept so st_ino
     /// survives copy-up (0 = none).
     pub origin: u64,
+    /// Of a new one only, not stored: bits that `mode` loses unless the directory has an ACL
+    /// for what is made in it (acl.rs).
+    pub umask: u32,
 }
 
 impl Inode {
@@ -186,6 +189,7 @@ mod tests {
                 ctime: -9,
                 ctime_nsec: 10,
                 origin: (3 << 48) ^ 77,
+                umask: 0,
             },
             Inode {
                 mode: S_IFLNK | 0o777,

@@ -469,12 +469,7 @@ pub fn call(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
             if a[5] != 0 {
                 // struct __aio_sigset: the mask and its size
                 let [set, size]: [u64; 2] = read_val(&p.mem, a[5])?;
-                if set != 0 {
-                    if size != 8 {
-                        return Err(EINVAL);
-                    }
-                    old = swap_mask(p, set)?;
-                }
+                old = swap_mask(p, set, size)?;
             }
             let r = events(t).map(Flow::Ret);
             restore_mask(old, &r);

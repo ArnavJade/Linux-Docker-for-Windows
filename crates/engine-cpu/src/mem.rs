@@ -37,6 +37,10 @@ pub const BRK_MAX: u64 = 1 << 30;
 // 16 TiB of address space, reserved only (no cost until committed): MariaDB 11
 // reserves innodb_buffer_pool_size_max = 8 TiB up front (PROT_NONE, NORESERVE).
 const ARENA_SIZE: u64 = 0x1000_0000_0000;
+/// Mappings that do not fit into the arena go here; reserved when first asked for. Scylla takes
+/// 32 TiB to cut 16 aligned ones out of them. Windows puts its own things below 3 TiB and
+/// above 0x7000_0000_0000 or so.
+const HUGE: std::ops::Range<u64> = 0x4000_0000_0000..0x7000_0000_0000;
 const SHARED_BASE: u64 = 0x3000_0000_0000;
 const SHARED_SIZE: u64 = 0x1000_0000_0000; // LMDB users map up to TiBs
 
@@ -544,6 +548,7 @@ impl Inner {
                 .then(|| self.find_free_shared(len))
                 .flatten()
                 .or_else(|| self.find_free_top_down(len))
+                .or_else(|| self.find_free_huge(len))
                 .ok_or(ENOMEM)?,
         };
         self.ensure_reserved(start, start + len)?;
@@ -750,14 +755,23 @@ impl Inner {
     }
 
     fn find_free_shared(&self, len: u64) -> Option<u64> {
-        let mut cur = SHARED_BASE;
-        for (&s, v) in self.vmas.range(SHARED_BASE..SHARED_BASE + SHARED_SIZE) {
+        self.find_free_in(SHARED_BASE..SHARED_BASE + SHARED_SIZE, len)
+    }
+
+    fn find_free_huge(&self, len: u64) -> Option<u64> {
+        self.find_free_in(HUGE, len)
+    }
+
+    /// The lowest free place.
+    fn find_free_in(&self, r: std::ops::Range<u64>, len: u64) -> Option<u64> {
+        let mut cur = r.start;
+        for (&s, v) in self.vmas.range(r.clone()) {
             if s >= cur + len {
                 break;
             }
             cur = (v.end + GRAN - 1) & !(GRAN - 1);
         }
-        (cur + len <= SHARED_BASE + SHARED_SIZE).then_some(cur)
+        (cur + len <= r.end).then_some(cur)
     }
 
     fn insert(&mut self, start: u64, mut v: Vma) {
@@ -1331,14 +1345,11 @@ fn allows(addr: u64, need: u32) -> bool {
         || need & PROT_EXEC != 0 && has & 0xf0 != 0
 }
 
-/// Can the host read this page? (ReadProcessMemory probes without faulting.)
+/// Can the host read this page?
 fn readable(page: u64) -> bool {
-    let (mut byte, mut n) = (0u8, 0);
-    // SAFETY: reads one byte of our own process into a local.
-    unsafe {
-        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-        ReadProcessMemory(-1isize as _, page as _, (&raw mut byte).cast(), 1, &mut n) != 0
-    }
+    let mut byte = 0u8;
+    // SAFETY: one byte into a local; a fault makes it say no.
+    unsafe { crate::cpu::copy_guest(&mut byte, page as *const u8, 1) }
 }
 
 /// State of the page at `addr` and where the run of pages like it ends.

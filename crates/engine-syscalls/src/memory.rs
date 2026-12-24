@@ -323,11 +323,17 @@ fn rewrite_exec(
 ) -> Result<(), String> {
     let read =
         |f: &OpenFile, at: u64, b: &mut [u8]| f.read(b, Some(at)).is_ok_and(|n| n == b.len());
+    // a function is what the file says; elsewhere there may be data
+    let known = |a: u64, b: u64| match file {
+        Some((f, off)) => engine_cpu::functions::functions(&|at, b| read(f, at, b), off + a, b - a),
+        None => vec![],
+    };
     let parts = file
         .and_then(|(f, off)| engine_cpu::elf::code_ranges(&|at, b| read(f, at, b), off, len))
         .unwrap_or_else(|| vec![(0, len)]);
     for (a, b) in parts {
-        p.cpu().on_exec_mapping(&p.mem, start + a, b - a)?;
+        p.cpu()
+            .on_exec_mapping(&p.mem, start + a, b - a, &known(a, b))?;
     }
     Ok(())
 }

@@ -427,6 +427,7 @@ impl Shim {
         if !(1..=64).contains(&sig) {
             return invalid(format!("signal {sig}"));
         }
+        let mut last = 0;
         // The process gets its mailbox a moment after the start.
         for _ in 0..100 {
             let st = lock(&p.st);
@@ -437,7 +438,13 @@ impl Shim {
                     self.exited(&p, 128 + sig);
                     return Ok(Enc::new());
                 }
-                _ => return fail(NOT_FOUND, "process already finished"),
+                _ if last == 0 => return fail(NOT_FOUND, "process already finished"),
+                _ => {
+                    return fail(
+                        NOT_FOUND,
+                        format!("process already finished (errno {last})"),
+                    );
+                }
             };
             if p.exec.is_empty() && sig == SIGKILL {
                 win::kill(pid, 128 + sig); // its job takes all processes along
@@ -457,7 +464,10 @@ impl Shim {
             };
             let mut sent = false;
             for i in procs.iter().filter(to) {
-                sent |= sigbox::post(cid.as_bytes(), 0, i.pid, sig, 0).is_ok();
+                match sigbox::post(cid.as_bytes(), 0, i.pid, sig, 0) {
+                    Ok(()) => sent = true,
+                    Err(e) => last = e,
+                }
             }
             if sent {
                 return Ok(Enc::new());

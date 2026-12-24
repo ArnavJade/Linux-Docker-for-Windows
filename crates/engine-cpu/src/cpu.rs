@@ -225,22 +225,32 @@ global_asm!(
     "jmp winlinux_exit_to_host",
 
     // Where the supervisor puts a thread whose guest code faulted (engine-vfs, faults.rs):
-    // rcx = ctx, rsp = its host_rsp, `fault` filled, vector registers as the guest left them.
+    // rcx = where in the board it left what it knows, rdx = where the TEB has our ctx, all
+    // else as the guest left it: its stack must not be touched.
     // Asks the VEH as Windows would, then goes on as it says. Not with NtContinue: without
     // floating point state in the context it loads xmm0 to xmm5 with what is on the kernel stack.
     ".globl winlinux_debug_entry",
     "winlinux_debug_entry:",
-    "mov rbx, rcx",
+    "mov rbx, gs:[rdx]",
+    "test rbx, rbx",
+    "jz 2f",
+    "cmp qword ptr [rbx + {in_guest}], 0",
+    "je 2f",
+    "mov rsp, [rbx + {host_rsp}]",
+    "mov rsi, rcx",
     "mov eax, -1", "mov edx, -1",
     "xsave64 [rbx + {xsave}]",
     "ldmxcsr [rsp+160]", "fnclex", "fldcw [rsp+164]",
     "sub rsp, 32",
+    "mov rcx, rbx", "mov rdx, rsi",
     "call {told}",
     "add rsp, 32",
     "mov r11, rbx",
     "test al, al",
     "jnz winlinux_resume",
     "jmp winlinux_exit_to_host",
+    "2:", // a fault of host code outside of all images: there is none that we know of
+    "ud2",
     told = sym debugged,
     resume = const 0x1480 + RESUME_SLOT * 8,
     host_rsp = const offset_of!(ThreadCtx, host_rsp),
@@ -269,9 +279,13 @@ unsafe extern "win64" {
 
 /// See `winlinux_debug_entry`: does the thread go on where the VEH says (with `ctx.regs`)? Or
 /// is it a stop for the host?
-unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) -> bool {
-    // SAFETY: the running thread's context; the supervisor has filled `fault`.
+unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx, place: usize) -> bool {
+    // SAFETY: the running thread's context; the supervisor has filled the place, and gives it
+    // to nobody else before the word behind the fault is 0.
     let handled = unsafe {
+        let from = (BOARD.load(Ordering::SeqCst) + place) as *const Fault;
+        (&raw mut (*ctx).fault).write(from.read());
+        (*from.add(1).cast::<AtomicU64>()).store(0, Ordering::SeqCst);
         let f = &raw mut (*ctx).fault;
         let mut info = EXCEPTION_POINTERS {
             ExceptionRecord: &raw mut (*f).record,
@@ -292,13 +306,13 @@ unsafe extern "win64" fn debugged(ctx: *mut ThreadCtx) -> bool {
     true
 }
 
+/// Where the supervisor tells of faults (engine-vfs, faults.rs `Board`), set before it does.
+pub static BOARD: AtomicUsize = AtomicUsize::new(0);
+
 /// What the supervisor needs to know of us: engine-vfs, faults.rs `Entry`.
-pub fn fault_entry() -> [u64; 6] {
+pub fn fault_entry() -> [u64; 3] {
     [
         0x1480 + g().tls_index as u64 * 8,
-        offset_of!(ThreadCtx, in_guest) as u64,
-        offset_of!(ThreadCtx, host_rsp) as u64,
-        offset_of!(ThreadCtx, fault) as u64,
         winlinux_debug_entry as *const () as u64,
         winlinux_async_entry as *const () as u64,
     ]
@@ -668,8 +682,7 @@ pub fn install_handler() {
 /// SET_CONTEXT access, and `ctx` the ThreadCtx it runs (or null if none yet).
 pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
     use windows_sys::Win32::System::Threading::{
-        ResumeThread, SetThreadPriority, SuspendThread, THREAD_PRIORITY_HIGHEST,
-        THREAD_PRIORITY_NORMAL,
+        SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
     };
     if ctx.is_null() {
         return Kick::InHost;
@@ -678,14 +691,56 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
     if let Some(a) = unsafe { (*ctx).a64.as_deref() } {
         return a.interrupt();
     }
+    // SAFETY: the contract of both.
+    unsafe {
+        // Windows suspends a thread that waits for a processor only once it runs again: with
+        // more busy threads than processors that took 11 ms of the one who asks.
+        SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
+        let mut tries = 0;
+        let r = loop {
+            let r = stop_at_guest_code(thread, ctx);
+            tries += 1;
+            if r != Kick::Retry || tries == 50 {
+                break r;
+            }
+            // It is out of a stub after a few instructions. With its normal priority it might
+            // not come to run them for a long time, and the caller gives up at some point.
+            for _ in 0..500 {
+                std::hint::spin_loop();
+            }
+        };
+        // guest threads have no other; what we read could be from another `interrupt`
+        SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
+        r
+    }
+}
+
+/// Moves `rip` out of a rewriter stub if the thread there has only the jump back left to do.
+/// A loop whose hot path has a stub is found at that jump nearly every time: without this only
+/// 1 of 40 `interrupt`s succeeded. False if `rip` is not in guest code then.
+fn out_of_stub(rip: &mut u64) -> bool {
+    if in_stub(*rip) {
+        // SAFETY: the thread is about to run what is there, and every stub ends with a jump of
+        // these 14 bytes (`jmp_abs`): at least that much follows.
+        let b = unsafe { std::ptr::read_unaligned(*rip as *const [u8; 14]) };
+        if b[..6] == [0xFF, 0x25, 0, 0, 0, 0] {
+            *rip = u64::from_le_bytes(b[6..].try_into().unwrap());
+        }
+    }
+    // (the target may be the system call entry)
+    !in_stub(*rip) && !is_host_code(*rip)
+}
+
+/// One attempt of `interrupt`.
+/// # Safety
+/// As for `interrupt`; `ctx` is not null.
+unsafe fn stop_at_guest_code(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
+    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
     // SAFETY: per the contract; the thread is suspended between Suspend and Resume,
     // and GetThreadContext waits until the suspension has taken effect. While a
     // thread runs guest code the host never touches its ctx.regs, so writing rip/r11
     // there is race-free.
     unsafe {
-        // Windows suspends a thread that waits for a processor only once it runs again: with
-        // more busy threads than processors that took 11 ms of the one who asks.
-        SetThreadPriority(thread, THREAD_PRIORITY_HIGHEST);
         if SuspendThread(thread) == u32::MAX {
             return Kick::InHost;
         }
@@ -699,7 +754,7 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
                 true => Kick::Retry,
                 false => Kick::InHost,
             }
-        } else if is_host_code(c.0.Rip) || in_stub(c.0.Rip) {
+        } else if !out_of_stub(&mut c.0.Rip) {
             // enter/exit asm, the VEH, an exception dispatch, or a rewriter stub that may
             // hold a guest register in the TEB scratch slot (D-G24)
             Kick::Retry
@@ -716,8 +771,6 @@ pub unsafe fn interrupt(thread: HANDLE, ctx: *mut ThreadCtx) -> Kick {
             }
         };
         ResumeThread(thread);
-        // guest threads have no other; what we read could be from another `interrupt`
-        SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
         r
     }
 }
@@ -753,8 +806,10 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     // 0. A host copy of guest memory faulted (D-G13): make it return the error.
     // SAFETY: the OS passes valid pointers.
     let (rec0, c0) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
-    if rec0.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
-        && c0.Rip == winlinux_copy_insn as *const () as u64
+    if matches!(
+        rec0.ExceptionCode,
+        EXCEPTION_ACCESS_VIOLATION | EXCEPTION_IN_PAGE_ERROR
+    ) && c0.Rip == winlinux_copy_insn as *const () as u64
     {
         c0.Rip = winlinux_copy_fixup as *const () as u64;
         return CONTINUE_EXECUTION;

@@ -2,9 +2,10 @@
 //! live in the overlay's inode record; get and list are in sys.rs.
 //! shortcut: bind mounts keep no xattrs (EOPNOTSUPP).
 use crate::guest::{copy, cstr};
-use crate::perm::{CAP_FOWNER, CAP_SYS_ADMIN, MAY_WRITE, S_ISVTX};
+use crate::perm::{CAP_FOWNER, CAP_FSETID, CAP_SYS_ADMIN, MAY_WRITE, S_ISGID, S_ISVTX};
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
+use engine_vfs::acl;
 
 const XATTR_CREATE: u64 = 1;
 const XATTR_REPLACE: u64 = 2;
@@ -25,6 +26,40 @@ pub fn known(name: &[u8]) -> R<()> {
         return Err(EOPNOTSUPP);
     }
     Ok(())
+}
+
+/// Sets a POSIX ACL; an empty value takes it away. The flags do not count here.
+fn change_acl(
+    p: &Process,
+    comps: &[Vec<u8>],
+    node: &engine_vfs::Node,
+    default: bool,
+    value: &[u8],
+) -> R<Flow> {
+    let i = &node.inode;
+    let list = acl::parse(value)?;
+    if i.is_symlink() {
+        return Err(EOPNOTSUPP);
+    }
+    if default && !i.is_dir() {
+        return list.map_or(Ok(Flow::Ret(0)), |_| Err(EACCES));
+    }
+    p.may_own(i)?;
+    let c = p.cred.lock().unwrap();
+    let keeps = c.in_group(i.gid) || c.cap(CAP_FSETID);
+    drop(c);
+    p.vfs.ov.set_meta_node(comps, node, |i| {
+        if default {
+            acl::set_default(i, list.as_deref());
+        } else {
+            acl::set_access(i, list.as_deref());
+            if !keeps {
+                i.mode &= !S_ISGID;
+            }
+        }
+    })?;
+    crate::inotify::attrib(comps);
+    Ok(Flow::Ret(0))
 }
 
 pub fn change(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
@@ -48,6 +83,9 @@ pub fn change(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         return Err(EOPNOTSUPP);
     }
     let i = &node.inode;
+    if name == acl::ACCESS || name == acl::DEFAULT {
+        return change_acl(p, &comps, &node, name == acl::DEFAULT, &value);
+    }
     let space = name.split(|&b| b == b'.').next().unwrap_or_default();
     match space {
         b"user" => {
