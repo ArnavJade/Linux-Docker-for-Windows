@@ -2322,7 +2322,8 @@ fn cp_needs_no_tar_in_the_image() {
         st == 500 && m.contains("cannot overwrite directory"),
         "{st} {m}"
     );
-    d.req("DELETE", &format!("/containers/{id}?force=1"), None);
+    // v: the anonymous volume is in the store every test daemon shares
+    d.req("DELETE", &format!("/containers/{id}?force=1&v=1"), None);
     let _ = std::fs::remove_dir_all(&bind);
 }
 
