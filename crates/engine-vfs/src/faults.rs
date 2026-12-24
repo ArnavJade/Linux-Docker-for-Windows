@@ -192,6 +192,10 @@ pub(crate) fn watch(pid: u32, e: Entry) -> Res<Option<Owned>> {
 }
 
 fn events(p: &Owned, d: &Owned, e: &Entry, b: &View) {
+    // Every new thread, every one that ends and every fault waits for us, and we have little to
+    // do: next to busy programs we must not queue for a processor.
+    // SAFETY: the pseudo handle of this thread.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
     loop {
         // SAFETY: a plain structure the system fills.
         let mut ev: Event = unsafe { zeroed() };

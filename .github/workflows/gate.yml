@@ -109,7 +109,7 @@ jobs:
         if: always() && steps.gate.outcome != 'skipped'
         shell: bash
         run: |
-          bad=$(grep -aoE '(Read|Write)ProcessMemory|Nt(Read|Write)VirtualMemory|MiniDumpWriteDump|CreateRemoteThread|SeDebugPrivilege' target/release/*.exe | sort -u)
+          bad=$(grep -aoE '(Read|Write)ProcessMemory|Nt(Read|Write)VirtualMemory|MiniDumpWriteDump|CreateRemoteThread|SeDebugPrivilege' target/release/*.exe | sort -u || true)
           [ -z "$bad" ] || { echo "::error title=calls to other processes' memory::${bad//$'\n'/%0A}"; exit 1; }
       - name: Microsoft Defender on our programs
         if: always()

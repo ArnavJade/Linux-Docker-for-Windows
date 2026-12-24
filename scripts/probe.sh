@@ -13,8 +13,13 @@ fixture() { # exe, name, rounds
   done
   echo "## $(basename $1) $2: $bad of $3 rounds failed, $((SECONDS - t)) s"
 }
-fixture $new gostack 40; fixture $new overflow 10; fixture $new sigerrs 3
+old=$PWD/old/winlinux.exe
+cp $new before.exe # built again below, with the debugger at normal priority
+sed -i 's/unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };//' crates/engine-vfs/src/faults.rs
+cargo build --release -p cli-runner 2>&1 | grep -E "^error" -A6
+mv $new normal.exe; mv before.exe $new
+fixture $new gostack 20; fixture $new threads 5
 busy=
 for i in 1 2 3 4 5 6; do (while :; do :; done) & busy="$busy $!"; done
-fixture $new gostack 25; fixture $new overflow 15
+for i in 1 2 3; do for e in $old $PWD/normal.exe $new; do fixture $e gostack 1; fixture $e threads 2; done; done
 kill $busy
