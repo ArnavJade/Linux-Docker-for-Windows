@@ -738,6 +738,17 @@ impl Process {
         {
             return crate::netlink::ifreq_ioctl(self, req, arg).map(Flow::Ret);
         }
+        if matches!(f.kind, FileKind::Dev(Dev::Random)) {
+            return match req {
+                0x8004_5200 => {
+                    write_val(&self.mem, arg, &256u32)?; // RNDGETENTCNT, as in /proc/sys
+                    ok(0)
+                }
+                // RNDADDTOENTCNT, RNDADDENTROPY, RNDZAPENTCNT, RNDCLEARPOOL, RNDRESEEDCRNG
+                0x4004_5201 | 0x4008_5203 | 0x5204 | 0x5206 | 0x5207 => Err(EPERM),
+                _ => Err(ENOTTY),
+            };
+        }
         match req {
             TCGETS if tty => {
                 write_val(&self.mem, arg, &crate::tty::get())?;

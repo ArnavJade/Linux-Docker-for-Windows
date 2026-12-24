@@ -926,6 +926,17 @@ fn rare() {
     for t in [[0, 1_000_000], [0, u64::MAX]] {
         assert_eq!(sc(164, &[t.as_ptr() as usize, 0]), Err(EINVAL));
     }
+    // so it does with one that does not fit in nanoseconds
+    assert_eq!(sc(164, &[[1u64 << 40, 0].as_ptr() as usize, 0]), Err(EINVAL));
+    // setns: the descriptor before the right to do it
+    assert_eq!((sc(308, &[999, 0]), sc(308, &[f, 0])), (Err(EBADF), Err(EINVAL)));
+    // /dev/random knows how much it knows, and takes no orders
+    let r = open("/dev/urandom", 0).unwrap();
+    let mut left = [0u64];
+    assert_eq!(sc(16, &[r.as_raw_fd() as usize, 0x8004_5200, p(&mut left)]), Ok(0));
+    let known = std::fs::read_to_string("/proc/sys/kernel/random/entropy_avail").unwrap();
+    assert_eq!(left[0].to_string(), known.trim());
+    assert_eq!(sc(16, &[r.as_raw_fd() as usize, 0x5204, 0]), Err(1));
     // fgetxattr: the descriptor before the name's space, which nobody knows here
     let path = open("/etc/passwd", 0o10000000).unwrap();
     let name = c"tkey".as_ptr() as usize;
