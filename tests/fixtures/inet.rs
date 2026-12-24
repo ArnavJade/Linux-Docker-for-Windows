@@ -1024,13 +1024,14 @@ fn multicast() {
 }
 
 fn main() {
+    // first: the hundreds of names that closed_at_once leaves may be given to its clients too
+    left_names();
     listeners();
     connects();
     closed_at_once();
     full_queue();
     half_closed();
     resets();
-    left_names();
     options();
     families();
     datagrams();
