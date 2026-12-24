@@ -5,7 +5,7 @@ name: gate
 on:
   push:
     branches: [main, "claude/**"]
-    paths: ["crates/**", "Cargo.lock", "tests/fixtures/**", "scripts/init.ps1", ".github/workflows/gate.yml"]
+    paths: ["crates/**", "Cargo.lock", "tests/fixtures/**", "scripts/init.ps1", "scripts/gate-watch.ps1", ".github/workflows/gate.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -47,7 +47,9 @@ jobs:
           }
           iconv -f UTF-16 -t UTF-8 gate.txt > g.txt 2> /dev/null || cp gate.txt g.txt
           sort -u g.txt .harness/logs/shard-*.txt 2> /dev/null | tr -d '\r\000' > all.txt
-          grep '^FAIL' all.txt | cut -c1-150 | say error failed
+          { grep '^FAIL' all.txt; cat .harness/logs/step-*.hangs | tr -d '\r'; } 2> /dev/null | cut -c1-150 | head -c 3800 | say error failed
+          # where each part of the gate was when it ended
+          tail -n 2 .harness/logs/shard-*.txt | tr -d '\r\000' | say notice "last steps"
           # the end of each log of a failed step (PowerShell writes UTF-16)
           mkdir -p why; for n in $(sed -n 's/^FAIL \([^ ]*\) .*/\1/p' all.txt | sort -u); do
             l=.harness/logs/$n.log; [ -e "$l" ] || continue

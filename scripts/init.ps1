@@ -46,6 +46,11 @@ if ($Stage -ge 1 -and -not $Serial -and -not $Shard) {
 }
 $script:stepNo = 0
 $script:failed = @()
+$step = Join-Path $root ".harness/logs/step-$(if ($Shard) { $Shard } else { 'all' }).txt"
+if ($env:GATE_KEEP_GOING) {
+  Set-Content $step ''
+  Start-Process powershell -ArgumentList "-NoProfile -File `"$PSScriptRoot/gate-watch.ps1`" -Parent $PID -File `"$step`"" -WindowStyle Hidden
+}
 function Stop-Gate($name) {
   $script:failed += $name
   if (-not $env:GATE_KEEP_GOING -or $name -like 'build-*') { exit 1 }
@@ -68,6 +73,7 @@ function Invoke-Step($name, [scriptblock]$cmd) {
 function Invoke-Always($name, [scriptblock]$cmd) {
   $log = ".harness/logs/$name.log"
   $ErrorActionPreference = 'Continue' # PS 5.1 turns native stderr into errors; judge by exit code
+  if ($env:GATE_KEEP_GOING) { Set-Content $step $name -ErrorAction SilentlyContinue }
   $global:LASTEXITCODE = 0 # not that of the step before
   $sw = [Diagnostics.Stopwatch]::StartNew()
   & $cmd *> $log
