@@ -9,6 +9,8 @@
   processes (-Serial: one after another). Dependent and timing-sensitive steps (bind
   mounts, limits, dockerd) stay together, in order, in shard 1.
   Verbose output goes to .harness/logs/; only summaries are printed.
+  With GATE_KEEP_GOING=1 (the "gate" workflow) a failed step does not end the run: all of
+  them are listed at the end, which is red all the same.
 #>
 param([switch]$Setup, [switch]$Quick, [int]$Stage = -1, [switch]$Serial, [string]$Shard = '')
 $ErrorActionPreference = 'Stop'
@@ -25,7 +27,7 @@ if ($Setup) { Write-Host 'setup ok'; exit 0 }
 $Shards = 3
 if ($Stage -ge 1 -and -not $Serial -and -not $Shard) {
   $self = "-NoProfile -File `"$PSCommandPath`" -Stage $Stage -Shard"
-  $bad = 0
+  $bad = $red = 0
   foreach ($group in @('prep'), @(1..$Shards)) {
     $ps = @(foreach ($g in $group) {
         $p = Start-Process powershell -ArgumentList "$self $g" -PassThru -NoNewWindow -RedirectStandardOutput ".harness/logs/shard-$g.txt"
@@ -35,12 +37,19 @@ if ($Stage -ge 1 -and -not $Serial -and -not $Shard) {
     $ps | Wait-Process
     foreach ($g in $group) { Get-Content ".harness/logs/shard-$g.txt" | Write-Host }
     $bad = @($ps | Where-Object { $_.ExitCode -ne 0 }).Count
-    if ($bad) { exit 1 }
+    if ($bad -and -not ($env:GATE_KEEP_GOING -and (Test-Path target/release/winlinux.exe))) { exit 1 }
+    $red += $bad
   }
+  if ($red) { exit 1 }
   Write-Host 'ALL GREEN'
   exit 0
 }
 $script:stepNo = 0
+$script:failed = @()
+function Stop-Gate($name) {
+  $script:failed += $name
+  if (-not $env:GATE_KEEP_GOING -or $name -like 'build-*') { exit 1 }
+}
 # Does this process skip step $name? (never without -Shard)
 function Test-Skip($name) {
   if (-not $Shard) { return $false }
@@ -59,13 +68,15 @@ function Invoke-Step($name, [scriptblock]$cmd) {
 function Invoke-Always($name, [scriptblock]$cmd) {
   $log = ".harness/logs/$name.log"
   $ErrorActionPreference = 'Continue' # PS 5.1 turns native stderr into errors; judge by exit code
+  $global:LASTEXITCODE = 0 # not that of the step before
   $sw = [Diagnostics.Stopwatch]::StartNew()
   & $cmd *> $log
   $code = $LASTEXITCODE
   if ($code -ne 0) {
     Write-Host "FAIL $name (exit $code) -- see $log; first errors:"
     Select-String -Path $log -Pattern '^(error|warning: unused|FAILED|panicked|test .* FAILED)' | Select-Object -First 20 | ForEach-Object { Write-Host "  $($_.Line)" }
-    exit 1
+    Stop-Gate $name
+    return
   }
   Write-Host ("ok   {0} ({1:n1}s)" -f $name, $sw.Elapsed.TotalSeconds)
 }
@@ -73,10 +84,12 @@ function Invoke-Always($name, [scriptblock]$cmd) {
 # Step whose log must also contain $pattern (regex) -- for real-image behaviour checks.
 function Invoke-Expect($name, $pattern, [scriptblock]$cmd) {
   if (Test-Skip $name) { return }
+  $before = $script:failed.Count
   Invoke-Always $name $cmd
+  if ($script:failed.Count -ne $before) { return }
   if (-not (Select-String -Path ".harness/logs/$name.log" -Pattern $pattern -Quiet)) {
     Write-Host "FAIL $name -- output lacks /$pattern/ (see .harness/logs/$name.log)"
-    exit 1
+    Stop-Gate $name
   }
 }
 
@@ -465,4 +478,5 @@ if ($Stage -ge 6) {
   Invoke-Expect 's6-arm64-uname' '^aarch64$' { & $wl run --platform linux/arm64 alpine:3.20 uname -m }
   Invoke-Expect 's6-arm64-fork-pipe' '^9$' { & $wl run --platform linux/arm64 alpine:3.20 sh -c 'for i in $(seq 9); do (echo $i | sort) & done | wc -l' }
 }
+if ($script:failed) { Write-Host "$($script:failed.Count) failed: $($script:failed)"; exit 1 }
 Write-Host $(if ($Shard) { "shard $Shard ok" } else { 'ALL GREEN' })
