@@ -26,6 +26,7 @@
 use crate::cpu;
 use crate::mem::{GuestMemory, PAGE, page_down};
 use crate::plan::Part;
+use crate::prepared::Extra;
 use engine_abi::flags::*;
 use iced_x86::{
     BlockEncoder, BlockEncoderOptions, Code, Decoder, DecoderOptions, Encoder, FlowControl,
@@ -251,6 +252,8 @@ pub struct Patches {
     jumps: Vec<(u64, Vec<u8>)>,
     /// `syscall`s that become ud2
     ud2: Vec<u64>,
+    /// The mapping with their stubs.
+    stubs: Option<(u64, u64)>,
 }
 
 impl Patches {
@@ -264,6 +267,12 @@ impl Patches {
         jumps
             .chain(self.ud2.iter().map(move |a| ends(*a, 2)))
             .flatten()
+    }
+
+    /// Adds what goes with the code besides these changes.
+    pub fn describe(&self, x: &mut Extra) {
+        x.stubs.extend(self.stubs);
+        x.ud2.extend(&self.ud2);
     }
 
     /// The code must be in place, and its `pages` writable.
@@ -375,5 +384,6 @@ pub fn prepare(
         stats: st,
         jumps,
         ud2,
+        stubs: Some((stub_base, stub_base + used)),
     })
 }

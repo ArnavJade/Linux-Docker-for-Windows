@@ -65,7 +65,7 @@ pub use engine_cpu::ThreadCtx;
 use engine_cpu::a64::{self, Arm64Backend};
 use engine_cpu::elf::{self, brk_base_after, build_stack, load_elf};
 use engine_cpu::mem::FileId;
-use engine_cpu::section::{Bytes, Object};
+use engine_cpu::section::Object;
 use engine_cpu::{CpuBackend, CpuStopReason, GuestMemory, NativeRewriterBackend};
 use engine_vfs::Overlay;
 use engine_vfs::overlay::Comps;
@@ -696,20 +696,20 @@ impl Process {
             ino: node.st_ino(),
             offset: 0,
         };
-        if node.inode.size >= memory::LARGE
-            && let Some((f, hash)) = ov.image_file(node)?
-            && let Some(o) = Object::image(&f)
-            && let Some(b) = Bytes::of(&o)
+        if node.inode.size >= memory::SHOWN
+            && let Some(f) = memory::image_file(self, node)
         {
             return Ok(Program {
-                bytes: Box::new(b),
-                image: Some((o, hash)),
+                bytes: Box::new(f.bytes),
+                blob: Some(f.blob),
+                image: f.large,
                 path,
                 id,
             });
         }
         Ok(Program {
             bytes: Box::new(ov.read_data(node)?),
+            blob: None,
             image: None,
             path,
             id,
@@ -1490,9 +1490,9 @@ pub fn set_clear_tid(addr: u64) {
 /// A program file.
 struct Program {
     bytes: Box<dyn std::ops::Deref<Target = [u8]>>,
-    /// Large and part of an image: never changes, so it need not be copied. With the hash
-    /// of its blob.
-    image: Option<(Arc<Object>, [u8; 32])>,
+    /// As in `memory::ImageFile`.
+    blob: Option<[u8; 32]>,
+    image: Option<Arc<Object>>,
     path: String,
     id: FileId,
 }
@@ -1503,7 +1503,8 @@ impl Program {
             data: self,
             name: &self.path,
             id: self.id,
-            image: self.image.as_ref().map(|(o, h)| (o, h)),
+            blob: self.blob.as_ref(),
+            image: self.image.as_ref(),
         }
     }
 }
@@ -1561,12 +1562,13 @@ pub fn timing(what: &str) {
     unsafe {
         let [c, e, k, u, now] = &mut t;
         GetProcessTimes(GetCurrentProcess(), c, e, k, u);
-        windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime(now);
+        windows_sys::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime(now);
     }
     let ft = |f: &FILETIME| (f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64;
     eprintln!(
-        "[timing {}] {what} +{:.1} ms",
+        "[timing {}] {what} +{:.1} ms, at {:.1}",
         std::process::id(),
-        (ft(&t[4]) - ft(&t[0])) as f64 / 1e4
+        (ft(&t[4]) - ft(&t[0])) as f64 / 1e4,
+        (ft(&t[4]) % 1_000_000_000) as f64 / 1e4
     );
 }

@@ -353,6 +353,19 @@ fn token(cid: &str, volumes: &[String]) -> io::Result<(Owned, PSECURITY_DESCRIPT
     }
 }
 
+/// Our own standard handles, made inheritable.
+pub fn std_handles() -> [HANDLE; 3] {
+    use windows_sys::Win32::System::Console::*;
+    [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|n| {
+        // SAFETY: our own standard handles.
+        unsafe {
+            let h = GetStdHandle(n);
+            SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            h
+        }
+    })
+}
+
 /// Starts processes of one container.
 pub struct Launcher {
     token: Owned,
@@ -381,6 +394,43 @@ impl Launcher {
             hklm: registry_copy()?,
             exe: wide(std::env::current_exe()?),
         })
+    }
+
+    /// Is the container far from its limits for processes and memory? The spare processes
+    /// count there, too.
+    pub fn has_room(&self) -> bool {
+        use windows_sys::Win32::System::JobObjects::*;
+        const PROCESSES: u32 = 32;
+        const MEMORY: u64 = 128 << 20;
+        const MEMORY_USAGE: JOBOBJECTINFOCLASS = 28; // not in windows-sys
+        // SAFETY: plain integers, which the calls fill in; a failure leaves zeros.
+        unsafe {
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            let mut active: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+            let mut memory = [0u64; 2]; // now, at most
+            let ask = |class, p: *mut std::ffi::c_void, n: usize| {
+                QueryInformationJobObject(self.job.0, class, p, n as u32, null_mut()) != 0
+            };
+            let (l, a, m) = (&raw mut limits, &raw mut active, &raw mut memory);
+            if !ask(
+                JobObjectExtendedLimitInformation,
+                l.cast(),
+                size_of_val(&*l),
+            ) || !ask(
+                JobObjectBasicAccountingInformation,
+                a.cast(),
+                size_of_val(&*a),
+            ) || !ask(MEMORY_USAGE, m.cast(), size_of_val(&*m))
+            {
+                return false;
+            }
+            let basic = &limits.BasicLimitInformation;
+            let set = |flag| basic.LimitFlags & flag != 0;
+            (!set(JOB_OBJECT_LIMIT_ACTIVE_PROCESS)
+                || active.ActiveProcesses + PROCESSES <= basic.ActiveProcessLimit)
+                && (!set(JOB_OBJECT_LIMIT_JOB_MEMORY)
+                    || memory[0] + MEMORY <= limits.JobMemoryLimit as u64)
+        }
     }
 
     /// Is `process` one of the container's?
@@ -523,9 +573,11 @@ pub fn environment(cid: &str, keep: &[&str]) -> Vec<u16> {
     b
 }
 
-/// The current environment block (what a forked child must get).
+/// The current environment block (what a forked child must get), without `ENV_SUPERVISOR`:
+/// that is another one for `docker exec`.
 pub fn current_environment() -> Vec<u16> {
     let mut b: Vec<u16> = std::env::vars_os()
+        .filter(|(k, _)| k != ENV_SUPERVISOR)
         .flat_map(|(mut k, v)| {
             k.push("=");
             k.push(v);

@@ -5,8 +5,9 @@ use crate::vfs::{Dev, FileKind, OpenFile};
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
+use engine_cpu::elf::Library;
 use engine_cpu::mem::{self, At, Backing, page_down, page_up};
-use engine_cpu::section::Object;
+use engine_cpu::section::{Bytes, Object};
 use engine_vfs::Node;
 use engine_vfs::overlay::Comps;
 use std::fmt::Write;
@@ -41,6 +42,8 @@ const MAP_OLD: u32 = MAP_SHARED
 /// Files and mappings from this size on are shown instead of copied, if they are part of an
 /// image: opening a file for that costs 10 ms and more (virus scanners).
 pub const LARGE: u64 = 16 << 20;
+/// Files of an image, or parts of one, from this size on are mapped, not read.
+pub const SHOWN: u64 = 32 << 10;
 
 fn ok() -> R<Flow> {
     Ok(Flow::Ret(0))
@@ -201,23 +204,15 @@ fn map_file(
         }
         _ => {} // shortcut: shared mappings of virtual files are private copies
     }
-    // whole pages of a large file of the image are shown, until they are written to
+    // a file of the image is shown, until it is written to
     let whole = page_down(f.size().saturating_sub(off).min(len));
-    let image = match &f.kind {
-        FileKind::Host { node, .. } if whole >= LARGE && prot & PROT_WRITE == 0 => {
-            let file = p.vfs.ov.image_file(node).ok().flatten();
-            file.and_then(|(f, hash)| Some((Object::image(&f)?, hash)))
+    let code = prot & PROT_EXEC != 0;
+    let shown = match &f.kind {
+        FileKind::Host { node, .. } if whole >= SHOWN && prot & PROT_WRITE == 0 => {
+            show_image(p, node, at, (len, whole), code, off, &name)
         }
         _ => None,
     };
-    let code = prot & PROT_EXEC != 0;
-    let shown = image.and_then(|(o, hash)| {
-        if code {
-            return engine_cpu::elf::map_library(&p.mem, p.cpu(), at, len, &name, (&o, &hash), off);
-        }
-        let shown = [(0, whole)];
-        p.mem.map_image(at, len, &name, &o, off, &shown).ok()
-    });
     // the rest of the last page has the file's bytes too
     let len = page_up(len);
     let done = shown.map_or(0, |_| if code { len } else { whole });
@@ -269,6 +264,51 @@ pub fn has_grown(p: &Process, addr: u64) -> bool {
         p.mem.protect(start, end - start, v.prot).ok()
     };
     grown().is_some()
+}
+
+/// A file of the image, whose bytes never change.
+pub struct ImageFile {
+    pub bytes: Bytes,
+    pub blob: [u8; 32],
+    /// Large files are not copied where they need no change, so there it can be mapped to run.
+    pub large: Option<Arc<Object>>,
+}
+
+pub fn image_file(p: &Process, node: &Node) -> Option<ImageFile> {
+    let (f, blob) = p.vfs.ov.image_file(node).ok()??;
+    let large = match node.inode.size >= LARGE {
+        true => Some(Object::image(&f)?),
+        false => None,
+    };
+    let bytes = Bytes::of(&f)?;
+    Some(ImageFile { bytes, blob, large })
+}
+
+/// Maps `len` bytes of an image's file from `off` on, `whole` of them full pages, for
+/// reading, or `code` with its changes, for writing still. None = copy it.
+fn show_image(
+    p: &Process,
+    node: &Node,
+    at: At,
+    (len, whole): (u64, u64),
+    code: bool,
+    off: u64,
+    name: &str,
+) -> Option<u64> {
+    if !code {
+        let (f, _) = p.vfs.ov.image_file(node).ok()??;
+        let o = Object::image_data(&f)?;
+        let all = [(0, whole)];
+        return p.mem.map_image(at, len, name, &o, off, &all).ok();
+    }
+    let f = image_file(p, node)?;
+    let l = Library {
+        name,
+        data: &f.bytes,
+        blob: &f.blob,
+        image: f.large.as_ref(),
+    };
+    engine_cpu::elf::map_library(&p.mem, p.cpu(), at, len, &l, off)
 }
 
 /// Rewrites newly executable code; of a file mapping only its SHF_EXECINSTR

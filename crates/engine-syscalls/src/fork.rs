@@ -5,7 +5,7 @@
 //! DuplicateHandle'd into the child, F30), CPU state, rewriter state, and every VMA with its
 //! non-zero pages. The child maps everything at the same addresses (patched code
 //! and stubs included, so no re-rewriting) and resumes with rax = 0.
-use crate::pipe::{self, Handle};
+use crate::pipe::Handle;
 use crate::vfs::{Dev, FdEntry, FileKind, OpenFile, Stdio, Target, join};
 use crate::{Exit, Process, R};
 use engine_abi::KSigaction;
@@ -15,13 +15,18 @@ use engine_cpu::ThreadCtx;
 use engine_cpu::cpu::XSAVE_SIZE;
 use engine_cpu::mem::{self, PAGE, Vma};
 use engine_cpu::section::{Object, View};
-use engine_vfs::Overlay;
+use engine_vfs::sandbox::{ENV_SUPERVISOR, Owned};
+use engine_vfs::{Overlay, spares};
+use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::Console::*;
 
+const STD: [u32; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
 const MAGIC: &[u8; 8] = b"WLFORK02";
 /// clone flag: the parent waits for the exec or the exit.
 pub const CLONE_VFORK: u64 = 0x4000;
@@ -87,24 +92,6 @@ impl<T: Read> Rd<T> {
         let mut v = vec![0; n];
         self.0.read_exact(&mut v)?;
         Ok(v)
-    }
-}
-
-/// io::Write over a raw pipe handle.
-struct PipeW(Handle);
-impl Write for PipeW {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        pipe::write_uninterruptible(self.0.0, b)
-            .map_err(|e| std::io::Error::other(format!("errno {e}")))
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-struct PipeR(Handle);
-impl Read for PipeR {
-    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-        pipe::read(self.0.0, b, false).map_err(|e| std::io::Error::other(format!("errno {e}")))
     }
 }
 
@@ -528,24 +515,9 @@ pub fn fork(
     pidfd: u64,
 ) -> R<u32> {
     crate::rlimit::check_nproc(p)?;
-    let (mut ch, w) = match take_spare() {
-        // shortcut: what a range grew by since is taken when the child maps it, without a retry
-        Some(sp) if covers(&sp.0.low, &p.mem.outside()) => sp,
-        _ => new_child(p)
-            .inspect_err(|e| eprintln!("winlinux: fork: {e}"))
-            .map_err(|_| EAGAIN)?,
-    };
-    if spares_wanted() {
-        // the next fork of this process finds a child already started and mounted
-        let p = p.clone();
-        std::thread::spawn(move || {
-            // a failed spare (e.g. job pids limit, ERROR_NOT_ENOUGH_QUOTA) is silent:
-            // the next fork just spawns its own child and reports there
-            if let Ok(sp) = new_child(&p) {
-                *SPARE.lock().unwrap() = Some(sp);
-            }
-        });
-    }
+    let (mut ch, w) = new_child(p)
+        .inspect_err(|e| eprintln!("winlinux: fork: {e}"))
+        .map_err(|_| EAGAIN)?;
     crate::timing("fork parent: child ready");
     let pid = ch.pid;
     ch.exit_sig = (flags & 0xff) as u32;
@@ -627,126 +599,53 @@ pub fn vfork_wait(p: &Process, pid: u32) {
     }
 }
 
-/// A started `__fork` child that already has the snapshot header (and so has
-/// mounted the container) and waits for the body. Process creation of
-/// winlinux.exe costs ~100 ms before `main`: a spare takes it off fork()'s path.
-/// One per process; it exits silently at EOF when this process ends unused.
-static SPARE: std::sync::Mutex<Option<(Child, PipeW)>> = std::sync::Mutex::new(None);
-
-/// Spares are only kept by processes that fork (the first fork starts one).
-/// `WINLINUX_NO_SPARE=1` turns them off (debugging, tight --pids-limit).
-fn spares_wanted() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("WINLINUX_NO_SPARE").is_none_or(|v| v != "1"))
-}
-
-fn take_spare() -> Option<(Child, PipeW)> {
-    use windows_sys::Win32::{
-        Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject as wait,
-    };
-    let (c, w) = SPARE.lock().unwrap().take()?;
-    // SAFETY: live process handle owned by `c`.
-    let running = unsafe { wait(c.h.0, 0) } == WAIT_TIMEOUT;
-    running.then_some((c, w))
-}
-
-/// Every range of `now` starts where one of `sent` does.
-fn covers(sent: &[(u64, u64)], now: &[(u64, u64)]) -> bool {
-    now.iter().all(|n| sent.iter().any(|s| s.0 == n.0))
-}
-
-/// `start_child`, again if the host happens to have put its own memory where the guest
-/// has some at a fixed address (F79): each process gets another random layout.
-fn new_child(p: &Process) -> Result<(Child, PipeW), String> {
-    use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
-    for _ in 0..10 {
-        let (c, w) = start_child(p)?;
-        let Some(ready) = &c.ready else {
-            return Ok((c, w));
-        };
-        // SAFETY: two live handles owned by `c`; a child signals the first or exits.
-        if unsafe { WaitForMultipleObjects(2, [ready.0, c.h.0].as_ptr(), 0, INFINITE) } == 0 {
-            return Ok((c, w));
-        }
-    }
-    Err("no child could take the parent's fixed address ranges".into())
-}
-
-/// Spawns `winlinux.exe __fork <h>` and sends it the snapshot header.
-/// In a sandbox the supervisor does it for us (broker.rs).
-fn start_child(p: &Process) -> Result<(Child, PipeW), String> {
-    let (r, w) = pipe::pipe().map_err(|e| format!("pipe: errno {e}"))?;
-    let (pid, h) = if engine_vfs::sandbox::active() {
-        use windows_sys::Win32::System::Console::*;
-        // SAFETY: trivially safe queries.
-        let std = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
-            .map(|n| unsafe { GetStdHandle(n) });
-        engine_vfs::broker::fork(r.0, std).map_err(|e| format!("spawn failed: errno {e}"))?
-    } else {
-        // SAFETY: r is our own handle. It is the only guest-side handle the child
-        // inherits; every fd handle is duplicated into it explicitly (F30).
-        unsafe {
-            windows_sys::Win32::Foundation::SetHandleInformation(
-                r.0,
-                windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
-                windows_sys::Win32::Foundation::HANDLE_FLAG_INHERIT,
-            )
-        };
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let child = std::process::Command::new(exe)
-            .arg("__fork")
-            .arg(r.raw().to_string())
-            .spawn()
-            .map_err(|e| format!("spawn failed: {e}"))?;
-        (child.id(), child.into_raw_handle() as _)
-    };
+/// A `__fork` child that has its header, and so mounts the container, and waits for the
+/// rest of the snapshot. In a sandbox the supervisor starts it (broker.rs), and often has one
+/// ready.
+fn new_child(p: &Process) -> Result<(Child, File), String> {
     let low = p.mem.outside();
-    // SAFETY: unnamed manual-reset event; a null handle is found by the wait.
-    let ready = (!low.is_empty()).then(|| unsafe {
-        Handle(windows_sys::Win32::System::Threading::CreateEventW(
-            std::ptr::null(),
-            1,
-            0,
-            std::ptr::null(),
-        ))
-    });
-    let child = Child {
-        pid,
-        h: Handle(h),
-        ready,
-        low,
-        code: Default::default(),
-        pgid: Default::default(),
-        job_seen: Default::default(),
-        exit_sig: crate::signal::SIGCHLD,
-        by: 0,
-    };
-    drop(r);
-    let mut o = W(PipeW(w));
-    let hdr = (|| -> std::io::Result<()> {
+    let mut o = W(Vec::new());
+    (|| -> std::io::Result<()> {
         o.0.write_all(MAGIC)?;
         o.u64(engine_cpu::cpu::syscall_entry_stub())?;
         o.u64(p.mount_args.len() as u64)?;
         for a in &p.mount_args {
             o.bytes(a.as_bytes())?;
         }
-        o.u64(child.low.len() as u64)?;
-        for &(lo, hi) in &child.low {
+        o.u64(low.len() as u64)?;
+        for &(lo, hi) in &low {
             o.u64(lo)?;
             o.u64(hi)?;
         }
-        if let Some(r) = &child.ready {
-            o.u64(dup_into(child.h.0 as usize, r.raw()))?;
-        }
         Ok(())
-    })();
-    if hdr.is_err() {
-        child.terminate(1);
-        return Err("child closed the snapshot pipe".into());
-    }
-    Ok((child, o.0))
+    })()
+    .expect("writing to a Vec cannot fail");
+    let c = if engine_vfs::sandbox::active() {
+        engine_vfs::broker::fork(&o.0, !low.is_empty()).map_err(|e| format!("errno {e}"))?
+    } else {
+        let run = |pipe: HANDLE| {
+            let exe = std::env::current_exe()?;
+            let mut c = std::process::Command::new(exe);
+            // the only guest-side handle the child inherits; every fd handle is
+            // duplicated into it explicitly (F30)
+            let c = c.arg("__fork").arg((pipe as u64).to_string()).spawn()?;
+            Ok((c.id(), Owned(c.into_raw_handle() as _)))
+        };
+        spares::start(run, &o.0, !low.is_empty()).map_err(|e| e.to_string())?
+    };
+    let child = Child {
+        pid: c.pid,
+        h: c.process,
+        code: Default::default(),
+        pgid: Default::default(),
+        job_seen: Default::default(),
+        exit_sig: crate::signal::SIGCHLD,
+        by: 0,
+    };
+    Ok((child, c.pipe))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_snapshot<T: Write>(
     p: &Process,
     ctx: &ThreadCtx,
@@ -757,7 +656,16 @@ fn write_snapshot<T: Write>(
     ctid: u64,
     tls: u64,
 ) -> std::io::Result<()> {
-    // (the header - magic, stub, mount args - was sent by start_child)
+    // (the header - magic, stub, mount args - was sent by new_child)
+    for n in STD {
+        // SAFETY: trivially safe query.
+        o.u64(match unsafe { GetStdHandle(n) } as u64 {
+            0 => 0,
+            h => dup_into(child_h, h),
+        })?;
+    }
+    let outer = std::env::var(ENV_SUPERVISOR).unwrap_or_default();
+    o.bytes(outer.as_bytes())?;
     // process
     o.u64(p.strace as u64)?;
     let (tracer, options, seized) = crate::ptrace::child_of(flags);
@@ -1232,10 +1140,9 @@ pub fn child_main(
         }
         format!("fork snapshot: {e}")
     };
-    let mut i = Rd(BufReader::with_capacity(
-        1 << 20,
-        PipeR(Handle(handle as _)),
-    ));
+    // SAFETY: inherited for this.
+    let pipe = unsafe { File::from_raw_handle(handle as _) };
+    let mut i = Rd(BufReader::with_capacity(1 << 20, pipe));
     let mut magic = [0; 8];
     i.0.read_exact(&mut magic).map_err(e)?;
     if &magic != MAGIC {
@@ -1262,8 +1169,20 @@ pub fn child_main(
     crate::timing("fork child: snapshot header read");
     let ov = mount(&args)?;
     crate::timing("fork child: container mounted");
-    let strace = i.u64().map_err(e)? != 0;
+    for n in STD {
+        let h = i.u64().map_err(e)? as HANDLE;
+        // SAFETY: a handle the parent put into this process, instead of the one of the start,
+        // which is the supervisor's (`docker exec` has others). No thread uses it yet.
+        unsafe {
+            CloseHandle(GetStdHandle(n));
+            SetStdHandle(n, h);
+        }
+    }
     let e = |e: std::io::Error| format!("fork snapshot: {e}");
+    let outer = String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned();
+    // SAFETY: this process has no other thread yet.
+    unsafe { std::env::set_var(ENV_SUPERVISOR, outer) };
+    let strace = i.u64().map_err(e)? != 0;
     let mut trace = || i.u64().map(|v| v as u32).map_err(e);
     crate::ptrace::inherit((trace()?, trace()?, trace()? != 0));
     let hostname = String::from_utf8_lossy(&i.bytes().map_err(e)?).into_owned();
@@ -1591,10 +1510,7 @@ fn exit_win(e: Exit) -> ! {
 /// Windows also keeps the pid reserved while it is open (zombie semantics).
 pub struct Child {
     pub pid: u32,
-    pub(crate) h: Handle,
-    /// Set by the child once it has taken `low`, our ranges outside the arena (if any).
-    ready: Option<Handle>,
-    low: Vec<(u64, u64)>,
+    pub(crate) h: Owned,
     /// Windows exit code, set (under the table lock) by the watcher at exit.
     code: std::sync::OnceLock<u32>,
     /// Last known process group, for wait(-pgid) after the child's row is gone.
@@ -1855,9 +1771,7 @@ pub fn adopt(p: &Arc<Process>) -> bool {
         let gone = h.is_null();
         let ch = Arc::new(Child {
             pid: i.pid,
-            h: Handle(h),
-            ready: None,
-            low: Vec::new(),
+            h: Owned(h),
             code: Default::default(),
             pgid: i.pgid.into(),
             job_seen: i.job.into(),

@@ -9,7 +9,9 @@ use crate::faults;
 use crate::hostfs::{self, HostMount};
 use crate::overlay::Res;
 use crate::sandbox::{self, Launcher, Owned, wide};
+use crate::spares::{self, Spares};
 use engine_abi::errno::*;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::fs::FileExt;
@@ -28,6 +30,11 @@ pub type Msg = Vec<Vec<u8>>;
 /// The largest message (`plan` sends all the code of a program), and what one supervisor
 /// holds of its container's requests at any time: it runs outside the container's limits.
 const MAX: usize = 512 << 20;
+/// Bytes of the sections kept for a container (programs and libraries). They are outside of
+/// its memory limit; the oldest have to go first.
+const MAX_KEPT: u64 = 256 << 20;
+/// Header and environment of a fork.
+const MAX_FORK: usize = 1 << 20;
 /// Threads of the container with a connection; more have to wait.
 const MAX_CONNECTIONS: usize = 4096;
 
@@ -169,15 +176,24 @@ fn read_part(part: &[u8]) -> Option<Vec<u8>> {
     Some(b)
 }
 
-/// Starts `winlinux.exe __fork H`, where H is `pipe` as the child sees it; the child
-/// gets `std` as its standard handles. Returns its pid and process handle.
-pub fn fork(pipe: HANDLE, std: [HANDLE; 3]) -> Res<(u32, HANDLE)> {
-    let mut m: Msg = vec![b"fork".to_vec()];
-    m.extend([pipe, std[0], std[1], std[2]].map(|h| (h as u64).to_le_bytes().to_vec()));
+/// `spares::start` by the supervisor, or one of its spares. The child has the standard
+/// handles of the container's first process.
+pub fn fork(header: &[u8], low: bool) -> Res<spares::Child> {
     let env = sandbox::current_environment();
-    m.push(env.iter().flat_map(|c| c.to_le_bytes()).collect());
-    let r = call(&m)?;
-    Ok((handle_value(&r, 0)? as u32, handle_value(&r, 1)? as HANDLE))
+    let env = env.iter().flat_map(|c| c.to_le_bytes()).collect();
+    let r = call(&[b"fork".to_vec(), header.to_vec(), vec![low as u8], env])?;
+    // SAFETY: the supervisor put these handles into our process for us.
+    let pipe = unsafe { File::from_raw_handle(handle_value(&r, 2)? as _) };
+    Ok(spares::Child {
+        pid: handle_value(&r, 0)? as u32,
+        process: Owned(handle_value(&r, 1)? as _),
+        pipe,
+    })
+}
+
+/// Keeps a section there while the container runs.
+pub fn keep(section: HANDLE) -> Res<()> {
+    call(&[&b"keep"[..], &(section as u64).to_le_bytes()]).map(drop)
 }
 
 /// The bind mounts of this container, resolved by the supervisor, and the other settings
@@ -199,6 +215,9 @@ pub struct Broker {
     pub net: fn() -> Msg,
     /// Answers `plan`.
     pub plan: Plan,
+    pub spares: Arc<Spares>,
+    /// What `keep` brought.
+    pub kept: Mutex<VecDeque<(Owned, u64)>>,
 }
 
 /// Serves container `cid` until this process ends.
@@ -263,7 +282,7 @@ fn instance(name: &[u16], sa: &sandbox::Attributes, first: bool) -> io::Result<F
     }
 }
 
-fn connection(mut f: File, b: &Broker) -> io::Result<()> {
+fn connection(mut f: File, b: &Arc<Broker>) -> io::Result<()> {
     let mut pid = 0;
     // SAFETY: valid pipe handle and out-pointer.
     unsafe { GetNamedPipeClientProcessId(f.as_raw_handle() as _, &mut pid) };
@@ -292,7 +311,7 @@ fn connection(mut f: File, b: &Broker) -> io::Result<()> {
     }
 }
 
-fn answer(b: &Broker, client: &Owned, m: &Msg) -> Res<Msg> {
+fn answer(b: &Arc<Broker>, client: &Owned, m: &Msg) -> Res<Msg> {
     let value = |h: u64| h.to_le_bytes().to_vec();
     match &m[0][..] {
         b"open" => {
@@ -301,36 +320,50 @@ fn answer(b: &Broker, client: &Owned, m: &Msg) -> Res<Msg> {
             Ok(vec![value(give(client, f.as_raw_handle() as _)?)])
         }
         b"fork" => {
-            // the child runs with the same token in the same job, whatever is passed here
-            let h = |i| take(client, handle_value(m, i)?);
-            let pipe = h(1)?;
-            let std = [h(2), h(3), h(4)]; // one that is closed stays closed
-            let raw = |h: &Res<Owned>| h.as_ref().map_or(std::ptr::null_mut(), |h| h.0);
-            let mut env: Vec<u16> = m
-                .get(5)
-                .ok_or(EINVAL)?
-                .as_chunks()
-                .0
-                .iter()
+            let [_, header, low, env] = &m[..] else {
+                return Err(EINVAL);
+            };
+            if header.len() + env.len() > MAX_FORK {
+                return Err(EAGAIN);
+            }
+            let (header, low) = (header.clone(), low[..] == [1]);
+            let mut block: Vec<u16> = (env.as_chunks().0.iter())
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
-            env.extend([0, 0]);
-            let args = format!("__fork {}", pipe.0 as u64);
-            let c = b
-                .launcher
-                .spawn(&args, &env, std.each_ref().map(raw), &[pipe.0])
-                .map_err(|_| EAGAIN)?; // the job's process limit, or no memory
+            block.extend([0, 0]);
+            let key = [&header[..], &env[..]].concat();
+            let b2 = b.clone();
+            // the child runs with the same token in the same job, whatever is passed here
+            let start = move || {
+                let run = |pipe: HANDLE| {
+                    let args = format!("__fork {}", pipe as u64);
+                    let c = (b2.launcher).spawn(&args, &block, sandbox::std_handles(), &[pipe])?;
+                    Ok((c.pid, c.process))
+                };
+                spares::start(run, &header, low)
+            };
+            let c = match b.spares.take(&key, b.launcher.has_room(), start.clone()) {
+                Some(c) => c,
+                None => start().map_err(|_| EAGAIN)?, // the job's process limit, or no memory
+            };
+            // if the client is gone, the child ends as its pipe closes
             Ok(vec![
                 value(c.pid as u64),
-                value(give(client, c.process.0).inspect_err(|_| {
-                    // SAFETY: a process we just made and nobody will wait for.
-                    unsafe {
-                        windows_sys::Win32::System::Threading::TerminateProcess(c.process.0, 1)
-                    };
-                })?),
+                value(give(client, c.process.0)?),
+                value(give(client, c.pipe.as_raw_handle() as _)?),
             ])
         }
         b"net" => Ok((b.net)()),
+        b"keep" => {
+            let h = take(client, handle_value(m, 1)?)?;
+            let size = crate::named::section_size(h.0).ok_or(EINVAL)?;
+            let mut kept = b.kept.lock().unwrap();
+            kept.push_back((h, size));
+            while kept.iter().map(|k| k.1).sum::<u64>() > MAX_KEPT {
+                kept.pop_front();
+            }
+            Ok(vec![])
+        }
         b"plan" => {
             let [_, t, code, part] = &m[..] else {
                 return Err(EINVAL);
@@ -349,6 +382,21 @@ fn answer(b: &Broker, client: &Owned, m: &Msg) -> Res<Msg> {
     }
 }
 
+/// Copies the client's handle `v` to us.
+/// Negative values are pseudo handles (the process, a thread): never what a client means.
+fn take(client: &Owned, v: u64) -> Res<Owned> {
+    if v == 0 || (v as i64) < 0 {
+        return Err(EBADF);
+    }
+    let (from, mut out) = (v as HANDLE, std::ptr::null_mut());
+    // SAFETY: as in `give`; the source value is only looked up in the client's table.
+    let ok = unsafe {
+        let same = DUPLICATE_SAME_ACCESS;
+        DuplicateHandle(client.0, from, GetCurrentProcess(), &mut out, 0, 0, same)
+    };
+    if ok == 0 { Err(EBADF) } else { Ok(Owned(out)) }
+}
+
 /// Copies our handle `h` into the client; its value there.
 fn give(client: &Owned, h: HANDLE) -> Res<u64> {
     let mut out = std::ptr::null_mut();
@@ -358,27 +406,4 @@ fn give(client: &Owned, h: HANDLE) -> Res<u64> {
         DuplicateHandle(GetCurrentProcess(), h, client.0, &mut out, 0, 0, same)
     };
     if ok == 0 { Err(EIO) } else { Ok(out as u64) }
-}
-
-/// Copies the client's handle `v` to us, inheritable.
-/// Negative values are pseudo handles (the process, a thread): never what a client means.
-fn take(client: &Owned, v: u64) -> Res<Owned> {
-    if v == 0 || (v as i64) < 0 {
-        return Err(EBADF);
-    }
-    let mut out = std::ptr::null_mut();
-    // SAFETY: as in `give`; the source value is only looked up in the client's table.
-    let ok = unsafe {
-        let same = DUPLICATE_SAME_ACCESS;
-        DuplicateHandle(
-            client.0,
-            v as HANDLE,
-            GetCurrentProcess(),
-            &mut out,
-            0,
-            1,
-            same,
-        )
-    };
-    if ok == 0 { Err(EBADF) } else { Ok(Owned(out)) }
 }

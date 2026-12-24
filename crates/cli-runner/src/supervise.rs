@@ -72,6 +72,8 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
             settings: settings.to_string(),
             net: engine_syscalls::netlink::wire_ifaces,
             plan: engine_cpu::plan::serve,
+            spares: Default::default(),
+            kept: Default::default(),
         };
         let b = broker::serve(&id, b).map_err(|e| format!("broker: {e}"))?;
         if let Some(max) = hard_limit(r.limits.storage, &r.tmpfs)? {
@@ -167,18 +169,11 @@ fn start(store: &Store, l: &Launcher, cid: &str, env: &[String]) -> Result<Owned
         .filter(|e| !e.contains('='))
         .collect();
     let block = sandbox::environment(cid, &keep);
-    let std = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE].map(|n| {
-        // SAFETY: our own standard handles; the child gets them.
-        unsafe {
-            let h = GetStdHandle(n);
-            SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
-            h
-        }
-    });
+
     engine_syscalls::tty::save_console(); // in case the child is killed
     // SAFETY: a handler that only returns a constant.
     unsafe { SetConsoleCtrlHandler(Some(ignore_keys), 1) };
-    l.spawn(&arguments(), &block, std, &[])
+    l.spawn(&arguments(), &block, sandbox::std_handles(), &[])
         .map(|s| s.process)
         .map_err(|e| e.to_string())
 }
@@ -353,6 +348,8 @@ mod tests {
             settings: "7".into(),
             net: Vec::new,
             plan: |_, _, _| Some(b"plan".to_vec()),
+            spares: Default::default(),
+            kept: Default::default(),
         };
         let b = broker::serve("box1", b).unwrap();
         // a client that is not in the container's job gets no answer

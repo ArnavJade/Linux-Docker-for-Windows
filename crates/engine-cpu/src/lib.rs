@@ -6,6 +6,7 @@ pub mod cpu;
 pub mod elf;
 pub mod mem;
 pub mod plan;
+pub mod prepared;
 pub mod rewrite;
 pub mod section;
 

@@ -321,20 +321,6 @@ fn write_any(h: HANDLE, buf: &[u8], ov: bool) -> Result<usize, i32> {
     Ok(done)
 }
 
-/// Engine-internal blocking write (fork snapshots): never interrupted by a pending
-/// guest signal, which would fail the fork (Linux fork never fails with EINTR).
-pub fn write_uninterruptible(h: HANDLE, buf: &[u8]) -> Result<usize, i32> {
-    let len = buf.len().min(1 << 20) as u32;
-    // SAFETY: buf is valid for len bytes until `io_intr` returns.
-    match io_intr(h, true, Wait::Done, |n, o| unsafe {
-        WriteFile(h, buf.as_ptr(), len, n, o)
-    }) {
-        Ok(n) => Ok(n as usize),
-        Err(ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => Err(EPIPE),
-        Err(_) => Err(EIO),
-    }
-}
-
 /// Free bytes in the reader's buffer, queried on the write end; None if the reader is
 /// gone (FILE_PIPE_CLOSING_STATE) or the query fails.
 pub fn write_quota(h: HANDLE) -> Option<u32> {

@@ -88,6 +88,13 @@ impl Object {
         Some(o)
     }
 
+    /// The same for mappings that are only read (`with_exec` says what this saves).
+    pub fn image_data(f: &File) -> Option<Arc<Object>> {
+        let mut o = Self::file(f, false, false)?;
+        Arc::get_mut(&mut o)?.image = true;
+        Some(o)
+    }
+
     /// Bytes behind the mapping now; an access to a page beyond them is SIGBUS.
     pub fn len(&self) -> u64 {
         if self.ino == 0 {
@@ -110,7 +117,8 @@ impl Object {
 
     fn protection(&self) -> u32 {
         match (self.write, self.exec) {
-            _ if self.image => PAGE_EXECUTE_WRITECOPY, // debuggers write to code
+            (_, true) if self.image => PAGE_EXECUTE_WRITECOPY, // debuggers write to code
+            _ if self.image => PAGE_WRITECOPY,
             (true, true) => PAGE_EXECUTE_READWRITE,
             (true, false) => PAGE_READWRITE,
             (false, true) => PAGE_EXECUTE_READ,
@@ -127,20 +135,20 @@ impl Object {
     }
 }
 
-/// All bytes of an `Object::image`, read-only and outside the guest's memory.
+/// All bytes of a file of an image, read-only and outside the guest's memory.
 pub struct Bytes {
     at: *const u8,
     len: usize,
 }
 
 impl Bytes {
-    pub fn of(o: &Object) -> Option<Bytes> {
-        let len = o.len() as usize;
+    pub fn of(f: &File) -> Option<Bytes> {
+        let len = f.metadata().ok()?.len() as usize;
         // SAFETY: a section and a view of our own open file, which never changes; the view
         // keeps the section alive.
         let at = unsafe {
             let s = CreateFileMappingW(
-                o.handle as _,
+                f.as_raw_handle() as _,
                 std::ptr::null(),
                 PAGE_READONLY,
                 0,
@@ -242,7 +250,11 @@ impl View {
                     bytes as usize,
                     MEM_REPLACE_PLACEHOLDER,
                     // commit is charged for each page that may be written
-                    if o.image { PAGE_EXECUTE_READ } else { prot },
+                    match o.image {
+                        true if o.exec => PAGE_EXECUTE_READ,
+                        true => PAGE_READONLY,
+                        false => prot,
+                    },
                     std::ptr::null_mut(),
                     0,
                 )

@@ -15,6 +15,7 @@ pub mod pack;
 pub mod quota;
 pub mod registry;
 pub mod sandbox;
+pub mod spares;
 pub mod store;
 
 pub use overlay::{Node, Overlay, Res, Resolved};

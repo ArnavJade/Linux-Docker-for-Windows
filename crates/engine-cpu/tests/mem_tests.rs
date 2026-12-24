@@ -392,6 +392,75 @@ fn reserve_early_reports_a_taken_range() {
 }
 
 #[test]
+fn patched_code_is_shared() {
+    use engine_cpu::prepared::{Extra, Key, SHELF, Shelf};
+    use windows_sys::Win32::Foundation::*;
+    let named = |key: &str| -> Vec<u16> {
+        let name = format!("Local\\wl-shelf-{}-{key}", std::process::id());
+        name.encode_utf16().chain([0]).collect()
+    };
+    static NAMED: OnceLock<fn(&str) -> Vec<u16>> = OnceLock::new();
+    NAMED.get_or_init(|| named);
+    let _ = SHELF.set(Shelf {
+        open: |key| {
+            let (name, access) = (NAMED.get().unwrap()(key), FILE_MAP_READ | FILE_MAP_EXECUTE);
+            // SAFETY: NUL-terminated name.
+            let h = unsafe { OpenFileMappingW(access, 0, name.as_ptr()) };
+            (!h.is_null()).then_some(h as usize)
+        },
+        make: |key, size| {
+            let (name, none) = (NAMED.get().unwrap()(key), INVALID_HANDLE_VALUE);
+            let (rwx, sa) = (PAGE_EXECUTE_READWRITE, std::ptr::null());
+            // SAFETY: NUL-terminated name.
+            let h = unsafe { CreateFileMappingW(none, sa, rwx, 0, size as u32, name.as_ptr()) };
+            Some(h as usize)
+        },
+        // the handle that `publish` closes is not the last one
+        keep: |h| {
+            let (me, mut out) = (-1isize as HANDLE, std::ptr::null_mut());
+            // SAFETY: our own handle; the copy stays until the test ends.
+            unsafe { DuplicateHandle(me, h as _, me, &mut out, 0, 0, DUPLICATE_SAME_ACCESS) };
+        },
+    });
+    let m = mem();
+    let at = m.map(0, 5 * P, RW, false, false, "").unwrap();
+    for k in 0..5 {
+        bytes(at + k * P, P as usize).fill(k as u8 + 1);
+    }
+    // two pages of code; stubs in the fourth; the third and the fifth are something else
+    let stub = (at + 3 * P, at + 4 * P);
+    let key = |len| Key::new(&[7; 32], 0, len, at, 0);
+    assert!(!key(2 * P).show(&m, at, 2 * P, "/l"));
+    let x = Extra {
+        stubs: vec![stub],
+        ud2: vec![at + 5],
+    };
+    // SAFETY: mapped just above.
+    unsafe { key(2 * P).publish(at, 2 * P, &x) };
+    // the place of the stubs is taken
+    assert!(!key(2 * P).show(&m, at, 2 * P, "/l"));
+    m.unmap(stub.0, P).unwrap();
+    bytes(at, 2 * P as usize).fill(9);
+    assert!(!key(P).show(&m, at, P, "/l"), "another length");
+    assert!(key(2 * P).show(&m, at, 2 * P, "/l"));
+    let all: Vec<_> = (0..5).map(|k| page(at + k * P)).collect();
+    assert_eq!(all, [1, 2, 3, 4, 5]);
+    assert!(engine_cpu::cpu::ud2_sites().contains(&(at + 5)));
+    m.protect(at, 2 * P, PROT_READ | PROT_EXEC).unwrap();
+    let running = [at, stub.0].map(|a| query(a).Protect);
+    assert_eq!(running, [PAGE_EXECUTE_READ; 2]);
+    // what one process writes stays its own
+    m.protect(at, P, RW).unwrap();
+    bytes(at, 1)[0] = 99;
+    let two = m.map(0, 2 * P, PROT_READ, false, false, "").unwrap();
+    m.unmap(stub.0, P).unwrap();
+    assert!(key(2 * P).show(&m, two, 2 * P, "/l"));
+    assert_eq!((page(two), page(at)), (1, 99));
+    m.unmap(at, 5 * P).unwrap();
+    m.unmap(two, 2 * P).unwrap();
+}
+
+#[test]
 fn image_is_shown_until_written() {
     let path = std::env::temp_dir().join(format!("wl-image-{}", std::process::id()));
     let n = 8u64;

@@ -874,6 +874,7 @@ fn run(cli: Cli) -> Result<(), String> {
         let _ = engine_cpu::plan::CACHE_DIR.set(store.root.join("plans"));
         if sandbox::active() {
             let _ = engine_cpu::plan::ASK.set(engine_vfs::broker::plan);
+            let _ = engine_cpu::prepared::SHELF.set(engine_syscalls::shm::SHELF);
         }
     }
     match cli.cmd {

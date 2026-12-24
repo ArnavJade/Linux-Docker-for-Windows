@@ -1,6 +1,7 @@
 //! ELF64 loader + initial System V stack / auxv (design doc §2.1).
 use crate::backend::CpuBackend;
 use crate::mem::{At, FileId, GuestMemory, PAGE, page_down, page_up};
+use crate::prepared::{Extra, Key};
 use crate::section::{Bytes, Object};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
@@ -70,9 +71,10 @@ pub struct Source<'a> {
     /// Its path, for /proc/PID/maps.
     pub name: &'a str,
     pub id: FileId,
-    /// An `Object::image` with the same bytes, and the hash of the blob it is: what stays as
-    /// it is there needs no memory of its own.
-    pub image: Option<(&'a Arc<Object>, &'a [u8; 32])>,
+    /// The hash of the image's blob it is.
+    pub blob: Option<&'a [u8; 32]>,
+    /// Of a large one an `Object::image`: what stays as it is there needs no memory of its own.
+    pub image: Option<&'a Arc<Object>>,
 }
 
 /// Smallest part that is shown from the file instead of copied: each is a view of its own,
@@ -155,8 +157,33 @@ pub fn load_elf(
         let end = at.saturating_add(len).min(data.len() as u64);
         &data[at.min(end) as usize..end as usize]
     };
+    // code that another process has patched already, or that others can have from us
+    let range = |p: &ph::ProgramHeader| {
+        let at = bias + p.p_vaddr;
+        (page_down(at), page_up(at + p.p_memsz))
+    };
+    let keys: Vec<Option<Key>> = (0..loads.len())
+        .map(|k| {
+            let (p, (s, e)) = (loads[k], range(loads[k]));
+            let alone = (k == 0 || range(loads[k - 1]).1 <= s)
+                && loads.get(k + 1).is_none_or(|n| range(n).0 >= e);
+            let code = p.p_flags & (ph::PF_X | ph::PF_W) == ph::PF_X && p.p_filesz == p.p_memsz;
+            let small = src.image.is_none() && !interpreted;
+            let blob = src.blob.filter(|_| alone && code && small)?;
+            Some(Key::new(blob, p.p_offset, p.p_filesz, bias + p.p_vaddr, 0))
+        })
+        .collect();
+    let there: Vec<bool> = (keys.iter().zip(&loads))
+        .map(|(key, p)| {
+            let (s, e) = range(p);
+            key.as_ref().is_some_and(|k| k.show(mem, s, e - s, name))
+        })
+        .collect();
     let mut patches = Vec::new();
-    for p in (loads.iter()).filter(|p| p.p_flags & ph::PF_X != 0 && !interpreted) {
+    for (k, p) in loads.iter().enumerate() {
+        if p.p_flags & ph::PF_X == 0 || interpreted || there[k] {
+            continue;
+        }
         let (lo, hi) = (p.p_vaddr, p.p_vaddr + p.p_filesz);
         let mut parts: Vec<(u64, u64)> = code
             .iter()
@@ -169,18 +196,18 @@ pub fn load_elf(
         for (a, b) in parts {
             let offset = p.p_offset + (a - lo);
             let code = bytes(offset, b - a);
-            let from = src
-                .image
-                .map(|(_, blob)| crate::plan::part(blob, offset, code.len() as u64));
+            let from = src.blob;
+            let from = from.map(|blob| crate::plan::part(blob, offset, code.len() as u64));
             let r = crate::rewrite::prepare(mem, code, bias + a, &funcs, from);
-            patches.push(r.map_err(|e| {
+            let r = r.map_err(|e| {
                 eprintln!("winlinux: rewrite failed: {e}");
                 ENOEXEC
-            })?);
+            })?;
+            patches.push((k, r));
         }
         cpu.on_code_invalidate(0, 0);
     }
-    let mut touched: Vec<u64> = patches.iter().flat_map(|p| p.pages()).collect();
+    let mut touched: Vec<u64> = patches.iter().flat_map(|(_, p)| p.pages()).collect();
     touched.sort_unstable();
     // Map RW and copy; pages shared by two segments are mapped once.
     let mut mapped_to = 0u64;
@@ -188,6 +215,12 @@ pub fn load_elf(
         let at = bias + p.p_vaddr;
         let (s, e) = (page_down(at), page_up(at + p.p_memsz));
         let from = s.max(mapped_to);
+        if there[k] {
+            let offset = page_down(p.p_offset);
+            mem.set_file(s, e, FileId { offset, ..src.id });
+            mapped_to = e;
+            continue;
+        }
         let b = bytes(p.p_offset, p.p_filesz);
         // the next segment is copied too, wherever it begins
         let next = loads.get(k + 1).map_or(u64::MAX, |n| bias + n.p_vaddr);
@@ -203,7 +236,7 @@ pub fn load_elf(
             // pages behind those of the file are anonymous
             let end = page_up(at + p.p_filesz).clamp(from, e);
             let image = src.image.filter(|_| !rel.is_empty());
-            let map = |(o, _)| mem.map_image(to, end - from, name, o, offset, &rel);
+            let map = |o| mem.map_image(to, end - from, name, o, offset, &rel);
             let rw = PROT_READ | PROT_WRITE;
             if !image.is_some_and(|o| map(o).is_ok()) {
                 shown.clear();
@@ -236,8 +269,17 @@ pub fn load_elf(
             cur = next;
         }
     }
-    for p in patches {
+    let mut extras: Vec<Extra> = loads.iter().map(|_| Extra::default()).collect();
+    for (k, p) in patches {
+        p.describe(&mut extras[k]);
         p.apply();
+    }
+    for (k, x) in extras.iter().enumerate().filter(|(k, _)| !there[*k]) {
+        if let Some(key) = &keys[k] {
+            let (s, e) = range(loads[k]);
+            // SAFETY: just made; the guest does not run yet, or not here.
+            unsafe { key.publish(s, e - s, x) };
+        }
     }
     // SAFETY: flushing our own process's instruction cache for ranges we wrote.
     unsafe { FlushInstructionCache(GetCurrentProcess(), (bias + min) as _, span as usize) };
@@ -292,49 +334,77 @@ pub fn load_elf(
     })
 }
 
-/// Maps [offset, offset + len) of the library `image` as `load_elf` does with a program's
-/// code, for writing still. None: it cannot be shown, copy it.
+/// A file of the image that is mapped as a library.
+pub struct Library<'a> {
+    pub name: &'a str,
+    /// All its bytes, and the hash of its blob.
+    pub data: &'a Bytes,
+    pub blob: &'a [u8; 32],
+    /// As in `Source`.
+    pub image: Option<&'a Arc<Object>>,
+}
+
+/// Maps [offset, offset + len) of a library as `load_elf` does with a program's code, for
+/// writing still. None: this does not work, copy it.
 pub fn map_library(
     mem: &GuestMemory,
     cpu: &dyn CpuBackend,
     at: At,
     len: u64,
-    name: &str,
-    image: (&Arc<Object>, &[u8; 32]),
+    l: &Library,
     offset: u64,
 ) -> Option<u64> {
-    let data = Bytes::of(image.0)?;
-    let b = data.get(offset as usize..)?;
-    let b = &b[..b.len().min(page_up(len) as usize)];
+    let len = page_up(len);
+    let b = l.data.get(offset as usize..)?;
+    let b = &b[..b.len().min(len as usize)];
     let read = |at: u64, out: &mut [u8]| {
-        let from = data.get(at as usize..).and_then(|d| d.get(..out.len()));
+        let from = l.data.get(at as usize..).and_then(|d| d.get(..out.len()));
         from.map(|d| out.copy_from_slice(d)).is_some()
     };
-    let parts = code_ranges(&read, offset, b.len() as u64)?;
+    let interpreted = is_arm64(l.data);
     // the stubs have to be near, so the place must be known first
     let start = match at {
         At::Fixed(a) => a,
-        _ => mem.map_at(at, len, PROT_NONE, name).ok()?,
+        _ => mem.map_at(at, len, PROT_NONE, l.name).ok()?,
     };
+    let to = At::Fixed(start);
+    let shared = l.image.is_none() && !interpreted;
+    let key = shared.then(|| Key::new(l.blob, offset, len, start, 1));
+    if key
+        .as_ref()
+        .is_some_and(|k| k.show(mem, start, len, l.name))
+    {
+        return Some(start);
+    }
     let done = || {
         let mut patches = Vec::new();
-        for (lo, hi) in parts.into_iter().filter(|_| !is_arm64(&data)) {
+        for (lo, hi) in code_ranges(&read, offset, b.len() as u64)? {
+            if interpreted {
+                break;
+            }
             let code = &b[lo as usize..hi as usize];
-            let from = crate::plan::part(image.1, offset + lo, hi - lo);
+            let from = crate::plan::part(l.blob, offset + lo, hi - lo);
             let none = HashSet::new();
             patches.push(crate::rewrite::prepare(mem, code, start + lo, &none, Some(from)).ok()?);
         }
         let mut touched: Vec<u64> = patches.iter().flat_map(|p| p.pages()).collect();
         touched.sort_unstable();
-        let shown = untouched(start, start + page_down(b.len() as u64), &touched);
-        let rel: Vec<_> = shown.iter().map(|(a, b)| (a - start, b - start)).collect();
-        mem.map_image(At::Fixed(start), len, name, image.0, offset, &rel)
-            .ok()?;
+        let mut shown = Vec::new();
+        if let Some(image) = l.image {
+            shown = untouched(start, start + page_down(b.len() as u64), &touched);
+            shown
+                .iter_mut()
+                .for_each(|r| *r = (r.0 - start, r.1 - start));
+            mem.map_image(to, len, l.name, image, offset, &shown).ok()?;
+        } else {
+            let rw = PROT_READ | PROT_WRITE;
+            mem.map_at(to, len, rw, l.name).ok()?;
+        }
         if !mem.check(start, len, PROT_WRITE) {
             return None; // commits all of a large one, too
         }
         let mut cur = 0;
-        for &(a, next) in rel.iter().chain([&(b.len() as u64, 0)]) {
+        for &(a, next) in shown.iter().chain([&(b.len() as u64, 0)]) {
             let part = &b[cur as usize..a as usize];
             // SAFETY: the part in front of `a` lies inside the RW pages mapped just above.
             unsafe {
@@ -342,8 +412,14 @@ pub fn map_library(
             };
             cur = next;
         }
+        let mut extra = Extra::default();
         for p in patches {
+            p.describe(&mut extra);
             p.apply();
+        }
+        if let Some(key) = &key {
+            // SAFETY: just made; the guest does not know of it yet.
+            unsafe { key.publish(start, len, &extra) };
         }
         // SAFETY: flushing our own process's instruction cache for a range we wrote.
         unsafe { FlushInstructionCache(GetCurrentProcess(), start as _, b.len()) };
@@ -352,7 +428,7 @@ pub fn map_library(
     };
     let r = done();
     if r.is_none() && !matches!(at, At::Fixed(_)) {
-        let _ = mem.unmap(start, page_up(len));
+        let _ = mem.unmap(start, len);
     }
     r
 }
