@@ -1083,6 +1083,7 @@ impl Overlay {
         small: bool,
     ) -> Res<Node> {
         if let Some((p, _)) = self.host_target(parent, name)? {
+            inode.mode &= !inode.umask; // no ACLs there
             return hostfs::create(&p, &inode);
         }
         if let Some((k, v, rest)) = self.vol_target(parent, name)? {
@@ -1100,6 +1101,7 @@ impl Overlay {
             }
             // C7: a set-gid directory gives new entries its group; new dirs keep S_ISGID.
             let mut inode = inode.clone();
+            crate::acl::inherit(&pnode.inode, &mut inode);
             if pnode.inode.mode & 0o2000 != 0 {
                 inode.gid = pnode.inode.gid;
                 if inode.is_dir() {
@@ -1171,6 +1173,7 @@ impl Overlay {
             };
         }
         let parent = self.walk(dir)?.inode;
+        crate::acl::inherit(&parent, &mut inode);
         if parent.mode & 0o2000 != 0 {
             inode.gid = parent.gid;
         }

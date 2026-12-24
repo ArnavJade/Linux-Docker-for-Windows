@@ -300,7 +300,7 @@ fn add_volumes(p: &mut Process, vols: &[String], seed: bool) -> Result<(), Strin
                 .map_err(|e| format!("{v}: errno {e}"))?;
             if matches!(p.vfs.ov.lookup(&dir, name), Ok(None)) {
                 p.vfs
-                    .create_file(&parent, name, 0o644, (0, 0))
+                    .create_file(&parent, name, 0o644, 0, (0, 0))
                     .map_err(|e| format!("{v}: errno {e}"))?;
             }
         } else {
@@ -877,7 +877,7 @@ fn run_container(
         let name = h.file_name().unwrap().to_string_lossy().into_owned();
         let node = p
             .vfs
-            .create_file(&[], name.as_bytes(), 0o755, (0, 0))
+            .create_file(&[], name.as_bytes(), 0o755, 0, (0, 0))
             .map_err(|e| format!("copy {name}: errno {e}"))?;
         let to = p
             .vfs

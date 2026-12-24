@@ -42,7 +42,8 @@ pub(crate) fn tmpfile(p: &Process, dirfd: u64, path: &[u8], flags: u32, mode: u3
     p.may_dir(&comps)?;
     let (uid, gid) = p.owner();
     let inode = Inode {
-        mode: S_IFREG | (mode & 0o7777 & !p.umask.load(Ordering::Relaxed)),
+        mode: S_IFREG | (mode & 0o7777),
+        umask: p.umask.load(Ordering::Relaxed),
         uid,
         gid,
         ..Default::default()

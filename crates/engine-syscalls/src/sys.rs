@@ -510,8 +510,9 @@ impl Process {
                     return Err(EISDIR);
                 }
                 self.may_dir(&parent)?;
-                let m = mode & !self.umask.load(Ordering::Relaxed);
-                let node = match self.vfs.create_file(&parent, &name, m, self.owner()) {
+                let umask = self.umask.load(Ordering::Relaxed);
+                let made = (self.vfs).create_file(&parent, &name, mode, umask, self.owner());
+                let node = match made {
                     // another process created it since the lookup: plain O_CREAT opens it
                     Err(EEXIST) if !excl => return self.openat(dirfd, pathp, flags, mode, resolve),
                     r => r?,
@@ -2304,7 +2305,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 return Err(EEXIST);
             }
             p.may_dir(&parent)?;
-            let mut i = Inode::dir(mode as u32 & !p.umask.load(Ordering::Relaxed));
+            let mut i = Inode::dir(mode as u32);
+            i.umask = p.umask.load(Ordering::Relaxed);
             i.mtime = crate::vfs::now_secs();
             p.create(&parent, &name, i)?;
             ok(0)
@@ -2338,7 +2340,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 &parent,
                 &name,
                 Inode {
-                    mode: kind | (mode & 0o7777 & !p.umask.load(Ordering::Relaxed)),
+                    mode: kind | (mode & 0o7777),
+                    umask: p.umask.load(Ordering::Relaxed),
                     nlink: 1,
                     mtime: crate::vfs::now_secs(),
                     rdev: if kind == S_IFCHR || kind == S_IFBLK {
@@ -2474,9 +2477,10 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             {
                 return Err(EPERM);
             }
-            p.vfs
-                .ov
-                .set_meta_node(&comps, &node, |i| i.mode = (i.mode & S_IFMT) | bits)?;
+            p.vfs.ov.set_meta_node(&comps, &node, |i| {
+                i.mode = (i.mode & S_IFMT) | bits;
+                engine_vfs::acl::follow_mode(i);
+            })?;
             crate::inotify::attrib(&comps);
             ok(0)
         }
@@ -2992,6 +2996,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             let name = crate::xattr::name(m, a[1])?;
             let node = xattr_node(p, nr - 191, a[0])?.1;
             crate::xattr::known(&name)?;
+            if name.starts_with(b"system.") && node.inode.is_symlink() {
+                return Err(EOPNOTSUPP);
+            }
             if name.starts_with(b"user.") {
                 p.may(&node.inode, crate::perm::MAY_READ)?;
             }

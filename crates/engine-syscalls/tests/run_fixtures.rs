@@ -30,7 +30,7 @@ fn put(p: &Process, parent: &[&str], name: &str, data: &[u8], mode: u32) {
     let parent: Vec<Vec<u8>> = parent.iter().map(|s| s.as_bytes().to_vec()).collect();
     let n = p
         .vfs
-        .create_file(&parent, name.as_bytes(), mode, (0, 0))
+        .create_file(&parent, name.as_bytes(), mode, 0, (0, 0))
         .unwrap();
     std::fs::write(p.vfs.ov.spill(&n).unwrap(), data).unwrap();
 }

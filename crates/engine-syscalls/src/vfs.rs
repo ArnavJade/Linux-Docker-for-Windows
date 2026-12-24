@@ -857,6 +857,7 @@ impl Vfs {
         parent: &[Vec<u8>],
         name: &[u8],
         mode: u32,
+        umask: u32,
         owner: (u32, u32),
     ) -> R<Node> {
         let now = now_secs();
@@ -865,6 +866,7 @@ impl Vfs {
             name,
             Inode {
                 mode: S_IFREG | (mode & 0o7777),
+                umask,
                 uid: owner.0,
                 gid: owner.1,
                 nlink: 1,

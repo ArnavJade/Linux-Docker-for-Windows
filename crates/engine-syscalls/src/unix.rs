@@ -1079,9 +1079,9 @@ impl Unix {
                 Target::OvMissing { parent, name } => (parent, name),
                 _ => return Err(EADDRINUSE),
             };
-            let umask = p.umask.load(Ordering::Relaxed);
             let inode = Inode {
-                mode: S_IFSOCK | (self.mode.load(Ordering::Relaxed) & !umask),
+                mode: S_IFSOCK | self.mode.load(Ordering::Relaxed),
+                umask: p.umask.load(Ordering::Relaxed),
                 nlink: 1,
                 data: Data::Inline(name.clone().into_bytes()),
                 ..Default::default()

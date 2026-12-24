@@ -515,7 +515,9 @@ impl Process {
                 return Ok(());
             }
             Target::OvMissing { parent, name } => {
-                let node = self.vfs.create_file(&parent, &name, 0o644, self.owner())?;
+                let node = self
+                    .vfs
+                    .create_file(&parent, &name, 0o644, 0, self.owner())?;
                 let mut comps = parent;
                 comps.push(name);
                 self.vfs.open_node(comps, node, O_WRONLY)?

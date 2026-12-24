@@ -211,7 +211,7 @@ pub fn create(p: &Process, a: [u64; 6]) -> R<Flow> {
     } else {
         0o777
     };
-    let node = p.vfs.create_file(&dir, &entry, mode, p.owner())?;
+    let node = p.vfs.create_file(&dir, &entry, mode, 0, p.owner())?;
     let mut comps = dir.clone();
     comps.push(entry.clone());
     let f = p.vfs.open_node(comps, node, O_RDWR);
