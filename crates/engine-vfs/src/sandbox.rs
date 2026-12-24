@@ -21,7 +21,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError, RwLock};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::*;
 use windows_sys::Win32::Security::*;
@@ -377,6 +377,8 @@ pub struct Launcher {
     job: Owned,
     hklm: Owned,
     exe: Vec<u16>,
+    /// The container has ended; locked for reading while a process is made.
+    ended: RwLock<bool>,
 }
 
 /// A process of the container as its creator sees it.
@@ -397,7 +399,17 @@ impl Launcher {
             job,
             hklm: registry_copy()?,
             exe: wide(std::env::current_exe()?),
+            ended: Default::default(),
         })
+    }
+
+    /// Ends the processes of the container. A spare that was on its way must not come after:
+    /// it would make the directory again that is deleted next.
+    pub fn end(&self, code: u32) {
+        let mut ended = self.ended.write().unwrap_or_else(PoisonError::into_inner);
+        *ended = true;
+        // SAFETY: a job handle we own.
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job.0, code) };
     }
 
     /// Is the container far from its limits for processes and memory? The spare processes
@@ -517,6 +529,11 @@ impl Launcher {
             ] = std;
             si.lpAttributeList = list;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let ended = self.ended.read().unwrap_or_else(PoisonError::into_inner);
+            if *ended {
+                DeleteProcThreadAttributeList(list);
+                return Err(io::Error::other("the container has ended"));
+            }
             let ok = CreateProcessAsUserW(
                 self.token.0,
                 self.exe.as_ptr(),
@@ -531,6 +548,7 @@ impl Launcher {
                 &mut pi,
             );
             let r = check(ok, "create process");
+            drop(ended);
             DeleteProcThreadAttributeList(list);
             r?;
             CloseHandle(pi.hThread);
