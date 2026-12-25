@@ -252,7 +252,7 @@ pub(crate) fn here(mut a: Vec<u8>) -> Vec<u8> {
 }
 
 /// Writes a sockaddr to the guest (truncated to *lenp like Linux) and stores the real length.
-fn put_addr(p: &Process, addr: u64, lenp: u64, a: &[u8]) -> R<()> {
+pub(crate) fn put_addr(p: &Process, addr: u64, lenp: u64, a: &[u8]) -> R<()> {
     if addr == 0 || lenp == 0 {
         return Ok(());
     }
@@ -734,6 +734,11 @@ impl Sock {
         );
         match sent {
             Ok(_) if self.ty == 2 => self.tell_raw(to, buf),
+            Ok(n) if self.ty == 1 => {
+                if let Some(t) = crate::tap::on() {
+                    crate::tap::sent(t, self, buf.as_ptr(), n);
+                }
+            }
             Err(_) if noted => self.forget(),
             _ => {}
         }
@@ -1224,6 +1229,9 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
         if let FileKind::Netlink(n) = &f.kind {
             return netlink_call(p, nr, a, &f, n);
         }
+        if let FileKind::Packet(k) = &f.kind {
+            return k.call(p, &f, nr, a);
+        }
     }
     match nr {
         41 => {
@@ -1247,9 +1255,20 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             }
             const CAP_NET_RAW: u32 = 13;
             let raw = ty & 0xf == 3 && a[2] as i32 > 0 && matches!(a[0], AF_INET | AF_INET6)
-                || a[0] == 17; // AF_PACKET, which nobody has here
+                || a[0] == crate::packet::AF_PACKET;
             if raw && !p.cred.lock().unwrap().cap(CAP_NET_RAW) {
                 return Err(EPERM); // whatever Windows thinks of us
+            }
+            if a[0] == crate::packet::AF_PACKET {
+                if ty & 0xf != 3 {
+                    return Err(ESOCKTNOSUPPORT); // shortcut: no SOCK_DGRAM
+                }
+                if ty & !(0xf | O_CLOEXEC | O_NONBLOCK) != 0 {
+                    return Err(EINVAL);
+                }
+                let k = crate::packet::Packet::new(p.mem.clone(), a[2] as u16)?;
+                let f = OpenFile::new(FileKind::Packet(Box::new(k)), O_RDWR | (ty & O_NONBLOCK));
+                return ok(p.fds.lock().unwrap().insert(f, ty & O_CLOEXEC != 0)?);
             }
             let s = Sock::new(a[0], ty, a[2] as i32)?;
             let f = OpenFile::new(FileKind::Socket(s), O_RDWR | (ty & O_NONBLOCK));
@@ -1298,7 +1317,16 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 };
             }
             if s.ty == 1 {
-                s.dial(&f, addr)?;
+                // a capture sees the connection; without one this is one look
+                let seen = crate::tap::on().and_then(|t| {
+                    let guest = copy(m, a[1], (a[2] as usize).min(28)).ok()?;
+                    crate::tap::connecting(t, s, &addr, &guest)
+                });
+                let r = s.dial(&f, addr);
+                if let Some(c) = seen {
+                    c.answered(s, &r);
+                }
+                r?;
                 return ok(0);
             }
             s.associate(addr)?;
@@ -1333,6 +1361,9 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             })?;
             let ns = Sock::wrap(ns, s.ty, s.family, crate::tcp::UP);
             ns.inherit(s);
+            if let Some(t) = crate::tap::on() {
+                crate::tap::accepted(t, &ns);
+            }
             let from = crate::bridge::peer(addr[..alen as usize].to_vec(), false);
             put_addr(p, a[1], a[2], &from_win(from))?;
             let nf = OpenFile::new(FileKind::Socket(ns), O_RDWR | (flags & O_NONBLOCK));

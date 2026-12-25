@@ -56,7 +56,10 @@ impl Process {
         if (0x8910..=0x8950).contains(&req)
             && matches!(
                 f.kind,
-                FileKind::Socket(_) | FileKind::Netlink(_) | FileKind::Unix(_)
+                FileKind::Socket(_)
+                    | FileKind::Netlink(_)
+                    | FileKind::Unix(_)
+                    | FileKind::Packet(_)
             )
         {
             return crate::netlink::ifreq_ioctl(self, req, arg).map(Flow::Ret);

@@ -5,6 +5,8 @@ pub mod aio;
 pub mod arm64;
 #[path = "fs/attr.rs"]
 mod attr;
+#[path = "net/bpf.rs"]
+mod bpf;
 #[path = "net/bridge.rs"]
 pub mod bridge;
 #[path = "process/caps.rs"]
@@ -72,6 +74,8 @@ pub mod net;
 pub mod netlink;
 #[path = "fs/open.rs"]
 mod open;
+#[path = "net/packet.rs"]
+pub mod packet;
 #[path = "fs/paths.rs"]
 mod paths;
 #[path = "fs/perm.rs"]
@@ -147,6 +151,8 @@ mod sysinfo;
 pub mod sysvipc;
 #[path = "ipc/sysvshm.rs"]
 pub mod sysvshm;
+#[path = "net/tap.rs"]
+mod tap;
 #[path = "net/tcp.rs"]
 mod tcp;
 #[path = "time/timer.rs"]

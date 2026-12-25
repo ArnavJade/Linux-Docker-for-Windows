@@ -260,7 +260,10 @@ pub fn register(p: &Process) {
     let t = TABLE.get_or_init(|| {
         let name = section_name(&p.hostname);
         let rows = SLOTS * (size_of::<Slot>() + size_of::<Extra>());
-        let size = rows + size_of::<AtomicU32>() + size_of::<crate::moves::Moves>();
+        // packet captures (tap.rs) have the end of it
+        let tap =
+            (rows + size_of::<AtomicU32>() + size_of::<crate::moves::Moves>()).next_multiple_of(8);
+        let size = tap + size_of::<crate::tap::Shared>();
         // SAFETY: pagefile-backed named section, mapped for the life of the process;
         // all fields are atomics, so concurrent access from other processes is fine.
         unsafe {
@@ -279,6 +282,7 @@ pub fn register(p: &Process) {
             if v.Value.is_null() {
                 return None;
             }
+            crate::tap::attach((v.Value as *const u8).add(tap), &p.hostname);
             let slots = std::slice::from_raw_parts(v.Value as *const Slot, SLOTS);
             // the `Extra` array follows the slots in the same view
             let extra = (v.Value as *const u8).add(SLOTS * size_of::<Slot>());
