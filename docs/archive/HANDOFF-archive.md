@@ -3088,3 +3088,11 @@ Linux's side is measured in Docker (kernel 6.18) for each; the full cards are in
 
 `ARCHITECTURE.md` now names every module but the parts of `a64/` (23 were missing). `REMAINING.md` had containerd as unproven, IP_RECVERR as open and LTP as impossible to build; `containerd.md` named a workflow that is gone.
 Found by it: the arm64 fixtures never run on our engine (`REMAINING.md` §8), and the 35 images marked FAIL are all from the push `7b0abb8`, so batch 2 begins with running them again.
+
+### Full run of batch 1 (2026-12-25 20:51 UTC, by hand; the user asked for it before the 24 hours were over)
+
+* Run 51846261159 (`c779441`, level 2, 19 min). Green: LTP 919 of 967 (nothing lost; `timerfd_settime02` passed instead of hanging, a race test, so not pinned; `epoll_pwait03` passed when run again), containerd 2.0.7 and 2.4.3,
+  dockerd, 20 images of the core set, Defender without a finding, and 158 steps of the gate. Red: `unit-tests`.
+* **F186** `run_fixtures.rs` ran seven guest programs in one host process. The engine is bound to the first for good (`inotify::bind`), and since F180 `/proc/self/cmdline` asks the bound process: ENOENT in `sys_basic`. In a container each guest process has its own host process,
+  so no image is concerned (`s3-procs-fixture` reads its cmdline). Now the test starts itself for each fixture, and runs all of them also after one that fails. The engine is unchanged between `c779441` and `c829b60`; run 51848816310: `unit-tests` green.
+* Why it came so late: level 1 leaves out `unit-tests`, and under Wine this test always fails. Written into PIPELINE §6.

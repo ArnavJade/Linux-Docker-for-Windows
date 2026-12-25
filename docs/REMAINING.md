@@ -118,7 +118,7 @@ Baseline for progress: 10 `dpkg` calls in bash 0.67 s, 15 commands in sh 0.58 s.
 
 ## 5. Conformance runs (S6-03)
 
-**State:** LTP runs in each full run: 918 of the 967 tests that pass on Linux pass, 888 are pinned (`tests/conformance/ltp.txt`). gVisor runs by hand; third round
+**State:** LTP runs in each full run: 919 of the 967 tests that pass on Linux pass, 888 are pinned (`tests/conformance/ltp.txt`). gVisor runs by hand; third round
 (`6de103a`): 11,090 cases pass, 7184 are pinned, groups of failures at the end of `docs/archive/HANDOFF-archive.md`. How to read CI results: `HANDOFF.md` §8. What is left: `HANDOFF.md` §7.
 
 Purpose: find wrong behaviour that images do not show. The CI already compares our fixtures with real

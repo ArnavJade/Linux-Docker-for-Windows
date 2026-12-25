@@ -11,7 +11,7 @@
 > | dockerd, containerd | `docs/docker-api.md`, `docs/containerd.md` |
 > | Original design (881 KB) | `docs/archive/original-design.md`: grep, never read it whole |
 >
-> **Under 120 lines.** Change it in place; decisions (next: D191), findings (next: F186) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
+> **Under 120 lines.** Change it in place; decisions (next: D191), findings (next: F187) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
 
 ## 1. Goal
 
@@ -22,8 +22,8 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 ## 2. State
 
 - `main` holds steps 1 to 4 of the pipeline; its last full run (`a4668cb`, 2026-12-25 18:48 UTC) is green: gate (157 steps), containerd, dockerd, 20 images, LTP **918** of the 967 tests that pass on Linux.
-  The next full run is due from 2026-12-26 18:27 UTC. It is what the work branch `claude/gracious-cray-cde6gv` waits for: F170, F173 to F183 and F185, green there at level 1
-  (`5cbe4d9`: gate and 20 images). To do: `gh api -X POST repos/arnavjade/linux-docker-for-windows/actions/workflows/ci.yml/dispatches -f ref=claude/gracious-cray-cde6gv -f 'inputs[level]=2'`; if green, merge into `main` with `[skip ci]`.
+- The work branch `claude/gracious-cray-cde6gv` has F170, F173 to F183 and F185 (batch 1), not merged yet. Full run 51846261159 (`c779441`, 2026-12-25 20:51 UTC): LTP 919, containerd, dockerd, 20 images
+  and all of the gate but `unit-tests`, a fault of that test, not of the engine; green since `c829b60` with the same engine (run 51848816310). To do: merge into `main` with `[skip ci]` once the user agrees. Next full run: from 2026-12-26 20:51 UTC.
 - Images: count them in `tests/status.tsv`. gVisor: 11,090 cases passed at `6de103a`, 859 failed; not run since. A pass from before `34d314a` (memory layout, D172) says little about the present engine.
 - Branches: work happens on one `claude/...` branch and goes into `main`. `s12`, `s14`, `wip/*` and the older `claude/*` branches hold nothing that `main` lacks.
 
@@ -89,7 +89,7 @@ Two builds with different layouts of the shared sections must not run in one con
 - **Where hard failures come from:** the bytes of a `syscall` in data (F134, F161, F164). An unexplained crash, or a call that returns 0xC0000005: look at `plan.rs`, `judge.rs`, `mem/jit.rs` first, and run `scripts/dev/corpus.sh IMAGE`.
   A program with addresses of its own: `ARENA_BASE`, `PROGRAMS`, `ensure_most` in `mem.rs` (D172).
 - **Open faults, found by reading:** F169 (a signal to a child that was just forked), F184 (a unix message read in part before a fork). `s3-redis-bgsave` waits a fixed 1.5 s for the disk, as `s3-postgres` did (F168).
-- **LTP, 15 left:** setns/clone of namespaces, ptrace08 to 10, epoll01, inotify09, timerfd_settime02 (hang), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02 [5].
+- **LTP, 14 left:** setns/clone of namespaces, ptrace08 to 10, epoll01, inotify09 (hang; timerfd_settime02, a race test, passed once), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02 [5].
 - **gVisor:** ports bound twice, `/proc`, ptrace and seccomp per thread, keys, multicast, tty jobs, aio's ring; ACLs (D163), IP_RECVERR (D180) and packet sockets (F183) were built after its last run [5, 10].
 - **Security: do not run images you do not trust** (D120 to D123): a container reaches the host's loopback and LAN, can fill the disk without `--storage-opt size=`, can hold mutexes that all containers share, and can cross bridge networks (D127) [1].
 - **arm64:** no step of the gate runs the fixtures on our engine, though Linux's answers are stored; the containerd shim, ptrace, FP16 [8]. **Speed:** fork + exec about 28 ms, 0.12 s with 300 MB [4], `fs:` stubs [9]; pipes that are full, ptys, inotify and the console are polled every 10 ms (D124).
@@ -116,4 +116,4 @@ A test that changes between two runs of the same code is a finding, not noise (F
 
 ## 9. Next steps
 
-`docs/PIPELINE.md` §5, the step marked **next**. First the full run and the merge of §2; then batch 2: run the 35 images that failed at `7b0abb8`, and pick its causes from what still fails, F184 and F169.
+`docs/PIPELINE.md` §5, the step marked **next**. First the merge of §2; then batch 2: run the 35 images that failed at `7b0abb8`, and pick its causes from what still fails, F184 and F169.
