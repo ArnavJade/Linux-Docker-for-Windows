@@ -473,7 +473,13 @@ impl Sock {
         let dial = self.conn.dial.lock().unwrap();
         let old = self.h.swap(new.h.swap(ws::INVALID_SOCKET, SeqCst), SeqCst);
         self.base.store(0, SeqCst);
-        abort(old);
+        if crate::unix::last_handle(old as _) {
+            abort(old);
+        } else {
+            // others go on with it: lingering for 0 s would be set on their socket too
+            // SAFETY: our handle of it.
+            unsafe { ws::closesocket(old) };
+        }
         self.replay();
         let side = self.side();
         if let Some(at) = at {
@@ -591,7 +597,12 @@ impl Sock {
     /// The last close: notes the name of a connection that we close before the peer does. True:
     /// the handle stays open.
     pub(crate) fn leave(&self) -> bool {
-        if self.ty != 1 || !matches!(self.conn.get(), UP | ANSWERED) {
+        // Linux does nothing before the last close: a fork child or the receiver of SCM_RIGHTS
+        // may go on with the connection
+        if self.ty != 1
+            || !matches!(self.conn.get(), UP | ANSWERED)
+            || !crate::unix::last_handle(self.s() as _)
+        {
             return false;
         }
         let first = match self.conn.shut_wr.load(SeqCst) {

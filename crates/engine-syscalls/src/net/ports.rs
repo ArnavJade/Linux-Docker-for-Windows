@@ -163,6 +163,11 @@ pub fn sides(udp: bool, ip: Ipv4Addr, guest: u16) -> impl Iterator<Item = (Side,
         .filter_map(move |s| Some((s, on(udp, ip, guest, s)?)))
 }
 
+/// Does a live socket of the container at `ip` hold the Windows port `real`?
+pub(crate) fn registered(udp: bool, ip: Ipv4Addr, real: u16) -> bool {
+    sides(udp, ip, guest(udp, ip, real)).any(|s| s.1 == real)
+}
+
 /// Container port served by the Windows port `ip`:`real`.
 pub fn guest(udp: bool, ip: Ipv4Addr, real: u16) -> u16 {
     get(&name("real", udp, ip, real)).map_or(real, |v| v as u16)
@@ -180,6 +185,7 @@ mod tests {
         let a = register(false, ip, 80, 5000, Any);
         let b = register(false, ip, 80, 5000, Any); // a forked child's copy
         drop(a);
+        assert!(registered(false, ip, 5000) && !registered(false, ip, 80));
         assert_eq!(
             (real(false, ip, 80), guest(false, ip, 5000)),
             (Some(5000), 80)
@@ -187,6 +193,7 @@ mod tests {
         assert_eq!((real(true, ip, 80), guest(false, ip, 81)), (None, 81));
         drop(b);
         assert_eq!((real(false, ip, 80), guest(false, ip, 5000)), (None, 5000));
+        assert!(!registered(false, ip, 5000));
     }
 
     #[test]
