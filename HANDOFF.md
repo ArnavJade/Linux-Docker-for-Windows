@@ -193,13 +193,10 @@ only the section REMAINING.md names, and check the code before you believe an "o
 **The order of work is `docs/PIPELINE.md` §5** (adopted by the user on 2026-12-25): take the step marked **next**. No new images and no features until its step 5 is done.
 The list below is background and the material for step 6.
 
-**Open now (2026-12-25): step 0 waits for one full run (level 2), then `main`.** All work is on `claude/lucid-bell-7ehvpe`, whose engine code is that of `2c2e232`.
-- The full run of `2c2e232` was green but for `s3-postgres`. Settled: the step's fixed 4 s for the server's end were too short for a busy disk; real Linux fails it the same way (F168; that the disk was that busy in the red run is inferred). The step now waits for the event and was green
-  on Windows at `d17e94f` (run 51776787732, this step only).
-- The day's full run (one a day) was used by `2c2e232` at 09:06 UTC. **Next: the full run, by hand:**
-  `for w in gate conformance containerd; do gh api -X POST repos/arnavjade/linux-docker-for-windows/actions/workflows/$w.yml/dispatches -f ref=claude/lucid-bell-7ehvpe; done`.
-  Green: merge into `main`, set step 0 to done and step 1 to **next** in `docs/PIPELINE.md` §5. Red: a cause card first.
-- Two faults of the engine were found by reading and are open, material for step 6: F169 (a signal to a child that was just forked), F170 (TCP_LINGER2 after fork).
+**Next: step 1** of `docs/PIPELINE.md` §5 (move files, pin the Rust version, take generated files out of git). Step 0 is done: `main` at `2a3129f` holds all engine code, and its full run is green.
+- Begin from `main`. Pin Rust to a version whose clippy passes: the full run of `2c2e232` used 1.101.0, the cloud container had 1.100.1; both pass.
+- The next full run (level 2) not before 2026-12-26, 12:03 UTC. A merge into `main` with changes in `crates/` starts one by itself: do not start another by hand for the same code.
+- Open faults of the engine, found by reading, material for step 6: F169 (a signal to a child that was just forked), F170 (TCP_LINGER2 after fork). `s3-postgres` is settled (F168).
 
 **What the user wants (2026-12-24):** all images run, whatever it costs in performance; the cause of a failure is shown by tools, not guessed; little GitHub: **never all of the
 nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
@@ -221,7 +218,7 @@ Further, as before:
 
 0. **Only a person with access to the company's Sophos Central can say what exactly triggered Creds_4a** (threat graph of 2026-12-24 07:10): the cause we removed
    (D159, D161) is inferred. If it names another program or call, start there.
-1. `git switch main` (all of session 15 is merged), `git log --oneline -8`, `git status`. `.archify/` and
+1. `git switch main` (all of session 17 is merged), `git log --oneline -8`, `git status`. `.archify/` and
    `.harness/{sweep,ci-mem,ctr2}/` are leftovers that the last commit of `s14` added; nothing needs them. Run the quick gate, or `scripts/cross.sh clippy`, `test`, `fixtures`.
 2. Read the CI results of the last push (§10), first `gate`: it is what the Windows machine did. **Push in batches**, not to try something: a push that touches `crates/`
    starts 15 runners, and we do not want to be blocked for abuse. `[skip ci]`, `[sweep: NAMES]` and `[gate: REGEX]` in the message make it less (§10). What fails in `linux-reference` is a fault of the fixture, not of the engine.
@@ -285,6 +282,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `373b72f` (48 more images) | **917**, 2 of them when run again, 14 fail, 2 hang, 34 skip; nothing pinned lost | **everything green, the gate too**; containerd passes; of the 48 new images only mssql fails |
 | `3659f6e` (SQL Server runs) | **918**, 1 of them when run again, 13 fail, 2 hang, 34 skip | **everything green, the gate too**; containerd passes; sweep of 15 images that use what changed: all pass, mssql for the second time |
 | `2c2e232` (the 11 commits after `3659f6e` and a fix for clippy) | **917**, 1 of them when run again, 12 fail, 2 hang, 26 skip | gate: all steps but `s3-postgres` (§9); containerd and all fixtures on real Linux pass |
+| `2a3129f` (`main`, session 17; same engine code) | **918**, 3 of them when run again: the same tests as at `2c2e232`; nothing pinned lost | **everything green, the gate too** (158 steps); containerd and all fixtures on real Linux pass |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -328,10 +326,10 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 
 | Branch | State |
 |---|---|
-| `main` | everything up to the end of session 15. The user merged `9519b1c` with pull request 1; the rest was merged after the full runs of `078bf66`, `373b72f` and `3659f6e` were green |
+| `main` | everything up to session 17 (`2a3129f`, pull request 2, full run green). Before that everything up to the end of session 15: The user merged `9519b1c` with pull request 1; the rest was merged after the full runs of `078bf66`, `373b72f` and `3659f6e` were green |
 | `s12` | sessions 12 and 13, is in `main` |
 | `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
-| `claude/lucid-bell-7ehvpe` | session 17: all of `claude/zen-davinci-rcfw8h` and the corrected step `s3-postgres`. Goes into `main` after a green full run |
+| `claude/lucid-bell-7ehvpe` | session 17: all of `claude/zen-davinci-rcfw8h` and the corrected step `s3-postgres`. All of it is in `main` |
 | `claude/zen-davinci-rcfw8h` | session 16: `main`, the last 11 commits of session 15, the pipeline; all of it is in `claude/lucid-bell-7ehvpe` |
 | `claude/cool-ritchie-6u3351` | session 15; all of it is in `claude/zen-davinci-rcfw8h`, all up to `3659f6e` in `main` |
 

@@ -2724,3 +2724,6 @@ Three wrong ideas before it (exceptions of Windows on the guest's stack, `iretq`
   supervisors with sigwait or signalfd. Check: a fixture that blocks SIGURG and SIGUSR1, and 1000 times forks and signals the child at once, which looks at `sigpending`. Touches fork: alone in a batch.
 * **F170** (found by reading, not run, **open**) `Sock::leave` (`tcp.rs`) runs when a parent closes its copy of a socket that a child still uses. With TCP_LINGER2 below 60 s it calls `shutdown(SD_SEND)`,
   which cuts off the child too. Linux does nothing before the last close.
+* **Step 0 closed.** The user merged pull request 2 at 12:03 UTC; that push ran gate (158 steps), LTP, containerd and both reference workflows on `2a3129f`, all green, with the tree of the branch. LTP: the same 918 tests as
+  at `2c2e232`, where the table said 917 (it left out the one that passed when run again). A second set of runs, started by hand 40 minutes later without looking at `main` first, was cancelled: **`git fetch` and look at the runs of
+  `main` before you start one.** The 20 images of level 2 were not run, as in the full runs before; step 5 does that.

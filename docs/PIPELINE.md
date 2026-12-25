@@ -161,8 +161,8 @@ No new images and no features until step 5 is done.
 
 | Step | What | Done when | State |
 |---|---|---|---|
-| 0 | Merge the 11 commits of `claude/cool-ritchie-6u3351`. Everything below would conflict with them otherwise | one full level 2 run is green at that commit | **next**: on `claude/lucid-bell-7ehvpe`, not in `main`. Full run of `2c2e232`: all green but the gate step `s3-postgres`, whose fixed wait was wrong and is corrected (F168). Left: one full run (`HANDOFF.md` §9) |
-| 1 | Move files (§4, without `engine-syscalls`), pin the Rust version, take generated files out of git | level 0 green, no old path left | open |
+| 0 | Merge the 11 commits of `claude/cool-ritchie-6u3351`. Everything below would conflict with them otherwise | one full level 2 run is green at that commit | done 2026-12-25: `main` at `2a3129f`, gate, LTP (918) and containerd green; the red step `s3-postgres` was a fault of the test (F168) |
+| 1 | Move files (§4, without `engine-syscalls`), pin the Rust version, take generated files out of git | level 0 green, no old path left | **next** |
 | 2 | Truth store and its check; fixtures first, then LTP | a push without a new key starts no Linux job | open |
 | 3 | One workflow with one build; `affected.py`; status table; core set | each commit is built once; level 1 takes 10 min or less | open |
 | 4 | Split `sys.rs` and `lib.rs` by area, without a change in behaviour | LTP, fixtures and guard images give the same results as before | open |
