@@ -1725,7 +1725,8 @@ fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
     // else it lands late and interrupts the parent's next blocking call.
     // Always generated: `raise` drops it when ignored and unblocked, but a blocked
     // SIGCHLD must reach sigtimedwait/signalfd (tini, s6).
-    if ch.exit_sig != 0 {
+    // clone takes any byte as exit signal; above 64 it is none, and the waiter is woken all the same
+    if matches!(ch.exit_sig, 1..=64) {
         p.raise(crate::signal::SigInfo {
             code: si_code,
             status,

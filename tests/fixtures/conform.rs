@@ -211,6 +211,12 @@ fn clones() {
     assert_eq!(USR1.load(SeqCst), 1);
     let c = make(0).unwrap();
     assert_eq!(wait(c, WALL), Ok((c, 3 << 8)));
+    // a number that is no signal: none is sent, and only __WCLONE finds the child
+    for sig in [65, 128, 255] {
+        let c = make(sig).unwrap();
+        assert_eq!(wait(c, 0), Err(ECHILD), "exit signal {sig}");
+        assert_eq!(wait(c, WCLONE), Ok((c, 3 << 8)), "exit signal {sig}");
+    }
     let c = make(17).unwrap();
     assert_eq!(wait(c, WCLONE | WNOHANG), Err(ECHILD));
     let other = std::thread::spawn(move || {
