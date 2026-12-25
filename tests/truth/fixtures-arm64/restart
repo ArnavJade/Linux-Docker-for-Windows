@@ -1,0 +1,7 @@
+key: 135f21e533d4d53432cf20f97624c8ae1dfc680a805d7b4f21619981eaa169a8
+exit: 0
+kernel: 7.0.0-1020-azure
+date: 2026-12-25
+calls: brk clock_nanosleep clone execve exit exit_group futex gettid kill mmap mprotect munmap nanosleep pipe2 ppoll read restart_syscall rt_sigaction rt_sigprocmask rt_sigreturn set_tid_address setitimer sigaltstack wait4 write
+--
+restart OK

@@ -3008,3 +3008,9 @@ of a private file mapping. Sockets: see REMAINING [10].
   Linux workflows take the number out of it. Proof that nothing else changed: the four exes built before and after differ in 2 or 3 bytes, which are the time stamps; two builds of one tree differ in the same bytes.
   A sweep keeps the data of its images in `.harness/tmp/sweep/NAME` now (before: `.harness/sweep`, where a report lay in git as well).
 * `HANDOFF.md` went from 344 to under 120 lines; the sections that were cut are above, word for word.
+* **D188** Step 2. `scripts/ci/truth.py` and `tests/truth/{fixtures,fixtures-arm64,ltp}`: a result has a key, the hash of its input, and Linux is asked only when the key is new. The Rust version is part of it
+  (std decides which calls are made), kernel and date are not. `calls:` in a result are the system calls it made under strace. LTP's stored results came from the same Dockerfile and script but for comments (the key at `107251f` is the same).
+  Its programs stay in GitHub's cache whose name is in `tests/truth/ltp/key`; if GitHub drops it, they are built again and the tests do not run on Linux again.
+* **F171** `conform profile` (gate step `s3-seccomp-profile`) had never run on Linux, and fails there: with Docker 29.10.2 `socketpair(AF_INET)` under Docker's own seccomp profile gets as far as the kernel (EOPNOTSUPP),
+  we said EPERM. Our profile was written after the main branch of moby/profiles, which is ahead of the releases (`socketpair` only for AF_UNIX and TIPC). Seen on GitHub's runner and in a cloud container; the recording
+  of the one image that tries other families has no EPERM either. Engine and test follow the release now. If a Docker release brings the new profile, `truth.py record fixtures conform@profile` will fail and say so.

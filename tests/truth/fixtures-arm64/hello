@@ -1,0 +1,8 @@
+key: 73ce986a94459d44f106485879e4ea0d11996c18c45392cd02e20ac6a04824f6
+exit: 0
+kernel: 7.0.0-1020-azure
+date: 2026-12-25
+calls: brk execve exit_group mmap mprotect munmap ppoll rt_sigaction rt_sigprocmask set_tid_address sigaltstack write
+--
+hello from linux: args=["/hello", "x"]
+sum=4999950000

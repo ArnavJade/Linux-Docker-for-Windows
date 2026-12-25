@@ -1,0 +1,7 @@
+key: 0ae9703131aec48c87db22e55ed7e83174da7c36eea051aa249fc1b5b5e92778
+exit: 0
+kernel: 7.0.0-1024-azure
+date: 2026-12-25
+calls: arch_prctl brk execve exit_group getpid gettid mmap mprotect munmap poll rt_sigaction rt_sigprocmask set_tid_address sigaltstack write
+--
+procs OK

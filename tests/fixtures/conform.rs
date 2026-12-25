@@ -965,12 +965,13 @@ fn profile() {
     assert_eq!(sc(272, &[0x200]), Err(1));
     assert_eq!(sc(56, &[0x0400_0011, 0, 0, 0, 0]), Err(1));
     assert_eq!(sc(435, &[0, 0]), Err(38));
-    // get_mempolicy takes CAP_SYS_NICE; personality(), socket(AF_ALG), socketpair(AF_INET)
+    // get_mempolicy takes CAP_SYS_NICE; personality(), socket(AF_ALG)
     assert_eq!(sc(239, &[0, 0, 0, 0, 0]), Err(1));
     assert_eq!((sc(135, &[0x40000]), sc(135, &[0xffff_ffff])), (Err(1), Ok(0)));
     assert_eq!(sc(41, &[38, 5, 0]), Err(1));
+    // socketpair(AF_INET) gets as far as the kernel (Docker 29.10.2; moby's next profile refuses it)
     let mut fds = [0i32; 2];
-    assert_eq!(sc(53, &[2, 1, 0, fds.as_mut_ptr() as usize]), Err(1));
+    assert_eq!(sc(53, &[2, 1, 0, fds.as_mut_ptr() as usize]), Err(95));
     // threads and forks go on, and a child is under it too
     std::thread::spawn(|| ()).join().unwrap();
     assert_eq!(child(|| (sc(139, &[3]) != Err(1)) as i32), 0);

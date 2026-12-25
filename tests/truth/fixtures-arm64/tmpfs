@@ -1,0 +1,7 @@
+key: 3281869de1977188de3d835fbc709053ec947139ca96fad3d08312e5441bf334
+exit: 0
+kernel: 7.0.0-1020-azure
+date: 2026-12-25
+calls: brk clone close execve exit_group fallocate fcntl fstat fstatfs ftruncate mmap mprotect munmap newfstatat openat ppoll pwrite64 read rt_sigaction rt_sigprocmask set_tid_address sigaltstack statfs unlinkat wait4 write
+--
+tmpfs OK

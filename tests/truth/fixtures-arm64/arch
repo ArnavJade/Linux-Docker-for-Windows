@@ -1,0 +1,7 @@
+key: f045b35d5e8cb7fb62ed29b0a1923cdc0d7b9d7d5b217c5aae4f331d024559e9
+exit: 0
+kernel: 7.0.0-1020-azure
+date: 2026-12-25
+calls: brk close epoll_create1 epoll_ctl epoll_pwait execve exit_group fcntl fstat mmap mprotect munmap openat pipe2 ppoll read rt_sigaction rt_sigprocmask rt_sigreturn semctl semget set_tid_address setitimer sigaltstack symlinkat tkill uname unlinkat write
+--
+arch OK

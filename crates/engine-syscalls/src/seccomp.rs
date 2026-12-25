@@ -95,8 +95,6 @@ fn profile(x86: u64, args: &[u64; 6]) -> Option<i32> {
         41 => {
             !matches!(args[0], 0..=2 | 7..=10 | 13..=18 | 21 | 22 | 24 | 26..=33 | 35 | 36 | 39 | 41..=45)
         }
-        // socketpair
-        53 => !matches!(args[0], 1 | 30),
         _ => false,
     };
     refused.then_some(EPERM)
