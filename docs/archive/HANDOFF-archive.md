@@ -3086,5 +3086,5 @@ Linux's side is measured in Docker (kernel 6.18) for each; the full cards are in
 
 ### All documents compared with the code (2026-12-25)
 
-`ARCHITECTURE.md` now names every module (28 were missing). `REMAINING.md` had containerd as unproven, IP_RECVERR as open and LTP as impossible to build; `containerd.md` named a workflow that is gone.
+`ARCHITECTURE.md` now names every module but the parts of `a64/` (23 were missing). `REMAINING.md` had containerd as unproven, IP_RECVERR as open and LTP as impossible to build; `containerd.md` named a workflow that is gone.
 Found by it: the arm64 fixtures never run on our engine (`REMAINING.md` §8), and the 35 images marked FAIL are all from the push `7b0abb8`, so batch 2 begins with running them again.
