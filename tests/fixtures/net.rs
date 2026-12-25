@@ -267,6 +267,50 @@ fn parent_shuts_down_the_listener() {
     }
 }
 
+/// A daemon: the parent binds, listens, forks and exits. The listener stays listed in
+/// /proc/net/tcp, and its address stays taken.
+fn daemon_keeps_its_listener() {
+    let case = "listener of a daemon whose parent has exited";
+    // Windows names the process that bound a port. Which container a socket of an exited process
+    // belongs to is told by its address, so the row is not looked for on the host's network
+    let bridged = !std::fs::read_to_string("/etc/hosts").unwrap().contains("127.0.1.1\t");
+    let (mut mine, mut theirs) = UnixStream::pair().unwrap();
+    mine.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    theirs.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // SAFETY: fork/waitpid/_exit with valid arguments; the children do not unwind.
+    unsafe {
+        let pid = fork();
+        if pid == 0 {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            if fork() == 0 {
+                // the daemon, once its parent is gone
+                let ok = theirs.read_exact(&mut [0]).is_ok();
+                let port = l.local_addr().map_or(0, |a| a.port());
+                let table = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+                let end = format!(":{port:04X}");
+                let listed = table.lines().filter(|row| {
+                    let f: Vec<&str> = row.split_whitespace().collect();
+                    f.len() > 3 && f[1].ends_with(&end) && f[3] == "0A"
+                });
+                let second = TcpListener::bind(("127.0.0.1", port));
+                let taken = second.is_err_and(|e| e.kind() == ErrorKind::AddrInUse);
+                let _ = theirs.write_all(&[ok as u8, listed.count() as u8, taken as u8]);
+                _exit(0);
+            }
+            _exit(0);
+        }
+        drop(theirs);
+        let mut st = -1;
+        assert_eq!(waitpid(pid, &mut st, 0), pid, "{case}");
+        assert_eq!(st, 0, "{case}");
+        mine.write_all(b"g").unwrap();
+        let mut got = [0u8; 3];
+        mine.read_exact(&mut got).unwrap_or_else(|e| panic!("{case}: no report: {e}"));
+        assert_eq!(got[2], 1, "{case}: a second bind() must say EADDRINUSE");
+        assert!(!bridged || got[1] == 1, "{case}: {} LISTEN rows in /proc/net/tcp", got[1]);
+    }
+}
+
 fn main() {
     // TCP echo between threads
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -472,6 +516,7 @@ fn main() {
     parent_closes_with_linger2();
     spawned_child_lets_go();
     parent_shuts_down_the_listener();
+    daemon_keeps_its_listener();
     // what Windows does about SO_LINGER {1, 0} of a socket that two hold is not documented
     parent_closes_with_linger0();
     scm_rights_sender_lets_go();

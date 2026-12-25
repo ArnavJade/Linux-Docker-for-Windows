@@ -700,6 +700,7 @@ pub(crate) fn table(tcp: bool, v6: bool, inodes: &mut crate::procnet::Inodes) ->
         // the row's addresses as the guest knows them (bridge.rs)
         let mut row = t[o..o + rowlen].to_vec();
         let mut published = false;
+        let mut here = None; // the local end as Windows has it
         for (at, remote) in match (tcp, v6) {
             (true, false) => vec![(4, false), (12, true)],
             (true, true) => vec![(0, false), (24, true)],
@@ -713,6 +714,9 @@ pub(crate) fn table(tcp: bool, v6: bool, inodes: &mut crate::procnet::Inodes) ->
             // the port follows the address (after the scope id for IPv6)
             let pat = at + if v6 { 20 } else { 4 };
             a[2..4].copy_from_slice(&row[pat..pat + 2]);
+            if !remote {
+                here = crate::bridge::ip_of(&a).map(|ip| (ip, crate::bridge::port_of(&a)));
+            }
             if !remote && tcp && crate::bridge::net().is_some() {
                 // guests never hold a wildcard TCP listener here: that is the `-p` proxy
                 published |= a[off..].iter().all(|&b| b == 0);
@@ -767,10 +771,23 @@ pub(crate) fn table(tcp: bool, v6: bool, inodes: &mut crate::procnet::Inodes) ->
             ),
             (false, true) => (addr6(o), u32at(o + 20), "0".repeat(32), 0, 7, u32at(o + 24)),
         };
-        let Some(i) = owners.iter().find(|i| i.winpid == pid && pid != 0) else {
-            continue;
+        // Windows names the process that bound, which is gone once a daemon's parent has exited.
+        // A listener or UDP socket at the address that is this container's alone, on a port that
+        // one of its sockets holds registered, is ours all the same.
+        // shortcut: not on the host's network, where no address tells whose a socket is
+        let ours = |(ip, port)| {
+            crate::bridge::net().is_some_and(|n| n.host_ip() == ip)
+                && crate::ports::registered(!tcp, ip, port)
         };
-        let (uid, ino) = (i.uid, inodes.of(i.pid, tcp, v6, raw));
+        let (uid, ino) = match owners.iter().find(|i| i.winpid == pid && pid != 0) {
+            Some(i) => (i.uid, inodes.of(i.pid, tcp, v6, raw)),
+            None if (!tcp || st == 0x0a) && here.is_some_and(ours) => (owners.iter())
+                .filter(|i| !i.zombie())
+                .map(|i| (i.uid, inodes.of(i.pid, tcp, v6, raw)))
+                .find(|&(_, ino)| ino != 0)
+                .unwrap_or_default(),
+            None => continue,
+        };
         let (lp, rp) = (port(lp), port(rp));
         s += &if tcp {
             format!(

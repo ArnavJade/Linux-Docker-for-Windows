@@ -1,7 +1,7 @@
-key: c8c8eef217cc58891a518448251b180304d8e0d5fde259defb877ce5e72ccdb5
+key: f1c36d41e4ec0499d109a7e23affea5846fb01dddbab36677c852b9d03c3ddfe
 exit: 0
 kernel: 6.18.44-fc-v5705
 date: 2026-12-25
-calls: accept4 arch_prctl bind brk clone close connect execve exit exit_group fork futex getpeername getsockname getsockopt gettid ioctl listen lseek mmap mprotect munmap poll recvfrom rt_sigaction rt_sigprocmask sendto set_tid_address setsockopt shutdown sigaltstack socket wait4 write
+calls: accept accept4 arch_prctl bind brk clone close connect execve exit exit_group fcntl fork fstat futex getpeername getsockname getsockopt gettid getuid ioctl listen lseek mmap mprotect munmap open pipe2 poll read recvfrom recvmsg rt_sigaction rt_sigprocmask sendmsg sendto set_tid_address setsockopt shutdown sigaltstack socket socketpair wait4 write
 --
 net OK
