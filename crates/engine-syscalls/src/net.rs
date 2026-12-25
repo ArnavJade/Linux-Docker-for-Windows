@@ -807,7 +807,7 @@ impl Sock {
     }
 
     /// Registers the bound port, known to the guest as `guest` (0 = the same).
-    fn register_port(&self, guest: u16, side: Side) {
+    pub(crate) fn register_port(&self, guest: u16, side: Side) {
         if crate::bridge::net().is_none() {
             return;
         }
@@ -1388,7 +1388,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 return Err(EADDRINUSE);
             }
             let side = Side::of(&asked);
-            s.bind_shared(&addr.clone(), || s.bind_port(addr, side))?;
+            s.bind_shared(addr, side)?;
             s.sends_groups_by(&asked);
             *s.bound.lock().unwrap() = Some(from_win(asked));
             ok(0)

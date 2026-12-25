@@ -556,21 +556,21 @@ impl Sock {
     /// host service: only a port that is free, or held by such a socket of ours, gets it.
     /// Two UDP sockets must have one of the two options in common.
     /// shortcut: Winsock does not balance the load between the sharing sockets.
-    pub(crate) fn bind_shared(&self, addr: &[u8], bind: impl FnOnce() -> R<()>) -> R<()> {
+    pub(crate) fn bind_shared(&self, addr: Vec<u8>, side: crate::ports::Side) -> R<()> {
         let (port, addr_too) = (
             self.flag(SOL_SOCKET, 15) != 0,
             self.ty == 2 && self.flag(SOL_SOCKET, 2) != 0,
         );
         let how = match (port, addr_too) {
-            _ if addr.len() < 8 => return bind(),
-            (false, false) => return bind(),
+            _ if addr.len() < 8 => return self.bind_port(addr, side),
+            (false, false) => return self.bind_port(addr, side),
             (true, false) => "p",
             (false, true) => "a",
             (true, true) => "ap",
         };
         let name = |port: u16, how: &str| {
             // on a bridge `::` is an IPv4 address too, which a socket of either kind can share
-            let own = crate::bridge::net().and_then(|_| crate::bridge::ip_of(addr));
+            let own = crate::bridge::net().and_then(|_| crate::bridge::ip_of(&addr));
             let own = own.map(|ip| ip.octets().to_vec());
             let ip = own.unwrap_or_else(|| addr[4..].to_vec());
             let ip: String = ip.iter().map(|b| format!("{b:02x}")).collect();
@@ -581,15 +581,28 @@ impl Sock {
         if how == "p" && held("a") || how == "a" && held("p") {
             return Err(EADDRINUSE);
         }
+        let mut elsewhere = false;
         if asked != 0 && !["p", "a", "ap"].into_iter().any(held) {
             let probe = Sock::new(if self.is_v6() { 10 } else { 2 }, self.ty, 0)?;
             // SAFETY: valid socket and sockaddr buffer.
             if unsafe { ws::bind(probe.s(), addr.as_ptr() as _, addr.len() as i32) } != 0 {
-                return bind(); // somebody else's: fails as usual
+                let own = crate::bridge::net().map(|n| n.host_ip());
+                let own = own.filter(|&ip| crate::bridge::ip_of(&addr) == Some(ip));
+                let free = |ip| crate::ports::in_the_way(self.ty == 2, ip, asked, side).is_none();
+                if !own.is_some_and(free) {
+                    return self.bind_port(addr, side); // somebody else's: fails as usual
+                }
+                // the host's (135 is always taken there): any port will do, for all that share
+                elsewhere = true;
             }
         }
         self.win_set(0xffff, 4, &1i32.to_le_bytes())?;
-        bind()?;
+        if elsewhere {
+            self.bind_port(crate::bridge::with_port(addr.clone(), 0), side)?;
+            self.register_port(asked, side);
+        } else {
+            self.bind_port(addr.clone(), side)?;
+        }
         let real = if asked != 0 {
             asked
         } else {

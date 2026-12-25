@@ -112,22 +112,29 @@ fn main() {
 
     // two listeners with SO_REUSEPORT share a port, also one for IPv4 and one for both (SQL Server)
     let share = |l: std::io::Result<TcpListener>| l.unwrap();
-    let four = listen_shared(2, 0).unwrap();
-    let port = four.local_addr().unwrap().port();
-    match listen_shared(10, port) {
-        Ok(six) => {
-            let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let t = std::time::Instant::now();
-            four.set_nonblocking(true).unwrap();
-            six.set_nonblocking(true).unwrap();
-            while four.accept().is_err() && six.accept().is_err() {
-                assert!(t.elapsed().as_secs() < 5, "nobody was called");
+    // 135: on a bridge ours, though Windows itself has it on the host (where this is refused)
+    for port in [0, 135] {
+        let four = match listen_shared(2, port) {
+            Err(e) if port != 0 => {
+                eprintln!("port {port}: {e}");
+                continue;
             }
-            drop(c);
+            l => l.unwrap(),
+        };
+        let port = four.local_addr().unwrap().port();
+        let six = match listen_shared(10, port) {
+            Err(e) if e.raw_os_error() == Some(97) => continue, // there is no IPv6
+            l => l.unwrap(),
+        };
+        let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let t = std::time::Instant::now();
+        four.set_nonblocking(true).unwrap();
+        six.set_nonblocking(true).unwrap();
+        while four.accept().is_err() && six.accept().is_err() {
+            assert!(t.elapsed().as_secs() < 5, "nobody was called");
         }
-        Err(e) => assert_eq!(e.raw_os_error(), Some(97), "{e}"), // there is no IPv6
+        drop(c);
     }
-    drop(four);
 
     // each address of a machine has its own ports (CrateDB listens on all three): the listener
     // on the address that is called answers
