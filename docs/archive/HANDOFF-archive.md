@@ -3027,3 +3027,4 @@ of a private file mapping. Sockets: see REMAINING [10].
   Checked before Windows: after the pure move `.text` of all four exes had the same hash; for the split each of the 29,837 pieces of code between `;`, `{` and `}` was compared before and after, by a second program than that of the agents who did it.
 * **F173** Seen while the code was moved, by reading, not measured, not fixed: `clock_nanosleep(TIMER_ABSTIME)` measures from the monotonic clock for CLOCK_REALTIME_ALARM (8) and CLOCK_TAI (11), so it would sleep for decades, and for
   CLOCK_PROCESS_CPUTIME_ID (2); `select` takes a negative timeval as 0 (Linux: EINVAL) and can overflow with a huge one; `ioctl(FIOCLEX)` takes the fd as 64 bits, all others as 32. In REMAINING [10].
+* Run 51813527845 (`f3b406e`, level 1, 9:48 min): gate 136 of 136, images 20 of 20 after the split. `s3-bridge-exec` passed with the change for F172; the failure was seen once in all, so one pass fits the cause but does not prove it.

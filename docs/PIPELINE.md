@@ -167,7 +167,7 @@ No new images and no features until step 5 is done.
 | 1 | Move files (§4, without `engine-syscalls`), pin the Rust version, take generated files out of git | level 0 green, no old path left | done 2026-12-25: level 0 green; the exes are the ones of `2a3129f` but for their time stamps, so its full run counts for them |
 | 2 | Truth store and its check; fixtures first, then LTP | a push without a new key starts no Linux job | done 2026-12-25: [run 51810306148](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/51810306148) found all keys and started no Linux job; design: `docs/archive/notes/step-2-card.md` |
 | 3 | One workflow with one build; `affected.py`; status table; core set | each commit is built once; level 1 takes 10 min or less | done 2026-12-25: the same run built once and took 7:49 min (build 4:53, then the gate 2:36 next to 20 images 2:54). One gate step was red by a fault of the test (F172); design: `docs/archive/notes/step-3-card.md` |
-| 4 | Split `sys.rs` and `lib.rs` by area, without a change in behaviour | LTP, fixtures and guard images give the same results as before | **next**; plan: `docs/archive/notes/step-4-card.md` |
+| 4 | Split `sys.rs` and `lib.rs` by area, without a change in behaviour | LTP, fixtures and guard images give the same results as before | **next**: split and merged into the branch; at `f3b406e` level 0, the fixtures and gate (136 steps) and 20 images, the 12 guard images among them, are green ([run 51813527845](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/51813527845)). **LTP is missing**: it takes the full run, due from 2026-12-26 12:03 UTC. Plan: `docs/archive/notes/step-4-card.md` |
 | 5 | Run the 22 images of the core set without a result from the present engine, at most 20 per run; look at the 3 that fail (`crac`, `stressipc`, `stressproc`) | each has a result from the present engine, each failure a cause card | open |
 | 6 | Development goes on with 3 to 5 agents | | open |
 
@@ -179,7 +179,7 @@ directly would shorten that wait more than anything else on this page.
 - Coverage counts kinds of system calls, options and outcomes. It does not see timing, data or the instruction rewriter, which caused the worst regression. The rewriter has its own check, `corpus.sh`.
 - The recordings leave out calls such as `futex` on purpose, because their results depend on timing. For those, `affected.py` must answer "all images", not "none".
 - "Behaviour that two or more images share" leaves out what a single image does. Such an image is still needed for that behaviour.
-- The time of level 2 is an estimate from the step times above. Level 1 was measured: 7:49 min.
+- The time of level 2 is an estimate from the step times above. Level 1 was measured: 7:49 and 9:48 min, of which the build took 4:53 and 6:43.
 
 ## 7. Sources
 

@@ -22,6 +22,8 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 ## 2. State
 
 - `main` holds all engine code; its last full run (`2a3129f`, 2026-12-25 12:03 UTC) is green: gate (158 steps), containerd, fixtures on Linux, LTP **918** of the 967 tests that pass on Linux.
+- **Waiting for a full run:** the branch `claude/gracious-cray-cde6gv` has steps 1 to 4 of the pipeline (new layout, one workflow, `sys.rs` and `lib.rs` split, seccomp fix F171); level 1 is green at `f3b406e`.
+  From 2026-12-26 12:03 UTC: start `ci` at level 2 on it. Same LTP result as `main` (918) and all else green: step 4 is done, merge into `main` with `[skip ci]`, go on with step 5.
 - Images: count them in `tests/status.tsv`. A pass from before `34d314a` (memory layout, D172) says little about the present engine.
 - gVisor: 11,090 cases passed at `6de103a`, 859 failed; not run since.
 - Branches: work happens on one `claude/...` branch and goes into `main`. `s12`, `s14`, `wip/*` and the older `claude/*` branches hold nothing that `main` lacks.
