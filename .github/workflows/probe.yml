@@ -25,13 +25,13 @@ jobs:
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal -c llvm-tools --target x86_64-unknown-linux-musl
           cargo build --release -p cli-runner
-      # the last build before session 15 (56a00f7), kept until 2026-12-31
+      # the engine of 107251f (its gate had s3-postgres green), kept until 2027-01-01
       - uses: actions/download-artifact@v4
         continue-on-error: true
         with:
           name: winlinux
           path: old
-          run-id: 51533863683
+          run-id: 51716328549
           github-token: ${{ github.token }}
       - name: Probe
         timeout-minutes: 30
