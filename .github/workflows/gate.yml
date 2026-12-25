@@ -5,7 +5,7 @@ name: gate
 on:
   push:
     branches: [main, "claude/**"]
-    paths: ["crates/**", "Cargo.lock", "tests/fixtures/**", "scripts/ci/init.ps1", "scripts/ci/gate-watch.ps1", ".github/workflows/gate.yml"]
+    paths: ["crates/**", "Cargo.lock", "rust-toolchain.toml", "tests/fixtures/**", "tests/truth/fixtures*/**", "scripts/ci/truth.py", "scripts/ci/init.ps1", "scripts/ci/gate-watch.ps1", ".github/workflows/gate.yml"]
   workflow_dispatch:
 permissions:
   contents: read

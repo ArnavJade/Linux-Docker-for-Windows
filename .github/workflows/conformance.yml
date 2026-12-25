@@ -1,5 +1,5 @@
-# LTP's syscall tests: first in Docker on Linux (the reference, cached), then the ones that pass
-# there in winlinux on Windows, split over several runners. Fails when a test of
+# LTP's syscall tests that pass on Linux (tests/truth/ltp, recorded by the workflow linux-reference),
+# in winlinux on Windows, split over several runners. Fails when a test of
 # tests/conformance/ltp.txt no longer passes. Results: annotations "why" (failures) and "pass".
 name: conformance
 on:
@@ -13,28 +13,6 @@ concurrency:
   group: conformance-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  linux:
-    if: "!contains(github.event.head_commit.message, '[gate: ') && !contains(github.event.head_commit.message, '[sweep: ')" # a push that asks for less
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        id: cache
-        with:
-          path: ref/
-          key: ltp-${{ hashFiles('tests/conformance/ltp.Dockerfile', 'scripts/ci/conformance.sh') }}
-      - name: Reference run
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          docker build -t ltp - < tests/conformance/ltp.Dockerfile
-          RUN="docker run --rm --security-opt seccomp=unconfined" bash scripts/ci/conformance.sh ref ltp
-          docker save ltp -o ref/ltp.tar
-      - uses: actions/upload-artifact@v4
-        with:
-          name: reference
-          path: ref/
-          retention-days: 7
   build:
     if: "!contains(github.event.head_commit.message, '[gate: ') && !contains(github.event.head_commit.message, '[sweep: ')" # a push that asks for less
     runs-on: windows-latest
@@ -42,8 +20,23 @@ jobs:
     defaults:
       run:
         shell: bash
+    outputs:
+      cache: ${{ steps.truth.outputs.cache }}
+      programs: ${{ steps.programs.outputs.cache-hit }}
     steps:
       - uses: actions/checkout@v4
+      - name: Linux truth
+        id: truth
+        run: |
+          python scripts/ci/truth.py check ltp || { echo "::error title=LTP::start the workflow linux-reference, then truth.py import"; exit 1; }
+          echo "cache=$(python scripts/ci/truth.py cache | tr -d '\r')" >> $GITHUB_OUTPUT
+      - uses: actions/cache/restore@v4
+        id: programs
+        with:
+          path: ref/
+          key: ${{ steps.truth.outputs.cache }}
+          enableCrossOsArchive: true # Linux wrote it
+          lookup-only: true
       - name: Build
         run: |
           set -o pipefail
@@ -57,8 +50,23 @@ jobs:
             target/release/winlinux.exe
             target/release/winlinux-dockerd.exe
           retention-days: 7
+  # GitHub drops a cache that nobody used for 7 days: the programs are built again, Linux is not asked again
+  programs:
+    needs: build
+    if: needs.build.outputs.programs != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ltp - < tests/conformance/ltp.Dockerfile && mkdir -p ref && docker save ltp -o ref/ltp.tar
+      - uses: actions/cache/save@v4
+        with:
+          path: ref/
+          key: ${{ needs.build.outputs.cache }}
   windows:
-    needs: [linux, build]
+    needs: [build, programs]
+    # a job that was skipped would skip this one as well
+    if: "!cancelled() && needs.build.result == 'success' && (needs.programs.result == 'success' || needs.programs.result == 'skipped')"
     runs-on: windows-latest
     timeout-minutes: 60
     strategy:
@@ -74,17 +82,19 @@ jobs:
         with:
           name: winlinux
           path: target/release
-      - uses: actions/download-artifact@v4
+      - uses: actions/cache/restore@v4
         with:
-          name: reference
-          path: ref
+          path: ref/
+          key: ${{ needs.build.outputs.cache }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
       - name: Load the image
         run: |
           target/release/winlinux-dockerd.exe --host tcp://127.0.0.1:2375 > dockerd.log 2>&1 &
           curl -sf --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:2375/_ping
           curl -sf -X POST --data-binary @ref/ltp.tar http://127.0.0.1:2375/images/load || { cat dockerd.log; exit 1; }
       - name: Run
-        run: J=3 SHARD=${{ matrix.shard }}/10 bash scripts/ci/conformance.sh out ltp:latest ref/results.txt
+        run: J=3 SHARD=${{ matrix.shard }}/10 bash scripts/ci/conformance.sh out ltp:latest tests/truth/ltp/results.txt
       - name: Compare
         run: |
           # Annotations can be read through the API without a login; logs cannot.

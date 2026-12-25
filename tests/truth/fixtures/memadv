@@ -1,0 +1,7 @@
+key: ea1e642a48fb6d4d225d1ee6cde97023bbf45398b2aea02cd481ab94eda72969
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: access arch_prctl brk clone close execve exit exit_group futex getdents64 getrandom gettid lseek madvise mincore mlock mlockall mmap mprotect msync munlock munlockall munmap open poll pread64 pwrite64 rt_sigaction rt_sigprocmask sched_yield set_tid_address sigaltstack write
+--
+memadv OK

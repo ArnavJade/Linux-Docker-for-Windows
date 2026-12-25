@@ -1,0 +1,7 @@
+key: 1991496634eee254da8b1c8b21fa8ae5e5bb22932d99c034fb721fd514b8a06b
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk chmod clock_nanosleep close copy_file_range epoll_create1 epoll_ctl epoll_pwait execve exit_group fchmod fcntl fork fstat getdents64 inotify_add_watch inotify_init1 inotify_rm_watch ioctl linkat lseek mkdir mmap mprotect munmap nanosleep open poll read rename rmdir rt_sigaction rt_sigprocmask rt_sigreturn sendfile set_tid_address sigaltstack stat truncate unlink utimensat wait4 write
+--
+inotify OK

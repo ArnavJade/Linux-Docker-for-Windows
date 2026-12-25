@@ -1,0 +1,7 @@
+key: 963a3c8bf4620b298d31f9adaab7f6e2fefacd7afb37cc98bf6ae34196c655a1
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk clock_nanosleep close dup epoll_create1 epoll_ctl epoll_wait execve exit_group fcntl fork fstat getpid mmap mprotect mq_getsetattr mq_notify mq_open mq_timedreceive mq_timedsend mq_unlink munmap open poll prlimit64 read recvfrom rt_sigaction rt_sigprocmask rt_sigreturn rt_sigtimedwait set_tid_address setitimer setuid sigaltstack socket umask wait4 write
+--
+mqueue OK

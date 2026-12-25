@@ -5,7 +5,7 @@
 #   scripts/dev/cross.sh test [ARGS]      unit tests under Wine, compared with tests/wine.txt: Wine has no
 #                                     private namespaces and other file locks, so many cannot pass there
 #   scripts/dev/cross.sh arm              do the arm64 fixtures compile? (rustup target add aarch64-unknown-linux-musl)
-#   scripts/dev/cross.sh fixtures [NAME]  the Linux fixtures on this kernel, in Docker: the reference
+#   scripts/dev/cross.sh fixtures [NAME]  what real Linux does (Docker): fixtures without a stored result, or NAME (truth.py)
 # Needs gcc-mingw-w64-x86-64, wine64, a running dockerd, and Rust: `scripts/dev/cross.sh setup`.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
@@ -39,25 +39,8 @@ test)
 arm)
   mkdir -p target/fixtures-arm64
   for n in $(sed -n '/\$arm = /,/tmpfs/p' scripts/dev/build-fixtures.ps1 | grep -oE "'[a-z0-9_]+'" | tr -d "'"); do
-    rustc --target aarch64-unknown-linux-musl -C linker=rust-lld -C linker-flavor=ld.lld -C target-feature=+crt-static \
-      -C opt-level=2 --edition 2024 --cap-lints allow tests/fixtures/$n.rs -o target/fixtures-arm64/$n || exit 1
+    rustc --target aarch64-unknown-linux-musl $(cat tests/fixtures/rustc.flags) tests/fixtures/$n.rs -o target/fixtures-arm64/$n || exit 1
   done ;;
-fixtures)
-  mkdir -p target/fixtures; fail=0
-  [ $# -gt 0 ] || set -- $(basename -s .rs -a tests/fixtures/*.rs)
-  for n; do
-    src=tests/fixtures/$n.rs; out=target/fixtures/$n
-    if [ ! -e $out ] || [ $src -nt $out ]; then
-      rustc --target x86_64-unknown-linux-musl -C linker=rust-lld -C linker-flavor=ld.lld -C target-feature=+crt-static \
-        -C opt-level=2 --edition 2024 --cap-lints allow $src -o $out || exit 1
-    fi
-    case $n in hello|sys_basic) continue ;; esac # no "NAME OK" line / needs arguments
-    # pid 1, as in CI: it ignores the SIGTERM of `timeout`, so the container is removed
-    log=$(timeout -k 1 60 docker run --rm --name "fx-$n-$$" --security-opt seccomp=unconfined --tmpfs /q:size=1m \
-      -v "$PWD/target/fixtures:/f:ro" alpine:3.20 /f/$n 2>&1)
-    docker rm -f "fx-$n-$$" > /dev/null 2>&1
-    if grep -q "^$n OK" <<< "$log"; then echo "ok   $n"; else echo "FAIL $n"; tail -6 <<< "$log"; fail=1; fi
-  done
-  exit $fail ;;
+fixtures) exec python3 scripts/ci/truth.py record fixtures "$@" ;;
 *) sed -n '2,9p' "$0"; exit 2 ;;
 esac

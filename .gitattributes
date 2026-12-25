@@ -3,3 +3,5 @@
 *.Dockerfile text eol=lf
 tests/conformance/*.txt text eol=lf
 .github/** text eol=lf
+tests/fixtures/** text eol=lf
+tests/truth/** -text

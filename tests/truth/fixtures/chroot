@@ -1,0 +1,7 @@
+key: 25ae4fcf8f9d543c93c5d26d9a8b68d80fe6bd583528d3ea1bf45c8665cc2db1
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk chdir chroot close execve exit_group fcntl fork fstat getcwd getdents64 lstat mkdir mmap mprotect munmap open poll read rt_sigaction rt_sigprocmask set_tid_address setuid sigaltstack symlink wait4 write
+--
+chroot OK

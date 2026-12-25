@@ -1,0 +1,7 @@
+key: fe4d6c37419a91a5bd39a2a1c87fb53af57755bb18cd0e63c49384447227e13b
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk capget capset chmod chown clock_nanosleep clone close execve exit exit_group fallocate fchmod fchmodat fchown fchownat fcntl flock fstat ftruncate futex getdents64 gettid getxattr io_destroy io_getevents io_setup io_submit linkat lseek lstat mkdir mmap mprotect munmap newfstatat open openat pipe poll pread64 preadv pwrite64 pwritev read readlink readv rename renameat2 rt_sigaction rt_sigprocmask set_tid_address setxattr sigaltstack signalfd4 statx symlink truncate umask unlink utimensat write writev
+--
+fsem OK

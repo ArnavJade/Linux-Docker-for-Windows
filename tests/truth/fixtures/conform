@@ -1,0 +1,19 @@
+key: 32644562487b2e2dd6e9585409cb4321a0d36d200cc326f3464c98c161fcba71
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: accept4 adjtimex arch_prctl bind brk capget capset chmod clock_nanosleep clock_settime clone clone3 close connect copy_file_range dup2 epoll_create1 epoll_ctl epoll_wait eventfd2 execve execveat exit exit_group fcntl fgetxattr fork fstat futex get_mempolicy getcwd getdents64 getgid getpid getppid getrandom getresgid getrlimit getsockname gettid gettimeofday getuid ioctl kcmp keyctl kill listen lseek lstat mkdir mknod mmap mprotect msgctl msgget msgrcv msgsnd munmap open openat personality pidfd_getfd pidfd_open pipe pipe2 poll ppoll prctl pread64 preadv process_vm_readv process_vm_writev pselect6 pwrite64 read readlink recvfrom remap_file_pages rt_sigaction rt_sigpending rt_sigprocmask rt_sigqueueinfo rt_sigreturn rt_sigtimedwait sched_getaffinity sched_yield select sendto set_mempolicy set_tid_address setdomainname setfsgid setfsuid setgid sethostname setns setregid setresuid setreuid setsockopt settimeofday setuid setxattr sigaltstack socket stat symlink timer_create timer_delete timer_gettime timer_settime timerfd_create timerfd_settime uname unlink unshare wait4 waitid write writev
+--
+opens
+execs
+clones
+futexes
+waits
+maps
+faults
+procfs
+small
+rare
+signals
+grants
+conform OK

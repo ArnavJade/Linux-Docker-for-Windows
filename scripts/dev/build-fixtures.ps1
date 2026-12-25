@@ -14,13 +14,13 @@ if ($Arch -eq 'aarch64') {
   $sources = $sources | Where-Object { $arm -contains $_.BaseName }
 }
 New-Item -ItemType Directory -Force $out | Out-Null
-$common = @('--target', "$Arch-unknown-linux-musl", '-C', 'linker=rust-lld', '-C', 'linker-flavor=ld.lld',
-            '-C', 'target-feature=+crt-static', '-C', 'opt-level=2', '--edition', '2024', '--cap-lints', 'allow')
+$flags = Get-Item (Join-Path $root 'tests/fixtures/rustc.flags') # one place: scripts/ci/truth.py reads them too
+$common = @('--target', "$Arch-unknown-linux-musl") + ((Get-Content -Raw $flags).Trim() -split '\s+')
 foreach ($src in $sources) {
   $name = $src.BaseName
   foreach ($v in @(@{ suffix = ''; extra = @() }, @{ suffix = '_nopie'; extra = @('-C', 'relocation-model=static') })) {
     $dst = Join-Path $out ($name + $v.suffix)
-    if ((Test-Path $dst) -and (Get-Item $dst).LastWriteTime -gt $src.LastWriteTime) { continue }
+    if ((Test-Path $dst) -and (Get-Item $dst).LastWriteTime -gt $src.LastWriteTime -and (Get-Item $dst).LastWriteTime -gt $flags.LastWriteTime) { continue }
     rustc @common @($v.extra) $src.FullName -o $dst
     if ($LASTEXITCODE -ne 0) { throw "fixture $name failed" }
   }

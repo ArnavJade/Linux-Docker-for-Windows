@@ -59,8 +59,8 @@ function Stop-Gate($name) {
 # Does this process skip step $name? (never without -Shard)
 function Test-Skip($name) {
   if (-not $Shard) { return $false }
-  $prep = $name -match '^(fmt|clippy|build-.*|unit-tests|pull-.*)$'
-  if ($env:GATE_ONLY -and $name -ne 's5-' -and $name -notmatch '^(build-|pull-)' -and $name -notmatch $env:GATE_ONLY) { return $true }
+  $prep = $name -match '^(fmt|clippy|linux-truth|build-.*|unit-tests|pull-.*)$'
+  if ($env:GATE_ONLY -and $name -ne 's5-' -and $name -notmatch '^(linux-truth|build-|pull-)' -and $name -notmatch $env:GATE_ONLY) { return $true }
   if ($Shard -eq 'prep') { return -not $prep }
   if ($prep) { return $true }
   if ($name -match '^(s3-bind|s4-|s5-)') { return $Shard -ne '1' }
@@ -103,6 +103,7 @@ function Invoke-Expect($name, $pattern, [scriptblock]$cmd) {
 
 Invoke-Step 'fmt' { cargo fmt --all --check }
 Invoke-Step 'clippy' { cargo clippy --workspace --all-targets -- -D warnings }
+Invoke-Step 'linux-truth' { python scripts/ci/truth.py check } # is what the fixtures say of Linux true?
 Invoke-Step 'build-fixtures' { powershell -NoProfile -File scripts/dev/build-fixtures.ps1 }
 Invoke-Step 'unit-tests' { cargo test --workspace --no-fail-fast }
 

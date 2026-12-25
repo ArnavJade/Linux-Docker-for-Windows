@@ -1,0 +1,7 @@
+key: a78e96ce8fc4c59ce52230d4565a2046afb39d0b77f7e092beaa96acbce7c819
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk chdir chmod chown clone close close_range dup dup2 dup3 execve exit_group fadvise64 fallocate fchdir fchmod fchown fcntl fdatasync fork fremovexattr fsetxattr fstat fsync ftruncate futimesat getcwd getdents getdents64 getpid getppid getuid getxattr ioctl lchown link linkat lseek lstat mkdir mmap mprotect munmap newfstatat open openat openat2 pipe pipe2 poll pread64 preadv preadv2 pwrite64 pwritev pwritev2 read readahead readlinkat readv removexattr rename renameat2 rmdir rt_sigaction rt_sigprocmask rt_sigreturn sendfile set_tid_address setxattr sigaltstack splice stat statx symlink sync_file_range sysfs tee unlink unlinkat ustat utime utimensat vmsplice wait4 write writev
+--
+fileops OK
