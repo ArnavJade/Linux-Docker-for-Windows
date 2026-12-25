@@ -54,7 +54,7 @@ pub fn move_page_of_wine(mem: &GuestMemory, start: u64, len: u64, code: bool) {
 
 /// As `constants`, for variables that hold the address of the page.
 fn pointers(data: &[u8]) -> Vec<usize> {
-    let all = data.chunks_exact(8).enumerate();
+    let all = data.as_chunks::<8>().0.iter().enumerate();
     all.filter(|(_, w)| **w == PAGE.to_le_bytes())
         .map(|(i, _)| i * 8 + 2)
         .collect()
