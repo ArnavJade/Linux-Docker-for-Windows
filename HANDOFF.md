@@ -73,7 +73,7 @@ Two builds with different layouts of the shared sections must not run in one con
   scripts/ci/sweep.sh -j 2 [NAME...]` (`elastic` alone, about 150 s).
 - **An image fails: do not guess.** `[sweep: NAME]` in a commit message runs it on Windows, traces it and says where it first differs from Linux (`docs/PIPELINE.md` §8).
 - `winlinux run --strace IMAGE CMD`: every syscall as `[strace PID TID] name(paths, fd<file>, ...) = result`; a last line that ends in `...` is where a thread is blocked.
-  `scripts/debug/diverge.py tests/truth/images/NAME.gz OUTPUT` compares it with Linux. `WINLINUX_WARN=1`: unimplemented calls, datagrams with a wrong sender. `WINLINUX_TIMING=1`: fork/exec phases.
+  `scripts/debug/diverge.py tests/truth/images/NAME.gz OUTPUT` compares it with Linux. `WINLINUX_WARN=1`: unimplemented calls. `WINLINUX_TIMING=1`: fork/exec phases.
 - One fixture: `winlinux run --security-opt seccomp=unconfined --host-elf target/fixtures/NAME alpine:3.20` (some need calls that Docker's profile refuses), parameters with `-e K=V`.
 - Something fails only here and not without `--security-opt seccomp=unconfined`: see `seccomp::profile` (D154).
 - Hang: first `scripts/debug/stackscan.ps1 -ProcessId PID` for each winlinux.exe of the container, while it hangs. A Go program prints its goroutines on `winlinux exec CID kill -QUIT PID`.

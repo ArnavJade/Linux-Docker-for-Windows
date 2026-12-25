@@ -686,6 +686,9 @@ impl Sock {
         let wflags = (flags & MSG_OOB) as i32; // MSG_NOSIGNAL is implicit on Windows
         let len = buf.len().min(i32::MAX as usize) as i32;
         let mut noted = false;
+        if let Some(to) = to {
+            self.return_to_wildcard(to);
+        }
         let sent = self.block(
             nb,
             EPOLLOUT,
@@ -714,16 +717,17 @@ impl Sock {
                 let from = to.filter(|t| self.on_wildcard(t));
                 let own = from.and_then(|_| crate::udp::from_own());
                 if let Some(own) = own {
-                    let n = self.send_with(buf, to, &[ctl, &own].concat());
+                    let refuses = crate::udp::refuses_own();
+                    let n = match refuses {
+                        false => self.send_with(buf, to, &[ctl, &own].concat()),
+                        true => -1,
+                    };
                     if n >= 0 {
                         return Ok(n as usize);
                     }
-                    // it comes from the host for the one who gets it: say so
-                    let e = last();
-                    crate::sys::warn(|| {
-                        let to = to.and_then(ip_of);
-                        format!("a datagram to {to:?} not from our address: Windows error {e}")
-                    });
+                    if refuses || matches!(last(), ws::WSAEINVAL | ws::WSAEADDRNOTAVAIL) {
+                        self.leave_wildcard();
+                    }
                 }
                 let n = if ctl.is_empty() {
                     // SAFETY: buffers are valid for the given lengths.
@@ -812,10 +816,16 @@ impl Sock {
         Ok(from_win(crate::bridge::local(raw, own, self.ty == 2)))
     }
 
-    fn zero_name(&self) -> Vec<u8> {
+    pub(crate) fn zero_name(&self) -> Vec<u8> {
         let mut a = vec![0u8; if self.is_v6() { 28 } else { 16 }];
         a[0] = if self.is_v6() { 10 } else { 2 };
         a
+    }
+
+    fn tell_moved(&self, f: &OpenFile) {
+        if self.dgram.moved.swap(false, Ordering::SeqCst) {
+            f.waiters.notify();
+        }
     }
 
     /// What bind() asked for.
@@ -1097,10 +1107,14 @@ fn sendmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
                 if !ctl.is_empty() {
                     s.flush()?;
                     let nb = f.nonblock() || flags & MSG_DONTWAIT != 0;
-                    return s.send_part(&data, flags, nb, to.as_deref(), &ctl);
+                    let n = s.send_part(&data, flags, nb, to.as_deref(), &ctl);
+                    s.tell_moved(f);
+                    return n;
                 }
             }
-            s.send(&data, flags, f.nonblock(), to.as_deref())
+            let n = s.send(&data, flags, f.nonblock(), to.as_deref());
+            s.tell_moved(f);
+            n
         }
         FileKind::Unix(u) => {
             let to = if name != 0 && namelen != 0 {
@@ -1296,7 +1310,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 s.bind_own(false); // the peer sees which container calls
                 if s.on_wildcard(&addr) {
                     s.leave_wildcard();
-                    f.waiters.notify();
+                    s.tell_moved(&f);
                 }
             }
             if s.ty == 1 && is_loopback(&addr) {
@@ -1381,7 +1395,9 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             match &f.kind {
                 FileKind::Socket(s) => {
                     let to = read_dest(p, s, a[4], a[5] as u32 as u64)?;
-                    ok(s.send(buf, a[3] as u32, f.nonblock(), to.as_deref())?)
+                    let n = s.send(buf, a[3] as u32, f.nonblock(), to.as_deref());
+                    s.tell_moved(&f);
+                    ok(n?)
                 }
                 _ => Err(ENOTSOCK),
             }

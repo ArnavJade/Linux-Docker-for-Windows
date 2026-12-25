@@ -395,6 +395,29 @@ fn main() {
         let port = u.local_addr().unwrap().port();
         assert_eq!(from, SocketAddr::from(([127, 0, 0, 1], port)), "sender {i}");
     }
+    // one that never called bind(), and talks to the inside and the outside by turns. The server's
+    // answer comes to whoever waits already
+    // SAFETY: a new socket, which the UdpSocket then owns.
+    let u = unsafe { UdpSocket::from_raw_fd(socket(2, 2, 0)) };
+    u.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut port = 0;
+    for round in ["first", "after the outside", "again"] {
+        u.send_to(b"login", to).unwrap();
+        let (_, from) = server.recv_from(&mut ub).unwrap();
+        let here = u.local_addr().unwrap();
+        assert_eq!(from, SocketAddr::from(([127, 0, 0, 1], here.port())), "no bind(), {round}");
+        assert!(here.ip().is_unspecified() && (port == 0 || port == here.port()), "{here} {round}");
+        port = here.port();
+        std::thread::scope(|s| {
+            let waits = s.spawn(|| u.recv_from(&mut [0; 9]).map(|r| r.1));
+            std::thread::sleep(Duration::from_millis(50));
+            server.send_to(b"hello", from).unwrap();
+            assert_eq!(waits.join().unwrap().unwrap(), to, "the answer, {round}");
+        });
+        if round == "first" {
+            u.send_to(b"x", "198.51.100.1:9").unwrap();
+        }
+    }
 
     // IPv6 listener is dual-stack like Linux (v6only=0): an IPv4 client reaches it
     if let Ok(l6) = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)) {

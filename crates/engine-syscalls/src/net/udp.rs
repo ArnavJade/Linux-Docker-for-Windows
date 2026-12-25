@@ -32,6 +32,8 @@ pub struct Dgram {
     stamp: AtomicU64,
     /// The association is gone, and with it the port that nobody had asked for.
     pub(crate) unnamed: AtomicBool,
+    /// There is a new Windows socket: whoever waits with poll or epoll has to look again.
+    pub(crate) moved: AtomicBool,
     /// IP_RECVERR or IPV6_RECVERR is on, and what it queued (errqueue.rs).
     pub(crate) recverr: AtomicBool,
     pub(crate) errors: crate::errqueue::Queue,
@@ -108,26 +110,58 @@ impl Sock {
     /// Bridge network: is this socket on Windows' 0.0.0.0, and `to` a container? What it sends
     /// there comes from 127.0.0.1 then, which stands for the host.
     pub(crate) fn on_wildcard(&self, to: &[u8]) -> bool {
-        let container = |a: &[u8]| ip_of(a).is_some_and(crate::bridge::is_container);
-        if self.ty != 2 || crate::bridge::net().is_none() || !container(to) {
+        if self.ty != 2
+            || crate::bridge::net().is_none()
+            || !ip_of(to).is_some_and(crate::bridge::is_container)
+        {
             return false;
         }
-        let name = self.raw_name(false).unwrap_or_default();
-        let ip = ip_of(&name);
-        let wild = ip.is_some_and(|i| i.is_unspecified()) && port_of(&name) != 0;
-        if !wild && !container(&name) {
-            crate::sys::warn(|| format!("a datagram to a container from {ip:?}"));
-        }
-        wild
+        let named = || self.raw_name(false).ok().filter(|a| port_of(a) != 0);
+        let name = named().or_else(|| {
+            // the first datagram would do the same
+            let mut any = vec![0; if self.is_v6() { 28 } else { 16 }];
+            any[0] = if self.is_v6() { 23 } else { 2 };
+            // SAFETY: valid socket and sockaddr buffer.
+            unsafe { ws::bind(self.s(), any.as_ptr() as _, any.len() as i32) };
+            named()
+        });
+        let ip = name.as_deref().and_then(ip_of);
+        ip.is_some_and(|i| i.is_unspecified())
     }
 
     /// Takes a new Windows socket with the same port on the container's own address.
     /// shortcut: datagrams that nobody has read yet are lost, as they may be in any network.
     pub(crate) fn leave_wildcard(&self) {
-        let (Some(n), Ok(name)) = (crate::bridge::net(), self.raw_name(false)) else {
+        if let Some(n) = crate::bridge::net() {
+            self.move_to(n.host_ip());
+            // for getsockname it is still where it was
+            let zero = self.zero_name();
+            self.bound.lock().unwrap().get_or_insert(zero);
+        }
+    }
+
+    /// The way back, before a datagram to `to` outside: nothing goes there from our address.
+    /// shortcut: a socket that talks to both sides by turns loses the answers that are under way,
+    /// where Windows does not take the sender's address with each datagram (`from_own`).
+    pub(crate) fn return_to_wildcard(&self, to: &[u8]) {
+        let Some(n) = crate::bridge::net().filter(|_| self.ty == 2) else {
             return;
         };
-        self.renew_at(0, Some(crate::bridge::with_ip(name, n.host_ip())));
+        let any = |a: &[u8]| port_of(a) == 0 && ip_of(a).is_some_and(|i| i.is_unspecified());
+        if ip_of(to).is_some_and(|i| !i.is_loopback())
+            && self.conn.get() == NEW
+            && self.bound.lock().unwrap().as_deref().is_some_and(any)
+            && self.raw_name(false).ok().and_then(|a| ip_of(&a)) == Some(n.host_ip())
+        {
+            self.move_to(Ipv4Addr::UNSPECIFIED);
+        }
+    }
+
+    fn move_to(&self, ip: Ipv4Addr) {
+        if let Ok(name) = self.raw_name(false) {
+            self.renew_at(0, Some(crate::bridge::with_ip(name, ip)));
+            self.dgram.moved.store(true, SeqCst);
+        }
     }
 
     /// Does this socket get to know that a port was closed?
@@ -429,7 +463,16 @@ impl Sock {
     }
 }
 
+/// WINLINUX_NO_PKTINFO, for the tests: as if Windows refused.
+pub(crate) fn refuses_own() -> bool {
+    static REFUSES: OnceLock<bool> = OnceLock::new();
+    *REFUSES.get_or_init(|| std::env::var_os("WINLINUX_NO_PKTINFO").is_some())
+}
+
 /// The control message (IN_PKTINFO) that sends a datagram from the container's own address.
+/// Windows may refuse every 127.x but 127.0.0.1 here (WSAEINVAL, or WSAEADDRNOTAVAIL with an
+/// interface): a fresh machine did, and took them all 90 s later. Why is not known. A socket
+/// bound to the address could send all the time (F185).
 pub(crate) fn from_own() -> Option<Vec<u8>> {
     let ip = crate::bridge::net()?.host_ip();
     let mut out = Vec::new();

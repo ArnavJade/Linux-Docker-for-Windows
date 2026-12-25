@@ -273,6 +273,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-nginx' '^served-2-quit-ok$' { & $wl run nginx:alpine sh -c 'sed -i s/80/18080/ /etc/nginx/conf.d/default.conf; sed -i s/auto/2/ /etc/nginx/nginx.conf; nginx 2>/dev/null; sleep 1; r=$(wget -qO- http://127.0.0.1:18080/ | grep -c Welcome); nginx -s quit 2>/dev/null; sleep 2; pgrep nginx || echo served-$r-quit-ok' }
     # bridge network (bridge.rs): two servers on :80, -p from Windows, container -> container, exec -t
     Invoke-Expect 's3-net-bridge-fixture' '^net OK$' { & $wl run --network bridge --host-elf target/fixtures/net alpine:3.20 }
+    # as on a Windows that refuses the sender's address with each datagram (F185)
+    Invoke-Expect 's3-net-bridge-refused' '^net OK$' { try { $env:WINLINUX_NO_PKTINFO = '1'; & $wl run --network bridge --host-elf target/fixtures/net alpine:3.20 } finally { Remove-Item Env:WINLINUX_NO_PKTINFO } }
     Invoke-Expect 's3-dockerenv' '^0 regular empty file$' { & $wl run alpine:3.20 stat -c '%s %F' /.dockerenv }
     Invoke-Expect 's3-net-none' '^0-1$' { & $wl run --network none alpine:3.20 sh -c 'wget -T3 -qO- http://1.1.1.1 2>/dev/null; echo $(ip addr | grep -c eth0)-$?' }
     Invoke-Expect 's3-bridge-exec' '^ok-200-200-nginx-web2-172.29.0.2-/dev/pts/1-7$' {
