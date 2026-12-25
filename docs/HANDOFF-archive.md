@@ -2701,3 +2701,26 @@ Three wrong ideas before it (exceptions of Windows on the guest's stack, `iretq`
 * **F167** gradle had never passed on Windows (three sweeps), and nobody had noticed (`tests/sweep-windows.tsv` shows such things now): it lists `/proc/self/map_files` to see whether the C library is musl. There was
   none, so it loaded the library for glibc. The directory is there now (`memory.rs` `map_files`, fixture `conform`). `diverge.py` had that call as
   its first item; the log of the test itself showed only the end of a stack trace.
+
+### Session 17 (2026-12-25): the red step of `2c2e232`
+
+* **F168** `s3-postgres` failed at `2c2e232` because the step gave the server 4 s to end, and its last checkpoint waits for the disk. A fault of the test. Cause card:
+  1. *Cause:* fsync in the shutdown checkpoint. Linux sets it no time limit either; the step's `sleep 4` did.
+  2. *Proof:* (a) On real Linux (Docker, `--device-write-iops /dev/vda:12`) the old step fails with the same signature: exit 1, both queries right, nothing
+     on stderr, `checkpointer performing shutdown checkpoint` in state D, `sync=3.499 s`, down 5.1 s after SIGTERM; at 60 and 30 writes a second 1.0 and 2.0 s, unlimited 0.01 s.
+     (b) On Windows (probe, run 51772811391, the step's own waits, 239 rounds): from request to end 0.04 s on average on a quiet machine (max 0.08), 0.89 s (max 1.86) beside
+     containers that write and sync, with the engine of `107251f` 1.14 s (max 2.72): no regression. No server hung in these and 268 shutdowns of run 51769105281.
+     (c) stderr of a container does get into a step's log (`NativeCommandError` in older gate logs; F53 is only about captured output of `cargo test`), so an empty log meant: the queries worked.
+     *Inferred, not seen:* that the disk was that busy in the red run itself. Its duration was not logged, and its artifact could not be read from the session.
+  3. *Change:* `scripts/init.ps1` only: the step waits for "ready" and for the end, up to 60 s each, says how long the end took, and shows processes and log when it fails. It demands the same as before:
+     both sums, `system is shut down`, no process left. Tried on Linux: passes at 12 writes a second; still fails for a server that does not end or was killed.
+  4. *Who else:* no engine code. `s3-redis-bgsave` (`sleep 1.5` for a dump to disk) has the same kind of wait and has not failed yet.
+  5. *Check:* `scripts/pg-rounds.sh PORT` times the phases of one round.
+* **Wrong turns.** Three agents read signals, sockets and start-up for a race and found none for this failure; reading could rank the causes, not decide. The first probe seemed to reproduce it (40 of 308 rounds red):
+  `winlinux run` uses the host's network, so three containers at once fought for port 15432, and one psql was answered by its neighbour's server. **Several servers at once in a probe: a port for each.**
+* **F169** (found by reading, by two agents independently; not run, **open**) A signal to a process that was just forked can be lost, or end it. `Process::run` starts the mailbox (`lib.rs`, `sigbox::listen`)
+  before the main thread is in `gthreads` (`guest_loop`). Until then `discards` looks at the listener's own mask (0) and throws away a blocked SIGURG, SIGCHLD or SIGWINCH, and `blocked_everywhere` says no, so that a
+  blocked SIGTERM or SIGUSR1 ends the child after 200 ms. Linux keeps both pending. Change: enter the main thread (handle 0, ctx 0) before `listen`, as `spawn_thread` does. Concerns every fork child, first
+  supervisors with sigwait or signalfd. Check: a fixture that blocks SIGURG and SIGUSR1, and 1000 times forks and signals the child at once, which looks at `sigpending`. Touches fork: alone in a batch.
+* **F170** (found by reading, not run, **open**) `Sock::leave` (`tcp.rs`) runs when a parent closes its copy of a socket that a child still uses. With TCP_LINGER2 below 60 s it calls `shutdown(SD_SEND)`,
+  which cuts off the child too. Linux does nothing before the last close.

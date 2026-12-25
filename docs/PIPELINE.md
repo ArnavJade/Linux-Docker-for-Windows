@@ -161,7 +161,7 @@ No new images and no features until step 5 is done.
 
 | Step | What | Done when | State |
 |---|---|---|---|
-| 0 | Merge the 11 commits of `claude/cool-ritchie-6u3351`. Everything below would conflict with them otherwise | one full level 2 run is green at that commit | **next**: merged on `claude/zen-davinci-rcfw8h`, not in `main`. Full run of `2c2e232`: all green but the gate step `s3-postgres` (`HANDOFF.md` §9) |
+| 0 | Merge the 11 commits of `claude/cool-ritchie-6u3351`. Everything below would conflict with them otherwise | one full level 2 run is green at that commit | **next**: on `claude/lucid-bell-7ehvpe`, not in `main`. Full run of `2c2e232`: all green but the gate step `s3-postgres`, whose fixed wait was wrong and is corrected (F168). Left: one full run (`HANDOFF.md` §9) |
 | 1 | Move files (§4, without `engine-syscalls`), pin the Rust version, take generated files out of git | level 0 green, no old path left | open |
 | 2 | Truth store and its check; fixtures first, then LTP | a push without a new key starts no Linux job | open |
 | 3 | One workflow with one build; `affected.py`; status table; core set | each commit is built once; level 1 takes 10 min or less | open |

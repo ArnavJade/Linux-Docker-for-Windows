@@ -14,7 +14,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D184, F167.
+> `docs/HANDOFF-archive.md`. Next free numbers: D187, F171.
 
 ## 1. Goal
 
@@ -193,12 +193,12 @@ only the section REMAINING.md names, and check the code before you believe an "o
 **The order of work is `docs/PIPELINE.md` §5** (adopted by the user on 2026-12-25): take the step marked **next**. No new images and no features until its step 5 is done.
 The list below is background and the material for step 6.
 
-**Open now (2026-12-25): the gate step `s3-postgres` failed in the full run of `2c2e232`, so the engine code of `claude/zen-davinci-rcfw8h` is not in `main` yet.** Not researched; what is known:
-- Everything else in that run is green: 157 gate steps, LTP, containerd 2.0.7 and 2.4.3, all fixtures on real Linux.
-- The step (`scripts/init.ps1`) ended with exit 1 and an empty log: its chain of commands stopped before the last `echo`, and nothing says where. It passed in the 14 gates before it that ran it, last at `ae3ae9c`.
-- The image test `postgres` passed at `ed02f65`, `s5-cli-volume-postgres` passed in this same run. After `ed02f65` only `d702c5e` changes what the engine does (`2c2e232` is a change for clippy).
-- The step waits for fixed times (`sleep 6`, `sleep 4`), so a slow runner is possible too. Neither is shown.
-- Cheap next look: let the step print `$a`, `$b` and the end of `/tmp/pg.log` when it fails, then one push with `[gate: s3-postgres]`. Run 51760236435, job 160013494151.
+**Open now (2026-12-25): step 0 waits for one full run (level 2), then `main`.** All work is on `claude/lucid-bell-7ehvpe`, whose engine code is that of `2c2e232`.
+- The full run of `2c2e232` was green but for `s3-postgres`. Settled: the step's fixed 4 s for the server's end were too short for a busy disk; real Linux fails it the same way (F168). The step now waits for the event.
+- The day's full run (one a day) was used by `2c2e232` at 09:06 UTC. **Next: the full run, by hand:**
+  `for w in gate conformance containerd; do gh api -X POST repos/arnavjade/linux-docker-for-windows/actions/workflows/$w.yml/dispatches -f ref=claude/lucid-bell-7ehvpe; done`.
+  Green: merge into `main`, set step 0 to done and step 1 to **next** in `docs/PIPELINE.md` §5. Red: a cause card first.
+- Two faults of the engine were found by reading and are open, material for step 6: F169 (a signal to a child that was just forked), F170 (TCP_LINGER2 after fork).
 
 **What the user wants (2026-12-24):** all images run, whatever it costs in performance; the cause of a failure is shown by tools, not guessed; little GitHub: **never all of the
 nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
@@ -330,7 +330,8 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 | `main` | everything up to the end of session 15. The user merged `9519b1c` with pull request 1; the rest was merged after the full runs of `078bf66`, `373b72f` and `3659f6e` were green |
 | `s12` | sessions 12 and 13, is in `main` |
 | `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
-| `claude/zen-davinci-rcfw8h` | session 16: `main`, the last 11 commits of session 15, the pipeline. Goes into `main` when `s3-postgres` is settled |
+| `claude/lucid-bell-7ehvpe` | session 17: all of `claude/zen-davinci-rcfw8h` and the corrected step `s3-postgres`. Goes into `main` after a green full run |
+| `claude/zen-davinci-rcfw8h` | session 16: `main`, the last 11 commits of session 15, the pipeline; all of it is in `claude/lucid-bell-7ehvpe` |
 | `claude/cool-ritchie-6u3351` | session 15; all of it is in `claude/zen-davinci-rcfw8h`, all up to `3659f6e` in `main` |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
