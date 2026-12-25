@@ -1,8 +1,12 @@
 //! truncate and ftruncate.
+use crate::perm::MAY_WRITE;
 use crate::sys::ok;
 use crate::vfs::{FileKind, OpenFile};
 use crate::{Flow, Process, R, memory};
 use engine_abi::errno::*;
+use engine_abi::flags::*;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
     resize(p, f, len, true)
@@ -54,4 +58,20 @@ pub(crate) fn resize(p: &Process, f: &OpenFile, len: u64, holes: bool) -> R<Flow
         }
         _ => Err(EINVAL),
     }
+}
+
+pub(crate) fn sys_truncate(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    if (a[1] as i64) < 0 {
+        return Err(EINVAL);
+    }
+    let (comps, node) = p.ov_node(AT_FDCWD as u64, a[0], true, false)?;
+    p.may(&node.inode, MAY_WRITE)?;
+    if !node.inode.is_reg() && !node.inode.is_dir() {
+        return Err(EINVAL);
+    }
+    // not an open: inotify hears of the change alone, not of an open and a close
+    let f = p.vfs.open_node_raw(comps, node, O_WRONLY)?;
+    let r = truncate(p, &f, a[1]);
+    f.flags.fetch_or(O_PATH, Ordering::SeqCst);
+    r
 }

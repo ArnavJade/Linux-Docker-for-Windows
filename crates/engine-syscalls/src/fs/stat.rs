@@ -1,9 +1,13 @@
 //! stat and its relatives: statx, access, statfs.
-use crate::vfs::{Dev, FileKind, OpenFile, Target, VNode, join, virt_stat};
-use crate::{Process, R};
+use crate::guest::write_val;
+use crate::sys::ok;
+use crate::vfs::{Dev, FileKind, OpenFile, Target, VNode, join, stat_to_statx, virt_stat};
+use crate::{Flow, Process, R};
 use engine_abi::Stat;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
+use engine_vfs::inode::Inode;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl Process {
@@ -138,4 +142,131 @@ impl Process {
             }
         }
     }
+}
+
+/// stat (4), lstat (6)
+pub(crate) fn sys_stat(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let s = p.stat_at(
+        AT_FDCWD as u64,
+        a[0],
+        if nr == 6 { AT_SYMLINK_NOFOLLOW } else { 0 },
+    )?;
+    write_val(m, a[1], &s)?;
+    ok(0)
+}
+
+pub(crate) fn sys_fstat(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let s = p.fstat_file(&*p.fd(a[0])?);
+    write_val(m, a[1], &s)?;
+    ok(0)
+}
+
+pub(crate) fn sys_newfstatat(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    // NOFOLLOW, NO_AUTOMOUNT, EMPTY_PATH, the statx sync types
+    if a[3] as u32 & !(AT_SYMLINK_NOFOLLOW | 0x800 | AT_EMPTY_PATH | 0x6000) != 0 {
+        return Err(EINVAL);
+    }
+    let s = p.stat_at(a[0], a[1], a[3] as u32)?;
+    write_val(m, a[2], &s)?;
+    ok(0)
+}
+
+pub(crate) fn sys_statx(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    // also the two sync types (not both); mask bit 31 is reserved
+    let fl = a[2] as u32;
+    if fl & !(AT_SYMLINK_NOFOLLOW | 0x800 | AT_EMPTY_PATH | 0x6000) != 0
+        || fl & 0x6000 == 0x6000
+        || a[3] as u32 & 0x8000_0000 != 0
+    {
+        return Err(EINVAL);
+    }
+    let s = p.stat_at(a[0], a[1], fl)?;
+    write_val(m, a[4], &stat_to_statx(&s))?;
+    ok(0)
+}
+
+/// access (21), faccessat (269), faccessat2 (439)
+pub(crate) fn sys_access(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let (dirfd, pathp, mode, flags) = if nr == 21 {
+        (AT_FDCWD as u64, a[0], a[1], 0)
+    } else {
+        (a[0], a[1], a[2], if nr == 439 { a[3] as u32 } else { 0 })
+    };
+    if mode & !7 != 0 || flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_EACCESS) != 0 {
+        return Err(EINVAL);
+    }
+    let s = p.stat_at(dirfd, pathp, flags & (AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))?;
+    let i = Inode {
+        mode: s.st_mode,
+        uid: s.st_uid,
+        gid: s.st_gid,
+        ..Default::default()
+    };
+    let c = p.cred.lock().unwrap();
+    // real ids unless faccessat2(AT_EACCESS)
+    let c = if flags & AT_EACCESS != 0 {
+        c.clone()
+    } else {
+        c.for_access()
+    };
+    c.may(&i, mode as u32)?;
+    ok(0)
+}
+
+/// statfs (137), fstatfs (138)
+pub(crate) fn sys_statfs(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    const TMPFS: i64 = 0x0102_1994;
+    let of_path = |path: &[u8]| match path {
+        _ if path.starts_with(b"/proc") => 0x9fa0,
+        _ if path.starts_with(b"/sys/fs/cgroup") => 0x6367_7270,
+        _ if path.starts_with(b"/sys") => 0x6265_6572,
+        _ => TMPFS, // in /dev
+    };
+    let of_node = |n: &engine_vfs::Node, at: &[Vec<u8>]| {
+        let (tmpfs, size, free) = p.vfs.ov.space(n);
+        let dev = at.first().is_some_and(|c| c == b"dev");
+        (if tmpfs || dev { TMPFS } else { 0x794c_7630 }, size, free)
+    };
+    let virt = |path: &[u8]| (of_path(path), 0, 0);
+    let (ty, size, free) = if nr == 137 {
+        match p.lookup(AT_FDCWD, &p.path_arg(a[0])?, true)? {
+            Target::Ov { node, comps } => of_node(&node, &comps),
+            Target::OvMissing { .. } => return Err(ENOENT),
+            Target::Virt { path, .. } => virt(&path),
+        }
+    } else {
+        let f = p.fd(a[0])?;
+        match &f.kind {
+            FileKind::Host { node, comps, .. }
+            | FileKind::Empty { node, comps }
+            | FileKind::Dir {
+                node: Some(node),
+                comps,
+                ..
+            } => of_node(node, comps),
+            // SOCKFS_MAGIC
+            FileKind::Unix(_) | FileKind::Socket(_) | FileKind::Netlink(_) => (0x534F_434B, 0, 0),
+            _ => virt(&p.file_path(&f)),
+        }
+    };
+    let blocks = |b: u64| (b / 4096) as i64;
+    let mut s = [0i64; 15];
+    (s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[8], s[9]) = (
+        ty,
+        4096,
+        blocks(size),
+        blocks(free),
+        blocks(free),
+        1 << 20,
+        1 << 19,
+        255,
+        4096,
+    );
+    write_val(m, a[1], &s)?;
+    ok(0)
 }

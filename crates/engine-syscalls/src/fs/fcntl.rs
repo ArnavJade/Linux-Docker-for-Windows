@@ -5,6 +5,7 @@ use crate::vfs::{FdEntry, FileKind, OpenFile};
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl Process {
@@ -168,4 +169,28 @@ impl Process {
             _ => Err(EINVAL),
         }
     }
+}
+
+pub(crate) fn sys_fcntl(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let r = p.fcntl(a[0], a[1] as u32, a[2])?;
+    if a[1] as u32 == 4 {
+        crate::sigsend::watch_async(p, &p.fd(a[0])?, a[0] as u32);
+    }
+    Ok(r)
+}
+
+pub(crate) fn sys_flock(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    // flock(fd, LOCK_SH 1 | LOCK_EX 2 | LOCK_UN 8, LOCK_NB 4)
+    let f = p.fd(a[0])?;
+    if f.is_path() {
+        return Err(EBADF);
+    }
+    let wr = match a[1] & !4 {
+        1 => Some(false),
+        2 => Some(true),
+        8 => None,
+        _ => return Err(EINVAL),
+    };
+    crate::locks::set(&f, true, false, wr, 0, crate::locks::EOF, a[1] & 4 == 0)?;
+    ok(0)
 }

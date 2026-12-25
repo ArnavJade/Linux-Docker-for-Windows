@@ -7,10 +7,11 @@ use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_abi::{Termios, Winsize};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl Process {
-    pub(crate) fn ioctl(&self, fd: u64, req: u32, arg: u64) -> R<Flow> {
+    fn ioctl(&self, fd: u64, req: u32, arg: u64) -> R<Flow> {
         let f = self.fd(fd)?;
         if f.is_path() {
             return Err(EBADF);
@@ -188,4 +189,12 @@ impl Process {
             _ => Err(ENOTTY),
         }
     }
+}
+
+pub(crate) fn sys_ioctl(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let r = p.ioctl(a[0], a[1] as u32, a[2])?;
+    if a[1] as u32 == 0x5452 {
+        crate::sigsend::watch_async(p, &p.fd(a[0])?, a[0] as u32);
+    }
+    Ok(r)
 }

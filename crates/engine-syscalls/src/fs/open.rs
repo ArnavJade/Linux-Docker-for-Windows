@@ -217,3 +217,14 @@ impl Process {
         Ok(OpenFile::new(FileKind::Pty(pty), flags))
     }
 }
+
+/// creat(path, mode) = open(path, O_CREAT | O_WRONLY | O_TRUNC, mode)
+pub(crate) fn sys_creat(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    p.openat(
+        AT_FDCWD as u64,
+        a[0],
+        O_CREAT | O_WRONLY | O_TRUNC,
+        a[1] as u32,
+        0,
+    )
+}
