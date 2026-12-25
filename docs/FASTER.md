@@ -129,9 +129,10 @@ What this way gave on its first evening (2026-12-24/25): 48 new images in three 
 | sbcl | its own message, `mmap` with a wish and MAP_32BIT | F143 |
 | crate | it published another port for each address | F144 |
 | jellyfin | registers and callers at the crash: a type looked up by a number was not there | F145 |
-| mssql | its own message (F142); then the place of a fault that it handles itself, `mov rsp, [rcx]` with rcx from `gs:` | F146, open |
+| mssql | its own message (F142); the place of a fault that it handles itself, `mov rsp, [rcx]` with rcx from `gs:` (F146); the words *below* the stack pointer and the last calls before the first fault: a return to the right place, then a jump into memory that the program had just mapped, where our stubs had been (F151); then the call that failed only here, `bind` (F153) | passes since `87c125e` |
 | mono | one thread in its own code for 60 s | F147, open |
 
+For mssql, `diverge.py` also shows what the thread with the first fault did before it (`first fault:`), and a fault prints what lies below its stack pointer. The first rounds on Windows were guesses; with these two, each of the last three failures named its cause in one round.
 The first report of mssql and mono said too little each time. **It paid to make the report better before the next guess**: that is where `busy` and "what each thread is in" come from.
 
 What this cannot do: images that need a real Linux kernel (modules, eBPF, KVM, real mounts) will not run, however good the tools are. Passing all tests of `sweep.sh`
