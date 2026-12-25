@@ -1223,6 +1223,38 @@ fn prefork() {
     std::fs::remove_file("/tmp/prefork.sock").unwrap();
 }
 
+/// Only the last close with unread data resets the peer: not that of a parent whose child holds
+/// the socket too, but the child's, when it ends without reading.
+fn closed_by_one_of_two() {
+    let [a, b] = pair(1);
+    let [go, gone] = pair(1);
+    say(b, b"unread");
+    // SAFETY: the child waits for one byte and exits.
+    let pid = unsafe { fork() };
+    assert!(pid >= 0, "fork");
+    if pid == 0 {
+        let mut x = 0u8;
+        // SAFETY: room for one byte; plain close and exit.
+        unsafe {
+            close(b);
+            close(go);
+            _exit((read(gone, (&raw mut x).cast(), 1) != 1) as i32);
+        }
+    }
+    close_fd(a);
+    assert_eq!(int(b, 4), 0, "SO_ERROR after the close of one of two holders");
+    assert_eq!(revents(b, IN, 100), 0, "poll after the close of one of two holders");
+    say(go, b"g");
+    let mut st = -1;
+    // SAFETY: our child.
+    assert_eq!(unsafe { waitpid(pid, &mut st, 0) }, pid);
+    assert_eq!(st, 0);
+    assert_eq!(rd(b), Err(ECONNRESET), "read after the last holder ended with unread data");
+    for fd in [b, go, gone] {
+        close_fd(fd);
+    }
+}
+
 fn main() {
     timeouts();
     send_buffer();
@@ -1234,6 +1266,7 @@ fn main() {
     prefork();
     handed_on();
     unreceived_fds();
+    closed_by_one_of_two();
     partial_write();
     datagram_at_once();
     shutdowns();

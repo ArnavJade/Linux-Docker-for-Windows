@@ -471,6 +471,7 @@ impl Drop for Unix {
         let (st, rx) = (self.st.get_mut().unwrap(), self.rx.get_mut().unwrap());
         if let (Some(h), Some(l)) = (&st.conn, &st.link)
             && Arc::strong_count(h) == 1
+            && last_handle(h.0)
         {
             let unread = rx.pending.is_some()
                 || rx.raw.is_some()
