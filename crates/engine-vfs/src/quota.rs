@@ -5,7 +5,7 @@
 //! file, make the count too high; when it says "full" the files are therefore measured.
 //! This stops honest programs, with ENOSPC. What a hostile one writes past it is the
 //! supervisor's business (cli-runner, supervise.rs).
-//! shortcut: a hole counts like data (NTFS allocates it, tmpfs does not), until a program
+//! shortcut: a hole counts like data (not on Linux), also one that was punched, until a program
 //! makes sparse files larger than its limit.
 use crate::named::CreateFileMappingW;
 use crate::overlay::Res;

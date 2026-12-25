@@ -155,18 +155,32 @@ pub fn serve(
 /// with the real instructions. It shows when a REX prefix stands before another prefix,
 /// where it has no effect and no compiler puts one: that byte belongs to the instruction
 /// before (`sub rsp, 0x48; mov rax, fs:[0x28]` in libgcrypt). A patch must not start there.
-fn sweep(code: &[u8], start: u64) -> impl Iterator<Item = Instruction> + '_ {
+/// `padded`: zeroes behind a function may be padding (Free Pascal), and code goes on at a multiple
+/// of 16. As instructions they would swallow its first bytes.
+fn sweep(code: &[u8], start: u64, padded: bool) -> impl Iterator<Item = Instruction> + '_ {
     let prefix = |b: u8| matches!(b, 0x26 | 0x2E | 0x36 | 0x3E | 0x40..=0x4F | 0x64..=0x67 | 0xF0 | 0xF2 | 0xF3);
     let mut d = Decoder::with_ip(64, code, start, DecoderOptions::NONE);
+    let mut ended = false;
     std::iter::from_fn(move || {
         while d.can_decode() {
             let at = d.position();
+            if std::mem::take(&mut ended) && code[at] == 0 {
+                let zeroes = code[at..].iter().take_while(|b| **b == 0).count();
+                let next = ((start + (at + zeroes) as u64) & !15).saturating_sub(start) as usize;
+                if next > at {
+                    d.set_position(next).expect("inside the code");
+                    d.set_ip(start + next as u64);
+                    continue;
+                }
+            }
             if code[at] & 0xF0 == 0x40 && code.get(at + 1).is_some_and(|b| prefix(*b)) {
                 d.set_position(at + 1).expect("inside the code");
                 d.set_ip(start + at as u64 + 1);
                 continue;
             }
-            return Some(d.decode());
+            let i = d.decode();
+            ended = padded && crate::judge::ends(&i);
+            return Some(i);
         }
         None
     })
@@ -225,7 +239,7 @@ fn analyse(
     for (from, to, function) in parts.filter(|(a, b, _)| a < b) {
         let mut judge = (!function).then(Judge::default);
         let code = &code[from as usize..to as usize];
-        for i in sweep(code, start + from as u64) {
+        for i in sweep(code, start + from as u64, !function) {
             if matches!(
                 i.flow_control(),
                 FlowControl::ConditionalBranch
@@ -373,6 +387,20 @@ mod tests {
         let all = [(0, code.len() as u32)];
         let p = super::analyse(&code, 1 << 32, &[], &all, usize::MAX).unwrap();
         assert_eq!(p.patches, [(0, 9), (9, 8)]);
+    }
+
+    #[test]
+    fn zeroes_between_functions_are_padding() {
+        // ret; 3 zeroes | push rbp; mov rbp, rsp; mov rax, rdi; syscall; cmp rax, -4095
+        let mut code = vec![0x90; 12];
+        code.extend([0xC3, 0, 0, 0, 0x55, 0x48, 0x89, 0xE5, 0x48, 0x89, 0xF8]);
+        code.extend([0x0F, 5, 0x48, 0x3D, 1, 0xF0, 0xFF, 0xFF, 0xC3]);
+        let p = super::analyse(&code, 1 << 32, &[], &[], usize::MAX).unwrap();
+        assert_eq!((p.syscalls, p.patches.len()), (1, 1));
+        // where nothing says that the code ended, they are what they are
+        code[12] = 0x90;
+        let p = super::analyse(&code, 1 << 32, &[], &[], usize::MAX).unwrap();
+        assert_eq!(p.syscalls, 0);
     }
 
     #[test]

@@ -83,6 +83,18 @@ fn child(f: impl FnOnce()) -> i32 {
         pid
     }
 }
+/// A child that is about to sleep in `f`: fork alone can take longer than any time to wait.
+fn sleeper(f: impl FnOnce()) -> i32 {
+    use std::io::{Read, Write};
+    let (mut r, mut w) = std::io::pipe().unwrap();
+    let pid = child(|| {
+        w.write_all(b"x").unwrap();
+        f();
+    });
+    r.read_exact(&mut [0]).unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    pid
+}
 fn join(pid: i32) -> i32 {
     let mut st = 0;
     // SAFETY: plain call.
@@ -213,8 +225,7 @@ fn messages() {
     assert_eq!(rcv(id, 64, 0, 0), Ok((3, b"three".to_vec())));
 
     // a receiver that waits, then a sender that waits for room
-    let c = child(|| assert_eq!(rcv(id, 64, 5, 0), Ok((5, b"late".to_vec()))));
-    std::thread::sleep(Duration::from_millis(30));
+    let c = sleeper(|| assert_eq!(rcv(id, 64, 5, 0), Ok((5, b"late".to_vec()))));
     assert_eq!(snd(id, 4, b"other", 0), 0);
     assert_eq!(snd(id, 5, b"late", 0), 0);
     assert_eq!(join(c), 0);
@@ -223,8 +234,7 @@ fn messages() {
     assert_eq!(snd(id, 1, &big, 0), 0);
     assert_eq!(snd(id, 1, &big, NOWAIT), -EAGAIN);
     assert_eq!(snd(id, 1, &[0; 9000], 0), -EINVAL);
-    let c = child(|| assert_eq!(snd(id, 6, &big, 0), 0));
-    std::thread::sleep(Duration::from_millis(30));
+    let c = sleeper(|| assert_eq!(snd(id, 6, &big, 0), 0));
     let mut ds = [0u64; 15];
     assert_eq!(sys(71, [id, STAT, ds.as_mut_ptr() as i64, 0, 0]), 0);
     let mut stat = |cmd| sys(71, [id, cmd, ds.as_mut_ptr() as i64, 0, 0]);
@@ -234,8 +244,7 @@ fn messages() {
     assert_eq!(join(c), 0);
     assert_eq!(rcv(id, 8192, 6, 0), Ok((6, big.to_vec())));
 
-    let c = child(|| assert_eq!(rcv(id, 64, 99, 0), Err(-EIDRM)));
-    std::thread::sleep(Duration::from_millis(30));
+    let c = sleeper(|| assert_eq!(rcv(id, 64, 99, 0), Err(-EIDRM)));
     assert_eq!(sys(71, [id, RMID, 0, 0, 0]), 0);
     assert_eq!(join(c), 0);
     assert_eq!(snd(id, 1, b"x", 0), -EINVAL);

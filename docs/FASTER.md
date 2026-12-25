@@ -57,6 +57,9 @@ Rules:
 `bash scripts/corpus.sh [IMAGE...]` unpacks images and checks them (5 images, 2353 files: 26 s with the pull). Run it before every push that touches `crates/engine-cpu`.
 Look at each place it calls "missed" with `objdump`: so far all were data, or the distance of a jump (`e9 0f 05 00 00`). "torn" is always a mistake.
 
+Since 2026-12-25 it also prints `missed?` for bytes that stand like a system call without a number in sight (`cmp rax, -4095` behind them): with the
+rewriter of before F161 that names 90 places in Free Pascal. 7,277 programs of 20 images: one such place and five `missed`, all of them offsets of jumps, so none is real.
+
 ### E2. What do the images use, and do we have it?
 *Question:* how much can be found by comparing lists, without running anything on Windows? **Status: works.**
 `python3 scripts/diverge.py --files tests/record/*.gz` lists the files of `/proc` and `/sys` that the recorded images (109 then) find on Linux. `tests/kernel-files.txt` keeps those that do not
@@ -130,10 +133,22 @@ What this way gave on its first evening (2026-12-24/25): 48 new images in three 
 | crate | it published another port for each address | F144 |
 | jellyfin | registers and callers at the crash: a type looked up by a number was not there | F145 |
 | mssql | its own message (F142); the place of a fault that it handles itself, `mov rsp, [rcx]` with rcx from `gs:` (F146); the words *below* the stack pointer and the last calls before the first fault: a return to the right place, then a jump into memory that the program had just mapped, where our stubs had been (F151); then the call that failed only here, `bind` (F153) | passes since `87c125e` |
-| mono | one thread in its own code for 60 s | F147, open |
+| mono | one thread in its own code for 60 s; not explained then. Later a crash report with the registers: an address that held `0F 0B` where `0F 05` had been | F147, F164 |
 
 For mssql, `diverge.py` also shows what the thread with the first fault did before it (`first fault:`), and a fault prints what lies below its stack pointer. The first rounds on Windows were guesses; with these two, each of the last three failures named its cause in one round.
 The first report of mssql and mono said too little each time. **It paid to make the report better before the next guess**: that is where `busy` and "what each thread is in" come from.
+
+The next 41 images (2026-12-25), three Windows runs of 20, 20 and 11 names. All 41 but tcpdump (needs AF_PACKET) pass now, and each cause was in the first report:
+
+| Image | What the report said | Cause |
+|---|---|---|
+| sshd | output on Linux, none here; the pty's name could not be opened in the child | F159 |
+| valgrind, qemuuser | a fault that Linux has too, and what the program did after it | D176, F162 |
+| acltar | `st_blocks` 200 instead of 8 | D179 |
+| kaniko, bazel | their own message about certificates | D177 |
+| pascal | `fork` returned 0xC0000005, a number of Windows | F161 |
+| aerospike | its own message: 1024 files | F163 |
+| ping (gate) | no answer from the own address, only in the sandbox | D178 |
 
 What this cannot do: images that need a real Linux kernel (modules, eBPF, KVM, real mounts) will not run, however good the tools are. Passing all tests of `sweep.sh`
 also says little about images that are not in it: one command each was tried.

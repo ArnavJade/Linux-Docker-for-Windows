@@ -143,6 +143,86 @@ pub fn pagemap(p: &Process, path: &[u8], at: u64, buf: &mut [u8]) -> R<usize> {
     Ok(n)
 }
 
+/// PAGEMAP_SCAN, an ioctl of the same file: which runs of pages in a range are of the kinds asked
+/// for. That is how CRaC finds out what it has to save.
+/// shortcut: as `pagemap`, and without PM_SCAN_WP_MATCHING (there is no userfaultfd).
+pub fn pagemap_scan(p: &Process, path: &[u8], arg: u64) -> R<u64> {
+    const WRITTEN: u64 = 2;
+    const FILE: u64 = 4;
+    const PRESENT: u64 = 8;
+    const SOFT_DIRTY: u64 = 0x80;
+    let page = PAGE as u64;
+    // struct pm_scan_arg
+    let a: [u64; 12] = guest::read_val(&p.mem, arg)?;
+    let [
+        size,
+        flags,
+        start,
+        end,
+        _,
+        vec,
+        room,
+        max,
+        inverted,
+        all,
+        any,
+        shown,
+    ] = a;
+    let kinds = inverted | all | any | shown;
+    if size != 96 || flags & !3 != 0 || kinds & !0x1FF != 0 || !start.is_multiple_of(page) {
+        return Err(EINVAL);
+    }
+    if start > 1 << 47 || end > 1 << 47 {
+        return Err(EFAULT);
+    }
+    if vec == 0 && room != 0 {
+        return Err(EINVAL);
+    }
+    if flags & 1 != 0 {
+        return Err(EPERM);
+    }
+    if owner_of(path) != Some(p.pid) {
+        return Err(EPERM);
+    }
+    let end = end.next_multiple_of(page);
+    let mut left = if max == 0 { u64::MAX } else { max };
+    let (mut out, mut walked): (Vec<[u64; 3]>, _) = (Vec::new(), end);
+    for (from, to, there, same) in p.mem.page_runs(start, end) {
+        let is = match (there, same) {
+            (false, _) => 0,
+            (true, false) => PRESENT | WRITTEN | SOFT_DIRTY,
+            (true, true) => PRESENT | WRITTEN | SOFT_DIRTY | FILE,
+        };
+        let is_not = is ^ inverted;
+        if is_not & all != all || any != 0 && is_not & any == 0 {
+            continue;
+        }
+        let show = is & shown;
+        let upto = to.min(from.saturating_add(left.saturating_mul(page)));
+        if room != 0 {
+            let full = out.len() as u64 == room;
+            match out.last_mut() {
+                Some(l) if l[1] == from && l[2] == show => l[1] = upto,
+                _ if full => {
+                    walked = from;
+                    break;
+                }
+                _ => out.push([from, upto, show]),
+            }
+        }
+        left -= (upto - from) / page;
+        if left == 0 {
+            walked = upto;
+            break;
+        }
+    }
+    for (i, r) in out.iter().enumerate() {
+        guest::write_val(&p.mem, vec + i as u64 * 24, r)?;
+    }
+    guest::write_val(&p.mem, arg + 32, &walked)?;
+    Ok(out.len() as u64)
+}
+
 fn io(winpid: u32) -> String {
     let mut c = IO_COUNTERS::default();
     if let Some(h) = peer::open(winpid, peer::LOOK) {

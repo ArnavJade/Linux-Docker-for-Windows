@@ -155,6 +155,36 @@ fn set(fd: i32, f: impl FnOnce(&mut Termios)) {
     }
 }
 
+/// As sshd does: the parent closes the slave as soon as fork returns, and what the child holds of
+/// it must count from then on.
+fn handed_over() {
+    for _ in 0..10 {
+        let (m, name) = new_pty();
+        // SAFETY: plain libc calls on our fds.
+        let s = unsafe {
+            assert_eq!(unlockpt(m), 0);
+            open_path(&name, O_RDWR | O_NOCTTY)
+        };
+        let pid = spawn(|| {
+            // SAFETY: as above.
+            unsafe { close(m) };
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            wr(s, b"from the child");
+            0
+        });
+        // SAFETY: as above.
+        unsafe { close(s) };
+        let mut p = [[m, 1]];
+        // SAFETY: one pollfd, as in `ready`.
+        assert_eq!(unsafe { poll(p.as_mut_ptr(), 1, -1) }, 1);
+        assert_eq!(p[0][1] >> 16 & 1, 1, "hung up with a slave in the child");
+        assert_eq!(rd(m), b"from the child");
+        assert_eq!(wait(pid), 0);
+        // SAFETY: as above.
+        unsafe { close(m) };
+    }
+}
+
 /// TCGETS2, packet mode, back to canonical mode, IUTF8 and a hung-up master.
 fn modes() {
     const TCFLSH: u64 = 0x540B;
@@ -288,6 +318,7 @@ fn job_control() {
 }
 
 fn main() {
+    handed_over();
     let (mut m, name) = new_pty();
     let n: u32 = name.strip_prefix("/dev/pts/").unwrap().parse().unwrap();
     // locked until unlockpt

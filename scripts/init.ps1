@@ -139,6 +139,8 @@ if ($Stage -ge 0) {
     $tos = if ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').InstallationType -like 'Server*') { '-e', 'HOST_WITHOUT_TOS=1' }
     Invoke-Expect 's3-inet-fixture' '^inet OK$' { & $wl run @tos --host-elf target/fixtures/inet alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
+    # IP_RECVERR, ICMP for traceroute, inodes and counters in /proc/net, what `ip` asks by netlink
+    Invoke-Expect 's3-netdiag-fixture' '^netdiag OK$' { & $wl run --host-elf target/fixtures/netdiag alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
     # madvise/mprotect/mincore/mlock/msync semantics (D-G3..D-G11)
     Invoke-Expect 's3-memadv-fixture' '^memadv OK$' { & $wl run --host-elf target/fixtures/memadv alpine:3.20 }
@@ -160,6 +162,12 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-vdso-fixture' '^vdso OK$' { & $wl run --host-elf target/fixtures/vdso alpine:3.20 }
     # a GS base of the program's own, and the page that Windows keeps for itself (userland.rs)
     Invoke-Expect 's3-gs-fixture' '^gs OK$' { & $wl run --host-elf target/fixtures/gs alpine:3.20 }
+    # terabytes at fixed places, as programs built with a sanitizer have them (mem.rs, ensure_most)
+    Invoke-Expect 's3-shadow-fixture' '^shadow OK$' { & $wl run --host-elf target/fixtures/shadow alpine:3.20 }
+    # holes take no space: ftruncate, st_blocks, SEEK_HOLE, PUNCH_HOLE (sparse.rs); also on a tmpfs and a bind mount
+    Invoke-Expect 's3-sparse-fixture' '^sparse OK$' { & $wl run --host-elf target/fixtures/sparse alpine:3.20 }
+    Invoke-Expect 's3-sparse-tmpfs' '^sparse OK$' { & $wl run --tmpfs /tmp --host-elf target/fixtures/sparse alpine:3.20 }
+    Invoke-Expect 's3-sparse-mount' '^sparse OK$' { & $wl run -v "$PWD/target:/d" -e DIR=/d --host-elf target/fixtures/sparse alpine:3.20 }
     # raw syscall instructions in code that the program writes itself (mem/jit.rs)
     Invoke-Expect 's3-jit-fixture' '^jit OK$' { & $wl run --host-elf target/fixtures/jit alpine:3.20 }
     # core-dump bit, SIGSEGV for an unwritable frame, queued signals and argument checks
@@ -291,7 +299,8 @@ print(repr(out), os.waitpid(pid,0)[1]>>8)' }
     Invoke-Expect 's3-tmux' '^pane-42$' { & $wl run alpine:3.20 sh -c 'apk add -q tmux >/dev/null 2>&1; tmux new-session -d -s t -x 80 -y 24 sh; sleep 1; tmux send-keys -t t ''echo pane-$((6*7))'' Enter; sleep 1; tmux capture-pane -p -t t; tmux kill-server' }
     Invoke-Step 'pull-postgres' { & $wl pull postgres:16-alpine }
     # Stage 3 exit gate: initdb, postmaster, SQL over TCP + AF_UNIX, clean SIGTERM shutdown.
-    Invoke-Expect 's3-postgres' '^42-500500-down$' { & $wl run postgres:16-alpine sh -c 'su postgres -c ''initdb -D /tmp/pg'' >/dev/null 2>&1; su postgres -c ''postgres -D /tmp/pg -c listen_addresses=127.0.0.1 -p 15432'' >>/tmp/pg.log 2>&1 & sleep 6; a=$(psql -U postgres -h 127.0.0.1 -p 15432 -tAc ''select 40+2''); b=$(psql -U postgres -h /var/run/postgresql -p 15432 -tAc ''create table t(a int); insert into t select generate_series(1,1000); select sum(a) from t'' | tail -1); kill -TERM $(head -1 /tmp/pg/postmaster.pid); sleep 4; grep -q ''system is shut down'' /tmp/pg.log && ! pgrep postgres >/dev/null && echo $a-$b-down' }
+    # It waits up to 60 s for each: the last checkpoint takes as long as the disk needs (F168).
+    Invoke-Expect 's3-postgres' '^42-500500-down$' { & $wl run postgres:16-alpine sh -c 'su postgres -c ''initdb -D /tmp/pg'' >/dev/null 2>&1; su postgres -c ''postgres -D /tmp/pg -c listen_addresses=127.0.0.1 -p 15432'' >>/tmp/pg.log 2>&1 & for i in $(seq 120); do pg_isready -qh 127.0.0.1 -p 15432 && break; sleep 0.5; done; a=$(psql -U postgres -h 127.0.0.1 -p 15432 -tAc ''select 40+2''); b=$(psql -U postgres -h /var/run/postgresql -p 15432 -tAc ''create table t(a int); insert into t select generate_series(1,1000); select sum(a) from t'' | tail -1); kill -TERM $(head -1 /tmp/pg/postmaster.pid); for i in $(seq 120); do pgrep postgres >/dev/null || break; sleep 0.5; done; echo waited $i half seconds for the end; grep -q ''system is shut down'' /tmp/pg.log && ! pgrep postgres >/dev/null && echo $a-$b-down || { echo a=$a b=$b; ps -o pid,ppid,stat,args; tail -n 25 /tmp/pg.log; false; }' }
     Invoke-Step 'pull-node' { & $wl pull node:22-alpine }
     Invoke-Step 'pull-rust' { & $wl pull rust:1-alpine }
     # /dev is a writable tmpfs-like dir with the synthetic device nodes overlaid

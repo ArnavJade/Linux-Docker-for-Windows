@@ -125,6 +125,9 @@ fn agent() -> ureq::Agent {
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::NativeTls)
+                // Windows' own, not a list we bring: it also has what a company adds for its
+                // proxy, and finds a way when a site's chain ends at an older root (gcr.io)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
                 .build(),
         )
         .user_agent("winlinux/0.1")

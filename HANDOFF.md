@@ -14,7 +14,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D170, F148.
+> `docs/HANDOFF-archive.md`. Next free numbers: D187, F171.
 
 ## 1. Goal
 
@@ -30,12 +30,12 @@ All tickets but S6-03 (conformance, goes on) are done. Status per ticket:
 
 | Area | Works |
 |---|---|
-| Images, storage | pull (digest-checked, gzip/zstd, `docker login` credentials, retry and resume), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit/export/import/push, blob collection (`winlinux prune`); small files in the database (`body.rs`, D149) |
+| Images, storage | pull (digest-checked, gzip/zstd, `docker login` credentials, retry and resume), blob store, redb layers, overlay with whiteouts, volumes, tmpfs, bind mounts, save/load/commit/export/import/push, blob collection (`winlinux prune`); small files in the database (`body.rs`, D149); files with holes (`sparse.rs`, D179) |
 | CPU, memory | ELF loader, syscall and `fs:` rewriter with cached plans, 4 KiB VMAs, shared mappings at any page (placeholders, D132), large programs shown from the image (D151), large mappings committed when touched (D152), mremap, madvise, mlock, mseal, membarrier, memfd, code that a program writes itself (JITs with raw `syscall`, `mem/jit.rs`, D145), vDSO (D158), patched code shared by the processes of a container (`prepared.rs`, D157) |
 | linux/arm64 | `--platform linux/arm64` for `winlinux run/pull` and `docker run/pull/build`: an interpreter (`engine-cpu/src/a64`, D146) with AES and SHA, and a JIT for hot blocks that is 4 to 9 times faster (`a64/jit.rs`, D153), also for division, FP, SIMD and exclusives |
 | Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection and real-time queues, job control, sessions, /proc (also of other processes: `procask.rs`), rlimits, timers (also on CPU time), ptrace (real `strace -f` and `gdb` work, D142) |
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console, SysV shared memory (D133), semaphores and queues, POSIX message queues, Linux AIO; guest pipes are our own rings (`ring.rs`) |
-| Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`; 127.0.0.1, ::1 and the own address each with their own ports, D168), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
+| Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`; 127.0.0.1, ::1 and the own address each with their own ports, D168), `-p`, container DNS, NETLINK_ROUTE dumps, ping (D178), the UDP error queue (D180), AF_UNIX with SCM_RIGHTS |
 | Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, `--cap-add/--cap-drop/--privileged`, seccomp filters, Docker's default profile (D154) or your own, no-new-privileges, chroot; no process has a handle to read or write the memory of another (D159, D161) |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, pause (`job.rs`), OOMKilled, log rotation (`logfile.rs`), networks, volumes, healthchecks, restart policies, plain `docker build` and `compose build` over BuildKit's protocol (D140), here-documents, secrets, `RUN --mount`) |
 | containerd | `containerd-shim-winlinux-v1` and snapshotter: `ctr run` works with containerd 2.0.7 and 2.4.3 on GitHub's Windows runner (`docs/S5-containerd.md`) |
@@ -103,7 +103,7 @@ arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch
 
 ```
 engine-abi       errno, flags, structs, syscall names
-engine-vfs       store, registry, layer, inode, overlay, gate, pack (save/build), gc, hostfs (-v),
+engine-vfs       store, registry, layer, inode, overlay, gate, pack (save/build), gc, hostfs (-v), sparse (holes),
                  sandbox (token, ACLs), broker
 engine-cpu       mem (VMAs, arena), elf, cpu (enter/exit guest, VEH), rewrite, plan (cache),
                  functions + judge (code or data?),
@@ -114,7 +114,8 @@ engine-syscalls  lib (Process, exec, run loop), sys (dispatch, most syscalls), v
                  sigbox (signals and requests between processes), timer, futex,
                  futex_shared (between processes)
                  waiter (all sleeping, AFD, WaitSet), events (poll/epoll), pipe, splice, inotify, locks, fpos, shm, sysvshm, sysvipc
-                 net, tcp, udp, sockopt, bridge, ports, netlink, unix, pty, tty (console), relay (-t without console)
+                 net, tcp, udp, icmp (ping), sockopt, bridge, ports, netlink, errqueue (IP_RECVERR),
+                 procnet (/proc/net, sysfs of interfaces), unix, pty, tty (console), relay (-t without console)
 cli-runner       winlinux.exe: main, supervise (process outside the sandbox), runcfg, publish (-p)
 docker-api       winlinux-dockerd.exe: http, api, exec, extra, images, build, dockerfile, netvol, dns,
                  events, state
@@ -192,12 +193,13 @@ only the section REMAINING.md names, and check the code before you believe an "o
 **The order of work is `docs/PIPELINE.md` §5** (adopted by the user on 2026-12-25): take the step marked **next**. No new images and no features until its step 5 is done.
 The list below is background and the material for step 6.
 
-**Open now (2026-12-25): the gate step `s3-postgres` failed in the full run of `2c2e232`, so the engine code of `claude/zen-davinci-rcfw8h` is not in `main` yet.** Not researched; what is known:
-- Everything else in that run is green: 157 gate steps, LTP, containerd 2.0.7 and 2.4.3, all fixtures on real Linux.
-- The step (`scripts/init.ps1`) ended with exit 1 and an empty log: its chain of commands stopped before the last `echo`, and nothing says where. It passed in the 14 gates before it that ran it, last at `ae3ae9c`.
-- The image test `postgres` passed at `ed02f65`, `s5-cli-volume-postgres` passed in this same run. After `ed02f65` only `d702c5e` changes what the engine does (`2c2e232` is a change for clippy).
-- The step waits for fixed times (`sleep 6`, `sleep 4`), so a slow runner is possible too. Neither is shown.
-- Cheap next look: let the step print `$a`, `$b` and the end of `/tmp/pg.log` when it fails, then one push with `[gate: s3-postgres]`. Run 51760236435, job 160013494151.
+**Open now (2026-12-25): step 0 waits for one full run (level 2), then `main`.** All work is on `claude/lucid-bell-7ehvpe`, whose engine code is that of `2c2e232`.
+- The full run of `2c2e232` was green but for `s3-postgres`. Settled: the step's fixed 4 s for the server's end were too short for a busy disk; real Linux fails it the same way (F168; that the disk was that busy in the red run is inferred). The step now waits for the event and was green
+  on Windows at `d17e94f` (run 51776787732, this step only).
+- The day's full run (one a day) was used by `2c2e232` at 09:06 UTC. **Next: the full run, by hand:**
+  `for w in gate conformance containerd; do gh api -X POST repos/arnavjade/linux-docker-for-windows/actions/workflows/$w.yml/dispatches -f ref=claude/lucid-bell-7ehvpe; done`.
+  Green: merge into `main`, set step 0 to done and step 1 to **next** in `docs/PIPELINE.md` §5. Red: a cause card first.
+- Two faults of the engine were found by reading and are open, material for step 6: F169 (a signal to a child that was just forked), F170 (TCP_LINGER2 after fork).
 
 **What the user wants (2026-12-24):** all images run, whatever it costs in performance; the cause of a failure is shown by tools, not guessed; little GitHub: **never all of the
 nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
@@ -206,10 +208,14 @@ nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as f
 (each in a sweep of its group, not all with the newest engine). Left or doubtful:
 
 a. **mssql (SQL Server) answers a query since `87c125e`** (70 s with its start; D170, D171, F148 to F153): the last image without a pass. It brings a whole Windows userland, which `userland.rs`, `mem/jit.rs` and the `gs:` part of `rewrite.rs` make possible.
-   Not tried: SQL CLR, Agent, full text search, a database under load, Wine-based images (the constant 0x7ffe0000 in Wine's ELF half is not handled).
-b. **mono** hung in 2 of 4 sweeps with the same code, in the normal run and in the traced one (F147). The report has the processor since; if it comes back, the lines `winlinux: busy` of its trace say where.
-c. The 43 tests without a recording, on a machine with Docker and internet; and new images in groups of 10 to 15 with the tools of `docs/FASTER.md`, §4.
-d. gVisor's group of POSIX ACLs (30 cases, D163) has not run since it was built.
+   Wine itself runs too (1.8.7; D182). Not tried: SQL CLR, Agent, full text search, a database under load.
+b. **The bytes of a `syscall` in data** are what most of the hard failures were (F134, F161, F164): a table that is patched breaks the program, a real call that is
+   taken for data runs into Windows' own kernel. mono's hang (F147) was the first kind. An unexplained crash or a call that returns 0xC0000005: look there first (`plan.rs`, `judge.rs`, `mem/jit.rs`), and run `scripts/corpus.sh IMAGE`.
+c. **Where memory lies changed (D172):** programs near 0x5600_0000_0000, all else from 0x7a00_0000_0000 on. gcc's sanitizers and `go build -race` run since. If a program with addresses of its own fails, look at `ARENA_BASE`, `PROGRAMS` and `ensure_most` in `mem.rs` first.
+   `winlinux: owner.lock of ... could be had after` in a log means that F157 happened again and the wait helped.
+d. **Known not to run:** `tcpdump` (needs AF_PACKET) and `crac` (Java's checkpoint: saves, does not restore; three causes and ways out in F166).
+   Still to do: the tests without a recording, on a machine with Docker and internet; and new images in groups of 10 to 15 with the tools of `docs/FASTER.md`, §4.
+e. gVisor's group of POSIX ACLs (30 cases, D163) has not run since it was built.
 
 Further, as before:
 
@@ -325,7 +331,8 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 | `main` | everything up to the end of session 15. The user merged `9519b1c` with pull request 1; the rest was merged after the full runs of `078bf66`, `373b72f` and `3659f6e` were green |
 | `s12` | sessions 12 and 13, is in `main` |
 | `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
-| `claude/zen-davinci-rcfw8h` | session 16: `main`, the last 11 commits of session 15, the pipeline. Goes into `main` when `s3-postgres` is settled |
+| `claude/lucid-bell-7ehvpe` | session 17: all of `claude/zen-davinci-rcfw8h` and the corrected step `s3-postgres`. Goes into `main` after a green full run |
+| `claude/zen-davinci-rcfw8h` | session 16: `main`, the last 11 commits of session 15, the pipeline; all of it is in `claude/lucid-bell-7ehvpe` |
 | `claude/cool-ritchie-6u3351` | session 15; all of it is in `claude/zen-davinci-rcfw8h`, all up to `3659f6e` in `main` |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
@@ -333,7 +340,7 @@ change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fal
 different layouts of the shared sections must not run in one container.
 
 **gVisor's failures** by group (round 3, `6de103a`): ports that are bound twice (SO_REUSEPORT, IPv4 next to IPv6), POSIX ACLs on tmpfs, `/proc`, ptrace and seccomp per thread,
-keys, packet sockets, multicast, IP_RECVERR, tty jobs, aio's ring.
+keys, packet sockets, multicast, tty jobs, aio's ring. ACLs and IP_RECVERR were built after that round (D163, D180).
 
 **Work left by group**: LTP (15 left): setns/clone of namespaces, ptrace08 to 10, epoll01, inotify09 and timerfd_settime02 (hang; the last is a race test, not looked at yet), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02; clocks of other processes; Shared_Dirty in smaps; SIGBUS beyond the end
 of a private file mapping. Sockets: see REMAINING [10].

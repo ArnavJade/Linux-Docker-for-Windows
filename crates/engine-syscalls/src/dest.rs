@@ -1,7 +1,7 @@
 //! Which addresses an internet socket takes: Linux's checks, in its order, and IPv4 addresses
 //! for dual-stack sockets.
 use crate::guest::copy;
-use crate::net::{AF_INET, AF_INET6, Sock, here, to_win};
+use crate::net::{AF_INET, AF_INET6, Sock, from_win, here, to_win};
 use crate::{Process, R};
 use engine_abi::errno::*;
 
@@ -76,10 +76,16 @@ pub(crate) fn dest(p: &Process, s: &Sock, a: u64, len: u64, what: For) -> R<Vec<
             return Err(EAFNOSUPPORT);
         }
     }
-    if what == For::Send && a[2..4] == [0, 0] {
+    if s.is_echo() {
+        return to_win(a); // icmp.rs does the rest
+    }
+    if what == For::Send && a[2..4] == [0, 0] && s.ty != 3 {
         return Err(EINVAL);
     }
-    crate::bridge::dest(here(to_win(a)?), s.ty != 1)
+    let a = here(to_win(a)?);
+    let to = crate::bridge::dest(a.clone(), s.ty != 1)?;
+    s.note_name(&to, from_win(a), what == For::Connect);
+    Ok(to)
 }
 
 /// The address to bind to, in Windows terms.

@@ -270,7 +270,7 @@ impl Sock {
     /// SO_ERROR
     pub(crate) fn take_error(&self) -> i32 {
         self.settle();
-        if self.ty == 2 && self.conn.get() == UP {
+        if self.hears() {
             self.sift();
         }
         self.conn.err.swap(0, SeqCst)
@@ -299,7 +299,7 @@ impl Sock {
     pub(crate) fn quiet(&self) -> bool {
         !self.conn.rd_shut.load(SeqCst)
             && (self.ty != 1 || !matches!(self.conn.get(), NEW | DEAD | REFUSED))
-            && (self.ty == 1 || !self.conn.failed())
+            && (self.ty == 1 || !self.conn.failed() && !self.has_errors())
             && self.redial().is_none()
     }
 

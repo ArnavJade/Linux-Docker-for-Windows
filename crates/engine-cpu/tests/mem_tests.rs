@@ -429,6 +429,99 @@ fn stubs_keep_out_of_memory_that_the_program_divides_up() {
 }
 
 #[test]
+fn stubs_go_behind_the_arena() {
+    let m = mem();
+    let rw = PROT_READ | PROT_WRITE;
+    let code = m.map(0, 0x3000, rw, false, false, "").unwrap();
+    m.stubs_away();
+    let near = || m.map_near(code, code + 0x3000, 0x2000, rw, "[syscall stubs]");
+    let (a, b) = (near().unwrap(), near().unwrap());
+    assert!(
+        a >= code + 0x3000 && b > a && b < code + (1 << 31),
+        "{code:x} {a:x} {b:x}"
+    );
+    // nobody else gets the place between
+    let next = m.map(0, 0x3000, rw, false, false, "").unwrap();
+    assert!(next < a, "{next:x}");
+}
+
+#[test]
+fn a_heap_goes_around_what_the_host_has() {
+    let m = mem();
+    let (at, len) = (0x6_4000_0000u64, 0x1000_0000u64);
+    let theirs = at + 0x500_0000;
+    // SAFETY: a page of the host's own at a free address, released at the end.
+    let p = unsafe {
+        VirtualAlloc(
+            theirs as _,
+            P as usize,
+            MEM_RESERVE | MEM_COMMIT,
+            PAGE_READWRITE,
+        )
+    };
+    assert_eq!(p as u64, theirs);
+    bytes(theirs, 1)[0] = 7;
+    assert_eq!(m.map_at(At::Fixed(at), len, 0, ""), Ok(at));
+    let rw = PROT_READ | PROT_WRITE;
+    for a in [at, theirs - P, theirs + 0x1_0000, at + len - P] {
+        m.protect(a, P, rw).unwrap();
+        bytes(a, 1)[0] = 1;
+    }
+    m.unmap(at, len).unwrap();
+    assert_eq!(bytes(theirs, 1)[0], 7);
+    // SAFETY: what was allocated above.
+    assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
+}
+
+#[test]
+fn a_place_in_a_stub_has_one_in_the_program() {
+    use engine_cpu::cpu::*;
+    let m = mem();
+    let at = m
+        .map(0, 0x1000, PROT_READ | PROT_WRITE, false, false, "")
+        .unwrap();
+    bytes(at, 0x1000).fill(0xCC);
+    // jz 1f; nop; 1: syscall; mov r8, rax; mov r9, r10; ret
+    let code = [
+        0x74, 1, 0x90, 0x0F, 0x05, 0x49, 0x89, 0xC0, 0x4D, 0x89, 0xD1, 0xC3,
+    ];
+    let head = PATCH_BEFORE as u64;
+    bytes(at + head, 12).copy_from_slice(&code);
+    let st = engine_cpu::rewrite::rewrite_region(&m, at, 0x1000, &[]).unwrap();
+    assert_eq!((st.syscalls, st.jmp_patched), (1, 1));
+    let behind = at + head + 5;
+    let all: Vec<u64> = (m.vmas().iter())
+        .filter(|(_, v)| v.name == STUB_VMA)
+        .flat_map(|(s, v)| *s..v.end)
+        .filter(|&a| shown_rip(a) == behind)
+        .collect();
+    assert_eq!(all.len(), 1, "{all:x?}");
+    let around = |a: u64| bytes(a - head, PATCH_AROUND)[..].try_into().unwrap();
+    assert_eq!(real_rip(behind, &around(behind)), all[0]);
+    // the next instruction is itself
+    assert_eq!(real_rip(behind + 3, &around(behind + 3)), behind + 3);
+    m.unmap(at, 0x1000).unwrap();
+}
+
+#[test]
+fn copied_code_needs_no_stubs() {
+    let m = mem();
+    let rw = PROT_READ | PROT_WRITE;
+    let at = m.map(0, 0x1000, rw, false, false, "").unwrap();
+    let before = m.vmas().len();
+    // mov eax, 39; syscall; ret
+    let code = [0xB8, 39, 0, 0, 0, 0x0F, 0x05, 0xC3];
+    // SAFETY: just mapped for writing.
+    let there = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, 0x1000) };
+    there.fill(0xCC);
+    there[..8].copy_from_slice(&code);
+    let st = engine_cpu::rewrite::rewrite_copy(&m, at, 0x1000).unwrap();
+    assert_eq!((st.syscalls, st.ud2_patched, st.jmp_patched), (1, 1, 0));
+    assert_eq!(there[..8], [0xB8, 39, 0, 0, 0, 0x0F, 0x0B, 0xC3]);
+    assert_eq!(m.vmas().len(), before);
+}
+
+#[test]
 fn patched_code_is_shared() {
     use engine_cpu::prepared::{Extra, Key, SHELF, Shelf};
     use windows_sys::Win32::Foundation::*;

@@ -533,7 +533,69 @@ fn low_half_is_free() {
     assert_eq!(munmap(LOW, 1), 0);
 }
 
+#[cfg(target_arch = "x86_64")]
+std::arch::global_asm!(".globl own_getpid", "own_getpid:", "mov eax, 39", "syscall", "ret");
+
+/// A program that loads others by itself may translate their code instead of running it, as
+/// Valgrind does: it must find there what the file has.
+#[cfg(target_arch = "x86_64")]
+fn code_as_in_the_file() {
+    unsafe extern "C" {
+        fn own_getpid() -> i32;
+    }
+    let me = own_getpid as unsafe extern "C" fn() -> i32 as usize;
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let hex = |s: &str| usize::from_str_radix(s, 16).unwrap();
+    let (from, len, off) = maps
+        .lines()
+        .find_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let (a, b) = w[0].split_once('-')?;
+            (hex(a)..hex(b)).contains(&me).then(|| (hex(a), hex(b) - hex(a), hex(w[2])))
+        })
+        .unwrap();
+    let file = std::fs::read("/proc/self/exe").unwrap();
+    let f = File::open("/proc/self/exe").unwrap();
+    let fd = f.as_raw_fd() as i64;
+    let have = len.min(file.len() - off);
+    // mapped to run, or made so afterwards
+    for prot in [5, R] {
+        let at = sys(9, [0, len as i64, prot, PRIVATE, fd, off as i64]);
+        assert!(at > 0, "{at}");
+        assert_eq!(sys(10, [at, len as i64, 5, 0, 0, 0]), 0);
+        // SAFETY: mapped above, up to the end of the file.
+        let code = unsafe { std::slice::from_raw_parts(at as *const u8, have) };
+        let same = || code == &file[off..off + have];
+        assert!(same(), "changed code");
+        // SAFETY: the function needs nothing but its own bytes.
+        let run = || unsafe {
+            std::mem::transmute::<usize, extern "C" fn() -> i32>(at as usize + me - from)()
+        };
+        // SAFETY: the child uses what it inherits and ends.
+        unsafe {
+            let pid = fork();
+            if pid == 0 {
+                let ok = same() && run() == std::process::id() as i32;
+                _exit(!ok as i32);
+            }
+            let mut st = 0;
+            assert_eq!(waitpid(pid, &mut st, 0), pid);
+            assert_eq!(st, 0, "in a child: {st:#x}");
+        }
+        assert!(same(), "changed code after a fork");
+        // several threads run it first
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| assert_eq!(run(), std::process::id() as i32));
+            }
+        });
+        assert_eq!(sys(11, [at, len as i64, 0, 0, 0, 0]), 0);
+    }
+}
+
 fn main() {
+    #[cfg(target_arch = "x86_64")]
+    code_as_in_the_file();
     low_half_is_free();
     pkeys();
     behind_the_file();

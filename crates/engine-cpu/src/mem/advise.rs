@@ -12,6 +12,11 @@ impl Vma {
         !self.shared && !self.file_like()
     }
 
+    /// Part of a program or library that is only run and read.
+    pub fn is_code_of_file(&self) -> bool {
+        self.file_like() && self.prot & (PROT_EXEC | PROT_WRITE) == PROT_EXEC
+    }
+
     /// mseal also keeps madvise from changing memory that the program cannot write.
     fn sealed_data(&self) -> bool {
         self.flags & SEALED != 0 && self.is_anon() && self.prot & PROT_WRITE == 0
@@ -78,6 +83,11 @@ impl GuestMemory {
         }
         if let Some(v) = m.vmas.get_mut(&lo) {
             v.flags = flags;
+            let prot = v.page_prot();
+            if flags & LATER != 0 {
+                m.late = true;
+                let _ = m.commit_lazily(lo, hi, prot);
+            }
         }
     }
 
@@ -302,6 +312,37 @@ impl GuestMemory {
             return Err(ENOMEM);
         }
         Ok(m.resident(lo, hi))
+    }
+
+    /// The mapped pages of [lo, hi) as (from, to, in memory, as in the file). A private page of a
+    /// file counts as changed, but for code: what we changed there is not the program's doing.
+    pub fn page_runs(&self, lo: u64, hi: u64) -> Vec<(u64, u64, bool, bool)> {
+        let m = self.inner.lock().unwrap();
+        let mut out: Vec<(u64, u64, bool, bool)> = Vec::new();
+        for (_, a, b, v) in m.pieces(lo, hi) {
+            if v.name == crate::cpu::STUB_VMA {
+                continue;
+            }
+            let mut add = |a: u64, b: u64, there: bool| {
+                let same = v.shared || v.is_code_of_file();
+                match out.last_mut() {
+                    Some(l) if (l.1, l.2, l.3) == (a, there, there && same) => l.1 = b,
+                    _ => out.push((a, b, there, there && same)),
+                }
+            };
+            if v.page_prot() == PROT_NONE {
+                add(a, b, false);
+                continue;
+            }
+            for from in (a..b).step_by(1 << 28) {
+                let pages = m.resident(from, b.min(from + (1 << 28)));
+                for (i, r) in pages.iter().enumerate() {
+                    let at = from + i as u64 * PAGE;
+                    add(at, at + PAGE, *r != 0);
+                }
+            }
+        }
+        out
     }
 
     /// `residency` for each VMA: (start, VMA, resident bytes) for smaps and VmRSS.

@@ -451,6 +451,22 @@ fn guest_port(a: Vec<u8>, udp: bool) -> Vec<u8> {
     }
 }
 
+/// `dest` for what has no ports.
+pub(crate) fn dest_ip(a: Vec<u8>) -> R<Vec<u8>> {
+    match net() {
+        Some(n) => dest_in(n, a),
+        None => Ok(a),
+    }
+}
+
+/// Is there anybody at this address, which `dest` takes to Windows' loopback?
+pub(crate) fn lives(ip: Ipv4Addr) -> bool {
+    match net() {
+        Some(n) => ip.is_loopback() || ip == n.ip || ip == n.gateway() || claimed(ip),
+        None => true,
+    }
+}
+
 fn dest_in(n: &Net, a: Vec<u8>) -> R<Vec<u8>> {
     if a.len() < 8 || a[0] == 0 {
         return Ok(a); // AF_UNSPEC

@@ -13,6 +13,35 @@ unsafe extern "C" {
     fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
     fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
     fn listen(fd: i32, queue: i32) -> i32;
+    fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) -> i32;
+    fn lseek(fd: i32, at: i64, whence: i32) -> i64;
+}
+
+/// Asks `ip` with an ICMP socket of type `ty` (2 = datagram, 3 = raw), as ping does; the answer.
+fn ping(ip: [u8; 4], ty: i32) -> Vec<u8> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: a new socket, which the UdpSocket then owns: the same calls serve both.
+    let s = unsafe {
+        let fd = socket(2, ty, 1);
+        assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+        UdpSocket::from_raw_fd(fd)
+    };
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut ask = *b"\x08\0\0\0\x12\x34\0\x01who is there";
+    let sum: u32 = ask.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]]) as u32).sum();
+    ask[2..4].copy_from_slice(&(!((sum & 0xffff) + (sum >> 16)) as u16).to_be_bytes());
+    assert_eq!(s.send_to(&ask, SocketAddr::from((ip, 0))).unwrap(), ask.len());
+    let mut b = [0u8; 100];
+    loop {
+        let (n, from) = s.recv_from(&mut b).unwrap();
+        // a raw socket gives the IP header too, and sees the question on its way
+        let icmp = &b[if ty == 3 { 20 } else { 0 }..n];
+        if icmp[0] == 0 {
+            assert_eq!(from.ip(), std::net::IpAddr::from(ip));
+            assert!(ty == 2 || b[12..16] == ip && b[9] == 1);
+            return icmp[8..].to_vec();
+        }
+    }
 }
 
 /// Listens on all addresses of the family, with SO_REUSEPORT.
@@ -181,6 +210,25 @@ fn main() {
         assert_eq!(&ub[..n], ip.to_string().as_bytes());
     }
 
+    let std::net::IpAddr::V4(own4) = own else { panic!("{own}") };
+    for ty in [2, 3] {
+        for ip in [[127, 0, 0, 1], own4.octets()] {
+            assert_eq!(ping(ip, ty), b"who is there", "{ip:?} {ty}");
+        }
+    }
+
+    // no IP options are none (sshd), and a socket has no position
+    {
+        use std::os::fd::AsRawFd;
+        let (mut v, mut n) = ([1u8; 40], 40);
+        // SAFETY: an open socket, a buffer of 40 bytes.
+        let r = unsafe { getsockopt(l.as_raw_fd(), 0, 4, v.as_mut_ptr(), &mut n) };
+        assert_eq!((r, n), (0, 0));
+        // SAFETY: plain call.
+        assert_eq!(unsafe { lseek(l.as_raw_fd(), 0, 1) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(29));
+    }
+
     // listening socket inherited across fork: the child accepts, the parent connects
     // SAFETY: fork/waitpid/_exit with valid arguments.
     unsafe {
@@ -197,6 +245,25 @@ fn main() {
         let mut st = -1;
         assert_eq!(waitpid(pid, &mut st, 0), pid);
         assert_eq!(st, 0);
+    }
+
+    // ... and still has the address that it was bound to (nginx finds its sockets by that)
+    for any in ["0.0.0.0:0", "127.0.0.1:0"] {
+        let l = TcpListener::bind(any).unwrap();
+        let u = UdpSocket::bind(any).unwrap();
+        let names = || (l.local_addr().unwrap(), u.local_addr().unwrap());
+        let here = names();
+        assert_eq!(here.0.ip().to_string() + ":0", any);
+        // SAFETY: as above.
+        unsafe {
+            let pid = fork();
+            if pid == 0 {
+                _exit((names() != here) as i32);
+            }
+            let mut st = -1;
+            assert_eq!(waitpid(pid, &mut st, 0), pid);
+            assert_eq!(st, 0, "{here:?}");
+        }
     }
     println!("net OK");
 }

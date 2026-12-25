@@ -210,6 +210,14 @@ const GIVE_BACK: u32 = 6;
 /// number that no other description has.
 const WHICH: u32 = 7;
 
+/// Question: the sockets, as `procnet::mine` lists them.
+const SOCKETS: u32 = 8;
+
+/// The sockets of process `pid`.
+pub fn sockets(host: &[u8], pid: u32) -> R<Vec<u8>> {
+    Ok(question(host, pid, SOCKETS, &[])?.1)
+}
+
 /// Process `pid`'s open file `fd`, the same open file description.
 pub fn file(p: &Process, pid: u32, fd: u64) -> R<Arc<OpenFile>> {
     let (e, b) = question(&p.hostname, pid, FILE, &fd.to_le_bytes())?;
@@ -355,6 +363,7 @@ pub fn answer(p: &Arc<Process>, id: u64) {
             Ok(Err(e)) => (e as u32, vec![]),
             Err(_) => (EINVAL as u32, vec![]),
         },
+        SOCKETS => (0, crate::procnet::mine(p)),
         _ => answer_proc(p, &b),
     };
     page.put(kind, &b);

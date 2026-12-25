@@ -27,7 +27,7 @@ for n; do
   mapfile -t dc < <(docker image inspect -f '{{range .Config.Cmd}}{{println .}}{{end}}' "$img" | sed '/^$/d')
   if [ -n "$cmd" ] && [ -z "$port" ]; then ep=(sh)
   elif [ ${#args[@]} = 0 ]; then args=("${dc[@]}"); fi
-  W=$(mktemp -d); chmod 777 "$W"; docker rm -f "rec-$n" >/dev/null 2>&1; s=$(date +%s)
+  W=$(mktemp -d); chmod 777 "$W"; docker rm -fv "rec-$n" >/dev/null 2>&1; s=$(date +%s)
   # shellcheck disable=SC2086
   docker run --name "rec-$n" -d --cap-add SYS_PTRACE -v "$T:/.st:ro" -v "$W:/.out" ${port:+-p 127.0.0.1::$port} $opts \
     --entrypoint /.st/ld-linux-x86-64.so.2 "$img" --library-path /.st /.st/strace -f -tt -X raw -y -s 200 ${STRACE_OPTS:-} \
@@ -42,7 +42,7 @@ for n; do
     sleep 1
   done
   docker logs "rec-$n" >"$O/$n.out" 2>&1; cat "$W/http" >>"$O/$n.out" 2>/dev/null
-  [[ $end =~ exited\ with\ ([0-9]+) ]] && code=${BASH_REMATCH[1]} || code=$(docker inspect -f '{{if .State.Running}}-{{else}}{{.State.ExitCode}}{{end}}' "rec-$n"); docker rm -f "rec-$n" >/dev/null
+  [[ $end =~ exited\ with\ ([0-9]+) ]] && code=${BASH_REMATCH[1]} || code=$(docker inspect -f '{{if .State.Running}}-{{else}}{{.State.ExitCode}}{{end}}' "rec-$n"); docker rm -fv "rec-$n" >/dev/null
   # not grep -q: it ends at the first match, tr gets SIGPIPE, and with pipefail that is "not found"
   r=FAIL; tr -d '\r' <"$O/$n.out" | grep -E "$pat" >/dev/null && r=PASS
   gzip -9c "$W/t" >"$O/$n.trace.gz"; rm -rf "$W"
