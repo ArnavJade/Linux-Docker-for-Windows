@@ -20,7 +20,7 @@ Set-Location $root
 New-Item -ItemType Directory -Force .harness/logs | Out-Null
 
 # --- Toolchain -----------------------------------------------------------
-# rust-toolchain.toml selects stable-x86_64-pc-windows-gnu (no MSVC here) and the
+# rust-toolchain.toml selects x86_64-pc-windows-gnu (no MSVC here) and the
 # musl target for fixtures. raw-dylib is avoided via vendor/windows-link (HANDOFF.md).
 rustup show active-toolchain | Out-Null
 if ($Setup) { Write-Host 'setup ok'; exit 0 }

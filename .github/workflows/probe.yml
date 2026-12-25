@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: |
-          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal -c llvm-tools --target x86_64-unknown-linux-musl
+          rustup toolchain install
           cargo build --release -p cli-runner
       # the engine of 107251f (its gate had s3-postgres green), kept until 2027-01-01
       - uses: actions/download-artifact@v4

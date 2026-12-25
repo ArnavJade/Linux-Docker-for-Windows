@@ -46,7 +46,7 @@ arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch
 ## 3. Environment and toolchain (not obvious)
 
 - Windows 11 Pro, 8 cores. **No MSVC, Windows SDK, WSL, Docker, gcc or clang.** Rust with
-  `stable-x86_64-pc-windows-gnu` (`rust-toolchain.toml`).
+  `x86_64-pc-windows-gnu`, version pinned in `rust-toolchain.toml` only.
 - **No dependency with C code** (ring, aws-lc, zstd-sys, anything with `cc`), **none with
   raw-dylib**. Signs of raw-dylib: "error calling dlltool" in the build, or a crash at startup in an
   unknown module. `vendor/windows-link` replaces windows-link for this reason, and `schannel` is
@@ -63,7 +63,7 @@ arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch
 - **The machine above is out of use for now** (F121): its Sophos reported winlinux.exe as "Creds_4a (T1003.001)", credential dumping, on
   2026-12-24, and the local repository is gone. Do not run or copy the exe there until its administrators have allowed it. Work from
   a Linux machine instead: `scripts/dev/cross.sh build|clippy|test|fixtures` (comments in the file), Windows only in CI (`gate`, §10).
-  A new cloud container needs first: `apt-get install -y gcc-mingw-w64-x86-64 wine64`, `rustup target add --toolchain stable x86_64-pc-windows-gnu x86_64-unknown-linux-musl`, and a running `dockerd` for the fixtures.
+  A new cloud container needs first: `scripts/dev/cross.sh setup` and a running `dockerd` for the fixtures.
 - The release exe cannot be rebuilt while a winlinux or dockerd process runs (F63). `timeout` in Git
   Bash can leave processes behind (F19): stop only those you started.
 - 25 GB of commit in total: heavy images (elastic, wordpress, mongo) alone or with `sweep.sh -j 2`,
@@ -144,7 +144,7 @@ token → guest. Syscall: patched site → stub → `sys::dispatch` → result i
 
 ## 7. What remains
 
-Letters A to F are the issue numbers used in `docs/research/`. Details and designs for each line:
+Letters A to F are the issue numbers used in `docs/archive/research/`. Details and designs for each line:
 `docs/REMAINING.md`, section in brackets.
 
 **Tickets**

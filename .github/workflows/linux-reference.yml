@@ -9,14 +9,13 @@ jobs:
   fixtures:
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    env:
-      RUSTUP_TOOLCHAIN: stable   # rust-toolchain.toml pins the Windows one
     steps:
       - uses: actions/checkout@v4
       - name: Build fixtures
         shell: pwsh
         run: |
-          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+          $env:RUSTUP_TOOLCHAIN = (Select-String '^channel = "([0-9.]+)' rust-toolchain.toml).Matches[0].Groups[1].Value # that file names the Windows one
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --target x86_64-unknown-linux-musl
           ./scripts/dev/build-fixtures.ps1
       - name: Run on real Linux and record strace
         run: |

@@ -8,7 +8,7 @@ pick, read its section in `docs/REMAINING.md`. Look up only, never read whole:
 `docs/archive/original-design.md` (881 KB).
 
 Rules:
-- Toolchain is `stable-x86_64-pc-windows-gnu` (no MSVC). Never
+- Toolchain is `x86_64-pc-windows-gnu`, its version pinned in `rust-toolchain.toml` (no MSVC). Never
   add a dependency that uses raw-dylib or C code; see HANDOFF.md §3.
 - Tests go by level (`docs/PIPELINE.md` §3.1). On Linux: `scripts/dev/cross.sh clippy`, `test`, `fixtures NAME`. On
   Windows: `powershell -NoProfile -File scripts/ci/init.ps1` must print `ALL GREEN` (`-Stage N` adds the real images of stage N).

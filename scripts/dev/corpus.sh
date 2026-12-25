@@ -24,6 +24,6 @@ for i; do
 done | xargs -0 grep -lsaPm1 '\A\x7fELF\x02\x01' | xargs -d '\n' sha256sum | sort -u -k1,1 | cut -c67- | sed 's/^/Z:/' >"$D/list.txt"
 echo "$(wc -l <"$D/list.txt") different programs and libraries"
 [ -s "$D/list.txt" ] || exit 1
-export RUSTUP_TOOLCHAIN=stable WINLINUX_CORPUS="Z:$D/list.txt" CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER="$PWD/scripts/dev/cross.sh wine"
+export RUSTUP_TOOLCHAIN=$(sed -nE 's/^channel = "([0-9.]+)-.*/\1/p' rust-toolchain.toml) WINLINUX_CORPUS="Z:$D/list.txt" CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER="$PWD/scripts/dev/cross.sh wine"
 cargo test --release --target x86_64-pc-windows-gnu -p engine-cpu --test corpus -- --ignored --nocapture 2>&1 |
   grep -E '^(missed\??|torn|error|[0-9]+ system|test .*(ok|FAILED)$)'

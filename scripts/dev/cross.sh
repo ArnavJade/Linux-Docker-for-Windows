@@ -6,13 +6,16 @@
 #                                     private namespaces and other file locks, so many cannot pass there
 #   scripts/dev/cross.sh arm              do the arm64 fixtures compile? (rustup target add aarch64-unknown-linux-musl)
 #   scripts/dev/cross.sh fixtures [NAME]  the Linux fixtures on this kernel, in Docker: the reference
-# Needs rustup's stable toolchain, gcc-mingw-w64-x86-64, wine64, docker.
+# Needs gcc-mingw-w64-x86-64, wine64, a running dockerd, and Rust: `scripts/dev/cross.sh setup`.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-export RUSTUP_TOOLCHAIN=stable
+export RUSTUP_TOOLCHAIN=$(sed -nE 's/^channel = "([0-9.]+)-.*/\1/p' rust-toolchain.toml)
 T=x86_64-pc-windows-gnu
 cmd=${1:-build}; shift
 case $cmd in
+setup)
+  rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal -c clippy,rustfmt,llvm-tools --target $T --target x86_64-unknown-linux-musl
+  dpkg -s gcc-mingw-w64-x86-64 wine64 > /dev/null 2>&1 || apt-get install -y -qq gcc-mingw-w64-x86-64 wine64 ;;
 build) exec cargo build --release --target $T -p cli-runner -p docker-api -p containerd-shim "$@" ;;
 clippy)
   cargo clippy --workspace --all-targets --target $T "$@" -- -D warnings || exit 1

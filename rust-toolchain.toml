@@ -1,6 +1,9 @@
 # GNU host toolchain: this machine has no MSVC Build Tools / Windows SDK.
 # The gnu toolchain ships its own linker + MinGW import libs. See HANDOFF.md "Toolchain".
 [toolchain]
-channel = "stable-x86_64-pc-windows-gnu"
+# The one place that names the version: scripts/dev/cross.sh and the workflows read it here. A new one brings
+# new lints and other code: change it alone, in a commit of its own, with a full run.
+channel = "1.101.0-x86_64-pc-windows-gnu"
+profile = "minimal"
 components = ["clippy", "rustfmt", "llvm-tools"]
 targets = ["x86_64-unknown-linux-musl"]

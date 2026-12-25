@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          { rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target x86_64-unknown-linux-musl &&
+          { rustup toolchain install &&
             cargo build --release -p cli-runner -p containerd-shim; } 2>&1 | tee build.log ||
             { echo "::error title=build::$(tail -c 3000 build.log | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
       - name: containerd

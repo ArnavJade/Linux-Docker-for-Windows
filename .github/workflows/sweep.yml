@@ -33,7 +33,7 @@ jobs:
         run: bash scripts/ci/sweep-names.sh "${NAMES:-$MESSAGE}" > names.txt
       - name: Build
         run: |
-          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target x86_64-unknown-linux-musl
+          rustup toolchain install
           cargo build --release -p cli-runner
       - name: Sweep
         timeout-minutes: 25 # 12 images took 3; the report comes also after this
