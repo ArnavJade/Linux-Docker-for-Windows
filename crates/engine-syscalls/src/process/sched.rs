@@ -231,8 +231,16 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<u64> {
             }
             let s = slot(p, a[0])?.0;
             let policy: u32 = read_val(m, a[1] + 4)?;
-            check_policy(p, policy, read_val(m, a[1] + 20)?)?;
-            set_nice(p, s, read_val(m, a[1] + 16)?)?;
+            let prio: u32 = read_val(m, a[1] + 20)?;
+            // only this call can ask for SCHED_DEADLINE
+            if policy == 6 && prio == 0 && !p.cred.lock().unwrap().cap(CAP_SYS_NICE) {
+                return Err(EPERM);
+            }
+            check_policy(p, policy, prio)?;
+            // nice is for OTHER and BATCH; a refusal is EPERM here, EACCES from setpriority
+            if matches!(policy, 0 | 3) {
+                set_nice(p, s, read_val(m, a[1] + 16)?).map_err(|_| EPERM)?;
+            }
             s.store(s.load(SeqCst) & 0xff | policy << 8, SeqCst);
             0
         }
