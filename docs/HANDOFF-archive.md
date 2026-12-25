@@ -2642,3 +2642,25 @@ Three wrong ideas before it (exceptions of Windows on the guest's stack, `iretq`
 **D178** `IcmpSendEcho` gives nothing in the sandbox (restricted token, low integrity: the ICMP device refuses it). The supervisor asks (`ping` of broker.rs). Corrects D174.
 **F159** A forked child opened its pty again by name, while fork had already returned in the parent. sshd closes the slave right after fork, and for a moment nobody held it: the master saw a hang-up, sshd closed it, and the output of `ssh -tt` was lost. The child gets the handles of the section and of the event that says "open" now, as with pipes. Fixture `pty`.
 **F160** On the Windows runner `diverge.py` named errors after Python's table, which has other numbers there (61 is not ENODATA): reports listed calls that ended the same. The table is in the script now.
+* **D179** Sparse files (`engine-vfs/sparse.rs`): a file gets NTFS holes only where that saves space
+  (ftruncate or a write 64 KiB or more behind its end, PUNCH_HOLE); st_blocks, SEEK_DATA and SEEK_HOLE
+  tell of them. What a program writes into a hole through a mapping is unknown to Windows until the page
+  is written back, so such a file is marked (NOT_CONTENT_INDEXED) and counts as all data from then on.
+  Size limits still count holes. NTFS gives the first unit of an empty file space with its first bytes,
+  wherever those are: SEEK_DATA then says 0, as it may.
+* **D180** The error queue of UDP sockets (`errqueue.rs`: IP_RECVERR, MSG_ERRQUEUE) knows only "port
+  unreachable": Winsock names no other ICMP message. `/proc/net/{snmp,sockstat,unix,arp,...}` and what
+  sysfs says of interfaces are in `procnet.rs`; ss gets the inode numbers of other processes' sockets
+  through `procask.rs`.
+* **D181** The vsyscall page (glibc before 2.14, static Go of old): nothing is mapped there; the exception
+  handler answers a call of its three addresses, and `/proc/self/maps` has the line, by which glibc 2.12
+  decides (CentOS 5).
+* **F161** Free Pascal pads functions with zeroes; decoded, `00 00` swallowed the `push rbp` behind it, so
+  `judge.rs` took the code around `syscall` for a table and left it: the call went to Windows' own kernel
+  and gave 0xC0000005 for `fork`. Zeroes behind a ret or jmp are now padding up to a multiple of 16
+  (`plan.rs` `sweep`). The corpus check found 90 more calls in 2712 files and no new error.
+* **F162** QEMU's user mode reads `err` of the ucontext (bit 1: a write) and `trapno` to tell a write to
+  code that it has translated from a real fault. Ours was always 0. Now trapno, err and cr2 are those of
+  the processor (fixture `sigerrs`).
+* **F163** Aerospike wants 15000 file descriptors; Docker gives 1024 by default since version 29, and so do we:
+  the test sets `ulimit -n`, as its users do. It also reads `/sys/.../cpuN/node0/cpuN`: links added.

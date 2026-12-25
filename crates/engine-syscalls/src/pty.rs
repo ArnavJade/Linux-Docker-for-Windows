@@ -380,8 +380,7 @@ impl Pty {
         unsafe {
             let v = MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, SIZE);
             let mtx = CreateMutexW(std::ptr::null(), 0, mn.as_ptr());
-            let token =
-                token.unwrap_or_else(|| CreateEventW(std::ptr::null(), 1, 0, tn.as_ptr()));
+            let token = token.unwrap_or_else(|| CreateEventW(std::ptr::null(), 1, 0, tn.as_ptr()));
             let ev = [0, 1, 2, 3].map(|i| {
                 let en = name(host, n, &format!("-e{i}"));
                 CreateEventW(std::ptr::null(), 1, 0, en.as_ptr())

@@ -209,7 +209,9 @@ mod tests {
             let ask = |at, size, hole| {
                 let r = |at: u64| {
                     let r = parts.iter().filter(|r| r.end > at && r.start < size);
-                    Ok(r.map(|r| r.start.max(at)..r.end.min(size)).take(many).collect())
+                    Ok(r.map(|r| r.start.max(at)..r.end.min(size))
+                        .take(many)
+                        .collect())
                 };
                 next(at, size, hole, r).unwrap()
             };

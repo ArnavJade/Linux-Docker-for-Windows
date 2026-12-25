@@ -64,7 +64,7 @@ fn in_teb(i: &Instruction) -> bool {
 }
 
 /// Code does not simply go on behind it.
-fn ends(i: &Instruction) -> bool {
+pub(crate) fn ends(i: &Instruction) -> bool {
     use FlowControl::*;
     let f = i.flow_control();
     matches!(

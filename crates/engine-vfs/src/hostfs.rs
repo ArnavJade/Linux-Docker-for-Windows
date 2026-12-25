@@ -261,7 +261,11 @@ fn node(p: &Path, md: &Metadata) -> Node {
         inode: Inode {
             mode: if dir { S_IFDIR } else { S_IFREG } | if ro && !dir { 0o555 } else { 0o777 },
             size: md.len(),
-            holes: if dir { 0 } else { sparse::holes(md, || std::fs::File::open(p)) },
+            holes: if dir {
+                0
+            } else {
+                sparse::holes(md, || std::fs::File::open(p))
+            },
             mtime,
             mtime_nsec,
             atime,

@@ -862,6 +862,25 @@ impl Process {
         u[2] = ass;
         u[3] = (if on_alt { SS_ONSTACK } else { aflags }) as u32 as u64;
         u[4] = asz;
+        // trapno, err and cr2, as the processor gives them: QEMU looks there whether it was a write
+        let (trap, err, cr2) = match (info.signo, info.code) {
+            _ if info.code <= 0 || info.pid != 0 => (0, 0, 0),
+            (11, SI_KERNEL) => (13, 0, 0),
+            (7 | 11, code) => {
+                let access = match ctx.fault_access {
+                    1 => 2,
+                    8 => 16,
+                    _ => 0,
+                };
+                // bit 0: there is a page, but not for this
+                let there = code == 2 && m.vma_at(info.addr).is_some_and(|v| v.1.prot != 0);
+                (14, 4 | access | there as u64, info.addr)
+            }
+            (8, code) => (if code == 1 { 0 } else { 19 }, 0, 0),
+            (4, _) => (6, 0, 0),
+            (5, code) => (if code == 2 { 1 } else { 3 }, 0, 0),
+            _ => (0, 0, 0),
+        };
         let mc = [
             r.r8,
             r.r9,
@@ -882,10 +901,10 @@ impl Process {
             r.rip,
             r.rflags,
             0x2b_0000_0000_0033, // cs=0x33, gs=0, fs=0, ss=0x2b
-            0,
-            if info.addr != 0 { 14 } else { 0 }, // trapno (#PF) for faults
+            err,
+            trap,
             mask(),
-            info.addr, // cr2
+            cr2,
             fpstate,
             engine_cpu::cpu::scratch_get(), // __reserved1[0]: fs: stub scratch slot (D56)
         ];

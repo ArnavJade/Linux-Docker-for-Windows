@@ -1,8 +1,8 @@
 // Signal edge cases: the core-dump bit of the wait status, SA_RESETHAND keeps the flags,
 // a handler frame that cannot be written turns into SIGSEGV, argument checks of
 // sigaltstack / rt_sigaction / rt_sigprocmask / pidfd_send_signal / rt_sigqueueinfo,
-// and the payload and sender uid of a queued signal. Prints "sigerrs OK".
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
+// the payload and sender uid of a queued signal, and trapno, err and cr2 of a fault. Prints "sigerrs OK".
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
 
 #[repr(C)]
 struct SigAction {
@@ -152,6 +152,49 @@ fn unwritable_stack() {
     assert_eq!(st, 0);
 }
 
+static SEEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Notes trapno, err and cr2 (QEMU looks there whether it was a write) and lets it go on.
+extern "C" fn on_fault(sig: i32, _: *const u8, uc: *mut u64) {
+    // SAFETY: the kernel's ucontext; uc_mcontext begins at its 6th word. mprotect of a page that
+    // `fault_words` has mapped.
+    unsafe {
+        let mc = uc.add(5);
+        for (s, k) in SEEN.iter().zip([20, 19, 22]) {
+            s.store(*mc.add(k), SeqCst);
+        }
+        match sig {
+            8 => *mc.add(16) += 2, // behind `div ecx`
+            _ => assert_eq!(syscall(10, SEEN[2].load(SeqCst) & !4095, 4096, if *mc.add(19) & 16 != 0 { 5 } else { 3 }), 0),
+        }
+    }
+}
+
+fn fault_words() {
+    set(11, on_fault as *const () as usize, SA_SIGINFO);
+    set(8, on_fault as *const () as usize, SA_SIGINFO);
+    let seen = || [0, 1, 2].map(|k| SEEN[k].load(SeqCst));
+    // SAFETY: one fresh page; every fault on it is repaired by `on_fault`, as is the division.
+    unsafe {
+        let p = mmap(0, 4096, 3, 0x22, -1, 0);
+        let at = p as u64;
+        p.write_volatile(0xC3); // ret
+        for (prot, write, err) in [(1i64, true, 7), (0, true, 6), (0, false, 4)] {
+            assert_eq!(syscall(10, p, 4096i64, prot), 0);
+            if write { p.add(8).write_volatile(1) } else { _ = p.add(8).read_volatile() }
+            assert_eq!(seen(), [14, err, at + 8]);
+        }
+        assert_eq!(syscall(10, p, 4096i64, 1i64), 0);
+        std::mem::transmute::<*mut u8, extern "C" fn()>(p)();
+        assert_eq!(seen(), [14, 0x15, at]);
+        std::arch::asm!("xor edx, edx", "mov eax, 1", "xor ecx, ecx", "div ecx",
+            out("eax") _, out("edx") _, out("ecx") _);
+        assert_eq!(seen()[..2], [0, 0]);
+    }
+    set(11, 0, 0);
+    set(8, 0, 0);
+}
+
 fn argument_checks() {
     let stack = vec![0u8; 16384];
     let at = stack.as_ptr() as u64;
@@ -226,6 +269,7 @@ fn main() {
     resethand();
     unwritable_stack();
     argument_checks();
+    fault_words();
     queued();
     println!("sigerrs OK");
 }

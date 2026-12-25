@@ -805,7 +805,8 @@ pub fn maps(mem: &mem::GuestMemory, smaps: bool) -> String {
         }
     }
     if !smaps && !engine_cpu::a64::active() {
-        out += "ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]\n";
+        out +=
+            "ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]\n";
     }
     out
 }

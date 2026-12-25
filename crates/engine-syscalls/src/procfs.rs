@@ -491,10 +491,31 @@ pub fn sysfs(rest: &[&[u8]]) -> Option<VNode> {
             }
         }
     }
+    let node_of = |c: usize| format!("{cpu}/cpu{c}/node0");
+    let cpu_of = |c: usize| format!("{node}/node0/cpu{c}");
+    for c in all {
+        if key == node_of(c) {
+            return Some(VNode::Symlink(b"../../node/node0".to_vec()));
+        }
+        if key == cpu_of(c) {
+            return Some(VNode::Symlink(format!("../../cpu/cpu{c}").into_bytes()));
+        }
+    }
     if let Some((_, v)) = f.iter().find(|(k, _)| *k == key) {
         return Some(VNode::File(v.clone().into_bytes()));
     }
-    listing(&key, f.iter().map(|(k, _)| k.as_str()))
+    let mut found = listing(&key, f.iter().map(|(k, _)| k.as_str()));
+    if let Some(VNode::Dir(names)) = &mut found {
+        if key == format!("{node}/node0") {
+            names.extend((0..n).map(|c| (format!("cpu{c}").into_bytes(), 10)));
+        } else if key
+            .strip_prefix(&format!("{cpu}/cpu"))
+            .is_some_and(|k| k.parse::<u32>().is_ok())
+        {
+            names.push((b"node0".to_vec(), 10));
+        }
+    }
+    found
 }
 
 /// What there is of huge pages of each size: none.
@@ -996,6 +1017,23 @@ mod tests {
             })
             .collect();
         assert!(gone.is_empty(), "missing: {gone:#?}");
+    }
+
+    #[test]
+    fn cpus_and_their_node_are_linked() {
+        let f = |p: &str| sysfs(&p.split('/').map(str::as_bytes).collect::<Vec<_>>());
+        let to = |p: &str| match f(p) {
+            Some(VNode::Symlink(t)) => String::from_utf8(t).unwrap(),
+            _ => panic!("{p}"),
+        };
+        assert_eq!(to("devices/system/cpu/cpu0/node0"), "../../node/node0");
+        assert_eq!(to("devices/system/node/node0/cpu0"), "../../cpu/cpu0");
+        for (dir, name) in [("cpu/cpu0", "node0"), ("node/node0", "cpu0")] {
+            let Some(VNode::Dir(l)) = f(&format!("devices/system/{dir}")) else {
+                panic!("{dir}")
+            };
+            assert!(l.contains(&(name.into(), 10)), "{dir}");
+        }
     }
 
     #[test]

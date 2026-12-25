@@ -27,6 +27,9 @@ fn system_calls_are_patched_as_they_should() {
     let (mut all, mut missed, mut torn, mut patched) = (0, 0, 0, 0);
     for path in std::fs::read_to_string(list).unwrap().lines() {
         let Ok(b) = std::fs::read(path) else { continue };
+        if b.get(16) == Some(&1) {
+            continue; // an object file: nobody runs it before it is linked
+        }
         let read = |at: u64, out: &mut [u8]| {
             let from = b.get(at as usize..).and_then(|d| d.get(..out.len()));
             from.map(|d| out.copy_from_slice(d)).is_some()

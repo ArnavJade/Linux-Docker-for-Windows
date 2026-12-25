@@ -114,7 +114,14 @@ fn gaps(path: &str) {
     assert!((24..=2048).contains(&n), "{n} blocks");
     let mut at = 0;
     for k in 1..4 {
-        assert_eq!(seek(&f, at as i64, DATA), Ok(k * 64 * M));
+        let mut data = seek(&f, at as i64, DATA).unwrap();
+        if (k, data) == (1, 0) {
+            // NTFS gives the start of an empty file space when it gets its first bytes
+            let hole = seek(&f, 0, HOLE).unwrap();
+            assert!((1..=UNIT).contains(&hole), "{hole:#x}");
+            data = seek(&f, hole as i64, DATA).unwrap();
+        }
+        assert_eq!(data, k * 64 * M);
         assert!(zeros(&f, at, 4096) && bytes(&f, k * 64 * M, 4) == b"data");
         at = seek(&f, (k * 64 * M) as i64, HOLE).unwrap();
         assert!((k * 64 * M + 4..=k * 64 * M + UNIT).contains(&at), "{at:#x}");
