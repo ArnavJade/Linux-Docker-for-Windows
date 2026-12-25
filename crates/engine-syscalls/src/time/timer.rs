@@ -4,8 +4,12 @@
 //! shortcut: ITIMER_VIRTUAL/ITIMER_PROF count wall time, not CPU time, and
 //! SIGEV_THREAD_ID timers raise a process-directed signal; fine for musl/glibc
 //! SIGEV_THREAD helpers (they sigwait), upgrade if a runtime needs the tid.
+use crate::clock::{read_ts, ts};
+use crate::guest::write_val;
 use crate::signal::SigInfo;
-use crate::{Process, R};
+use crate::sys::ok;
+use crate::{Flow, Process, R};
+use engine_abi::Timeval;
 use engine_abi::errno::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -420,6 +424,26 @@ impl TimerFd {
             crate::waiter::sleep(&[], next);
         }
     }
+}
+
+pub(crate) fn read_itimerspec(p: &Process, addr: u64) -> R<(Duration, Duration)> {
+    Ok((read_ts(p, addr + 16)?, read_ts(p, addr)?))
+}
+
+/// struct itimerspec {interval, value}
+pub(crate) fn write_itimerspec(p: &Process, addr: u64, (v, iv): crate::timer::Setting) -> R<Flow> {
+    write_val(&p.mem, addr, &[ts(iv), ts(v)])?;
+    ok(0)
+}
+
+/// struct itimerval {interval, value} (timevals; usecs rounded up like Linux)
+pub(crate) fn write_itimerval(p: &Process, addr: u64, (v, iv): crate::timer::Setting) -> R<Flow> {
+    let tv = |d: Duration| Timeval {
+        tv_sec: d.as_secs() as i64,
+        tv_usec: d.subsec_nanos().div_ceil(1000) as i64,
+    };
+    write_val(&p.mem, addr, &[tv(iv), tv(v)])?;
+    ok(0)
 }
 
 #[cfg(test)]

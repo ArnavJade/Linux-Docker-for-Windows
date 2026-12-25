@@ -1,17 +1,22 @@
 //! Syscall dispatcher (x86-64 numbers): what static/dynamic musl and glibc programs
 //! need to start, do file I/O, fork/exec/wait and use pipes. Threads (CLONE_THREAD),
 //! sockets, epoll and signal delivery are later tickets and return ENOSYS for now.
-use crate::guest::{self, cstr, fill, path as gpath, read_val, slice, slice_mut, write, write_val};
-use crate::memory;
+use crate::clock::{SETTABLE, interruptible_sleep, now, read_ts, ts, wake_alarm};
+use crate::guest::{cstr, fill, path as gpath, read_val, slice, slice_mut, write, write_val};
 use crate::perm::{MAY_EXEC, MAY_WRITE};
+use crate::timer::{read_itimerspec, write_itimerspec, write_itimerval};
 use crate::vfs::{
     Dev, FdEntry, FileKind, OpenFile, Target, VNode, getrandom, join, stat_to_statx, virt_stat,
 };
 use crate::waiter::WaitSet;
-use crate::{CAP_LAST, CAP_SETPCAP, Flow, Process, R, SEC_KEEP_CAPS, SEC_NO_AMBIENT_RAISE};
+use crate::{
+    CAP_LAST, CAP_SETPCAP, Flow, Process, R, SEC_KEEP_CAPS, SEC_NO_AMBIENT_RAISE, guest, memory,
+};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
-use engine_abi::*;
+use engine_abi::{
+    DIRENT64_NAME_OFFSET, KSigaction, Stat, Sysinfo, Termios, Timespec, Timeval, Utsname, Winsize,
+};
 use engine_cpu::ThreadCtx;
 use engine_vfs::inode::{Data, Inode};
 use std::sync::Arc;
@@ -19,8 +24,9 @@ use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
-/// The seconds that the clock can be set to: what fits in nanoseconds, less 30 years.
-const SETTABLE: std::ops::Range<i64> = 0..i64::MAX / 1_000_000_000 - 30 * 365 * 24 * 3600;
+// what other files call as crate::sys::NAME
+pub(crate) use crate::clock::clock_time;
+
 const UTIME_NOW: i64 = 0x3fff_ffff;
 const UTIME_OMIT: i64 = 0x3fff_fffe;
 
@@ -78,27 +84,8 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
     }
 }
 
-fn ok(v: impl TryInto<u64>) -> R<Flow> {
+pub(crate) fn ok(v: impl TryInto<u64>) -> R<Flow> {
     Ok(Flow::Ret(v.try_into().unwrap_or(0)))
-}
-
-fn now() -> Duration {
-    Duration::from_nanos(engine_cpu::vdso::realtime())
-}
-
-fn ts(d: Duration) -> Timespec {
-    Timespec {
-        tv_sec: d.as_secs() as i64,
-        tv_nsec: d.subsec_nanos() as i64,
-    }
-}
-
-fn read_ts(p: &Process, addr: u64) -> R<Duration> {
-    let t: Timespec = read_val(&p.mem, addr)?;
-    if t.tv_sec < 0 || !(0..1_000_000_000).contains(&t.tv_nsec) {
-        return Err(EINVAL);
-    }
-    Ok(Duration::new(t.tv_sec as u64, t.tv_nsec as u32))
 }
 
 impl Process {
@@ -1248,44 +1235,6 @@ impl Process {
     }
 }
 
-/// nanosleep that returns EINTR (writing the remaining time to `rem`) on a signal.
-fn interruptible_sleep(p: &Process, d: Duration, rem: u64) -> R<Flow> {
-    let end = crate::signal::deadline(Some(d));
-    loop {
-        let now = std::time::Instant::now();
-        if end.is_some_and(|e| now >= e) {
-            return ok(0);
-        }
-        if p.signal_pending() {
-            if rem != 0 {
-                write_val(&p.mem, rem, &ts(end.map_or(d, |e| e - now)))?;
-            }
-            return Err(EINTR);
-        }
-        crate::waiter::sleep(&[], end);
-    }
-}
-
-fn read_itimerspec(p: &Process, addr: u64) -> R<(Duration, Duration)> {
-    Ok((read_ts(p, addr + 16)?, read_ts(p, addr)?))
-}
-
-/// struct itimerspec {interval, value}
-fn write_itimerspec(p: &Process, addr: u64, (v, iv): crate::timer::Setting) -> R<Flow> {
-    write_val(&p.mem, addr, &[ts(iv), ts(v)])?;
-    ok(0)
-}
-
-/// struct itimerval {interval, value} (timevals; usecs rounded up like Linux)
-fn write_itimerval(p: &Process, addr: u64, (v, iv): crate::timer::Setting) -> R<Flow> {
-    let tv = |d: Duration| Timeval {
-        tv_sec: d.as_secs() as i64,
-        tv_usec: d.subsec_nanos().div_ceil(1000) as i64,
-    };
-    write_val(&p.mem, addr, &[tv(iv), tv(v)])?;
-    ok(0)
-}
-
 pub(crate) fn console_size() -> (u16, u16) {
     use windows_sys::Win32::System::Console::*;
     let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
@@ -1296,47 +1245,6 @@ pub(crate) fn console_size() -> (u16, u16) {
     }
     let w = &info.srWindow;
     ((w.Bottom - w.Top + 1) as u16, (w.Right - w.Left + 1) as u16)
-}
-
-/// prlimit64/getrlimit/setrlimit on this process; `pid` 0 = self.
-/// clock_gettime of clock `id`.
-/// The _ALARM clocks wake a suspended machine, which takes CAP_WAKE_ALARM.
-fn wake_alarm(p: &Process, clock: u32) -> R<()> {
-    if matches!(clock, 8 | 9) && !p.cred.lock().unwrap().cap(crate::perm::CAP_WAKE_ALARM) {
-        return Err(EPERM);
-    }
-    Ok(())
-}
-
-pub(crate) fn clock_time(p: &Process, id: u32) -> R<std::time::Duration> {
-    Ok(match id {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE | 8 | 11 => now(), // _ALARM, TAI
-        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME | 9 => {
-            crate::timer::mono()
-        }
-        CLOCK_PROCESS_CPUTIME_ID => crate::rusage::cpu_time(None),
-        CLOCK_THREAD_CPUTIME_ID => {
-            // SAFETY: pseudo-handle of this thread.
-            let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() };
-            crate::rusage::cpu_time(Some(me))
-        }
-        // pthread_getcpuclockid, clock_getcpuclockid: ~id << 3 | (4 = thread) | kind
-        id if (id as i32) < 0 && id & 3 != 3 => {
-            let who = !(id as i32 >> 3) as u32;
-            if id & 4 == 0 {
-                // shortcut: of this process only
-                if who != 0 && who != p.pid {
-                    return Err(EINVAL);
-                }
-                crate::rusage::cpu_time(None)
-            } else {
-                let who = if who == 0 { crate::current_tid() } else { who };
-                let g = p.gthreads.lock().unwrap();
-                crate::rusage::cpu_time(Some(g.get(&who).ok_or(EINVAL)?.handle as _))
-            }
-        }
-        _ => return Err(EINVAL),
-    })
 }
 
 /// Sets one of this process's limits, for itself or for another that may.

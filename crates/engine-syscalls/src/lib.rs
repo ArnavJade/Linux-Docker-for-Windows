@@ -7,6 +7,8 @@ pub mod arm64;
 pub mod bridge;
 #[path = "proc/cgroup.rs"]
 pub mod cgroup;
+#[path = "time/clock.rs"]
+mod clock;
 #[path = "process/cred.rs"]
 mod cred;
 #[path = "net/dest.rs"]
