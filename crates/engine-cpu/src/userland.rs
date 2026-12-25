@@ -32,9 +32,11 @@ fn constants(code: &[u8]) -> Vec<usize> {
         .collect()
 }
 
-/// Gives code of a program for Windows, which has not run yet, another place for its page.
+/// Gives code of a program for Windows, which has not run yet, another place for its page, and
+/// keeps our stubs out of the memory that such programs divide up.
 /// The memory must be writable.
 pub fn move_page(mem: &GuestMemory, start: u64, len: u64) {
+    mem.keep_out();
     // SAFETY: the caller has mapped it for writing, and nobody runs it yet.
     let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len as usize) };
     let all = constants(code);

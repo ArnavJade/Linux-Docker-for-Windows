@@ -196,6 +196,8 @@ struct Inner {
     cuts: BTreeSet<u64>,
     /// mlockall(MCL_FUTURE)
     lock_new: bool,
+    /// `map_near` keeps away from what is near, see `keep_out`.
+    keep_out: bool,
     /// Pages of code that the program writes itself: how often they changed (`jit.rs`).
     flips: BTreeMap<u64, u16>,
     /// Parts of large accessible private mappings that nobody has touched yet: start -> end.
@@ -208,6 +210,8 @@ struct Inner {
 /// be such memory, nor Go's 64 MiB arenas, in which its small stacks are.
 const LAZY: u64 = 128 << 20;
 const TOUCH: u64 = 4 << 20;
+/// What a jump with 32 bits reaches from anywhere in it.
+const WINDOW: u64 = 1 << 31;
 /// There was no memory for a page that was touched: the container is at its limit, or
 /// Windows has no more. Linux's OOM killer would end the process, and so does `Process`.
 pub static STARVED: AtomicBool = AtomicBool::new(false);
@@ -805,6 +809,7 @@ impl GuestMemory {
                 views: BTreeMap::new(),
                 cuts: BTreeSet::new(),
                 lock_new: false,
+                keep_out: false,
                 flips: BTreeMap::new(),
                 untouched: BTreeMap::new(),
             }),
@@ -1071,6 +1076,8 @@ impl GuestMemory {
 
     /// Maps `len` bytes as close as possible to [lo, hi) (within ~1 GiB), e.g. for
     /// syscall stubs that must be reachable with a rel32 jump.
+    ///
+    /// After `keep_out` at the top of the 2 GiB window that `lo` is in, if there is room.
     pub fn map_near(&self, lo: u64, hi: u64, len: u64, prot: u32, name: &str) -> Result<u64, i32> {
         let len = page_up(len);
         let up = (hi + GRAN - 1) & !(GRAN - 1);
@@ -1079,6 +1086,16 @@ impl GuestMemory {
         // right above the break made brk growth fail (F48).
         let heap = self.brk_state().0;
         let in_heap = |c: u64| heap != 0 && c < heap + BRK_MAX && c + len > heap;
+        if self.inner.lock().unwrap().keep_out {
+            let top = (lo | (WINDOW - 1)) + 1;
+            let mut at = top.saturating_sub(len) & !(GRAN - 1);
+            while at >= up {
+                if let Ok(a) = self.map(at, len, prot, false, true, name) {
+                    return Ok(a);
+                }
+                at -= GRAN;
+            }
+        }
         for i in 0..(1u64 << 14) {
             for cand in [up.wrapping_add(i * GRAN), down.wrapping_sub(i * GRAN)] {
                 if cand == 0 || cand.saturating_add(len) >= (1 << 47) || in_heap(cand) {
@@ -1106,7 +1123,7 @@ impl GuestMemory {
     /// exec: unmaps everything, sealed or not.
     pub fn clear(&self) {
         let mut m = self.inner.lock().unwrap();
-        m.lock_new = false;
+        (m.lock_new, m.keep_out) = (false, false);
         (m.brk_base, m.brk_cur) = (0, 0); // `map_near` keeps away from the heap
         let _ = m.unmap(0, 1 << 47);
     }
@@ -1163,6 +1180,13 @@ impl GuestMemory {
         let (&s, v) = m.vmas.range(..=addr).next_back()?;
         let anon = addr < v.end && !v.shared && v.name.is_empty();
         anon.then(|| m.anon_program(s, is_windows_program))?
+    }
+
+    /// The program divides up its memory by itself (a kernel of Windows as a library, in SQL
+    /// Server): it maps with MAP_FIXED where it knows of nothing, also over our stubs behind a
+    /// DLL. It gives each of its processes 2 GiB, which it fills from the bottom.
+    pub fn keep_out(&self) {
+        self.inner.lock().unwrap().keep_out = true;
     }
 
     /// The highest 64 KiB in `r` that Windows does not use: those taken before if there are any,

@@ -110,3 +110,4 @@ waiter::tests::timers_and_wakes_are_exact
 window::tests::memory_arrives
 window::tests::rounds_fit_and_cover
 plan::tests::a_short_site_behind_a_window
+stubs_keep_out_of_memory_that_the_program_divides_up

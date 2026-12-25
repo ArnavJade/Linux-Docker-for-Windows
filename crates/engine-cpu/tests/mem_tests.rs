@@ -410,6 +410,25 @@ fn reserve_early_reports_a_taken_range() {
 }
 
 #[test]
+fn stubs_keep_out_of_memory_that_the_program_divides_up() {
+    let m = mem();
+    let rw = PROT_READ | PROT_WRITE;
+    let at = (3..60u64).map(|i| (i << 32) + 0x4_0000);
+    let at = (at.into_iter())
+        .find(|&at| m.map(at, 0x3000, rw, false, true, "").is_ok())
+        .unwrap();
+    let near = |len| m.map_near(at, at + 0x3000, len, rw, "[syscall stubs]");
+    assert!(near(0x2000).unwrap() < at + (1 << 24));
+    m.keep_out();
+    let (a, b) = (near(0x2000).unwrap(), near(0x2_0000).unwrap());
+    let top = (at & !0x7fff_ffff) + 0x8000_0000;
+    assert!(
+        b < a && b > top - (64 << 20) && a < top,
+        "{at:x} {a:x} {b:x}"
+    );
+}
+
+#[test]
 fn patched_code_is_shared() {
     use engine_cpu::prepared::{Extra, Key, SHELF, Shelf};
     use windows_sys::Win32::Foundation::*;
