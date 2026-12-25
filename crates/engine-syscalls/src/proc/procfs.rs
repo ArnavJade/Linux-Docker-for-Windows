@@ -1002,7 +1002,7 @@ mod tests {
     /// fs/aio-nr). Lines with a `-` are of what we know to be missing.
     #[test]
     fn what_images_open() {
-        let list = include_str!("../../../tests/kernel-files.txt");
+        let list = include_str!("../../../../tests/kernel-files.txt");
         let lines = list.lines().filter(|l| !l.starts_with(['#', '-']));
         let gone: Vec<&str> = lines
             .filter(|path| {

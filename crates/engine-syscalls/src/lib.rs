@@ -1,66 +1,120 @@
 //! Linux syscall personality on top of engine-cpu (execution) and engine-vfs (rootfs).
 //! One `Process` = one container init process (fork/threads arrive in S3).
+#[path = "fs/aio.rs"]
 pub mod aio;
 pub mod arm64;
+#[path = "net/bridge.rs"]
 pub mod bridge;
+#[path = "proc/cgroup.rs"]
 pub mod cgroup;
+#[path = "process/cred.rs"]
 mod cred;
+#[path = "net/dest.rs"]
 mod dest;
+#[path = "net/errqueue.rs"]
 mod errqueue;
+#[path = "fs/eventfd.rs"]
 mod eventfd;
+#[path = "fs/events.rs"]
 pub mod events;
+#[path = "fs/files.rs"]
 mod files;
+#[path = "process/fork.rs"]
 pub mod fork;
+#[path = "fs/fpos.rs"]
 pub mod fpos;
+#[path = "ipc/futex.rs"]
 pub mod futex;
+#[path = "ipc/futex_shared.rs"]
 pub mod futex_shared;
 pub mod guest;
+#[path = "net/icmp.rs"]
 pub mod icmp;
+#[path = "fs/inotify.rs"]
 pub mod inotify;
+#[path = "fs/locks.rs"]
 pub mod locks;
+#[path = "fs/memfd.rs"]
 mod memfd;
 pub mod memory;
+#[path = "fs/moves.rs"]
 mod moves;
+#[path = "ipc/mqueue.rs"]
 pub mod mqueue;
 pub mod net;
+#[path = "net/netlink.rs"]
 pub mod netlink;
+#[path = "fs/perm.rs"]
 pub mod perm;
+#[path = "process/pidfd.rs"]
 pub mod pidfd;
+#[path = "ipc/pipe.rs"]
 pub mod pipe;
+#[path = "net/ports.rs"]
 pub mod ports;
+#[path = "proc/procask.rs"]
 mod procask;
+#[path = "process/procctl.rs"]
 pub mod procctl;
+#[path = "proc/procfs.rs"]
 pub mod procfs;
+#[path = "proc/procnet.rs"]
 mod procnet;
+#[path = "proc/procself.rs"]
 pub mod procself;
+#[path = "process/proctab.rs"]
 pub mod proctab;
+#[path = "process/ptrace.rs"]
 pub mod ptrace;
+#[path = "fs/pty.rs"]
 pub mod pty;
+#[path = "fs/relay.rs"]
 pub mod relay;
+#[path = "ipc/ring.rs"]
 pub mod ring;
+#[path = "process/rlimit.rs"]
 pub mod rlimit;
+#[path = "process/rusage.rs"]
 pub mod rusage;
+#[path = "process/sched.rs"]
 mod sched;
+#[path = "process/seccomp.rs"]
 pub mod seccomp;
+#[path = "process/seccomp_profile.rs"]
 pub mod seccomp_profile;
+#[path = "memory/shm.rs"]
 pub mod shm;
+#[path = "signal/sigbox.rs"]
 pub mod sigbox;
 pub mod signal;
+#[path = "signal/sigsend.rs"]
 pub mod sigsend;
+#[path = "net/sockopt.rs"]
 mod sockopt;
+#[path = "fs/splice.rs"]
 pub mod splice;
 mod strace;
 pub mod sys;
+#[path = "ipc/sysvipc.rs"]
 pub mod sysvipc;
+#[path = "ipc/sysvshm.rs"]
 pub mod sysvshm;
+#[path = "net/tcp.rs"]
 mod tcp;
+#[path = "time/timer.rs"]
 pub mod timer;
+#[path = "fs/tty.rs"]
 pub mod tty;
+#[path = "net/udp.rs"]
 mod udp;
+#[path = "net/unix.rs"]
 pub mod unix;
+#[path = "fs/vfs.rs"]
 pub mod vfs;
 pub mod waiter;
+#[path = "process/window.rs"]
 mod window;
+#[path = "fs/xattr.rs"]
 mod xattr;
 
 use engine_abi::KSigaction;
