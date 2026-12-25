@@ -94,6 +94,9 @@ fixture source and build flags, or image digest and command, or the LTP Dockerfi
 
 ### 3.3 No fix without a cause card
 
+Research comes first: the code and its callers, our own documents, the stored Linux results, and where behaviour of Linux or Windows matters the man pages,
+the kernel's or Microsoft's documentation, or how gVisor and Wine solve it (read only, no code is copied). Name the sources. If that does not settle the cause, measure.
+
 Before code changes, the agent writes five lines, which go into the commit message:
 
 1. **Cause:** the call, what Linux answers, what we answer. "It crashes" is not a cause.
