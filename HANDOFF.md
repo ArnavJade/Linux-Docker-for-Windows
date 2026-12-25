@@ -11,7 +11,7 @@
 > | dockerd, containerd | `docs/docker-api.md`, `docs/containerd.md` |
 > | Original design (881 KB) | `docs/archive/original-design.md`: grep, never read it whole |
 >
-> **Under 120 lines.** Change it in place; decisions (next: D191), findings (next: F185) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
+> **Under 120 lines.** Change it in place; decisions (next: D191), findings (next: F186) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
 
 ## 1. Goal
 
@@ -22,8 +22,8 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 ## 2. State
 
 - `main` holds steps 1 to 4 of the pipeline; its last full run (`a4668cb`, 2026-12-25 18:48 UTC) is green: gate (157 steps), containerd, dockerd, 20 images, LTP **918** of the 967 tests that pass on Linux.
-  The next full run is due from 2026-12-26 18:27 UTC. It is what the work branch `claude/gracious-cray-cde6gv` waits for: F170 and F173 to F183, green there at level 1
-  (`60baf95`: gate and 20 images). Then merge it into `main`.
+  The next full run is due from 2026-12-26 18:27 UTC. It is what the work branch `claude/gracious-cray-cde6gv` waits for: F170, F173 to F183 and F185, green there at level 1
+  (`5cbe4d9`: gate and 20 images). To do: `gh api -X POST repos/arnavjade/linux-docker-for-windows/actions/workflows/ci.yml/dispatches -f ref=claude/gracious-cray-cde6gv -f 'inputs[level]=2'`; if green, merge into `main` with `[skip ci]`.
 - Images: count them in `tests/status.tsv`. gVisor: 11,090 cases passed at `6de103a`, 859 failed; not run since. A pass from before `34d314a` (memory layout, D172) says little about the present engine.
 - Branches: work happens on one `claude/...` branch and goes into `main`. `s12`, `s14`, `wip/*` and the older `claude/*` branches hold nothing that `main` lacks.
 
@@ -85,7 +85,7 @@ Two builds with different layouts of the shared sections must not run in one con
 
 `[n]`: section of `docs/REMAINING.md`. The full lists as of 2026-12-25 are at the end of the archive.
 
-- **Images that fail:** `tests/status.tsv`. The core set passes, `crac`, `rspamd` and `tcpdump` too since 2026-12-25; `freeradius` does not (F185). Most FAILs in the table are of the broken push `7b0abb8` and need only a new run. SQL Server answers a query; CLR, Agent and load were not tried.
+- **Images that fail:** `tests/status.tsv`. The core set passes, `crac`, `rspamd`, `tcpdump` and `freeradius` too since 2026-12-25. Most FAILs in the table are of the broken push `7b0abb8` and need only a new run. SQL Server answers a query; CLR, Agent and load were not tried.
 - **Where hard failures come from:** the bytes of a `syscall` in data (F134, F161, F164). An unexplained crash, or a call that returns 0xC0000005: look at `plan.rs`, `judge.rs`, `mem/jit.rs` first, and run `scripts/dev/corpus.sh IMAGE`.
   A program with addresses of its own: `ARENA_BASE`, `PROGRAMS`, `ensure_most` in `mem.rs` (D172).
 - **Open faults, found by reading:** F169 (a signal to a child that was just forked), F184 (a unix message read in part before a fork). `s3-redis-bgsave` waits a fixed 1.5 s for the disk, as `s3-postgres` did (F168).
@@ -116,4 +116,4 @@ A test that changes between two runs of the same code is a finding, not noise (F
 
 ## 9. Next steps
 
-`docs/PIPELINE.md` §5, the step marked **next**.
+`docs/PIPELINE.md` §5, the step marked **next**. First the full run and the merge of §2; then pick batch 2 (§7: what `tests/status.tsv` shows as FAIL on the present engine, F184, F169).

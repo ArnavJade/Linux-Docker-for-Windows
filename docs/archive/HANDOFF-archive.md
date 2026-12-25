@@ -3067,3 +3067,19 @@ Linux's side is measured in Docker (kernel 6.18) for each; the full cards are in
   * `freeradius`, first run: 60 s were not enough. Its 600 logins start 600 shells; about 340 had run. F185, whether slow or stuck: run 51838841795 with 200 s.
 * Run 51838841795 (`c9cefa4`, `s3-net-` and freeradius): both `net` steps green, so SO_LINGER is right with two holders, by fork and by SCM_RIGHTS. `freeradius` ended in 102 s and was wrong: each login "from unknown client 172.30.0.1", which is the host, not 127.0.0.1.
 * **Run 51839873782 (`60baf95`, level 1, with F182): gate green, 20 of 20 images, `crac` for the first time.** Also `valgrind`, `qemuuser`, `gdb`, `mssql`, `wine`, `caddy` and `etcd`, which come nearest to the code that F182 changed.
+
+### F185: a datagram inside a container came from the host (`freeradius`, 2026-12-25)
+
+* **Seen:** 0 of 600 logins, "unknown client 172.30.0.1" (run 51838841795). Not slow, as the first card supposed: slow and wrong. Alone it takes 88 to 102 s for 600 shells, so its limit in `sweep.sh` stays at 200 s; that number is ours, not Linux's.
+* **Linux:** a datagram from a socket on 0.0.0.0 carries the address of the interface it leaves by; `radclient` binds 0.0.0.0:0 and gets 127.0.0.1 or the container's address (the calls were traced here, the sender is asserted by the fixture `net`).
+* **Cause 1:** such a socket is on Windows' 0.0.0.0, and we name the sender with IN_PKTINFO. Windows refused that (10022) for each datagram in run 51840805863, and we fell back to a plain send without a word, whose sender is 127.0.0.1, which stands for the host.
+  Probe 51842115731, a plain Rust program without our engine: on a fresh runner every 127.x but 127.0.0.1 is refused, 42 of 42 (10022 with interface 0, 10049 with interface 1), whatever the options of the socket; a socket bound to the address may send.
+  About 90 s later, after `freeradius` had passed, the same program got 0 refusals. **Why it changes is not known**: time, or something that ran in between. quinn (issue 2957) and Sunshine (issue 5443) report the same error, on LAN addresses, also without a cause.
+* **Cause 2**, found by reading: the first datagram of a socket without bind() came from the host on every machine, since `on_wildcard` looked at a name that Windows gives only with that datagram.
+* **Change:** if Windows refuses, the socket moves to the container's address with its port (as connect() did already), and back before it sends to the outside, where nothing goes from 127.x. Without a name it is bound first. Whoever sleeps in poll or epoll is woken to look at the new socket.
+  Rejected: always bind to the container's address (nothing goes outside then); a second socket for each (two queues, two ports). **Limits:** datagrams that are unread at the move are lost; a fork child that shares the socket keeps the old one.
+* **Who else:** each program that talks UDP inside its container or to a neighbour: DNS servers, statsd, syslog, RADIUS, gossip (consul, elixir).
+* **Tests:** `net` sends without bind() to the inside, the outside and the inside again, while another thread waits for the answer; `s3-net-bridge-refused` runs it with `WINLINUX_NO_PKTINFO=1`, as if Windows refused, so that it does not depend on the state of the machine.
+* **Run 51843513147 (`5cbe4d9`, level 1, 2026-12-25): gate green with `s3-net-bridge-refused`, 20 of 20 images, `freeradius` for the first time (89 s).** Whether Windows refused on that machine is not known, since the engine no longer says so.
+
+**Batch 1 of step 6 is done but for the merge:** F170, F180, F181, F182, F183, and F185 on top, are fixed and green at level 1 on `claude/gracious-cray-cde6gv`. Engine code goes into `main` after a full run, and the next one is due from 2026-12-26 18:27 UTC.
