@@ -1179,7 +1179,7 @@ impl GuestMemory {
     /// Parts of [addr, addr+len) that mprotect(PROT_EXEC) must scan for syscalls
     /// (D-G4): private pieces that are not executable yet and hold loaded code, i.e.
     /// file or ELF-image mappings, or anonymous memory whose region starts with an ELF
-    /// header (UPX-style unpackers, read()-into-memory loaders). JIT memory, stacks,
+    /// or Windows header (UPX-style unpackers, read()-into-memory loaders, SQL Server's DLLs). JIT memory, stacks,
     /// the heap and shared views are never scanned, and executable pieces are left
     /// alone so no thread loses X under its feet (D-G5).
     pub fn exec_sweep_ranges(&self, addr: u64, len: u64) -> Vec<(u64, u64)> {
@@ -1190,7 +1190,7 @@ impl GuestMemory {
                 continue;
             }
             let file = v.backing.is_some() || v.name.starts_with('/');
-            if !file && !(v.name.is_empty() && m.anon_region_is_elf(s)) {
+            if !file && !(v.name.is_empty() && m.anon_region_is_program(s)) {
                 continue;
             }
             match out.last_mut() {
@@ -1372,6 +1372,15 @@ fn allows(addr: u64, need: u32) -> bool {
         || need & PROT_EXEC != 0 && has & 0xf0 != 0
 }
 
+/// Does this page start an ELF file or a Windows program?
+fn is_program(page: &[u8]) -> bool {
+    let pe = || {
+        let at = u32::from_le_bytes(page[0x3C..0x40].try_into().unwrap()) as usize;
+        page.get(at..).is_some_and(|b| b.starts_with(b"PE\0\0"))
+    };
+    page.starts_with(b"\x7fELF") || page.starts_with(b"MZ") && pe()
+}
+
 /// Can the host read this page?
 fn readable(page: u64) -> bool {
     let mut byte = 0u8;
@@ -1414,9 +1423,9 @@ impl Inner {
     }
 
     /// True if a VMA in the run of adjacent anonymous private VMAs ending with the one
-    /// at `s` starts with an ELF header (walks back at most 256 VMAs). Any VMA, not just
+    /// at `s` starts with the header of an ELF file or of a Windows program (walks back at most 256 VMAs). Any VMA, not just
     /// the lowest: unrelated later mmaps land right below (top-down allocation).
-    fn anon_region_is_elf(&self, s: u64) -> bool {
+    fn anon_region_is_program(&self, s: u64) -> bool {
         let mut start = s;
         for _ in 0..256 {
             let v = &self.vmas[&start];
@@ -1424,7 +1433,12 @@ impl Inner {
             // host-readable.
             if v.page_prot() != PROT_NONE
                 && self.untouched_in(start, start + 1).is_empty()
-                && unsafe { (start as *const [u8; 4]).read() } == *b"\x7fELF"
+                && unsafe {
+                    is_program(std::slice::from_raw_parts(
+                        start as *const u8,
+                        PAGE as usize,
+                    ))
+                }
             {
                 return true;
             }

@@ -7,6 +7,7 @@ unsafe extern "C" {
     fn syscall(nr: i64, a: u64, b: u64) -> i64;
     fn mmap(a: usize, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> usize;
     fn munmap(a: usize, n: usize) -> i32;
+    fn mprotect(a: *mut u8, n: usize, prot: i32) -> i32;
     fn getppid() -> i32;
     fn fork() -> i32;
     fn open(path: *const u8, flags: i32) -> i32;
@@ -72,6 +73,22 @@ fn main() {
         .collect();
     threads.into_iter().for_each(|t| t.join().unwrap());
     assert_eq!(look(), [me, 7, me]);
+
+    // a DLL that was copied into memory of no file, then made executable
+    // SAFETY: memory of our own; the code only loads rax and returns.
+    unsafe {
+        let p = mmap(0, 8192, 3, 0x22, -1, 0) as *mut u8;
+        p.copy_from_nonoverlapping(b"MZ".as_ptr(), 2);
+        p.add(0x3C).cast::<u32>().write(0x80);
+        p.add(0x80).copy_from_nonoverlapping(b"PE\0\0".as_ptr(), 4);
+        // mov rax, gs:[0x48]; add rax, 1; ret
+        let code = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x48, 0, 0, 0, 0x48, 0x83, 0xC0, 1, 0xC3];
+        p.add(4096).copy_from_nonoverlapping(code.as_ptr(), code.len());
+        assert_eq!(mprotect(p, 4096, 1), 0);
+        assert_eq!(mprotect(p.add(4096), 4096, 5), 0);
+        let f: extern "C" fn() -> u64 = std::mem::transmute(p.add(4096));
+        assert_eq!(f(), 8);
+    }
 
     const PAGE: usize = 0x7ffe_0000;
     // SAFETY: a page of our own as far as Linux is concerned; the child only looks and ends.
