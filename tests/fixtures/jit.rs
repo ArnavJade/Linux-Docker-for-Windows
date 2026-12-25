@@ -1,16 +1,21 @@
 // Code that the program writes itself, with raw `syscall` instructions in it: into memory that
 // is writable and executable all the time (also read() from a pipe, over a page end, by code
 // in the same page, in a fork child), and into memory that mprotect makes executable.
-// Code of a library that the program copies to another place, and libraries at places that it
-// knows from before, with other memory right behind them (Java's CRaC does both).
+// Code of a library that the program copies or moves to another place, libraries at places that it
+// knows from before, with other memory right behind them, and a signal handler that goes on in
+// code which has never run (Java's CRaC does all of it). tests/fixtures/biglib.sh runs this as a
+// dynamic program too: only there code is changed when it is mapped.
 // Prints "jit OK".
 use std::ffi::c_void;
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
 
 unsafe extern "C" {
     fn mmap(a: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
     fn mprotect(a: *mut u8, n: usize, prot: i32) -> i32;
     fn munmap(a: *mut u8, n: usize) -> i32;
+    fn mremap(a: *mut u8, n: usize, new: usize, flags: i32, to: *mut u8) -> *mut u8;
+    fn sigaction(sig: i32, new: *const Action, old: *mut Action) -> i32;
     fn getpid() -> i32;
     fn fork() -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
@@ -55,6 +60,25 @@ fn call(at: *mut u8) -> i64 {
 const GETPID: u32 = 39;
 const UMASK: u32 = 95;
 
+#[repr(C)]
+struct Action {
+    handler: extern "C" fn(i32, *mut c_void, *mut i64),
+    mask: [u64; 16],
+    flags: i32,
+    restorer: usize,
+}
+
+static BEHIND: AtomicI64 = AtomicI64::new(0);
+
+/// Goes on at `BEHIND` with 77 in rax.
+extern "C" fn elsewhere(_: i32, _: *mut c_void, uc: *mut i64) {
+    // SAFETY: the registers in a ucontext_t: 40 bytes in, rax is the 14th, rip the 17th.
+    unsafe {
+        *uc.add(5 + 13) = 77;
+        *uc.add(5 + 16) = BEHIND.load(SeqCst);
+    }
+}
+
 fn moved(me: i64) {
     // SAFETY: a new mapping at `at`, or anywhere; what lies there is ours.
     let place = |at: *mut u8, n: usize, prot: i32, fd: i32, off: i64| unsafe {
@@ -63,10 +87,16 @@ fn moved(me: i64) {
         assert!(p as isize != -1);
         p
     };
-    let mut file = vec![0u8; 2 * PAGE];
+    let mut file = vec![0u8; 3 * PAGE];
     file[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     file[18] = 62; // x86-64
     file[PAGE..PAGE + 13].copy_from_slice(&code(GETPID, 0));
+    // mov rax, fs:0; ret
+    file[2 * PAGE..][..10].copy_from_slice(&[0x64, 0x48, 0x8b, 4, 0x25, 0, 0, 0, 0, 0xc3]);
+    // mov eax, 39; jz 1f; nop; 1: syscall; mov r8, rax; mov rax, r8; ret
+    file[2 * PAGE + 64..][..17].copy_from_slice(&[
+        0xb8, 39, 0, 0, 0, 0x74, 1, 0x90, 0x0f, 5, 0x49, 0x89, 0xc0, 0x4c, 0x89, 0xc0, 0xc3,
+    ]);
     std::fs::write("/tmp/moved.so", &file).unwrap();
     let f = std::fs::File::open("/tmp/moved.so").unwrap();
     let fd = f.as_raw_fd();
@@ -104,8 +134,46 @@ fn moved(me: i64) {
     for i in 0..4 {
         assert_eq!(call(copy.wrapping_add(i * step)), me, "{i}");
     }
+    // others, moved on to where they belong before they run
+    let to = map(4 * step, 0);
     // SAFETY: nobody runs there any more.
     unsafe { assert_eq!(munmap(copy, 4 * step), 0) };
+    for i in 0..4 {
+        place(copy.wrapping_add(i * step), PAGE, RX, fd, 2 * PAGE as i64);
+    }
+    for i in 0..4 {
+        let (old, new) = (copy.wrapping_add(i * step), to.wrapping_add(i * step));
+        // SAFETY: a page of ours to a place of ours; it is readable there.
+        unsafe {
+            assert_eq!(mremap(old, PAGE, PAGE, 3, new), new);
+            assert!(std::slice::from_raw_parts(new, PAGE) == &file[2 * PAGE..]);
+        }
+    }
+    let thread: i64;
+    // SAFETY: the first word of the thread's block is its own address.
+    unsafe { std::arch::asm!("mov {}, fs:0", out(reg) thread) };
+    for i in 0..3 {
+        let at = to.wrapping_add(i * step);
+        assert_eq!((call(at), call(at.wrapping_add(64))), (thread, me), "{i}");
+    }
+
+    // a handler sends the thread behind a system call in the last, which has not run
+    let last = to.wrapping_add(3 * step + 64);
+    BEHIND.store(last as i64 + 10, SeqCst);
+    let new = Action {
+        handler: elsewhere,
+        mask: [0; 16],
+        flags: 4, // SA_SIGINFO
+        restorer: 0,
+    };
+    let ud2 = map(PAGE, RWX);
+    put(ud2, &[0x0f, 0x0b]);
+    // SAFETY: plain call with a complete struct.
+    assert_eq!(unsafe { sigaction(4, &new, std::ptr::null_mut()) }, 0);
+    assert_eq!(call(ud2), 77);
+    assert_eq!(call(last), me);
+    // SAFETY: nobody runs there any more.
+    unsafe { assert_eq!(munmap(to, 4 * step), 0) };
 }
 
 fn main() {

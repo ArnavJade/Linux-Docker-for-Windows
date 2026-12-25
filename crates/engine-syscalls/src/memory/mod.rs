@@ -208,15 +208,17 @@ fn map_file(
     }
     // a file of the image is shown, until it is written to
     let whole = page_down(f.size().saturating_sub(off).min(len));
-    let later = prot & PROT_EXEC != 0 && p.mem.patches_late();
-    let code = prot & PROT_EXEC != 0 && !later;
     let wine = engine_cpu::userland::is_wine(&name);
     if let At::Fixed(a) = at
-        && code
+        && prot & PROT_EXEC != 0
+        && !(wine || p.mem.patches_late() || engine_cpu::a64::active())
         && p.mem.covered(a, len) == 0
     {
         p.mem.stubs_away();
+        p.mem.patch_late(); // it may be moved before it runs
     }
+    let later = prot & PROT_EXEC != 0 && p.mem.patches_late();
+    let code = prot & PROT_EXEC != 0 && !later;
     let shown = match &f.kind {
         FileKind::Host { .. } if wine && code => None, // is changed more than others
         FileKind::Host { node, .. } if whole >= SHOWN && prot & PROT_WRITE == 0 => {
