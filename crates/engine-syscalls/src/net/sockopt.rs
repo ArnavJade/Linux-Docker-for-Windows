@@ -223,16 +223,12 @@ impl Sock {
                 return Ok(());
             }
             (SOL_SOCKET, 13) => {
-                // Linux {int onoff; int linger} -> Windows {u16; u16}
-                let v = part(0, 8)?;
-                let on = (i32::from_le_bytes(v[..4].try_into().unwrap()) != 0) as u16;
+                // Windows hears of it at the last close (tcp.rs, `leave`): it would reset the
+                // connection as soon as one of its holders closes.
                 // shortcut: close() does not wait for the peer's acknowledgement (closesocket of a
-                // non-blocking socket fails if it should); only 0 seconds, a reset, is passed on
-                let on = if v[4..] == [0; 4] { on } else { 0 };
-                if self.ty == 1 {
-                    self.win_set(0xffff, 0x80, &[on.to_le_bytes(), [0; 2]].concat())?;
-                }
-                self.keep(level, name, v);
+                // non-blocking socket fails if it should); only 0 seconds, a reset, does anything
+                // shortcut: a process does not learn what another holder sets after the fork
+                self.keep(level, name, part(0, 8)?);
                 return Ok(());
             }
             (TCP, 13) if !matches!(val.split(|&b| b == 0).next(), Some(b"cubic" | b"reno")) => {
