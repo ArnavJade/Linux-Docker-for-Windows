@@ -3047,3 +3047,10 @@ Linux's side is measured in Docker (kernel 6.18) for each; the full cards are in
 * **F177** A descriptor of a POSIX queue can be read (80 bytes long by `stat`, one line `QSIZE: NOTIFY: SIGNO: NOTIFY_PID:`) and not be mapped (ENODEV). After a fork the child has a copy of the position; Linux shares it.
 * **F178** `TIOCGLCKTRMIOS`, `TIOCSLCKTRMIOS`: a pty has a mask of locked termios bits; `TCSETS*` answers 0 and leaves them as they are.
 * **F179** `sched_setattr`: a refusal is EPERM (`setpriority` says EACCES), SCHED_IDLE ignores nice, SCHED_DEADLINE without CAP_SYS_NICE is EPERM here and EINVAL by `sched_setscheduler`. It also changed processes of other users; it asks for the owner now.
+* Run 51831967533 (`4c5a4e0`, level 1, 8:09 min): gate green, 18 of 20 images. `fio`, `stressipc` and `stressproc` pass, so their causes were F175, F176, and F174, F178 and F179; couchbase and pulsar passed in their first run. Red: `crac` (F182) and `rspamd` (F180).
+
+### Batch 1 of step 6 (picked 2026-12-25 19:05 UTC): F180 `/proc` titles, F181 panics, F182 crac, F170 linger, F183 tcpdump
+
+* **F180** `/proc/PID/cmdline` and `environ` were the copies made at execve. Linux reads them from the memory of the process, so a title that a program writes over its arguments (setproctitle: nginx, postgres, redis, rspamd) shows, also in `ps` and `pgrep`.
+  If the last byte of the arguments is no NUL, Linux goes on up to the next NUL, into the environment. Of another process we showed 432 bytes at most, too few for Java. The process is asked now; one that ends meanwhile is noticed within 50 ms.
+* **F181** A panic in the engine ended one thread and left the process waiting for it. The hook in `crash.rs` ends the process with 101 and names the place. Rejected: `panic = "abort"` (dockerd shares the profile, one bad request would end it).

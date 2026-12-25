@@ -27,6 +27,7 @@ bridge::tests::pools_avoid_the_hosts_networks
 copy_guest_survives_concurrent_unmap
 cpu::tests::entry_page_is_at_its_fixed_address
 cpu_features
+crash::tests::a_panic_in_any_thread_ends_the_process
 cred::tests::a_thread_differs_until_all_agree
 creds::tests::base64_both_ways
 creds::tests::credentials_by_registry
@@ -68,6 +69,7 @@ netlink::tests::unknown_request_gets_error
 peer::tests::nobody_else_opens_processes
 peer::tests::only_our_programs
 perm::tests::classes_and_caps
+plan::tests::a_short_site_behind_a_window
 plan::tests::cached_plans_are_exact_or_missing
 private_remap_keeps_unreadable_pages
 procfs::tests::cpu_lists_and_masks
@@ -81,6 +83,7 @@ procnet::tests::unix_rows_and_what_a_process_sends
 procself::tests::paths_and_modes
 proctab::tests::stat_line_has_52_fields
 pty::tests::canonical_editing_echo_and_eof
+pty::tests::locked_termios_bits_stay
 pty::tests::raw_mode_and_opost
 publish::tests::specs
 refused_shared_prot_leaves_no_vma
@@ -107,9 +110,9 @@ sparse::tests::next_data_or_hole
 supervise::tests::program_name_is_cut_off
 sweep_removes_only_dead_containers
 sysno::tests::table_is_aligned
-userland::tests::addresses_are_told_from_numbers
 timer::tests::expire_counts_missed_intervals
 timer::tests::timerfd_interval_and_disarm
+userland::tests::addresses_are_told_from_numbers
 vdso::tests::clocks_run
 vdso::tests::is_a_library_with_versions
 waiter::tests::close_ends_the_wait
@@ -117,4 +120,3 @@ waiter::tests::sockets_wake_when_ready
 waiter::tests::timers_and_wakes_are_exact
 window::tests::memory_arrives
 window::tests::rounds_fit_and_cover
-plan::tests::a_short_site_behind_a_window
