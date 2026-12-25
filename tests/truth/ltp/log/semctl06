@@ -1,0 +1,8 @@
+semctl06    0  TINFO  :  Using /tmp/LTP_semBeupCJ as tmpdir (overlayfs filesystem)
+semctl06    1  TFAIL  :  semctl06.c:181: 	first semop() failed errno 13
+semctl06    1  TFAIL  :  semctl06.c:181: 	first semop() failed errno 13
+semctl06    1  TFAIL  :  semctl06.c:181: 	first semop() failed errno 13
+semctl06    1  TFAIL  :  semctl06.c:131: semctl06[9] Test failed.  exit=0x100
+semctl06    2  TFAIL  :  semctl06.c:131: semctl06[10] Test failed.  exit=0x100
+semctl06    3  TFAIL  :  semctl06.c:131: semctl06[11] Test failed.  exit=0x100
+semctl06    4  TFAIL  :  semctl06.c:151: semctl06 failed

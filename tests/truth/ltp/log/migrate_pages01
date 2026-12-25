@@ -1,0 +1,2 @@
+migrate_pages01    1  TCONF  :  migrate_pages01.c:250: test requires libnuma development packages with LIBNUMA_API_VERSION >= 2
+migrate_pages01    2  TCONF  :  migrate_pages01.c:250: Remaining cases not appropriate for configuration

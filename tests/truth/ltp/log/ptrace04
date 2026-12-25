@@ -1,0 +1,2 @@
+ptrace04    1  TCONF  :  ptrace04.c:103: test not supported for your arch (yet)
+ptrace04    2  TCONF  :  ptrace04.c:103: Remaining cases not appropriate for configuration

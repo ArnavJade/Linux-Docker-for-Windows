@@ -1,0 +1,22 @@
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 50s
+bpf_common.c:16: TINFO: Raising RLIMIT_MEMLOCK to 10485760
+bpf_common.c:23: TBROK: setrlimit(8,0x7ffe9a5732e0) failed: EPERM (1)
+
+HINT: You _MAY_ be missing kernel fixes:
+
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=64620e0a1e71
+
+HINT: You _MAY_ be vulnerable to CVE(s):
+
+https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-CVE-2021-4204
+
+Summary:
+passed   0
+failed   0
+broken   1
+skipped  0
+warnings 0

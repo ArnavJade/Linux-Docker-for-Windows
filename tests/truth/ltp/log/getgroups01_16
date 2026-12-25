@@ -1,0 +1,2 @@
+getgroups01_16    1  TCONF  :  /src/testcases/kernel/syscalls/getgroups/../utils/compat_16.h:82: 16-bit version of getgroups() is not supported on your platform
+getgroups01_16    2  TCONF  :  /src/testcases/kernel/syscalls/getgroups/../utils/compat_16.h:82: Remaining cases not appropriate for configuration

@@ -1,0 +1,13 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+userfaultfd01.c:112: TINFO: Hint: check /proc/sys/vm/unprivileged_userfaultfd
+userfaultfd01.c:112: TCONF: userfaultfd() requires CAP_SYS_PTRACE on this system: EPERM (1)
+
+Summary:
+passed   0
+failed   0
+broken   0
+skipped  1
+warnings 0

@@ -1,0 +1,25 @@
+tst_tmpdir.c:308: TINFO: Using /tmp/LTP_opeLSb4nk as tmpdir (overlayfs filesystem)
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+../../../../include/lapi/name_to_handle_at.h:47: TFAIL: name_to_handle_at() should fail with EOVERFLOW: EOPNOTSUPP (95)
+../../../../include/lapi/name_to_handle_at.h:47: TFAIL: name_to_handle_at() should fail with EOVERFLOW: EOPNOTSUPP (95)
+../../../../include/lapi/name_to_handle_at.h:47: TFAIL: name_to_handle_at() should fail with EOVERFLOW: EOPNOTSUPP (95)
+open_by_handle_at01.c:64: TFAIL: name_to_handle_at() failed: EOPNOTSUPP (95)
+open_by_handle_at01.c:91: TFAIL: open_by_handle_at() failed (0): EFAULT (14)
+open_by_handle_at01.c:91: TFAIL: open_by_handle_at() failed (1): EFAULT (14)
+open_by_handle_at01.c:91: TFAIL: open_by_handle_at() failed (2): EFAULT (14)
+open_by_handle_at01.c:91: TFAIL: open_by_handle_at() failed (3): EFAULT (14)
+open_by_handle_at01.c:91: TFAIL: open_by_handle_at() failed (4): EFAULT (14)
+open_by_handle_at01.c:91: TFAIL: open_by_handle_at() failed (5): EFAULT (14)
+open_by_handle_at01.c:91: TFAIL: open_by_handle_at() failed (6): EFAULT (14)
+open_by_handle_at01.c:91: TFAIL: open_by_handle_at() failed (7): EFAULT (14)
+open_by_handle_at01.c:91: TFAIL: open_by_handle_at() failed (8): EFAULT (14)
+
+Summary:
+passed   0
+failed   13
+broken   0
+skipped  0
+warnings 0

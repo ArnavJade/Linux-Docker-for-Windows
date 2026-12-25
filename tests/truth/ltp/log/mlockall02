@@ -1,0 +1,3 @@
+mlockall02    1  TPASS  :  expected failure - errno = 12 : Cannot allocate memory
+mlockall02    2  TFAIL  :  mlockall02.c:237: setrlimit failed to reset the resource for RLIMIT_MEMLOCK while checking for mlockall error Process exceeds max locked pages
+

@@ -1,0 +1,9 @@
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_sys_conf.c:84: TCONF: Path is not writable: /proc/sys/kernel/keys/gc_delay: EROFS (30)
+
+Summary:
+passed   0
+failed   0
+broken   0
+skipped  1
+warnings 0

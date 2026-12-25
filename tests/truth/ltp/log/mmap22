@@ -1,0 +1,9 @@
+tst_tmpdir.c:308: TINFO: Using /tmp/LTP_mmagaxzUL as tmpdir (overlayfs filesystem)
+tst_cgroup.c:407: TCONF: '/sys/fs/cgroup/ltp' must not be read-only: EROFS (30)
+
+Summary:
+passed   0
+failed   0
+broken   0
+skipped  1
+warnings 0

@@ -1,0 +1,2 @@
+getresuid02    1  TCONF  :  /src/testcases/kernel/syscalls/getresuid/../utils/compat_16.h:141: 16-bit version of getresuid() is not supported on your platform
+getresuid02    2  TCONF  :  /src/testcases/kernel/syscalls/getresuid/../utils/compat_16.h:141: Remaining cases not appropriate for configuration

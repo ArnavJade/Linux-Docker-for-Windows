@@ -1,0 +1,4 @@
+setfsuid04_16    0  TINFO  :  Using /tmp/LTP_setxTbjix as tmpdir (overlayfs filesystem)
+setfsuid04_16    1  TCONF  :  /src/testcases/kernel/syscalls/setfsuid/../utils/compat_16.h:117: 16-bit version of setfsuid() is not supported on your platform
+setfsuid04_16    2  TCONF  :  /src/testcases/kernel/syscalls/setfsuid/../utils/compat_16.h:117: Remaining cases not appropriate for configuration
+setfsuid04_16    0  TINFO  :  Child process returned TCONF

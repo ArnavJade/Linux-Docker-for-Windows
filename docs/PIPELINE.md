@@ -81,7 +81,8 @@ fixture source and build flags, or image digest and command, or the LTP Dockerfi
 
 - Same key: Linux is **not** asked again. New key: only that entry is recorded.
 - Recording happens in the cloud container. Five of 53 fixtures (`mapping`, `procs`, `rlimits`, `sockets`, `unix`) fail there because of its kernel or processor and need GitHub's Linux runner.
-- The 243 image recordings (18 MB) move in as they are. LTP and gVisor results are small tables and go in too; their programs do not.
+- The 243 image recordings (18 MB) move in as they are. LTP and gVisor results are small and go in too; their programs do not.
+  **LTP is stored already** (`tests/truth/ltp`, taken from an artifact that would have expired on 2027-01-01). No workflow reads it yet. gVisor's has to be recorded once more, about 25 minutes.
 - The two reference workflows then start by hand only.
 
 ### 3.3 No fix without a cause card

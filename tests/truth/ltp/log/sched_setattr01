@@ -1,0 +1,4 @@
+sched_setattr01    1  TFAIL  :  sched_setattr01.c:91: sched_setattr(0,attr,0) returned: -1 expected: 0: TEST_ERRNO=EPERM(1): Operation not permitted
+sched_setattr01    2  TPASS  :  sched_setattr() works as expected: TEST_ERRNO=ESRCH(3): No such process
+sched_setattr01    3  TPASS  :  sched_setattr() works as expected: TEST_ERRNO=EINVAL(22): Invalid argument
+sched_setattr01    4  TPASS  :  sched_setattr() works as expected: TEST_ERRNO=EINVAL(22): Invalid argument

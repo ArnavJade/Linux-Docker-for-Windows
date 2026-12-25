@@ -1,0 +1,162 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+clock_adjtime01.c:186: TINFO: Testing variant: syscall with old kernel spec
+clock_adjtime.h:163: TINFO: GET
+             mode: 0
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837009(us)
+clock_adjtime01.c:156: TFAIL: clock_adjtime() failed -1: EPERM (1)
+clock_adjtime.h:163: TINFO: GET
+             mode: 0
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837041(us)
+clock_adjtime.h:163: TINFO: SET
+             mode: 40961
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837045(us)
+clock_adjtime.h:163: TINFO: VERIFY
+             mode: 0
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837156(us)
+clock_adjtime01.c:177: TPASS: clock_adjtime(): success (mode=a001)
+clock_adjtime.h:163: TINFO: GET
+             mode: 0
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837209(us)
+clock_adjtime01.c:156: TFAIL: clock_adjtime() failed -1: EPERM (1)
+clock_adjtime.h:163: TINFO: GET
+             mode: 0
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837230(us)
+clock_adjtime01.c:156: TFAIL: clock_adjtime() failed -1: EPERM (1)
+clock_adjtime.h:163: TINFO: GET
+             mode: 0
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837380(us)
+clock_adjtime01.c:156: TFAIL: clock_adjtime() failed -1: EPERM (1)
+clock_adjtime.h:163: TINFO: GET
+             mode: 0
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837402(us)
+clock_adjtime01.c:156: TFAIL: clock_adjtime() failed -1: EPERM (1)
+clock_adjtime.h:163: TINFO: GET
+             mode: 0
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837416(us)
+clock_adjtime01.c:156: TFAIL: clock_adjtime() failed -1: EPERM (1)
+clock_adjtime.h:163: TINFO: GET
+             mode: 0
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837427(us)
+clock_adjtime01.c:156: TFAIL: clock_adjtime() failed -1: EPERM (1)
+clock_adjtime.h:163: TINFO: GET
+             mode: 0
+           offset: 0
+        frequency: -53082
+         maxerror: 2009
+         esterror: 3
+           status: 0 (0x0)
+    time_constant: 2
+        precision: 1
+        tolerance: 32768000
+             tick: 10000
+         raw time: 1798110183(s) 837440(us)
+clock_adjtime01.c:156: TFAIL: clock_adjtime() failed -1: EPERM (1)
+clock_adjtime01.c:245: TFAIL: clock_adjtime() failed -1: EPERM (1)
+
+Summary:
+passed   1
+failed   9
+broken   0
+skipped  0
+warnings 0
+tst_wallclock.c:64: TBROK: tst_clock_settime() realtime failed: EPERM (1)
+
+Summary:
+passed   1
+failed   9
+broken   1
+skipped  0
+warnings 0

@@ -1,0 +1,8 @@
+tst_hugepage.c:49: TBROK: Failed to open FILE '/proc/sys/vm/drop_caches' for writing: EROFS (30)
+
+Summary:
+passed   0
+failed   0
+broken   1
+skipped  0
+warnings 0

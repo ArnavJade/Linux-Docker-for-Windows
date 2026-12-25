@@ -1,0 +1,40 @@
+tst_tmpdir.c:308: TINFO: Using /tmp/LTP_namafJE8Z as tmpdir (overlayfs filesystem)
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+../../../../include/lapi/name_to_handle_at.h:47: TFAIL: name_to_handle_at() should fail with EOVERFLOW: EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (0): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (1): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (2): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (3): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (4): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (5): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (6): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (7): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (8): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (9): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (10): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (11): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (12): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (13): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (14): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (15): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (16): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (17): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (18): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (19): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (20): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (21): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (22): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (23): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (24): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (25): EOPNOTSUPP (95)
+name_to_handle_at01.c:86: TFAIL: name_to_handle_at() failed (26): EOPNOTSUPP (95)
+
+Summary:
+passed   0
+failed   28
+broken   0
+skipped  0
+warnings 0

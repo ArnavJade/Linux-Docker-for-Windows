@@ -1,0 +1,21 @@
+tst_tmpdir.c:308: TINFO: Using /tmp/LTP_namBRTu7o as tmpdir (overlayfs filesystem)
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+name_to_handle_at02.c:73: TPASS: invalid-dfd: name_to_handle_at() failed as expected: EBADF (9)
+name_to_handle_at02.c:73: TPASS: not a directory: name_to_handle_at() failed as expected: ENOTDIR (20)
+name_to_handle_at02.c:73: TPASS: invalid-path: name_to_handle_at() failed as expected: EFAULT (14)
+name_to_handle_at02.c:67: TFAIL: invalid-file-handle: name_to_handle_at() should fail with EFAULT: EOPNOTSUPP (95)
+name_to_handle_at02.c:67: TFAIL: zero-file-handle-size: name_to_handle_at() should fail with EOVERFLOW: EOPNOTSUPP (95)
+name_to_handle_at02.c:67: TFAIL: high-file-handle-size: name_to_handle_at() should fail with EINVAL: EOPNOTSUPP (95)
+name_to_handle_at02.c:67: TFAIL: invalid-mount_id: name_to_handle_at() should fail with EFAULT: EOPNOTSUPP (95)
+name_to_handle_at02.c:73: TPASS: invalid-flags: name_to_handle_at() failed as expected: EINVAL (22)
+name_to_handle_at02.c:73: TPASS: empty-path: name_to_handle_at() failed as expected: ENOENT (2)
+
+Summary:
+passed   5
+failed   4
+broken   0
+skipped  0
+warnings 0

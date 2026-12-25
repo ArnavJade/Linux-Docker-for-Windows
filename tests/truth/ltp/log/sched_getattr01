@@ -1,0 +1,1 @@
+sched_getattr01    1  TFAIL  :  sched_getattr01.c:57: sched_setattr() failed: errno=EPERM(1): Operation not permitted

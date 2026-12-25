@@ -1,0 +1,1 @@
+tst_test.c:1414: TCONF: test requires struct semid64_ds to have the time_high fields

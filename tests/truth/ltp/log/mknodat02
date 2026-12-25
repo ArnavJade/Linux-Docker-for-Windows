@@ -1,0 +1,4 @@
+mknodat     0  TINFO  :  Using /tmp/LTP_mknHiVSVw as tmpdir (overlayfs filesystem)
+mknodat     0  TINFO  :  No free devices found
+mknodat     1  TBROK  :  tst_device.c:440: Failed to acquire device
+mknodat     2  TBROK  :  tst_device.c:440: Remaining cases broken

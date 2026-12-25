@@ -1,0 +1,14 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 01m 42s
+perf_event_open02.c:103: TINFO: bench_work estimated loops = 11888 in 500 ms
+perf_event_open.h:26: TINFO: perf_event_open event.type: 0, event.config: 1
+perf_event_open.h:33: TBROK: perf_event_open failed: EACCES (13)
+
+Summary:
+passed   0
+failed   0
+broken   1
+skipped  0
+warnings 0

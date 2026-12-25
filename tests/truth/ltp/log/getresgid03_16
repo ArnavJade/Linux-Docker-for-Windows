@@ -1,0 +1,2 @@
+getresgid03    1  TCONF  :  /src/testcases/kernel/syscalls/getresgid/../utils/compat_16.h:151: 16-bit version of getresgid() is not supported on your platform
+getresgid03    2  TCONF  :  /src/testcases/kernel/syscalls/getresgid/../utils/compat_16.h:151: Remaining cases not appropriate for configuration

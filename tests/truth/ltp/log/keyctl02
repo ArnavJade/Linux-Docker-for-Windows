@@ -1,0 +1,21 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 01m 30s
+keyctl02.c:143: TBROK: Failed to open FILE '/proc/sys/kernel/keys/root_maxkeys' for writing: EROFS (30)
+keyctl02.c:154: TWARN: Failed to open FILE '/proc/sys/kernel/keys/root_maxkeys' for writing: EROFS (30)
+
+HINT: You _MAY_ be missing kernel fixes:
+
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=b4a1b4f5047e
+
+HINT: You _MAY_ be vulnerable to CVE(s):
+
+https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2015-7550
+
+Summary:
+passed   0
+failed   0
+broken   1
+skipped  0
+warnings 1

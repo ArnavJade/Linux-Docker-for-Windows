@@ -1,0 +1,3 @@
+sgetmask01    0  TINFO  :  Using /tmp/LTP_sgezWYiuz as tmpdir (overlayfs filesystem)
+sgetmask01    1  TCONF  :  sgetmask01.c:128: syscall(-1) __NR_ssetmask not supported on your arch
+sgetmask01    2  TCONF  :  sgetmask01.c:128: Remaining cases not appropriate for configuration

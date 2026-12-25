@@ -1,0 +1,1 @@
+tst_test.c:1414: TCONF: test requires libnuma development packages with LIBNUMA_API_VERSION >= 2

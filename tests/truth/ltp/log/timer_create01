@@ -1,0 +1,60 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+timer_create01.c:51: TINFO: Testing notification type: SIGEV_NONE
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_REALTIME
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_MONOTONIC
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_PROCESS_CPUTIME_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_THREAD_CPUTIME_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_BOOTTIME
+timer_create01.c:78: TFAIL: Failed to create timer for CLOCK_BOOTTIME_ALARM: EPERM (1)
+timer_create01.c:78: TFAIL: Failed to create timer for CLOCK_REALTIME_ALARM: EPERM (1)
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_TAI
+timer_create01.c:51: TINFO: Testing notification type: SIGEV_SIGNAL
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_REALTIME
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_MONOTONIC
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_PROCESS_CPUTIME_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_THREAD_CPUTIME_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_BOOTTIME
+timer_create01.c:78: TFAIL: Failed to create timer for CLOCK_BOOTTIME_ALARM: EPERM (1)
+timer_create01.c:78: TFAIL: Failed to create timer for CLOCK_REALTIME_ALARM: EPERM (1)
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_TAI
+timer_create01.c:51: TINFO: Testing notification type: SIGEV_THREAD
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_REALTIME
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_MONOTONIC
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_PROCESS_CPUTIME_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_THREAD_CPUTIME_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_BOOTTIME
+timer_create01.c:78: TFAIL: Failed to create timer for CLOCK_BOOTTIME_ALARM: EPERM (1)
+timer_create01.c:78: TFAIL: Failed to create timer for CLOCK_REALTIME_ALARM: EPERM (1)
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_TAI
+timer_create01.c:51: TINFO: Testing notification type: SIGEV_THREAD_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_REALTIME
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_MONOTONIC
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_PROCESS_CPUTIME_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_THREAD_CPUTIME_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_BOOTTIME
+timer_create01.c:78: TFAIL: Failed to create timer for CLOCK_BOOTTIME_ALARM: EPERM (1)
+timer_create01.c:78: TFAIL: Failed to create timer for CLOCK_REALTIME_ALARM: EPERM (1)
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_TAI
+timer_create01.c:51: TINFO: Testing notification type: NULL
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_REALTIME
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_MONOTONIC
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_PROCESS_CPUTIME_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_THREAD_CPUTIME_ID
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_BOOTTIME
+timer_create01.c:78: TFAIL: Failed to create timer for CLOCK_BOOTTIME_ALARM: EPERM (1)
+timer_create01.c:78: TFAIL: Failed to create timer for CLOCK_REALTIME_ALARM: EPERM (1)
+timer_create01.c:85: TPASS: Timer successfully created for CLOCK_TAI
+
+HINT: You _MAY_ be missing kernel fixes:
+
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f18ddc13af98
+
+Summary:
+passed   30
+failed   10
+broken   0
+skipped  0
+warnings 0

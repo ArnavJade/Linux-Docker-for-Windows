@@ -1,0 +1,19 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 01m 10s
+leapsec01.c:131: TINFO: test start at 11:03:05.202283602
+leapsec01.c:101: TINFO: now is     11:03:05.202324257
+leapsec01.c:105: TINFO: sleep until 11:03:06.202324257
+leapsec01.c:113: TINFO: now is     11:03:06.202384704
+leapsec01.c:116: TINFO: hrtimer early expiration is not detected.
+leapsec01.c:139: TINFO: scheduling leap second 00:00:00.000000000
+leapsec01.c:143: TBROK: clock_gettime(CLOCK_REALTIME) failed: EPERM (1)
+leapsec01.c:196: TWARN: clock_gettime(CLOCK_REALTIME) failed: EPERM (1)
+
+Summary:
+passed   0
+failed   0
+broken   1
+skipped  0
+warnings 1

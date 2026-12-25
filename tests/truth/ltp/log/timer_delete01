@@ -1,0 +1,31 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+timer_delete01.c:33: TINFO: Testing CLOCK_REALTIME
+timer_delete01.c:51: TPASS: Timer deleted successfully!
+timer_delete01.c:33: TINFO: Testing CLOCK_MONOTONIC
+timer_delete01.c:51: TPASS: Timer deleted successfully!
+timer_delete01.c:33: TINFO: Testing CLOCK_PROCESS_CPUTIME_ID
+timer_delete01.c:51: TPASS: Timer deleted successfully!
+timer_delete01.c:33: TINFO: Testing CLOCK_THREAD_CPUTIME_ID
+timer_delete01.c:51: TPASS: Timer deleted successfully!
+timer_delete01.c:33: TINFO: Testing CLOCK_BOOTTIME
+timer_delete01.c:51: TPASS: Timer deleted successfully!
+timer_delete01.c:33: TINFO: Testing CLOCK_BOOTTIME_ALARM
+timer_delete01.c:42: TFAIL: Aborting test - timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_delete01.c:33: TINFO: Testing CLOCK_REALTIME_ALARM
+timer_delete01.c:42: TFAIL: Aborting test - timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_delete01.c:33: TINFO: Testing CLOCK_TAI
+timer_delete01.c:51: TPASS: Timer deleted successfully!
+
+HINT: You _MAY_ be missing kernel fixes:
+
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f18ddc13af98
+
+Summary:
+passed   6
+failed   2
+broken   0
+skipped  0
+warnings 0

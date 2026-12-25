@@ -1,0 +1,20 @@
+tst_tmpdir.c:308: TINFO: Using /tmp/LTP_finLItURN as tmpdir (overlayfs filesystem)
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+tst_kconfig.c:706: TINFO: module.sig_enforce is not found in /proc/cmdline
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_kconfig.c:284: TBROK: Cannot parse kernel .config
+
+HINT: You _MAY_ be missing kernel fixes:
+
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=032146cda855
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=39d637af5aa7
+
+Summary:
+passed   0
+failed   0
+broken   1
+skipped  0
+warnings 0

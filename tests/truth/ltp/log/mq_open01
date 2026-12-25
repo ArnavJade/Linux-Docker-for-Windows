@@ -1,0 +1,31 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+mq_open01.c:226: TINFO: queue name "/test_mqueue"
+mq_open01.c:252: TFAIL: NORMAL wrong return code: -1: EINVAL (22)
+mq_open01.c:226: TINFO: queue name "/test_mqueue"
+mq_open01.c:255: TPASS: NORMAL returned: 4: SUCCESS (0)
+mq_open01.c:226: TINFO: queue name "/caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+mq_open01.c:255: TPASS: NORMAL returned: 4: SUCCESS (0)
+mq_open01.c:226: TINFO: queue name "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+mq_open01.c:272: TPASS: NORMAL returned: -1: ENAMETOOLONG (36)
+mq_open01.c:226: TINFO: queue name ""
+mq_open01.c:272: TPASS: NORMAL returned: -1: EINVAL (22)
+mq_open01.c:226: TINFO: queue name "/test_mqueue"
+mq_open01.c:272: TPASS: NORMAL returned: -1: EACCES (13)
+mq_open01.c:226: TINFO: queue name "/test_mqueue"
+mq_open01.c:272: TPASS: NORMAL returned: -1: EEXIST (17)
+mq_open01.c:226: TINFO: queue name "/test_mqueue"
+mq_open01.c:272: TPASS: NO_FILE returned: -1: EMFILE (24)
+mq_open01.c:226: TINFO: queue name "/notexist"
+mq_open01.c:272: TPASS: NORMAL returned: -1: ENOENT (2)
+mq_open01.c:226: TINFO: queue name "/test_mqueue"
+mq_open01.c:165: TBROK: Failed to open FILE '/proc/sys/fs/mqueue/queues_max' for writing: EROFS (30)
+
+Summary:
+passed   8
+failed   1
+broken   1
+skipped  0
+warnings 0

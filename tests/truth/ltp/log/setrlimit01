@@ -1,0 +1,6 @@
+setrlimit01    0  TINFO  :  Using /tmp/LTP_setGrU0lR as tmpdir (overlayfs filesystem)
+setrlimit01    1  TPASS  :  RLIMIT_NOFILE functionality is correct
+setrlimit01    2  TPASS  :  RLIMIT_FSIZE test PASSED
+setrlimit01    3  TPASS  :  RLIMIT_NPROC functionality is correct
+setrlimit01    4  TBROK  :  setrlimit01.c:75: setrlimit failed to reset RLIMIT_NPROC, errno = 1
+setrlimit01    5  TBROK  :  setrlimit01.c:75: Remaining cases broken

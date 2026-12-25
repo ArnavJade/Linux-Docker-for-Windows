@@ -1,0 +1,5 @@
+sh: 1: ip: not found
+sh: 1: ifconfig: not found
+sendmsg01    0  TINFO  :  Using /tmp/LTP_senqGgRFL as tmpdir (overlayfs filesystem)
+sendmsg01    1  TBROK  :  sendmsg01.c:544: ip/ifconfig failed to bring up loop back device
+sendmsg01    2  TBROK  :  sendmsg01.c:544: Remaining cases broken

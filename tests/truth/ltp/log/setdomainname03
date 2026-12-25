@@ -1,0 +1,17 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+setdomainname.h:36: TINFO: Testing libc setdomainname()
+setdomainname03.c:32: TPASS: expected failure: EPERM (1)
+setdomainname.h:67: TWARN: setdomainname() failed ('(none)'): EPERM (1)
+setdomainname.h:39: TINFO: Testing __NR_setdomainname syscall
+setdomainname03.c:32: TPASS: expected failure: EPERM (1)
+setdomainname.h:67: TWARN: setdomainname() failed ('(none)'): EPERM (1)
+
+Summary:
+passed   2
+failed   0
+broken   0
+skipped  0
+warnings 2

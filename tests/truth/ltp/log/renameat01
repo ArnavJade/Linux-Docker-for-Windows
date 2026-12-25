@@ -1,0 +1,4 @@
+renameat01    0  TINFO  :  Using /tmp/LTP_renPP6NZh as tmpdir (overlayfs filesystem)
+renameat01    0  TINFO  :  No free devices found
+renameat01    1  TBROK  :  tst_device.c:440: Failed to acquire device
+renameat01    2  TBROK  :  tst_device.c:440: Remaining cases broken

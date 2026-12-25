@@ -1,0 +1,13 @@
+tst_tmpdir.c:308: TINFO: Using /tmp/LTP_fgeXsZwiF as tmpdir (overlayfs filesystem)
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+fgetxattr02.c:239: TBROK: open(mntpoint/fgetxattr02blk,0,0000) failed: EPERM (1)
+
+Summary:
+passed   0
+failed   0
+broken   1
+skipped  0
+warnings 0

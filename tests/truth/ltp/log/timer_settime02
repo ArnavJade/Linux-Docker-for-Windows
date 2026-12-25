@@ -1,0 +1,70 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+timer_settime02.c:80: TINFO: Testing variant: syscall with old kernel spec
+timer_settime02.c:92: TINFO: Testing for setting new_set pointer to NULL:
+timer_settime02.c:134: TPASS: CLOCK_REALTIME failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_MONOTONIC failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_PROCESS_CPUTIME_ID failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_THREAD_CPUTIME_ID failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_BOOTTIME failed as expected: EINVAL (22)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:134: TPASS: CLOCK_TAI failed as expected: EINVAL (22)
+timer_settime02.c:92: TINFO: Testing for setting tv_nsec to a negative value:
+timer_settime02.c:134: TPASS: CLOCK_REALTIME failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_MONOTONIC failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_PROCESS_CPUTIME_ID failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_THREAD_CPUTIME_ID failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_BOOTTIME failed as expected: EINVAL (22)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:134: TPASS: CLOCK_TAI failed as expected: EINVAL (22)
+timer_settime02.c:92: TINFO: Testing for setting tv_nsec value too high:
+timer_settime02.c:134: TPASS: CLOCK_REALTIME failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_MONOTONIC failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_PROCESS_CPUTIME_ID failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_THREAD_CPUTIME_ID failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_BOOTTIME failed as expected: EINVAL (22)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:134: TPASS: CLOCK_TAI failed as expected: EINVAL (22)
+timer_settime02.c:92: TINFO: Testing for passing pointer to invalid timer_id:
+timer_settime02.c:134: TPASS: CLOCK_REALTIME failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_MONOTONIC failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_PROCESS_CPUTIME_ID failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_THREAD_CPUTIME_ID failed as expected: EINVAL (22)
+timer_settime02.c:134: TPASS: CLOCK_BOOTTIME failed as expected: EINVAL (22)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:134: TPASS: CLOCK_TAI failed as expected: EINVAL (22)
+timer_settime02.c:92: TINFO: Testing for passing invalid address for new_value:
+timer_settime02.c:134: TPASS: CLOCK_REALTIME failed as expected: EFAULT (14)
+timer_settime02.c:134: TPASS: CLOCK_MONOTONIC failed as expected: EFAULT (14)
+timer_settime02.c:134: TPASS: CLOCK_PROCESS_CPUTIME_ID failed as expected: EFAULT (14)
+timer_settime02.c:134: TPASS: CLOCK_THREAD_CPUTIME_ID failed as expected: EFAULT (14)
+timer_settime02.c:134: TPASS: CLOCK_BOOTTIME failed as expected: EFAULT (14)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:134: TPASS: CLOCK_TAI failed as expected: EFAULT (14)
+timer_settime02.c:92: TINFO: Testing for passing invalid address for old_value:
+timer_settime02.c:134: TPASS: CLOCK_REALTIME failed as expected: EFAULT (14)
+timer_settime02.c:134: TPASS: CLOCK_MONOTONIC failed as expected: EFAULT (14)
+timer_settime02.c:134: TPASS: CLOCK_PROCESS_CPUTIME_ID failed as expected: EFAULT (14)
+timer_settime02.c:134: TPASS: CLOCK_THREAD_CPUTIME_ID failed as expected: EFAULT (14)
+timer_settime02.c:134: TPASS: CLOCK_BOOTTIME failed as expected: EFAULT (14)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:107: TFAIL: timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_settime02.c:134: TPASS: CLOCK_TAI failed as expected: EFAULT (14)
+
+HINT: You _MAY_ be missing kernel fixes:
+
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f18ddc13af98
+
+Summary:
+passed   36
+failed   12
+broken   0
+skipped  0
+warnings 0

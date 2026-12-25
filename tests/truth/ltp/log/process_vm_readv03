@@ -1,0 +1,19 @@
+tst_tmpdir.c:308: TINFO: Using /tmp/LTP_pro7hqBtl as tmpdir (overlayfs filesystem)
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+process_vm_readv03.c:162: TINFO: bufsize=1024, remote_iovecs=1024, local_iovecs=8
+process_vm_readv03.c:81: TINFO: child_alloc: memory allocated and initialized
+process_vm_readv03.c:108: TINFO: child_read: reading string from same memory location
+process_vm_readv03.c:110: TFAIL: process_vm_read() failed: EPERM (1)
+process_vm_readv03.c:115: TBROK: process_vm_readv: expected 1024 bytes but got -1
+tst_test.c:478: TINFO: Child process reported TBROK killing the test
+tst_test.c:1933: TINFO: Killed the leftover descendant processes
+
+Summary:
+passed   0
+failed   1
+broken   1
+skipped  0
+warnings 0

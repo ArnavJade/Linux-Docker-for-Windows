@@ -1,0 +1,25 @@
+tst_tmpdir.c:308: TINFO: Using /tmp/LTP_dirJu6shB as tmpdir (overlayfs filesystem)
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 02m 30s
+dirtyc0w_shmem.c:54: TINFO: Mounting tmp_dirtyc0w_shmem to /tmp/LTP_dirJu6shB/tmp_dirtyc0w_shmem fstyp=tmpfs flags=0
+dirtyc0w_shmem.c:54: TBROK: mount(tmp_dirtyc0w_shmem, tmp_dirtyc0w_shmem, tmpfs, 0, (nil)) failed: EACCES (13)
+dirtyc0w_shmem.c:102: TINFO: Umounting /tmp/LTP_dirJu6shB/tmp_dirtyc0w_shmem
+tst_device.c:488: TWARN: umount('tmp_dirtyc0w_shmem') failed with EPERM
+dirtyc0w_shmem.c:102: TWARN: umount(tmp_dirtyc0w_shmem) failed: EPERM (1)
+
+HINT: You _MAY_ be missing kernel fixes:
+
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=5535be309971
+
+HINT: You _MAY_ be vulnerable to CVE(s):
+
+https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-2590
+
+Summary:
+passed   0
+failed   0
+broken   1
+skipped  0
+warnings 2

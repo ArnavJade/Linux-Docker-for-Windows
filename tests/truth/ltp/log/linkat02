@@ -1,0 +1,4 @@
+linkat02    0  TINFO  :  Using /tmp/LTP_linMcT50d as tmpdir (overlayfs filesystem)
+linkat02    0  TINFO  :  No free devices found
+linkat02    1  TBROK  :  tst_device.c:440: Failed to acquire device
+linkat02    2  TBROK  :  tst_device.c:440: Remaining cases broken

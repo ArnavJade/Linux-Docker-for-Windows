@@ -1,0 +1,4 @@
+umount2_01    0  TINFO  :  Using /tmp/LTP_umomPKsf1 as tmpdir (overlayfs filesystem)
+umount2_01    0  TINFO  :  No free devices found
+umount2_01    1  TBROK  :  tst_device.c:440: Failed to acquire device
+umount2_01    2  TBROK  :  tst_device.c:440: Remaining cases broken

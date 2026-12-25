@@ -1,0 +1,24 @@
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+clock_settime04.c:121: TINFO: Testing variant: vDSO or syscall with libc spec
+clock_settime04.c:64: TINFO: Using relative time sleep
+clock_settime04.c:114: TBROK: clock_gettime(CLOCK_REALTIME) failed: EPERM (1)
+tst_test.c:1933: TINFO: Killed the leftover descendant processes
+
+Summary:
+passed   0
+failed   0
+broken   1
+skipped  0
+warnings 0
+tst_wallclock.c:64: TBROK: tst_clock_settime() realtime failed: EPERM (1)
+
+Summary:
+passed   0
+failed   0
+broken   2
+skipped  0
+warnings 0

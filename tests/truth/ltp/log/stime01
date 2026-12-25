@@ -1,0 +1,25 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+stime_var.h:46: TINFO: Testing libc stime()
+stime_var.h:22: TCONF: libc stime() is not implemented
+stime_var.h:49: TINFO: Testing SYS_stime syscall
+stime_var.h:28: TCONF: syscall(-1) __NR_stime not supported on your arch
+stime_var.h:52: TINFO: Testing SYS_settimeofday syscall
+stime01.c:36: TFAIL: stime(1798110463) failed: EPERM (1)
+
+Summary:
+passed   0
+failed   1
+broken   0
+skipped  2
+warnings 0
+tst_wallclock.c:64: TBROK: tst_clock_settime() realtime failed: EPERM (1)
+
+Summary:
+passed   0
+failed   1
+broken   1
+skipped  2
+warnings 0

@@ -1,0 +1,19 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+munlock01.c:30: TINFO: munlock 1 byte
+munlock01.c:33: TPASS: munlock(0x559d45a27940, 1) passed
+munlock01.c:30: TINFO: munlock 1024 bytes
+munlock01.c:33: TPASS: munlock(0x559d45a27480, 1024) passed
+munlock01.c:30: TINFO: munlock 1024 * 1024 bytes
+munlock01.c:33: TPASS: munlock(0x7fdbaa821010, 1048576) passed
+munlock01.c:30: TINFO: munlock 1024 * 1024 * 10 bytes
+munlock01.c:32: TBROK: mlock() failed: ENOMEM (12)
+
+Summary:
+passed   3
+failed   0
+broken   1
+skipped  0
+warnings 0

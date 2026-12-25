@@ -1,0 +1,53 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+timer_settime01.c:100: TINFO: Testing variant: syscall with old kernel spec
+timer_settime01.c:111: TINFO: Testing for general initialization:
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_REALTIME) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_MONOTONIC) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_PROCESS_CPUTIME_ID) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_THREAD_CPUTIME_ID) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_BOOTTIME) passed
+timer_settime01.c:123: TFAIL: timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_settime01.c:123: TFAIL: timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_TAI) passed
+timer_settime01.c:111: TINFO: Testing for setting old_value:
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_REALTIME) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_MONOTONIC) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_PROCESS_CPUTIME_ID) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_THREAD_CPUTIME_ID) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_BOOTTIME) passed
+timer_settime01.c:123: TFAIL: timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_settime01.c:123: TFAIL: timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_TAI) passed
+timer_settime01.c:111: TINFO: Testing for using periodic timer:
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_REALTIME) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_MONOTONIC) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_PROCESS_CPUTIME_ID) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_THREAD_CPUTIME_ID) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_BOOTTIME) passed
+timer_settime01.c:123: TFAIL: timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_settime01.c:123: TFAIL: timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_TAI) passed
+timer_settime01.c:111: TINFO: Testing for using absolute time:
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_REALTIME) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_MONOTONIC) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_PROCESS_CPUTIME_ID) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_THREAD_CPUTIME_ID) passed
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_BOOTTIME) passed
+timer_settime01.c:123: TFAIL: timer_create(CLOCK_BOOTTIME_ALARM) failed: EPERM (1)
+timer_settime01.c:123: TFAIL: timer_create(CLOCK_REALTIME_ALARM) failed: EPERM (1)
+timer_settime01.c:183: TPASS: timer_settime(CLOCK_TAI) passed
+
+HINT: You _MAY_ be missing kernel fixes:
+
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f18ddc13af98
+https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e86fea764991
+
+Summary:
+passed   24
+failed   8
+broken   0
+skipped  0
+warnings 0

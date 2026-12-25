@@ -1,0 +1,24 @@
+tst_buffers.c:57: TINFO: Test is using guarded buffers
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+adjtimex02.c:109: TINFO: Testing variant: libc adjtimex()
+adjtimex02.c:98: TPASS: adjtimex() error : EPERM (1)
+adjtimex02.c:93: TCONF: EFAULT is skipped for libc variant
+adjtimex02.c:98: TFAIL: adjtimex() error expected EINVAL: EPERM (1)
+adjtimex02.c:98: TFAIL: adjtimex() error expected EINVAL: EPERM (1)
+adjtimex02.c:139: TWARN: Failed to restore saved parameters
+adjtimex02.c:109: TINFO: Testing variant: __NR_adjtimex syscall
+adjtimex02.c:98: TPASS: adjtimex() error : EPERM (1)
+adjtimex02.c:98: TPASS: adjtimex() error : EFAULT (14)
+adjtimex02.c:98: TFAIL: adjtimex() error expected EINVAL: EPERM (1)
+adjtimex02.c:98: TFAIL: adjtimex() error expected EINVAL: EPERM (1)
+adjtimex02.c:139: TWARN: Failed to restore saved parameters
+
+Summary:
+passed   3
+failed   4
+broken   0
+skipped  1
+warnings 2

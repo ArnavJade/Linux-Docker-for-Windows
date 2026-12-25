@@ -1,0 +1,14 @@
+tst_test.c:2042: TINFO: LTP version: 20260529
+tst_test.c:2045: TINFO: Tested kernel: 7.0.0-1024-azure #25-Ubuntu SMP PREEMPT Wed Dec  2 14:21:04 UTC 2026 x86_64
+tst_kconfig.c:73: TINFO: Couldn't locate kernel config!
+tst_test.c:1870: TINFO: Overall timeout per run is 0h 00m 30s
+sysctl03.c:72: TINFO: this test's results are based on potentially undocumented behavior in the kernel. read the NOTE in the source file for more details
+sysctl03.c:55: TCONF: syscall(156) __NR__sysctl not supported on your arch
+tst_test.c:1933: TINFO: Killed the leftover descendant processes
+
+Summary:
+passed   0
+failed   0
+broken   0
+skipped  1
+warnings 0

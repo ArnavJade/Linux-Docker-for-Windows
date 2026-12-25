@@ -1,0 +1,8 @@
+tst_sys_conf.c:84: TBROK: Path is not writable: /proc/sys/kernel/printk: EROFS (30)
+
+Summary:
+passed   0
+failed   0
+broken   1
+skipped  0
+warnings 0

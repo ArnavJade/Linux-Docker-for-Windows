@@ -1,0 +1,2 @@
+move_pages11    1  TCONF  :  move_pages_support.c:411: test requires libnuma development packages with LIBNUMA_API_VERSION >= 2
+move_pages11    2  TCONF  :  move_pages_support.c:411: Remaining cases not appropriate for configuration
