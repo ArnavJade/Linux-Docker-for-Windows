@@ -211,6 +211,12 @@ fn clones() {
     assert_eq!(USR1.load(SeqCst), 1);
     let c = make(0).unwrap();
     assert_eq!(wait(c, WALL), Ok((c, 3 << 8)));
+    // a number that is no signal: none is sent, and only __WCLONE finds the child
+    for sig in [65, 128, 255] {
+        let c = make(sig).unwrap();
+        assert_eq!(wait(c, 0), Err(ECHILD), "exit signal {sig}");
+        assert_eq!(wait(c, WCLONE), Ok((c, 3 << 8)), "exit signal {sig}");
+    }
     let c = make(17).unwrap();
     assert_eq!(wait(c, WCLONE | WNOHANG), Err(ECHILD));
     let other = std::thread::spawn(move || {
@@ -640,6 +646,30 @@ fn small() {
         assert_eq!(sc(113, &[1000, 2000]), Ok(0));
         assert_eq!(sc(113, &[2000, 1000]), Ok(0));
         assert_eq!(sc(113, &[bad, 0]), Err(EPERM));
+        0
+    });
+    assert_eq!(st, 0);
+    // the timeval of select: microseconds carry over, only the sum must not be negative
+    for (s, us, want) in [(-1, 0, Err(EINVAL)), (0, -1, Err(EINVAL)), (-1, 1_000_000, Ok(0)), (0, 1001, Ok(0))] {
+        let t = [s as i64, us as i64];
+        assert_eq!(sc(23, &[0, 0, 0, 0, t.as_ptr() as usize]), want, "select {s} {us}");
+    }
+    // years that do not fit in microseconds: it waits for the pipe, not for a moment
+    let st = child(|| {
+        let mut fd = [0i32; 2];
+        assert_eq!(sc(22, &[fd.as_mut_ptr() as usize]), Ok(0));
+        let (r, w) = (fd[0] as usize, fd[1] as usize);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            sc(1, &[w, c"x".as_ptr() as usize, 1]).unwrap();
+        });
+        for s in [i64::MAX / 1_000_000 + 1, i64::MAX] {
+            let (mut set, t) = (1u64 << r, [s, 0]);
+            assert_eq!(sc(23, &[r + 1, &mut set as *mut u64 as usize, 0, 0, t.as_ptr() as usize]), Ok(1));
+        }
+        // a descriptor is 32 bits of the register
+        assert_eq!(sc(16, &[r | 5 << 32, 0x5451]), Ok(0));
+        assert_eq!(sc(72, &[r, 1]), Ok(1), "FIOCLEX");
         0
     });
     assert_eq!(st, 0);

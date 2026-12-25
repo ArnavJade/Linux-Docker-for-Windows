@@ -63,6 +63,10 @@ const EIO: i32 = 5;
 const EAGAIN: i32 = 11;
 const TIOCSWINSZ: u64 = 0x5414;
 const TIOCGWINSZ: u64 = 0x5413;
+const TIOCGLCKTRMIOS: u64 = 0x5456;
+const TIOCSLCKTRMIOS: u64 = 0x5457;
+const EPERM: i32 = 1;
+const EFAULT: i32 = 14;
 
 static WINCH: AtomicI32 = AtomicI32::new(0);
 extern "C" fn on_winch(_: i32) {
@@ -339,6 +343,20 @@ fn main() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     assert!(listing.contains(&n.to_string()), "{listing:?}");
+
+    // nothing of a new pty's termios is locked, on either side; locking takes a capability
+    for fd in [m, s] {
+        let mut mask = [0xffu8; 36];
+        // SAFETY: struct termios of the kernel is 36 bytes; a bad address for EFAULT.
+        unsafe {
+            assert_eq!(ioctl(fd, TIOCGLCKTRMIOS, mask.as_mut_ptr()), 0);
+            assert_eq!(mask, [0; 36]);
+            assert_eq!(ioctl(fd, TIOCSLCKTRMIOS, mask.as_ptr()), -1);
+            assert_eq!(errno(), EPERM);
+            assert_eq!(ioctl(fd, TIOCGLCKTRMIOS, 1u64), -1);
+            assert_eq!(errno(), EFAULT);
+        }
+    }
 
     // canonical mode: erase, echo with ONLCR, one line per read, ^D on an empty line
     wr(m, b"ab\x7fc\n");

@@ -3030,3 +3030,20 @@ of a private file mapping. Sockets: see REMAINING [10].
 * Run 51813527845 (`f3b406e`, level 1, 9:48 min): gate 136 of 136, images 20 of 20 after the split. `s3-bridge-exec` passed with the change for F172; the failure was seen once in all, so one pass fits the cause but does not prove it.
 * Run 51829210698 (`a4668cb`, level 2, started by hand on the branch, 21 min; the user asked for it before the 24 hours were over): all green. LTP 918 pass, 34 skip, 12 fail, 3 hang, the same as `main`; `clock_gettime04`, `epoll_pwait03` and
   `epoll_wait02` passed only when run again alone. 20 of 20 images, 14 of them for the first time on this engine. fork 10.4 ms, program 13.7 ms, fork with 300 MB 99 ms, the old exe beside it 10.3, 13.8 and 100. Nobody but Windows' WmiPrvSE opened lsass.exe. Step 4 is done.
+
+### Batch of 2026-12-25 (evening): F173 repaired, cards F174 to F179
+
+Linux's side is measured in Docker (kernel 6.18) for each; the full cards are in the commit messages. On Windows none had run when this was written.
+
+* **F173, repaired.** Linux: `select` carries microseconds over into seconds and refuses only a negative sum, so `{-1, 1000000}` is 0. `clock_nanosleep` on a CPU clock waits for work, not for time: an idle process sleeps until a signal, with one busy
+  thread 50 ms take 51 ms; a thread's own clock is EINVAL. We look again at the clock (`cpu_sleep`), because nothing announces the CPU time of a process.
+* **F174** `clone` with an exit signal above 64 (stress-ng's `clone` asks for 0x80) made the parent panic: `actions[128]` of 65, in the thread that waits for the child, with the table locked. Who used the table next died of `PoisonError` with 101.
+  Linux takes any byte, sends nothing above 64, and only `__WCLONE` finds such a child. **Inferred:** that this was the panic of run 51735264760; the report had cut its first line. `sweep-report.sh` prints each `panicked at` with its place now.
+  **Not done on purpose:** locks that ignore poison. They would turn a visible exit into a silent hang. Better, open: a panic hook that names the place and ends the process at once (a panic in a guest's thread leaves the process waiting today).
+* **F175** `vmsplice` from a pipe took the data out before it knew that it could store them. fio's engine `splice` maps its buffer read-only first, takes EFAULT and tries again, and then waited for ever for data that were gone.
+  Whether fio's later engines (pvsync2 to ftruncate) pass on Windows is not known: none of them has run there.
+* **F176** `stressipc` failed by `msg`, not by `mq` as the log suggested: we had 128 SysV message queues, two instances of the stressor hold up to 1026, and one that gets ENOSPC is "skipped". On Linux with `kernel.msgmni=128` the same line comes. Now 4096 (Linux: 32000);
+  a queue commits its 64 KiB when it is made, the section reserves 256 MiB more of the address space of a process that uses SysV IPC.
+* **F177** A descriptor of a POSIX queue can be read (80 bytes long by `stat`, one line `QSIZE: NOTIFY: SIGNO: NOTIFY_PID:`) and not be mapped (ENODEV). After a fork the child has a copy of the position; Linux shares it.
+* **F178** `TIOCGLCKTRMIOS`, `TIOCSLCKTRMIOS`: a pty has a mask of locked termios bits; `TCSETS*` answers 0 and leaves them as they are.
+* **F179** `sched_setattr`: a refusal is EPERM (`setpriority` says EACCES), SCHED_IDLE ignores nice, SCHED_DEADLINE without CAP_SYS_NICE is EPERM here and EINVAL by `sched_setscheduler`. It also changed processes of other users; it asks for the owner now.

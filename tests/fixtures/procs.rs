@@ -592,6 +592,51 @@ fn ids_and_scheduling() {
     }
 }
 
+/// sched_setattr without CAP_SYS_NICE: what it refuses is EPERM (stress-ng takes no other), and
+/// SCHED_IDLE has no nice value. In a child: without the capability there is no way back.
+fn sched_setattr_refusals() {
+    // struct sched_attr of 48 bytes: size, policy, flags, nice, priority, runtime, deadline, period
+    let attr = |policy: u32, nice: i32| {
+        let mut a = [48, policy, 0, 0, nice as u32, 0, 0, 0, 0, 0, 0, 0u32];
+        if policy == 6 {
+            (a[6], a[8], a[10]) = (1_000_000, 2_000_000, 3_000_000);
+        }
+        // SAFETY: a valid sched_attr.
+        let r = unsafe { syscall(314, 0i64, a.as_ptr(), 0i64) };
+        if r == -1 { -errno() } else { r as i32 }
+    };
+    // (policy, 20 - nice)
+    // SAFETY: plain calls.
+    let now = || unsafe { (syscall(145, 0i64), syscall(140, 0i64, 0i64)) };
+    let child = spawn(|| {
+        assert_eq!(now(), (0, 20));
+        assert_eq!(attr(3, 5), 0);
+        assert_eq!(attr(3, -5), -1, "nice lowered by sched_setattr: EPERM");
+        // SAFETY: plain calls; the parameter is a valid int.
+        unsafe {
+            assert_eq!(syscall(141, 0i64, 0i64, -5i64), -1);
+            assert_eq!(errno(), 13, "nice lowered by setpriority: EACCES");
+            assert_eq!(syscall(144, 0i64, 6i64, &0i32), -1);
+            assert_eq!(errno(), 22, "SCHED_DEADLINE by sched_setscheduler");
+        }
+        assert_eq!(attr(6, 0), -1, "SCHED_DEADLINE by sched_setattr: EPERM");
+        assert_eq!(now(), (3, 15));
+        assert_eq!(attr(5, -14), 0);
+        assert_eq!(now(), (5, 15));
+        // a process of somebody else
+        // SAFETY: plain calls; a valid sched_attr.
+        unsafe {
+            let parent = getppid() as i64;
+            assert_eq!(syscall(117, 1000, 1000, 1000), 0);
+            let a = [48u32, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(syscall(314, parent, a.as_ptr(), 0i64), -1);
+            assert_eq!(errno(), 1, "sched_setattr of another user's process");
+        }
+        0
+    });
+    assert_eq!(wait(child), (child, 0));
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).is_some_and(|a| a == "sleep") {
@@ -640,6 +685,7 @@ fn main() {
     other_processes();
     others_fds();
     ids_and_scheduling();
+    sched_setattr_refusals();
     setpgid_after_exec();
     println!("procs OK");
 }

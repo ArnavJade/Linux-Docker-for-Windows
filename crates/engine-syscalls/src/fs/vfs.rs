@@ -372,9 +372,14 @@ impl OpenFile {
             }
             FileKind::Inotify(i) => return i.read(buf, self.nonblock()),
             FileKind::Pty(t) => t.read(buf, self.nonblock())?,
-            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) | FileKind::Mq(_) => {
-                return Err(EINVAL);
+            FileKind::Mq(m) => {
+                let text = m.text();
+                let left = text.as_bytes().get(at as usize..).unwrap_or_default();
+                let n = left.len().min(buf.len());
+                buf[..n].copy_from_slice(&left[..n]);
+                n
             }
+            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) => return Err(EINVAL),
             FileKind::Dir { .. } => return Err(EISDIR),
         };
         if let (None, Some(p)) = (off, pos.as_deref_mut()) {
@@ -391,6 +396,7 @@ impl OpenFile {
                 | FileKind::Empty { .. }
                 | FileKind::Mem { .. }
                 | FileKind::Dir { .. }
+                | FileKind::Mq(_)
                 | FileKind::Dev(Dev::Null | Dev::Zero | Dev::Full | Dev::Random)
         )
     }
@@ -539,6 +545,7 @@ impl OpenFile {
             FileKind::Pipe(h) => h.len() as u64,
             FileKind::Unix(u) => u.available(),
             FileKind::Socket(s) => s.available(),
+            FileKind::Mq(_) => crate::mqueue::FILENT_SIZE,
             _ => 0,
         }
     }

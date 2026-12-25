@@ -167,6 +167,7 @@ fn map_file(
         FileKind::Dir { .. }
             | FileKind::Stdio(_)
             | FileKind::Pipe(_)
+            | FileKind::Mq(_)
             | FileKind::Dev(Dev::Null | Dev::Full | Dev::Random | Dev::Tty)
     ) {
         return Err(ENODEV);

@@ -159,9 +159,12 @@ pub(crate) fn sys_select(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
             (0, _) => None,
             (t, 23) => {
                 let tv: Timeval = read_val(m, t)?;
-                Some(Duration::from_micros(
-                    (tv.tv_sec.max(0) as u64) * 1_000_000 + tv.tv_usec.max(0) as u64,
-                ))
+                let s = tv.tv_sec.wrapping_add(tv.tv_usec / 1_000_000);
+                let us = tv.tv_usec % 1_000_000;
+                if s < 0 || us < 0 {
+                    return Err(EINVAL);
+                }
+                Some(Duration::new(s as u64, us as u32 * 1000))
             }
             (t, _) => Some(read_ts(p, t)?),
         };
