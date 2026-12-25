@@ -1,6 +1,6 @@
 // The GS base is the program's own (arch_prctl): programs that bring a Windows userland along
-// (SQL Server, Wine) keep their thread block there, and map a page at 0x7ffe0000, where every
-// process of Windows has one that cannot go away. Prints "gs OK".
+// (SQL Server, Wine) keep their thread block there. The DLLs of it have a page at 0x7ffe0000,
+// where every process of Windows has one that cannot go away. Prints "gs OK".
 use std::arch::asm;
 
 unsafe extern "C" {
@@ -12,7 +12,6 @@ unsafe extern "C" {
     fn fork() -> i32;
     fn open(path: *const u8, flags: i32) -> i32;
     fn read(fd: i32, to: *mut u8, n: usize) -> isize;
-    fn clock_gettime(id: i32, to: *mut u8) -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn _exit(c: i32) -> !;
 }
@@ -74,48 +73,46 @@ fn main() {
     threads.into_iter().for_each(|t| t.join().unwrap());
     assert_eq!(look(), [me, 7, me]);
 
-    // a DLL that was copied into memory of no file, then made executable
-    // SAFETY: memory of our own; the code only loads rax and returns.
+    // a DLL that was copied into memory of no file, then made executable: what it reads at gs:
+    // is ours, and the page whose address it has in its code can be mapped and holds what we
+    // put there, also in a child
+    // SAFETY: memory of our own; the functions only load rax and return.
     unsafe {
         let p = mmap(0, 8192, 3, 0x22, -1, 0) as *mut u8;
         p.copy_from_nonoverlapping(b"MZ".as_ptr(), 2);
         p.add(0x3C).cast::<u32>().write(0x80);
         p.add(0x80).copy_from_nonoverlapping(b"PE\0\0".as_ptr(), 4);
-        // mov eax, 9; mov rax, gs:[rax*8]; add rax, gs:[0x48]; ret
-        let code = [
-            0xB8, 9, 0, 0, 0, 0x65, 0x48, 0x8B, 0x04, 0xC5, 0, 0, 0, 0,
-            0x65, 0x48, 0x03, 0x04, 0x25, 0x48, 0, 0, 0, 0xC3,
+        let code: [&[u8]; 3] = [
+            // mov eax, 9; mov rax, gs:[rax*8]; add rax, gs:[0x48]; ret
+            &[0xB8, 9, 0, 0, 0, 0x65, 0x48, 0x8B, 0x04, 0xC5, 0, 0, 0, 0,
+              0x65, 0x48, 0x03, 0x04, 0x25, 0x48, 0, 0, 0, 0xC3],
+            // mov rax, 0x7ffe0000; ret
+            &[0x48, 0xB8, 0, 0, 0xFE, 0x7F, 0, 0, 0, 0, 0xC3],
+            // mov rax, [0x7ffe0330]; ret
+            &[0x48, 0x8B, 0x04, 0x25, 0x30, 3, 0xFE, 0x7F, 0xC3],
         ];
-        p.add(4096).copy_from_nonoverlapping(code.as_ptr(), code.len());
+        for (i, c) in code.iter().enumerate() {
+            p.add(4096 + 64 * i).copy_from_nonoverlapping(c.as_ptr(), c.len());
+        }
         assert_eq!(mprotect(p, 4096, 1), 0);
         assert_eq!(mprotect(p.add(4096), 4096, 5), 0);
-        let f: extern "C" fn() -> u64 = std::mem::transmute(p.add(4096));
-        assert_eq!(f(), 14);
-    }
-
-    const PAGE: usize = 0x7ffe_0000;
-    // SAFETY: a page of our own as far as Linux is concerned; the child only looks and ends.
-    unsafe {
-        assert_eq!(mmap(PAGE, 4096, 3, 0x32, -1, 0), PAGE);
-        let p = PAGE as *mut u8;
-        p.cast::<u64>().write_volatile(1);
-        p.add(0x30).write_bytes(0, 64);
-        std::ptr::copy_nonoverlapping(b"C:\\Windows".as_ptr(), p.add(0x30), 10);
-        std::hint::black_box(p.cast::<u64>().read_volatile());
-        // system calls write there as well
-        let fd = open(c"/dev/urandom".as_ptr().cast(), 0);
-        assert_eq!(read(fd, p.add(0x330), 4), 4);
-        assert_eq!(clock_gettime(0, p.add(0x100)), 0);
-        assert_eq!(syscall(228, 0, p.add(0x100) as u64), 0);
+        let f = |i: usize| std::mem::transmute::<_, extern "C" fn() -> u64>(p.add(4096 + 64 * i))();
+        assert_eq!(f(0), 14);
+        let page = f(1) as usize;
+        assert_eq!(mmap(page, 4096, 3, 0x32, -1, 0), page);
+        let at = (page + 0x330) as *mut u8;
+        assert_eq!(f(2), 0);
+        let fd = open(c"/dev/zero".as_ptr().cast(), 0);
+        at.cast::<u64>().write(!0);
+        assert_eq!(read(fd, at, 4), 4);
+        assert_eq!(f(2), 0xffff_ffff_0000_0000);
         let pid = fork();
         if pid == 0 {
-            p.add(8).write_volatile(1);
-            _exit(if look() == [me, 7, me] { 0 } else { 1 });
+            _exit(if look() == [me, 7, me] && f(2) == 0xffff_ffff_0000_0000 { 0 } else { 1 });
         }
         let mut st = -1;
         assert_eq!((waitpid(pid, &mut st, 0), st), (pid, 0));
-        assert_eq!(munmap(PAGE, 4096), 0);
-        assert_eq!(mmap(PAGE, 4096, 1, 0x32, -1, 0), PAGE);
+        assert_eq!(munmap(page, 4096), 0);
     }
     println!("gs OK");
 }

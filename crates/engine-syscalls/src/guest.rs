@@ -74,7 +74,7 @@ pub fn fill(
     f: impl FnOnce(&mut [u8]) -> R<usize>,
 ) -> R<usize> {
     let len = usable(mem, addr, len, PROT_WRITE)?; // EFAULT before any side effect
-    if direct && !engine_cpu::theirs::covers(mem, addr, len) {
+    if direct {
         return f(slice_mut(mem, addr, len)?);
     }
     let mut b = vec![0u8; len.min(BOUNCE)];
@@ -113,9 +113,7 @@ pub fn read(mem: &GuestMemory, addr: u64, out: &mut [u8]) -> R<()> {
 pub fn write(mem: &GuestMemory, addr: u64, b: &[u8]) -> R<()> {
     let dst = slice_mut(mem, addr, b.len())?.as_mut_ptr();
     // SAFETY: `b` is a host buffer; guest destination faults are caught.
-    if unsafe { engine_cpu::cpu::copy_guest(dst, b.as_ptr(), b.len()) }
-        || engine_cpu::theirs::covers(mem, addr, b.len())
-    {
+    if unsafe { engine_cpu::cpu::copy_guest(dst, b.as_ptr(), b.len()) } {
         Ok(())
     } else {
         Err(EFAULT)

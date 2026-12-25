@@ -63,12 +63,6 @@ pub const GUARD: u32 = 16;
 /// With GUARD: pages of a private file mapping behind the last one of its file, SIGBUS.
 /// shortcut: /proc/PID/maps shows them as a mapping of their own.
 pub const BEYOND: u32 = 64;
-/// The page is not ours but Windows' (`WINDOWS_PAGE`), and cannot be written.
-pub const THEIRS: u32 = 128;
-/// Every process of Windows has its KUSER_SHARED_DATA here and nothing removes it: the time, the
-/// version, what the processor can do. SQL Server and Wine give the programs that they run a page
-/// like it at the same place: here these see the real one.
-pub const WINDOWS_PAGE: u64 = 0x7ffe_0000;
 /// MAP_GROWSDOWN
 pub const GROWSDOWN: u32 = 32;
 /// Linux's stack_guard_gap, kept free below a mapping that grows down.
@@ -510,7 +504,7 @@ impl Inner {
             if v.name == crate::cpu::STUB_VMA {
                 crate::cpu::unregister_stub_range(k, v.end);
             }
-            if !v.shared && v.flags & THEIRS == 0 {
+            if !v.shared {
                 self.decommit(k, v.end)?;
             }
         }
@@ -712,19 +706,6 @@ impl Inner {
         let len = page_up(len);
         if len == 0 || len > (1 << 46) {
             return Err(if len == 0 { EINVAL } else { ENOMEM });
-        }
-        if at == At::Fixed(WINDOWS_PAGE) && len == PAGE {
-            self.sealed(WINDOWS_PAGE, WINDOWS_PAGE + PAGE)?;
-            self.unmap(WINDOWS_PAGE, WINDOWS_PAGE + PAGE)?;
-            let v = Vma {
-                end: WINDOWS_PAGE + PAGE,
-                prot,
-                name: name.to_string(),
-                flags: THEIRS,
-                ..Default::default()
-            };
-            self.insert(WINDOWS_PAGE, v);
-            return Ok(WINDOWS_PAGE);
         }
         // shortcut: a MAP_FIXED replace is not counted (it only shrinks or keeps the total).
         if !matches!(at, At::Fixed(a) if self.overlaps(a, a.saturating_add(len)))
@@ -1150,8 +1131,8 @@ impl GuestMemory {
             if v.shared {
                 m.allow(cur, end, prot)?;
                 m.protect_views(cur, end, prot)?;
-            } else if v.flags & (GUARD | THEIRS) != 0 {
-                // stays out of reach until MADV_GUARD_REMOVE, or as it is
+            } else if v.flags & GUARD != 0 {
+                // stays out of reach until MADV_GUARD_REMOVE
             } else if prot == PROT_NONE {
                 m.noaccess(cur, end)?;
             } else {
@@ -1176,6 +1157,31 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Where the program for Windows starts that was copied into the anonymous memory of `addr`.
+    pub fn windows_program(&self, addr: u64) -> Option<u64> {
+        let m = self.inner.lock().unwrap();
+        let (&s, v) = m.vmas.range(..=addr).next_back()?;
+        let anon = addr < v.end && !v.shared && v.name.is_empty();
+        anon.then(|| m.anon_program(s, is_windows_program))?
+    }
+
+    /// The highest 64 KiB in `r` that Windows does not use: those taken before if there are any,
+    /// so that the answer stays the same, also in a child.
+    pub fn granule_in(&self, r: std::ops::Range<u64>) -> Option<u64> {
+        let mut m = self.inner.lock().unwrap();
+        if let Some((_, &end)) = m.extra.range(r.clone()).next_back() {
+            return Some(end.min(r.end) - GRAN);
+        }
+        let mut at = r.end;
+        while at > r.start {
+            at -= GRAN;
+            if m.ensure_reserved(at, at + GRAN).is_ok() {
+                return Some(at);
+            }
+        }
+        None
+    }
+
     /// Parts of [addr, addr+len) that mprotect(PROT_EXEC) must scan for syscalls
     /// (D-G4): private pieces that are not executable yet and hold loaded code, i.e.
     /// file or ELF-image mappings, or anonymous memory whose region starts with an ELF
@@ -1190,7 +1196,7 @@ impl GuestMemory {
                 continue;
             }
             let file = v.backing.is_some() || v.name.starts_with('/');
-            if !file && !(v.name.is_empty() && m.anon_region_is_program(s)) {
+            if !file && !(v.name.is_empty() && m.anon_program(s, is_program).is_some()) {
                 continue;
             }
             match out.last_mut() {
@@ -1372,13 +1378,17 @@ fn allows(addr: u64, need: u32) -> bool {
         || need & PROT_EXEC != 0 && has & 0xf0 != 0
 }
 
-/// Does this page start an ELF file or a Windows program?
-fn is_program(page: &[u8]) -> bool {
+/// Does this page start a program for Windows?
+fn is_windows_program(page: &[u8]) -> bool {
     let pe = || {
         let at = u32::from_le_bytes(page[0x3C..0x40].try_into().unwrap()) as usize;
         page.get(at..).is_some_and(|b| b.starts_with(b"PE\0\0"))
     };
-    page.starts_with(b"\x7fELF") || page.starts_with(b"MZ") && pe()
+    page.starts_with(b"MZ") && pe()
+}
+
+fn is_program(page: &[u8]) -> bool {
+    page.starts_with(b"\x7fELF") || is_windows_program(page)
 }
 
 /// Can the host read this page?
@@ -1422,32 +1432,27 @@ impl Inner {
         })
     }
 
-    /// True if a VMA in the run of adjacent anonymous private VMAs ending with the one
-    /// at `s` starts with the header of an ELF file or of a Windows program (walks back at most 256 VMAs). Any VMA, not just
-    /// the lowest: unrelated later mmaps land right below (top-down allocation).
-    fn anon_region_is_program(&self, s: u64) -> bool {
+    /// Where the header of a program is in the run of adjacent anonymous private VMAs that ends
+    /// with the one at `s`: at the start of any of them (the last 256), not just of the lowest,
+    /// as unrelated later mmaps land right below (top-down allocation).
+    fn anon_program(&self, s: u64, program: fn(&[u8]) -> bool) -> Option<u64> {
         let mut start = s;
         for _ in 0..256 {
             let v = &self.vmas[&start];
             // SAFETY: a private VMA that is not PROT_NONE nor untouched is committed and
-            // host-readable.
+            // host-readable, a whole page at least.
             if v.page_prot() != PROT_NONE
-                && self.untouched_in(start, start + 1).is_empty()
-                && unsafe {
-                    is_program(std::slice::from_raw_parts(
-                        start as *const u8,
-                        PAGE as usize,
-                    ))
-                }
+                && self.untouched_in(start, start + PAGE).is_empty()
+                && program(unsafe { std::slice::from_raw_parts(start as *const u8, PAGE as usize) })
             {
-                return true;
+                return Some(start);
             }
             match self.vmas.range(..start).next_back() {
                 Some((&p, v)) if v.end == start && !v.shared && v.name.is_empty() => start = p,
                 _ => break,
             }
         }
-        false
+        None
     }
 
     /// VMAs overlapping [lo, hi) as (vma start, piece lo, piece hi, vma), clipped.

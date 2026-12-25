@@ -1467,12 +1467,6 @@ impl Process {
                         8 => PROT_EXEC,
                         _ => PROT_READ | PROT_WRITE | PROT_EXEC,
                     };
-                    if code == 0xC000_0005
-                        && access == 1
-                        && engine_cpu::theirs::skip_write(&self.mem, addr, &mut ctx.regs)
-                    {
-                        continue;
-                    }
                     let past_eof = match code {
                         0xC000_0005 => self.mem.fault_in(addr, need, rip),
                         _ => None,
@@ -1563,6 +1557,10 @@ impl Process {
     /// `FILE +OFFSET`, with the offset in the file (not the address that objdump shows).
     fn place_of(&self, a: u64) -> Option<String> {
         let (s, v) = self.mem.vma_at(a)?;
+        if let Some(base) = self.mem.windows_program(a) {
+            let name = engine_cpu::userland::name(|at| guest::read_val(&self.mem, base + at).ok());
+            return Some(format!("{} RVA {:#x}", name.unwrap_or_default(), a - base));
+        }
         let off = v.backing.as_ref().map_or(0, |b| b.offset);
         Some(format!("{} +{:#x}", v.name, a - s + off))
     }
@@ -1605,6 +1603,9 @@ impl Process {
             r.r15
         );
         let word = |a: u64| guest::read_val::<u64>(&self.mem, a).ok();
+        let top = (0..12).map_while(|i| word(r.rsp.wrapping_add(i * 8)));
+        let top: Vec<String> = top.map(|w| format!("{w:x}")).collect();
+        _ = writeln!(s, "winlinux:   stack: {}", top.join(" "));
         let mut by_frame = Vec::new();
         let mut fp = r.rbp;
         while by_frame.len() < 32
