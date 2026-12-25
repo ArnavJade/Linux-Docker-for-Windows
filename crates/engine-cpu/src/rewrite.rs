@@ -52,7 +52,7 @@ pub struct RewriteStats {
     pub fs_sites: usize,
 }
 
-const STUB_MAX: usize = 192;
+pub(crate) const STUB_MAX: usize = 192;
 
 fn is_padding(i: &Instruction) -> bool {
     matches!(i.mnemonic(), Mnemonic::Nop | Mnemonic::Int3 | Mnemonic::Ud2)
@@ -231,12 +231,16 @@ pub fn build_stub(
         out.extend(encode(&ins[run..k], ip + out.len() as u64)?);
         run = k + 1;
         if sys {
-            let cont = ip + out.len() as u64 + 10 + 14;
+            let cont = ip + out.len() as u64 + cpu::CONT as u64;
             let ret = if k == hi { ins[k].next_ip() } else { cont };
             out.extend_from_slice(&[0x48, 0xB9]); // mov rcx, imm64 (Linux: RCX = return RIP)
             out.extend_from_slice(&ret.to_le_bytes());
             jmp_abs(&mut out, entry);
             ends_in_syscall = k == hi;
+            if !ends_in_syscall {
+                // where that is for the program: `cpu::shown_rip`
+                out.extend_from_slice(&ins[k].next_ip().to_le_bytes());
+            }
         } else {
             out.extend(expand_fs(&ins[k])?);
         }

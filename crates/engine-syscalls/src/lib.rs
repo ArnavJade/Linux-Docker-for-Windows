@@ -1358,7 +1358,7 @@ impl Process {
                                 code: 1, // SYS_SECCOMP
                                 pid: 0,
                                 status: nr as i32,
-                                addr: ctx.regs.rip,
+                                addr: engine_cpu::cpu::shown_rip(ctx.regs.rip),
                                 value: data as u64,
                                 uid: 0,
                             };

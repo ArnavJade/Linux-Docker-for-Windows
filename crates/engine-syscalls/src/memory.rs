@@ -434,12 +434,13 @@ pub fn mprotect(p: &Process, addr: u64, len: u64, prot: u32) -> R<Flow> {
         // already executable are left alone (D-G4/D-G5, mem.rs exec_sweep_ranges).
         // Nothing behind a hole: mprotect stops there.
         for (lo, hi) in p.mem.exec_sweep_ranges(addr, p.mem.covered(addr, len)) {
+            p.mem.protect(lo, hi - lo, PROT_READ | PROT_WRITE)?;
+            if copy_of_code(p, lo, hi) {
+                continue; // whether the code there has run already or not
+            }
             if p.mem.patches_late() {
                 p.mem.set_later(lo, hi, true);
-                continue;
-            }
-            p.mem.protect(lo, hi - lo, PROT_READ | PROT_WRITE)?;
-            if !copy_of_code(p, lo, hi) {
+            } else {
                 rewrite_mapped(p, lo, hi)?;
             }
         }
@@ -769,6 +770,14 @@ pub fn membarrier(cmd: u64, flags: u64) -> R<Flow> {
         _ => return Err(EINVAL),
     }
     ok()
+}
+
+/// /proc/self/map_files: a link for each mapping of a file. Gradle looks there for musl.
+pub fn map_files(mem: &mem::GuestMemory) -> Vec<(String, String)> {
+    (mem.vmas().into_iter())
+        .filter(|(_, v)| v.file.ino != 0)
+        .map(|(s, v)| (format!("{s:x}-{:x}", v.end), v.name))
+        .collect()
 }
 
 /// /proc/self/maps, or with `smaps` /proc/self/smaps.

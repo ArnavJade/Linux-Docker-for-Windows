@@ -603,6 +603,22 @@ fn page_kinds(map: &File, two: usize) {
     }
 }
 
+/// /proc/self/map_files has a link for each mapping of a file, named by its addresses in `maps`.
+fn map_files() {
+    let exe = std::fs::read_link("/proc/self/exe").unwrap();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let of_exe = maps.lines().find(|l| l.ends_with(exe.to_str().unwrap())).unwrap();
+    let name = of_exe.split(' ').next().unwrap();
+    let name = name.split('-').map(|a| a.trim_start_matches('0')).collect::<Vec<_>>().join("-");
+    let there: Vec<_> = std::fs::read_dir("/proc/self/map_files")
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(there.contains(&name), "{name}: {there:?}");
+    assert_eq!(std::fs::read_link(format!("/proc/self/map_files/{name}")).unwrap(), exe);
+    assert!(std::fs::read_link("/proc/self/map_files/1000-2000").is_err());
+}
+
 fn small() {
     let bad = usize::MAX;
     let mut b = [0u64; 32];
@@ -637,6 +653,7 @@ fn small() {
     assert_eq!((pages[7] >> 7, pages[15] >> 7), (1, 0), "pagemap");
     assert_eq!(map.read_at(&mut pages, 3).unwrap_err().raw_os_error(), Some(EINVAL));
     page_kinds(&map, two);
+    map_files();
     // time: only looked at
     assert_eq!(sc(96, &[at, bad - 4095]), Err(EFAULT));
     assert_eq!(sc(164, &[at, 0]), Err(EPERM), "settimeofday");

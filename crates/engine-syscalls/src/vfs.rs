@@ -1413,6 +1413,11 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                             ("task", 4)
                         },
                     ][..],
+                    if tid.is_some() {
+                        &[]
+                    } else {
+                        &[("map_files", 4)]
+                    },
                     &crate::procself::NAMES,
                 ]
                 .concat()),
@@ -1446,6 +1451,17 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"limits"] => VNode::File(crate::rlimit::proc_limits().into_bytes()),
                 [b"self", b"maps"] => VNode::File(crate::memory::maps(&pi.mem, false).into_bytes()),
                 [b"self", b"smaps"] => VNode::File(crate::memory::maps(&pi.mem, true).into_bytes()),
+                [b"self", b"map_files"] => VNode::Dir(
+                    crate::memory::map_files(&pi.mem)
+                        .into_iter()
+                        .map(|(name, _)| (name.into_bytes(), 10))
+                        .collect(),
+                ),
+                [b"self", b"map_files", n] => {
+                    let mut all = crate::memory::map_files(&pi.mem).into_iter();
+                    let of = all.find(|(name, _)| name.as_bytes() == *n);
+                    VNode::Symlink(of.ok_or(ENOENT)?.1.into_bytes())
+                }
                 [b"self", b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
                 [b"self", b"stat"] => {
                     VNode::File(crate::proctab::stat_line(&me(), pi.vsize).into_bytes())

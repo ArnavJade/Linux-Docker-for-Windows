@@ -1,7 +1,8 @@
 // Signal edge cases: the core-dump bit of the wait status, SA_RESETHAND keeps the flags,
 // a handler frame that cannot be written turns into SIGSEGV, argument checks of
 // sigaltstack / rt_sigaction / rt_sigprocmask / pidfd_send_signal / rt_sigqueueinfo,
-// the payload and sender uid of a queued signal, and trapno, err and cr2 of a fault. Prints "sigerrs OK".
+// the payload and sender uid of a queued signal, trapno, err and cr2 of a fault,
+// and the address behind a system call. Prints "sigerrs OK".
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
 
 #[repr(C)]
@@ -195,6 +196,42 @@ fn fault_words() {
     set(8, 0, 0);
 }
 
+/// The handler sees where the program goes on behind its system call, in the code of the program
+/// (our patch may cover that place), and from there it goes on.
+fn interrupted_at() {
+    static RIP: AtomicU64 = AtomicU64::new(0);
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn look(_: i32, _: *mut u8, uc: *mut u64) {
+        // SAFETY: gregs[REG_RIP] of the ucontext.
+        RIP.store(unsafe { *uc.add(5 + 16) }, SeqCst);
+        TIMES.fetch_add(1, SeqCst);
+    }
+    set(10, look as *const () as usize, SA_SIGINFO);
+    for i in 1..=3u64 {
+        let (at, got, copy): (u64, i64, u64);
+        // SAFETY: kill(getpid(), SIGUSR1); the call is jumped to, so that a patch has to take what
+        // comes behind it.
+        unsafe {
+            std::arch::asm!(
+                "lea {at}, [rip + 3f]",
+                "test eax, eax",
+                "jnz 2f",
+                "nop",
+                "2: syscall",
+                "3: mov r8, rax",
+                "mov r9, r10",
+                at = out(reg) at,
+                inout("rax") 62i64 => got,
+                in("rdi") getpid() as i64, in("rsi") 10i64, in("r10") i * 7,
+                out("rcx") _, out("r11") _, out("r8") _, out("r9") copy,
+            );
+        }
+        assert_eq!((got, copy, TIMES.load(SeqCst)), (0, i * 7, i));
+        assert_eq!(RIP.load(SeqCst), at, "{i}");
+    }
+    set(10, 0, 0);
+}
+
 fn argument_checks() {
     let stack = vec![0u8; 16384];
     let at = stack.as_ptr() as u64;
@@ -270,6 +307,7 @@ fn main() {
     unwritable_stack();
     argument_checks();
     fault_words();
+    interrupted_at();
     queued();
     println!("sigerrs OK");
 }

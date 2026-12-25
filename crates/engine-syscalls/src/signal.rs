@@ -898,7 +898,7 @@ impl Process {
             r.rax,
             r.rcx,
             r.rsp,
-            r.rip,
+            engine_cpu::cpu::shown_rip(r.rip),
             r.rflags,
             0x2b_0000_0000_0033, // cs=0x33, gs=0, fs=0, ss=0x2b
             err,
@@ -932,6 +932,17 @@ impl Process {
         Ok(())
     }
 
+    /// Where a thread really goes on that the program sends to `rip`.
+    pub(crate) fn real_rip(&self, rip: u64) -> u64 {
+        use engine_cpu::cpu::{PATCH_AROUND, PATCH_BEFORE};
+        let mut code = [0u8; PATCH_AROUND];
+        let from = rip.wrapping_sub(PATCH_BEFORE as u64);
+        match crate::guest::read(&self.mem, from, &mut code) {
+            Ok(()) if !engine_cpu::a64::active() => engine_cpu::cpu::real_rip(rip, &code),
+            _ => rip,
+        }
+    }
+
     /// rt_sigreturn: restore the context saved by `build_frame` (ucontext at rsp).
     /// Returns the syscall to restart (SA_RESTART frame), if any.
     pub fn sigreturn(&self, ctx: &mut ThreadCtx) -> R<Option<u64>> {
@@ -943,6 +954,7 @@ impl Process {
             r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx,
             r.rdx, r.rax, r.rcx, r.rsp, r.rip,
         ] = mc[..17].try_into().unwrap();
+        r.rip = self.real_rip(r.rip);
         // user-changeable flags only (CF PF AF ZF SF TF DF OF AC)
         const USER: u64 = 0x1 | 0x4 | 0x10 | 0x40 | 0x80 | 0x100 | 0x400 | 0x800 | 0x40000;
         r.rflags = (r.rflags & !USER) | (mc[17] & USER);

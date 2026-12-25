@@ -2687,4 +2687,17 @@ Three wrong ideas before it (exceptions of Windows on the guest's stack, `iretq`
   code) and read the file's bytes into it; (b) stubs for that copy have no place: Java's heap ends at 0x8_0000_0000 and the
   restorer maps the 4 GiB behind itself with MAP_FIXED. Way out: only `ud2` there, if the code needs no `fs:`;
   (c) it maps the libraries in ascending order with MAP_FIXED, so stubs right behind one are overwritten by the next.
-  Way out: put them above the arena (0x7d00_0000_0000). Not begun: one image, several rounds on Windows.
+  Way out: put them above the arena (0x7d00_0000_0000). All three are built now (D184 to D186); see there for how far it gets.
+* **D184** Stubs of a process that is restored: a MAP_FIXED mapping of a file's code where nothing was makes `stubs_away()`
+  put all later stubs behind the arena, where no program maps. A copy that the program makes of a file's code and then makes
+  executable is read from the file again and gets `ud2` only (`copy_of_code`, `rewrite_copy`). In a static program code is changed
+  when it first runs (`patch_late`), so there the copy has to be looked at **before** that: `s3-jit-fixture` failed for it on Windows at `11ed24f`.
+* **D185** The program is told its own address behind a system call, not the one in our stub (`cpu.rs` `shown_rip`: signal frames, ptrace,
+  seccomp's data), and one that it hands back is turned round (`real_rip`: sigreturn, PTRACE_SETREGS). CRaC saves those of all
+  threads; in the restored process the stubs are elsewhere, and all of them jumped into nothing. Such a stub has the address behind
+  its jump to the entry. Fixture `sigerrs` (`interrupted_at`), unit test `a_place_in_a_stub_has_one_in_the_program`.
+* **D186** A MAP_FIXED mapping of 256 MiB and more takes what is free (`mem.rs` `ensure_free`): somewhere in Java's old heap range
+  Windows may have a few pages of its own. A page that is really used there still gives ENOMEM.
+* **F167** gradle had never passed on Windows (three sweeps), and nobody had noticed (`tests/sweep-windows.tsv` shows such things now): it lists `/proc/self/map_files` to see whether the C library is musl. There was
+  none, so it loaded the library for glibc. The directory is there now (`memory.rs` `map_files`, fixture `conform`). `diverge.py` had that call as
+  its first item; the log of the test itself showed only the end of a stack trace.

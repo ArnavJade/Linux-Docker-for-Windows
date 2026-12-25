@@ -33,6 +33,8 @@ pub static DATA_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 const GRAN: u64 = 0x10000;
 /// A MAP_FIXED mapping from this size on need not be free on the host: see `ensure_most`.
 const VAST: u64 = 1 << 40;
+/// The same for the address range of a heap: see `ensure_free`.
+const LARGE: u64 = 1 << 28;
 // As on Linux: programs near 0x5555_5555_4000, all else as high as possible. AddressSanitizer and
 // ThreadSanitizer (also `go build -race`) end or map over us if it is not so: the first takes 0x5000..
 // or, before 2023, 0x6000.. for its heap, the second wants us in 0x5500..0x5680 and from 0x7a00 on.
@@ -618,9 +620,28 @@ impl Inner {
         };
         match at {
             At::Fixed(_) if !shared && len >= VAST => self.ensure_most(start, start + len),
+            At::Fixed(_) if !shared && len >= LARGE => self.ensure_free(start, start + len),
             _ => self.ensure_reserved(start, start + len)?,
         }
         Ok(start)
+    }
+
+    /// The heap of a restored Java (CRaC) has to go where it was, and somewhere in those gigabytes
+    /// Windows may have a few pages of its own. Reserves what is free; the rest cannot be used
+    /// (`commit` fails there).
+    fn ensure_free(&mut self, lo: u64, hi: u64) {
+        if self.ensure_reserved(lo, hi).is_ok() {
+            return;
+        }
+        let mut at = lo & !(GRAN - 1);
+        while at < hi {
+            let (state, end) = region(at);
+            let end = (end & !(GRAN - 1)).min((hi + GRAN - 1) & !(GRAN - 1));
+            if state == MEM_FREE && end > at {
+                let _ = self.ensure_reserved(at, end);
+            }
+            at = end.max(at + GRAN);
+        }
     }
 
     /// Nothing is at [a, a + len), ours or the host's; the range is then reserved.

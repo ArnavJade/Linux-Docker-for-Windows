@@ -589,19 +589,63 @@ pub fn unregister_stub_range(lo: u64, hi: u64) {
     }
 }
 
-/// True if `rip` is inside rewriter stub code or the syscall entry stub page.
-pub fn in_stub(rip: u64) -> bool {
-    if G.get()
-        .is_some_and(|g| rip.wrapping_sub(g.entry_stub) < 4096)
-    {
-        return true;
-    }
+/// Bytes in a stub from the end of a system call to where the thread goes on, if that is in the
+/// stub: `mov rcx, there; jmp [rip]; entry; address of the same place in the program`.
+pub(crate) const CONT: usize = 10 + 14 + 8;
+
+/// The stubs around `rip`.
+fn stubs_at(rip: u64) -> Option<(u64, u64)> {
     let n = STUB_USED.load(Ordering::Acquire);
-    (0..n).any(|i| {
+    (0..n).find_map(|i| {
         let hi = STUB_RANGES[2 * i + 1].load(Ordering::Acquire);
         let lo = STUB_RANGES[2 * i].load(Ordering::Relaxed);
-        lo <= rip && rip < hi
+        (lo <= rip && rip < hi).then_some((lo, hi))
     })
+}
+
+/// If a thread goes on at `rip` in a stub after a system call: that place in the program.
+fn behind_a_call(rip: u64) -> Option<u64> {
+    let (lo, _) = stubs_at(rip)?;
+    let from = rip.checked_sub(CONT as u64).filter(|a| *a >= lo)?;
+    // SAFETY: stubs are readable as long as they are registered.
+    let b: [u8; CONT] = unsafe { std::ptr::read_unaligned(from as *const _) };
+    let is = b[..2] == [0x48, 0xB9]
+        && b[2..10] == rip.to_le_bytes()
+        && b[10..16] == [0xFF, 0x25, 0, 0, 0, 0];
+    is.then(|| u64::from_le_bytes(b[24..].try_into().unwrap()))
+}
+
+/// What the program is told of `rip`: it looks up addresses in its own code, and keeps them
+/// longer than our stubs live (CRaC saves the threads of a process).
+pub fn shown_rip(rip: u64) -> u64 {
+    behind_a_call(rip).unwrap_or(rip)
+}
+
+/// How much code `real_rip` looks at before the address (no `syscall` ends further behind the
+/// start of its patch), and in all.
+pub const PATCH_BEFORE: usize = 24;
+pub const PATCH_AROUND: usize = PATCH_BEFORE + 4;
+
+/// The other way round: at `rip` there may be the inside of a patch now. `code`: the bytes from
+/// `PATCH_BEFORE` before it on.
+pub fn real_rip(rip: u64, code: &[u8; PATCH_AROUND]) -> u64 {
+    let from = rip.wrapping_sub(PATCH_BEFORE as u64);
+    let jump = |at: usize| {
+        let b = code[at..].first_chunk::<5>().filter(|b| b[0] == 0xE9)?;
+        let by = i32::from_le_bytes(b[1..].try_into().unwrap());
+        let to = from.wrapping_add_signed(at as i64 + 5 + by as i64);
+        let (_, hi) = stubs_at(to)?;
+        let end = hi.min(to + crate::rewrite::STUB_MAX as u64 + 1);
+        (to..end).find(|&a| behind_a_call(a) == Some(rip))
+    };
+    // the shortest way back is a `syscall` of 2 bytes
+    (0..=PATCH_BEFORE - 2).find_map(jump).unwrap_or(rip)
+}
+
+/// True if `rip` is inside rewriter stub code or the syscall entry stub page.
+pub fn in_stub(rip: u64) -> bool {
+    let entry = G.get().map(|g| g.entry_stub);
+    entry.is_some_and(|e| rip.wrapping_sub(e) < 4096) || stubs_at(rip).is_some()
 }
 
 /// True if the CPU and OS allow user-mode WRFSBASE (CPUID.7.0:EBX[0]).
