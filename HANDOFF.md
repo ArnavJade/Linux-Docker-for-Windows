@@ -194,7 +194,8 @@ only the section REMAINING.md names, and check the code before you believe an "o
 The list below is background and the material for step 6.
 
 **Open now (2026-12-25): step 0 waits for one full run (level 2), then `main`.** All work is on `claude/lucid-bell-7ehvpe`, whose engine code is that of `2c2e232`.
-- The full run of `2c2e232` was green but for `s3-postgres`. Settled: the step's fixed 4 s for the server's end were too short for a busy disk; real Linux fails it the same way (F168). The step now waits for the event.
+- The full run of `2c2e232` was green but for `s3-postgres`. Settled: the step's fixed 4 s for the server's end were too short for a busy disk; real Linux fails it the same way (F168; that the disk was that busy in the red run is inferred). The step now waits for the event and was green
+  on Windows at `d17e94f` (run 51776787732, this step only).
 - The day's full run (one a day) was used by `2c2e232` at 09:06 UTC. **Next: the full run, by hand:**
   `for w in gate conformance containerd; do gh api -X POST repos/arnavjade/linux-docker-for-windows/actions/workflows/$w.yml/dispatches -f ref=claude/lucid-bell-7ehvpe; done`.
   Green: merge into `main`, set step 0 to done and step 1 to **next** in `docs/PIPELINE.md` §5. Red: a cause card first.
