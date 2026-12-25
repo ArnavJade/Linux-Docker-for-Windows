@@ -246,5 +246,24 @@ fn main() {
         assert_eq!(waitpid(pid, &mut st, 0), pid);
         assert_eq!(st, 0);
     }
+
+    // ... and still has the address that it was bound to (nginx finds its sockets by that)
+    for any in ["0.0.0.0:0", "127.0.0.1:0"] {
+        let l = TcpListener::bind(any).unwrap();
+        let u = UdpSocket::bind(any).unwrap();
+        let names = || (l.local_addr().unwrap(), u.local_addr().unwrap());
+        let here = names();
+        assert_eq!(here.0.ip().to_string() + ":0", any);
+        // SAFETY: as above.
+        unsafe {
+            let pid = fork();
+            if pid == 0 {
+                _exit((names() != here) as i32);
+            }
+            let mut st = -1;
+            assert_eq!(waitpid(pid, &mut st, 0), pid);
+            assert_eq!(st, 0, "{here:?}");
+        }
+    }
     println!("net OK");
 }

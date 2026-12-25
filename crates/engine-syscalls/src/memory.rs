@@ -209,7 +209,9 @@ fn map_file(
     let whole = page_down(f.size().saturating_sub(off).min(len));
     let later = prot & PROT_EXEC != 0 && p.mem.patches_late();
     let code = prot & PROT_EXEC != 0 && !later;
+    let wine = engine_cpu::userland::is_wine(&name);
     let shown = match &f.kind {
+        FileKind::Host { .. } if wine && code => None, // is changed more than others
         FileKind::Host { node, .. } if whole >= SHOWN && prot & PROT_WRITE == 0 => {
             show_image(p, node, at, (len, whole), code, off, &name)
         }
@@ -231,6 +233,9 @@ fn map_file(
         of_file(start);
     }
     load(p, f, off + done, start + done, len - done)?;
+    if wine && (code || prot & PROT_WRITE != 0) {
+        engine_cpu::userland::move_page_of_wine(&p.mem, start, len, code);
+    }
     if code && shown.is_none() {
         rewrite_exec(p, start, len, Some((f, off))).map_err(|e| {
             eprintln!("winlinux: rewrite of {name} failed: {e}");
@@ -738,7 +743,11 @@ pub fn membarrier(cmd: u64, flags: u64) -> R<Flow> {
 pub fn maps(mem: &mem::GuestMemory, smaps: bool) -> String {
     let mut out = String::new();
     let all = if smaps {
-        mem.resident_bytes()
+        // Our stubs are no memory of the program: one that saves itself (CRaC) puts back what
+        // it finds here, and its code gets stubs of its own then.
+        let mut all = mem.resident_bytes();
+        all.retain(|(_, v, _)| v.name != engine_cpu::cpu::STUB_VMA);
+        all
     } else {
         mem.vmas().into_iter().map(|(s, v)| (s, v, 0)).collect()
     };
@@ -769,6 +778,8 @@ pub fn maps(mem: &mem::GuestMemory, smaps: bool) -> String {
         if smaps {
             let has = |b: bool, n: u64| if b { n / 1024 } else { 0 };
             let locked = v.flags & mem::LOCKED != 0;
+            // what our changes to the code did to the pages is not said
+            let clean = !v.shared && !v.is_anon() && v.prot & PROT_WRITE == 0;
             for (what, kb) in [
                 ("Size:", (v.end - s) / 1024),
                 ("KernelPageSize:", 4),
@@ -777,8 +788,8 @@ pub fn maps(mem: &mem::GuestMemory, smaps: bool) -> String {
                 ("Pss:", rss / 1024),
                 ("Shared_Clean:", 0),
                 ("Shared_Dirty:", has(v.shared, rss)),
-                ("Private_Clean:", 0),
-                ("Private_Dirty:", has(!v.shared, rss)),
+                ("Private_Clean:", has(clean, rss)),
+                ("Private_Dirty:", has(!v.shared && !clean, rss)),
                 ("Referenced:", rss / 1024),
                 ("Anonymous:", has(v.is_anon(), rss)),
                 ("Swap:", 0),

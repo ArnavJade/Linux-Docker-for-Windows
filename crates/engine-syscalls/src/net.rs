@@ -861,7 +861,14 @@ impl Sock {
     pub fn guest_port(&self) -> u16 {
         self.port.lock().unwrap().as_ref().map_or(0, |r| r.guest)
     }
-    pub fn with_guest_port(self, guest: u16) -> Sock {
+
+    /// The address of bind for a fork snapshot; nothing = none.
+    pub fn bound_to_bytes(&self) -> Vec<u8> {
+        self.bound.lock().unwrap().clone().unwrap_or_default()
+    }
+
+    pub fn inherited(self, guest: u16, bound: Vec<u8>) -> Sock {
+        *self.bound.lock().unwrap() = (!bound.is_empty()).then_some(bound);
         if guest != 0 {
             // our parent still holds its registration, which says the rest
             let raw = self.raw_name(false).unwrap_or_default();
