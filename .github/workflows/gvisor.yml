@@ -73,7 +73,7 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          { rustup toolchain install &&
+          { bash scripts/ci/toolchain.sh &&
             cargo build --release -p cli-runner -p docker-api; } 2>&1 | tee build.log ||
             { echo "::error title=build::$(tail -c 3000 build.log | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
       - uses: actions/upload-artifact@v4

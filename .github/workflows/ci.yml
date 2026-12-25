@@ -74,7 +74,7 @@ jobs:
       - name: Build
         run: |
           set -o pipefail
-          rustup toolchain install 2>&1 | tail -3
+          bash scripts/ci/toolchain.sh 2>&1 | tail -3
           powershell -NoProfile -File scripts/dev/build-fixtures.ps1 > fixtures.log 2>&1 & fixtures=$!
           cargo build --release -p cli-runner -p docker-api -p containerd-shim 2>&1 | tee build.log ||
             { echo "::error title=build::$(tail -c 3000 build.log | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
@@ -130,7 +130,7 @@ jobs:
           done
       - name: Toolchain
         if: env.GATE_LEVEL != '1'
-        run: rustup toolchain install
+        run: bash scripts/ci/toolchain.sh
       - name: Gate
         id: gate
         timeout-minutes: 90
