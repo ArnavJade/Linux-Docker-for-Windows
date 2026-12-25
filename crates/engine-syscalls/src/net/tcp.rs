@@ -473,7 +473,13 @@ impl Sock {
         let dial = self.conn.dial.lock().unwrap();
         let old = self.h.swap(new.h.swap(ws::INVALID_SOCKET, SeqCst), SeqCst);
         self.base.store(0, SeqCst);
-        abort(old);
+        if crate::unix::last_handle(old as _) {
+            abort(old);
+        } else {
+            // others go on with it: lingering for 0 s would be set on their socket too
+            // SAFETY: our handle of it.
+            unsafe { ws::closesocket(old) };
+        }
         self.replay();
         let side = self.side();
         if let Some(at) = at {

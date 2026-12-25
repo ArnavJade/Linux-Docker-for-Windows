@@ -17,6 +17,7 @@ unsafe extern "C" {
     fn listen(fd: i32, queue: i32) -> i32;
     fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) -> i32;
     fn lseek(fd: i32, at: i64, whence: i32) -> i64;
+    fn shutdown(fd: i32, how: i32) -> i32;
     fn sendmsg(fd: i32, m: *const Msg, flags: i32) -> isize;
     fn recvmsg(fd: i32, m: *mut Msg, flags: i32) -> isize;
 }
@@ -225,6 +226,47 @@ fn listen_shared(family: i32, port: u16) -> std::io::Result<TcpListener> {
     }
 }
 
+/// The parent shuts down a listener that a child holds too. On Linux that ends it for both
+/// (accept: EINVAL, connect: refused). Where the child is handed a connection all the same, its
+/// close must end that as any other: with a FIN, not a reset.
+/// shortcut: EINVAL and the refusal are not asserted, the engine does not share a shutdown.
+fn parent_shuts_down_the_listener() {
+    let case = "shutdown of a shared listener";
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let (mut go, gone) = UnixStream::pair().unwrap();
+    gone.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // SAFETY: fork/waitpid/_exit and shutdown with valid arguments; the child does not unwind.
+    unsafe {
+        let pid = fork();
+        if pid == 0 {
+            let ok = (&gone).read_exact(&mut [0]).is_ok() && l.set_nonblocking(true).is_ok();
+            let mut got = l.accept();
+            for _ in 0..100 {
+                if !matches!(&got, Err(e) if e.kind() == ErrorKind::WouldBlock) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                got = l.accept();
+            }
+            // a connection that is handed out is closed here
+            let ok = ok && got.map(drop).map_or_else(|e| e.raw_os_error() == Some(22), |()| true);
+            _exit(!ok as i32);
+        }
+        assert_eq!(shutdown(l.as_raw_fd(), 2), 0, "{case}");
+        let c = TcpStream::connect(addr);
+        go.write_all(b"g").unwrap();
+        let mut st = -1;
+        assert_eq!(waitpid(pid, &mut st, 0), pid, "{case}");
+        assert_eq!(st, 0, "{case}: the child's accept");
+        if let Ok(mut c) = c {
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let got = c.read(&mut [0]).map_err(|e| e.raw_os_error());
+            assert_eq!(got, Ok(0), "{case}: the end of the connection that the child closed");
+        }
+    }
+}
+
 fn main() {
     // TCP echo between threads
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -429,6 +471,7 @@ fn main() {
     }
     parent_closes_with_linger2();
     spawned_child_lets_go();
+    parent_shuts_down_the_listener();
     // what Windows does about SO_LINGER {1, 0} of a socket that two hold is not documented
     parent_closes_with_linger0();
     scm_rights_sender_lets_go();
