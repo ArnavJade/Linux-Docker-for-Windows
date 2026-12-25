@@ -1,6 +1,13 @@
 # Development pipeline: what went wrong, and how we work from now on
 
-Written 2026-12-25. Status: **proposal**. Nothing described under "New pipeline" is built yet unless it says so.
+Written 2026-12-25. Status: **adopted by the user on 2026-12-25**. The rules (cause card, agents, order of work, limits on GitHub) hold now.
+The tools it names (`scripts/affected.py`, `tests/status.tsv`, level 1 as one workflow) do not exist until their step in §5 is done; until then:
+
+- Who else uses a call: `for f in tests/record/*.gz; do zcat "$f" | grep -q CALL && basename "$f" .gz; done`, and grep `tests/fixtures`.
+- Level 1: one push with `[gate: REGEX]` and `[sweep: NAMES]` in the message (`HANDOFF.md` §10).
+- Level 2: a push that touches `crates/`, with neither of them in the message of its last commit. Its images separately: `gh api -X POST repos/OWNER/REPO/actions/workflows/sweep.yml/dispatches -f ref=BRANCH -f 'inputs[names]=NAMES'`.
+- Which images pass: `tests/sweep-windows.tsv`, with the commit of each result.
+- `.harness/notes/agent-brief.md` is older than this page: its rules for code and commits hold, its start (`s14`, the Windows machine) does not.
 
 Evidence: all 332 workflow runs on GitHub (2026-12-21 to 25), the logs of 42 gate runs, the 243 Linux recordings, and the git
 history that a shallow clone holds (326 commits). "Tip" is `claude/cool-ritchie-6u3351` at `d702c5e`, which is 11 commits ahead of `main`.
@@ -69,7 +76,7 @@ One more cause, found on the way: `rust-toolchain.toml` says `stable`, without a
 | **1** | each batch of merged changes | one build; all fixtures and short gate steps; 12 guard images; images that use what changed, at most 20 in all | one Windows runner | aim: 10 min |
 | **2** | before `main`, at most once a day | full gate, dockerd, containerd, LTP, 20 images: the stalest of the core set first | GitHub | about 40 min |
 
-- **Core set: 40 images** chosen by coverage, not by popularity. The other recordings stay in the repository; their images run only if a change concerns them.
+- **Core set: 40 images** chosen by coverage, not by popularity: `tests/core-set.txt`, made by `scripts/core-set.py`. The other recordings stay in the repository; their images run only if a change concerns them.
 - gVisor runs by hand, when a whole area changed.
 - A new image is added only if its Linux recording shows behaviour that no recorded image has. Otherwise it costs time and proves nothing.
 - Never more than 20 images in one run, as agreed.
@@ -149,15 +156,15 @@ About 20 source files, scripts and workflows mention these paths and change in t
 
 No new images and no features until step 5 is done.
 
-| Step | What | Done when |
-|---|---|---|
-| 0 | Merge the 11 commits of `claude/cool-ritchie-6u3351`. Everything below would conflict with them otherwise | one full level 2 run is green at that commit |
-| 1 | Move files (§4, without `engine-syscalls`), pin the Rust version, take generated files out of git | level 0 green, no old path left |
-| 2 | Truth store and its check; fixtures first, then LTP | a push without a new key starts no Linux job |
-| 3 | One workflow with one build; `affected.py`; status table; core set | each commit is built once; level 1 takes 10 min or less |
-| 4 | Split `sys.rs` and `lib.rs` by area, without a change in behaviour | LTP, fixtures and guard images give the same results as before |
-| 5 | Run the 22 images of the core set without a result from the present engine, at most 20 per run; look at the 3 that fail (`crac`, `stressipc`, `stressproc`) | each has a result from the present engine, each failure a cause card |
-| 6 | Development goes on with 3 to 5 agents | |
+| Step | What | Done when | State |
+|---|---|---|---|
+| 0 | Merge the 11 commits of `claude/cool-ritchie-6u3351`. Everything below would conflict with them otherwise | one full level 2 run is green at that commit | merged in `fe215dc`; full run of `2c2e232` under way |
+| 1 | Move files (§4, without `engine-syscalls`), pin the Rust version, take generated files out of git | level 0 green, no old path left | **next** |
+| 2 | Truth store and its check; fixtures first, then LTP | a push without a new key starts no Linux job | open |
+| 3 | One workflow with one build; `affected.py`; status table; core set | each commit is built once; level 1 takes 10 min or less | open |
+| 4 | Split `sys.rs` and `lib.rs` by area, without a change in behaviour | LTP, fixtures and guard images give the same results as before | open |
+| 5 | Run the 22 images of the core set without a result from the present engine, at most 20 per run; look at the 3 that fail (`crac`, `stressipc`, `stressproc`) | each has a result from the present engine, each failure a cause card | open |
+| 6 | Development goes on with 3 to 5 agents | | open |
 
 What this does not solve: only Windows shows how the engine behaves, and we have it only on GitHub, minutes away. A Windows machine that a session can use
 directly would shorten that wait more than anything else on this page.

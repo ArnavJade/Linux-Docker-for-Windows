@@ -1,16 +1,18 @@
 # winlinux — agent map
 
 Run unmodified Linux x86-64 containers natively on Windows (no VM).
-**Read `HANDOFF.md` first** (state, traps, what remains, next steps). For the task you
+**Read `HANDOFF.md` first** (state, traps, what remains), then `docs/PIPELINE.md`: how we work and
+in which order (its §5 names the next step). Where an older document disagrees with it, the pipeline wins. For the task you
 pick, read its section in `docs/research/REMAINING.md`. Look up only, never read whole:
 `docs/HANDOFF-archive.md` (every D##/F## number, history) and the original design
 `Native Linux Containers on Windows.md` (881 KB).
 
 Rules:
-- Toolchain is `stable-x86_64-pc-windows-gnu` (no MSVC on this machine). Never
+- Toolchain is `stable-x86_64-pc-windows-gnu` (no MSVC). Never
   add a dependency that uses raw-dylib or C code; see HANDOFF.md §3.
-- Gate: `powershell -NoProfile -File scripts/init.ps1` must print `ALL GREEN`
-  (`-Stage N` adds the real-image exit gate for stage N).
+- Tests go by level (`docs/PIPELINE.md` §3.1). On Linux: `scripts/cross.sh clippy`, `test`, `fixtures NAME`. On
+  Windows: `powershell -NoProfile -File scripts/init.ps1` must print `ALL GREEN` (`-Stage N` adds the real images of stage N).
+- No fix without a cause card (`docs/PIPELINE.md` §3.3).
 - Linux fixtures: `tests/fixtures/*.rs` -> `scripts/build-fixtures.ps1`.
 - Unsafe code: confine to small modules, `// SAFETY:` comment on each block.
 - Long logs go to `.harness/logs/`, never into the conversation.

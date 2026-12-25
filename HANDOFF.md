@@ -7,7 +7,8 @@
 > |---|---|
 > | How to build what is left (designs, traps, exit gates) | `docs/research/REMAINING.md`, only the section of your task |
 > | Why something was built this way: any `D12` / `F34` number here or in a code comment | `grep -n -A25 "\*\*D12\*\*" docs/HANDOFF-archive.md` (findings: `"\*\*F34"`) |
-> | How to find causes fast, with little GitHub (the plan now) | `docs/FASTER.md` |
+> | **How we work and what comes next: levels of testing, cause cards, agents, order of work** | `docs/PIPELINE.md` |
+| The tools that find a cause (trace against Linux, corpus) | `docs/FASTER.md` |
 > | dockerd endpoints and limits | `docs/S5-docker-api.md` |
 > | Original design document (881 KB, mostly images) | `Native Linux Containers on Windows.md`: use grep, never read it whole |
 >
@@ -62,6 +63,7 @@ arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch
 - **The machine above is out of use for now** (F121): its Sophos reported winlinux.exe as "Creds_4a (T1003.001)", credential dumping, on
   2026-12-24, and the local repository is gone. Do not run or copy the exe there until its administrators have allowed it. Work from
   a Linux machine instead: `scripts/cross.sh build|clippy|test|fixtures` (comments in the file), Windows only in CI (`gate`, §10).
+  A new cloud container needs first: `apt-get install -y gcc-mingw-w64-x86-64 wine64`, `rustup target add --toolchain stable x86_64-pc-windows-gnu x86_64-unknown-linux-musl`, and a running `dockerd` for the fixtures.
 - The release exe cannot be rebuilt while a winlinux or dockerd process runs (F63). `timeout` in Git
   Bash can leave processes behind (F19): stop only those you started.
 - 25 GB of commit in total: heavy images (elastic, wordpress, mongo) alone or with `sweep.sh -j 2`,
@@ -187,6 +189,9 @@ only the section REMAINING.md names, and check the code before you believe an "o
 
 ## 9. Next steps
 
+**The order of work is `docs/PIPELINE.md` §5** (adopted by the user on 2026-12-25): take the step marked **next**. No new images and no features until its step 5 is done.
+The list below is background and the material for step 6.
+
 **What the user wants (2026-12-24):** all images run, whatever it costs in performance; the cause of a failure is shown by tools, not guessed; little GitHub: **never all of the
 nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
 
@@ -208,7 +213,7 @@ Further, as before:
 2. Read the CI results of the last push (§10), first `gate`: it is what the Windows machine did. **Push in batches**, not to try something: a push that touches `crates/`
    starts 15 runners, and we do not want to be blocked for abuse. `[skip ci]`, `[sweep: NAMES]` and `[gate: REGEX]` in the message make it less (§10). What fails in `linux-reference` is a fault of the fixture, not of the engine.
 3. After each merge of a branch: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 6`.
-   Change `main` only when the user says so (for session 15 the user did, 2026-12-24).
+   Change `main` only when the user says so, and only to a commit whose engine code passed a full run (level 2).
 4. Pin tests that passed in two rounds: 7184 cases of gVisor are in `tests/conformance/gvisor.txt` (`67cd97f` and `6de103a`). LTP is pinned up to `9519b1c`.
 5. Then the largest groups of failures (§11, "Work left by group") and §7.
 
