@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds and checks winlinux on a Linux machine, for when no Windows one is at hand.
 #   scripts/dev/cross.sh build            the release exes, target/x86_64-pc-windows-gnu/release
+#   scripts/dev/cross.sh fmt [--check]    plain `cargo fmt` finds no toolchain here: the pinned name has Windows in it
 #   scripts/dev/cross.sh clippy           as the gate, warnings are errors
 #   scripts/dev/cross.sh test [ARGS]      unit tests under Wine, compared with tests/wine.txt: Wine has no
 #                                     private namespaces and other file locks, so many cannot pass there
@@ -17,6 +18,7 @@ setup)
   rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal -c clippy,rustfmt,llvm-tools --target $T --target x86_64-unknown-linux-musl
   dpkg -s gcc-mingw-w64-x86-64 wine64 > /dev/null 2>&1 || apt-get install -y -qq gcc-mingw-w64-x86-64 wine64 ;;
 build) exec cargo build --release --target $T -p cli-runner -p docker-api -p containerd-shim "$@" ;;
+fmt) exec cargo fmt --all "$@" ;;
 clippy)
   cargo clippy --workspace --all-targets --target $T "$@" -- -D warnings || exit 1
   # alone, as the gate builds some: a feature of windows-sys may be missing that another crate asks for
@@ -42,5 +44,5 @@ arm)
     rustc --target aarch64-unknown-linux-musl $(cat tests/fixtures/rustc.flags) tests/fixtures/$n.rs -o target/fixtures-arm64/$n || exit 1
   done ;;
 fixtures) exec python3 scripts/ci/truth.py record fixtures "$@" ;;
-*) sed -n '2,9p' "$0"; exit 2 ;;
+*) sed -n '2,10p' "$0"; exit 2 ;;
 esac
