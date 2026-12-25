@@ -57,6 +57,9 @@ Rules:
 `bash scripts/corpus.sh [IMAGE...]` unpacks images and checks them (5 images, 2353 files: 26 s with the pull). Run it before every push that touches `crates/engine-cpu`.
 Look at each place it calls "missed" with `objdump`: so far all were data, or the distance of a jump (`e9 0f 05 00 00`). "torn" is always a mistake.
 
+Since 2026-12-25 it also prints `missed?` for bytes that stand like a system call without a number in sight (`cmp rax, -4095` behind them): with the
+rewriter of before F161 that names 90 places in Free Pascal. 7,277 programs of 20 images: one such place and five `missed`, all of them offsets of jumps, so none is real.
+
 ### E2. What do the images use, and do we have it?
 *Question:* how much can be found by comparing lists, without running anything on Windows? **Status: works.**
 `python3 scripts/diverge.py --files tests/record/*.gz` lists the files of `/proc` and `/sys` that the recorded images (109 then) find on Linux. `tests/kernel-files.txt` keeps those that do not

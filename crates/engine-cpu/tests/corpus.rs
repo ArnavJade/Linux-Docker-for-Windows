@@ -20,11 +20,21 @@ fn certain(c: &[u8], at: usize) -> Option<usize> {
     all.find(|k| leads(c, *k, at))
 }
 
+/// No number is loaded in sight, but what stands around the `syscall` at `at` is what stands
+/// around one: `cmp rax, -4095` or `-4096` behind it, or `mov r10, rcx` or `r8` in front.
+fn likely(c: &[u8], at: usize) -> bool {
+    let behind = &c[at + 2..];
+    let result = matches!(behind, [0x48, 0x3D, 0 | 1, 0xF0, 0xFF, 0xFF, ..]);
+    let front = &c[at.saturating_sub(12)..at];
+    let fourth = [[0x49, 0x89, 0xCA], [0x4D, 0x89, 0xC2], [0x4C, 0x8B, 0xD1]];
+    result || front.windows(3).any(|w| fourth.iter().any(|f| f == w))
+}
+
 #[test]
 #[ignore = "needs a list of programs"]
 fn system_calls_are_patched_as_they_should() {
     let list = std::env::var("WINLINUX_CORPUS").expect("WINLINUX_CORPUS: a file with paths");
-    let (mut all, mut missed, mut torn, mut patched) = (0, 0, 0, 0);
+    let (mut all, mut missed, mut torn, mut patched, mut doubtful) = (0, 0, 0, 0, 0);
     for path in std::fs::read_to_string(list).unwrap().lines() {
         let Ok(b) = std::fs::read(path) else { continue };
         if b.get(16) == Some(&1) {
@@ -44,12 +54,16 @@ fn system_calls_are_patched_as_they_should() {
                 if code[at..at + 2] != [0x0F, 5] {
                     continue;
                 }
+                let covers = |&(o, n): &(u32, u8)| (o..o + n.max(2) as u32).contains(&(at as u32));
+                let place = from + at as u64;
                 let Some(load) = certain(code, at) else {
+                    if likely(code, at) && !plan.patches.iter().any(|p| covers(p)) {
+                        doubtful += 1;
+                        println!("missed? {path} {place:#x}");
+                    }
                     continue;
                 };
                 all += 1;
-                let covers = |&(o, n): &(u32, u8)| (o..o + n.max(2) as u32).contains(&(at as u32));
-                let place = from + at as u64;
                 match plan.patches.iter().find(|p| covers(p)) {
                     None => {
                         missed += 1;
@@ -67,7 +81,9 @@ fn system_calls_are_patched_as_they_should() {
             }
         }
     }
-    println!("{patched} system calls patched; {missed} of {all} missed, {torn} torn");
+    println!(
+        "{patched} system calls patched; {missed} of {all} missed, {torn} torn; look at {doubtful}"
+    );
     // tables hold these bytes by chance, too: 5 of 18964 in 9240 files
     assert!(missed * 1000 <= all && torn == 0);
 }
