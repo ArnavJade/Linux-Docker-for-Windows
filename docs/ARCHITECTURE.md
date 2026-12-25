@@ -27,14 +27,22 @@ engine-vfs       store, registry, layer, inode, overlay, gate, pack (save/build)
 engine-cpu       mem (VMAs, arena), elf, cpu (enter/exit guest, VEH), rewrite, plan (cache),
                  functions + judge (code or data?),
                  backend (CpuBackend trait)
-engine-syscalls  lib (Process, exec, run loop), sys (dispatch, most syscalls), vfs (fds, /dev),
-                 procfs, cgroup, perm, seccomp, rlimit, rusage
-                 fork, proctab, procself + procask (/proc/PID, asked from its owner), pidfd, ptrace, signal,
-                 sigbox (signals and requests between processes), timer, futex,
-                 futex_shared (between processes)
-                 waiter (all sleeping, AFD, WaitSet), events (poll/epoll), pipe, splice, inotify, locks, fpos, shm, sysvshm, sysvipc
-                 net, tcp, udp, icmp (ping), sockopt, bridge, ports, netlink, errqueue (IP_RECVERR),
-                 procnet (/proc/net, sysfs of interfaces), unix, pty, tty (console), relay (-t without console)
+engine-syscalls  src/      lib (Process, thread-locals), sys (one `match` for all numbers; long arms are `sys_NAME` in the
+                           file of their area), waiter (all sleeping, AFD, WaitSet), guest (guest memory), strace, arm64
+                 fs/       vfs (fds, /dev), paths (arguments to files), open, files (read, write, sync), dirs, names, stat, attr,
+                           fcntl, locks, ioctl, poll, events (epoll), eventfd, inotify, splice, truncate, fpos, perm, xattr,
+                           memfd, moves, aio, pty, tty (console), relay (-t without console), setup, lookup
+                 net/      mod (sockets), tcp, udp, unix, icmp (ping), sockopt, bridge, ports, dest, netlink, errqueue (IP_RECVERR)
+                 process/  run (threads, guest loop), exec, exit, clone, fork, wait, caps, cred, session, proctab, pidfd, ptrace,
+                           procctl (prctl), seccomp, seccomp_profile, rlimit, rusage, sched, window, postmortem
+                 memory/   mod (mmap and friends), shm
+                 ipc/      pipe, ring, futex (queues), futex_call (the calls), futex_shared (between processes), mqueue,
+                           sysvipc, sysvshm
+                 signal/   mod, sigcalls, sigsend, sigbox (signals and requests between processes)
+                 time/     clock, timer
+                 proc/     procfs, procself + procask (/proc/PID, asked from its owner), procnet (/proc/net, sysfs of
+                           interfaces), cgroup, info, sysinfo
+                 Module names are flat (`crate::futex`): lib.rs says with `#[path]` where each lies
 cli-runner       winlinux.exe: main, supervise (process outside the sandbox), runcfg, publish (-p)
 docker-api       winlinux-dockerd.exe: http, api, exec, extra, images, build, dockerfile, netvol, dns,
                  events, state

@@ -118,7 +118,7 @@ high risk: it goes alone into a batch, never together with others.
 | Merge | lead | one branch at a time, level 0 after each |
 | Batch | lead | one level 1 run. Red: the cards say which change concerns the failed step; take it out, let the rest go on |
 
-- `sys.rs` and `lib.rs` must be split first (§5, step 4), or the agents collide there.
+- `sys.rs` holds only the table: a change of what a call does touches the file of its area, so two agents meet there only when both add a call.
 - One container has 4 cores and 15 GB. Research scales to five agents there; for building, 2 or 3 at once, or one cloud session per agent.
 - Different agents need different bugs. Parallel agents that all chase one failure overwrite each other's work; Anthropic saw exactly this when agents built a C compiler,
   and solved it with a known-good reference that split the problem. Our stored Linux truth plays that part.

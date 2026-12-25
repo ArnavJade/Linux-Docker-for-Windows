@@ -212,6 +212,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
   A reset after which data was still unread loses that data (Windows). On `--network bridge`: no multicast, pktinfo on `lo` names eth0.
 - A9 netlink: no change notifications, no NEW/DEL, counters 0, lost on fork.
 - A11 descriptors are lost when they arrive through plain `read()` or their sender has exited.
+- Clocks and select, from reading (F173): `clock_nanosleep(TIMER_ABSTIME)` for clocks 2, 8 and 11 measures from the wrong clock; `select` takes a negative timeval as 0 (Linux: EINVAL); `ioctl(FIOCLEX)` takes a 64-bit fd.
 - inotify: mmap writes, fallocate and changes made
   by Windows are silent.
 
