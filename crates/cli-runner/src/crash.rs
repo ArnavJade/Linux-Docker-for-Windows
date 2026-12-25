@@ -7,6 +7,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS, SetUnhandledExceptionFilter,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 
 unsafe extern "system" fn report(info: *const EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the OS passes valid exception pointers to an unhandled-exception filter.
@@ -33,4 +34,37 @@ unsafe extern "system" fn report(info: *const EXCEPTION_POINTERS) -> i32 {
 pub fn install() {
     // SAFETY: registering a process-wide filter function with the expected signature.
     unsafe { SetUnhandledExceptionFilter(Some(report)) };
+    // A panic in any thread ends the process, as one in the main thread does: the others would wait
+    // for ever for what the thread left undone, or panic at its locks and hide the first one.
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        print(info);
+        // SAFETY: ends this process; 101 is Rust's own code for a panic.
+        unsafe { TerminateProcess(GetCurrentProcess(), 101) };
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_panic_in_any_thread_ends_the_process() {
+        const CHILD: &str = "WINLINUX_TEST_PANIC";
+        if std::env::var_os(CHILD).is_some() {
+            super::install();
+            std::thread::spawn(|| panic!("on purpose"));
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_panic_in_any_thread_ends_the_process", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(101));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("crash.rs") && said.contains("on purpose"),
+            "{said}"
+        );
+    }
 }
