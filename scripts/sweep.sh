@@ -226,6 +226,14 @@ memgraph|60|^"?42"?$|memgraph/memgraph:2.22.0||/usr/lib/memgraph/memgraph --tele
 baseimage|60|^1 run: cron: \(pid [0-9]+\)|phusion/baseimage:noble-1.0.0||exec /sbin/my_init -- sh -c 'for i in $(seq 30); do logger log-$((6*7)); sleep 1; grep -q log-42 /var/log/syslog && sv status cron && break; done; echo "$(grep log-42 /var/log/syslog | head -1 | wc -l) $(sv status cron)"; tail -n 3 /var/log/syslog'
 azurite|60|^blob-42$|mcr.microsoft.com/azure-storage/azurite:3.33.0|-e AZURITE_ACCOUNTS=acc:a2V5|azurite -l /data >/tmp/l 2>&1 & for i in $(seq 40); do nc -z 127.0.0.1 10000 && break; sleep 1; done; node -e 'const c=require("crypto");async function r(m,p,q,h,b){h={"x-ms-date":new Date().toUTCString(),"x-ms-version":"2023-11-03",...h};const s=[m,"","",b?b.length:"","",b?"text/plain":"","","","","","",""].join("\n")+"\n"+Object.keys(h).sort().map(k=>k+":"+h[k]+"\n").join("")+"/acc/acc"+p+(q?"\nrestype:container":"");const a="SharedKey acc:"+c.createHmac("sha256",Buffer.from("a2V5","base64")).update(s).digest("base64");const x=await fetch("http://127.0.0.1:10000/acc"+p+(q?"?restype=container":""),{method:m,body:b,headers:{...h,...(b?{"content-type":"text/plain"}:{}),authorization:a}});console.log(m,x.status);return x.text()}(async()=>{await r("PUT","/con",1,{});await r("PUT","/con/b",0,{"x-ms-blob-type":"BlockBlob"},"blob-"+6*7);console.log(await r("GET","/con/b",0,{}))})()'; tail -n 5 /tmp/l
 pihole|90|"domains_being_blocked":[1-9]|pihole/pihole:2024.07.0|-e WEBPASSWORD=|@80 /admin/api.php?summaryRaw
+openlitespeed|60|^LiteSpeed-litespeed-42$|litespeedtech/openlitespeed:1.8.2-lsphp83||/entrypoint.sh >/tmp/l 2>&1 & echo '<?php echo $_SERVER["SERVER_SOFTWARE"], "-", php_sapi_name(), "-", 6*7, "\n";' >/var/www/vhosts/localhost/html/i.php; for i in $(seq 40); do curl -s http://127.0.0.1/i.php | grep '^LiteSpeed-' && break; sleep 1; done; tail -n 5 /tmp/l
+postfix|60|^[0-9A-F]+[*!]? .* a@example\.com|boky/postfix:v4.3.0|-e ALLOW_EMPTY_SENDER_DOMAINS=true -e RELAYHOST=127.0.0.1:1|/scripts/run.sh >/tmp/l 2>&1 & for i in $(seq 40); do nc -z 127.0.0.1 587 && break; sleep 1; done; python3 -c 'import smtplib; s=smtplib.SMTP("127.0.0.1",587); s.set_debuglevel(1); s.sendmail("a@example.com",["b@example.org"],"Subject: hi\n\nhello")' 2>&1 | grep queued; sleep 1; postqueue -p; tail -n 8 /tmp/l
+dovecot|60|^mail-42$|dovecot/dovecot:2.3.21||dovecot -F >/tmp/l 2>&1 & for i in $(seq 40); do bash -c ': </dev/tcp/127.0.0.1/143' 2>/dev/null && break; sleep 1; done; perl -MIO::Socket::INET -e '$s=IO::Socket::INET->new("127.0.0.1:143") or die; print scalar <$s>; $m="Subject: hi\r\n\r\nmail-".6*7 ."\r\n"; for ("login u pass","append inbox {".length($m)."+}\r\n$m","select inbox","uid search subject hi","fetch 1 body[text]","logout") { print $s "x $_\r\n"; while($r=<$s>) { print $r; last if $r=~/^x / } }'; tail -n 5 /tmp/l
+openldap|60|^mail: u42@example\.org$|osixia/openldap:1.5.0||/container/tool/run >/tmp/l 2>&1 & l="-x -H ldap://127.0.0.1 -D cn=admin,dc=example,dc=org -w admin"; printf 'dn: uid=u,dc=example,dc=org\nobjectClass: inetOrgPerson\ncn: u\nsn: u\nmail: u%s@example.org\n' $((6*7)) >/tmp/u; for i in $(seq 40); do grep -q 'slapd starting' /tmp/l && ldapadd $l -f /tmp/u && break; sleep 1; done; ldapsearch $l -LLL -b dc=example,dc=org '(&(uid=u)(mail=u4*))'; tail -n 5 /tmp/l
+ignite|90|"response":"?val-42"?|apacheignite/ignite:2.16.0|-e OPTION_LIBS=ignite-rest-http -e JVM_OPTS=-Xmx512m|/opt/ignite/apache-ignite/run.sh >/tmp/l 2>&1 & u='http://127.0.0.1:8080/ignite?cacheName=c&cmd='; for i in $(seq 70); do wget -qO- "${u}getorcreate" 2>/dev/null && break; sleep 1; done; echo; wget -qO- "${u}put&key=k&val=val-$((6*7))"; echo; wget -qO- "${u}get&key=k"; echo; tail -n 5 /tmp/l
+samba|60|^file-42$|dperson/samba:amd64||mkdir -p /pub; chmod 777 /pub; samba.sh -u 'me;pw' -s 'pub;/pub;yes;no;no;me' >/tmp/l 2>&1 & for i in $(seq 40); do smbclient -L 127.0.0.1 -U me%pw >/dev/null 2>&1 && break; sleep 1; done; echo file-$((6*7)) >/tmp/f; smbclient //127.0.0.1/pub -U me%pw -c 'put /tmp/f f.txt; ls; get f.txt /tmp/g'; cat /tmp/g; tail -n 5 /tmp/l
+sshd|40|^remote-42 /dev/pts/|testcontainers/sshd:1.2.0||mkdir -p -m 700 /root/.ssh; ssh-keygen -q -t ed25519 -N '' -f /root/.ssh/id_ed25519; cp /root/.ssh/id_ed25519.pub /root/.ssh/authorized_keys; echo root:root | chpasswd; /usr/sbin/sshd -D -e -o PermitRootLogin=yes >/tmp/l 2>&1 & for i in $(seq 30); do nc -z 127.0.0.1 22 && break; sleep 1; done; for t in '' -tt; do ssh $t -o StrictHostKeyChecking=no -o BatchMode=yes root@127.0.0.1 'echo remote-$((6*7)) $(tty); exit 3'; echo "rc $?"; done; tail -n 8 /tmp/l
+latex|60|^%PDF-1\.[0-9] [1-9][0-9]{4,} bytes, 2 pages$|pandoc/latex:3.6||cd /tmp; printf '# Title\n\nText with *emphasis* and $\\sum_{i=1}^n i^2$.\n\n\\newpage\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' >a.md; pandoc a.md -s -o a.tex && pdflatex -interaction=nonstopmode a.tex >l 2>&1; echo "$(head -c 8 a.pdf) $(wc -c <a.pdf) bytes, $(sed -n 's/^Output written on a.pdf (\([0-9]*\) page.*/\1/p' l) pages"; tail -n 5 l
 T
 }
 
@@ -241,9 +249,9 @@ one() {
     $W images | tr -d '\r' | grep -q "\(^\|/\)$img\$" || timeout 900 $W pull "$img" >$L/sweep-$n.pull.log 2>&1 || { echo "PULL-FAIL $n"; return; }
   s=$(date +%s)
   export WINLINUX_WARN=1
-  NAME=; [ $W != docker ] || { NAME="--rm --name sweep-$n $DOCKER_OPTS"; docker rm -f sweep-$n >/dev/null 2>&1; }
+  NAME=; [ $W != docker ] || { NAME="--rm --name sweep-$n $DOCKER_OPTS"; docker rm -fv sweep-$n >/dev/null 2>&1; }
   go
-  [ -z "$NAME" ] || { docker rm -f sweep-$n >/dev/null 2>&1; [ -z "$CLEAN" ] || docker rmi -f "$img" >/dev/null 2>&1; }
+  [ -z "$NAME" ] || { docker rm -fv sweep-$n >/dev/null 2>&1; [ -z "$CLEAN" ] || docker rmi -f "$img" >/dev/null 2>&1; }
   r=FAIL; tr -d '\r' <"$log" | grep -qE "$pat" && r=PASS
   took=$(($(date +%s) - s))s code=$rc
   if [ $W != docker ] && [ -f tests/record/$n.gz ] && { [ $r = FAIL ] || [ -n "$TRACE" ]; }; then
@@ -270,7 +278,7 @@ go() {
       grep -qE "$pat" $log.http && break
       sleep 1
     done
-    [ $W != docker ] || docker rm -f sweep-$n >/dev/null 2>&1
+    [ $W != docker ] || docker rm -fv sweep-$n >/dev/null 2>&1
     kill $pid 2>/dev/null; wait $pid 2>/dev/null; rc=-
     cat $log.http >>"$log" 2>/dev/null; rm -f $log.http
   elif [ -n "$cmd" ]; then
