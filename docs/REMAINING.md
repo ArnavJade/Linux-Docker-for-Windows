@@ -118,19 +118,17 @@ Baseline for progress: 10 `dpkg` calls in bash 0.67 s, 15 commands in sh 0.58 s.
 
 ## 5. Conformance runs (S6-03)
 
-**State:** LTP and gVisor run in CI, numbers per round in `HANDOFF.md` §8. Third gVisor round: 11,090 cases pass, 7184 are
-pinned, groups of failures at the end of `docs/archive/HANDOFF-archive.md`. LTP: 888 tests pinned. How to read CI results: `HANDOFF.md` §8.
+**State:** LTP runs in each full run: 918 of the 967 tests that pass on Linux pass, 888 are pinned (`tests/conformance/ltp.txt`). gVisor runs by hand; third round
+(`6de103a`): 11,090 cases pass, 7184 are pinned, groups of failures at the end of `docs/archive/HANDOFF-archive.md`. How to read CI results: `HANDOFF.md` §8. What is left: `HANDOFF.md` §7.
 
 Purpose: find wrong behaviour that images do not show. The CI already compares our fixtures with real
-Linux; the `linux-reference` artifact holds their strace logs.
+Linux, whose answers and calls are in `tests/truth`.
 
 - **gVisor** `test/syscalls/linux`, the standalone `*_native` binaries: stat, mmap, epoll, futex, socket,
   unix_domain_socket, pty, sigaction, fork, exec, pipe, eventfd, timerfd (orig).
 - **LTP** syscall tests with `kirk --fail-on-regression` and a pinned list of passing tests (orig).
 - Leave out: mount, io_uring, quota, init_module, and tests that call `kill(-1)` (orig).
-- Neither can be built here (no C compiler, Bazel for gVisor). Build static x86-64 binaries in GitHub
-  Actions, run them there too for the reference result, and upload them as an artifact; or find an image
-  that already has them. Downloading to this machine needs the user's OK.
+- Both are built on GitHub: `tests/conformance/*.Dockerfile`, `scripts/ci/conformance.sh`, `scripts/ci/gvisor.sh`.
 - Run with `--host-elf`, one result per test case, list of expected passes in the repository, the gate
   fails when one of them stops passing.
 - Our finding (F78): real Linux itself fails some tests in a container (root, no privileges). Expect only
@@ -140,7 +138,7 @@ Exit: pinned lists for both, no regression, a step in `init.ps1 -Stage 6`.
 
 ## 6. containerd shim and snapshotter (S5-04)
 
-**Written in session 12** (branch `s12-containerd`), not proven with a real containerd: end of `docs/archive/HANDOFF-archive.md`. Below: the old plan.
+**DONE:** `ctr run` works with the real containerd 2.0.7 and 2.4.3 in each full run. How it is built, and its limits: `docs/containerd.md`. Below: the old plan, kept for the reasoning.
 
 - `containerd-shim-winlinux-v1.exe`: crate `containerd-shim` 0.12 (Task v3 over TTRPC on named pipes),
   with `containerd-shim-protos` 0.12, `ttrpc` 0.10.1, `oci-spec` 0.10.0. Needs containerd 2.0 or newer,
@@ -170,8 +168,10 @@ the `mov eax` before it. Programs that compare their own code with their file se
 ## 8. linux/arm64 images (S6-02): DONE, interpreter and JIT (D146, D153)
 
 Left, by use: speed (native division, FP and SIMD in `a64/jit.rs`; guests that are JITs themselves lose all compiled code at each IC IVAU: drop only what lies on the page);
-`--platform` in the containerd shim; ptrace; FP16; about 20 fixtures with x86 numbers. Read the first run of
-`linux-reference.yml` before you change semantics.
+`--platform` in the containerd shim; ptrace; FP16; about 20 fixtures with x86 numbers.
+
+**Gap in the tests (seen 2026-12-25):** `tests/truth/fixtures-arm64` holds what real arm64 Linux answers to 16 fixtures, but no step runs them on our engine: the gate has
+only `s6-arm64-uname` and `s6-arm64-fork-pipe` (`init.ps1`). `build-fixtures.ps1 -Arch aarch64` builds them. Until they run on Windows, do not call arm64 compared with Linux.
 
 ## 9. Memory and CPU correctness
 
@@ -206,7 +206,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
   know whether it was read: to match, every abortive close would have to become a FIN with a "was reset" mark in a
   shared section, and data still on its way to the closed socket would still draw a Windows RST. Not done. Bridge
   network has no IPv6.
-- A7 socket options: done but for IP_RECVERR / MSG_ERRQUEUE (session 14). Winsock gives
+- A7 socket options: done; the error queue (D180) knows only that a port is closed. Winsock gives
   datagrams of a shared port to one socket only, and its SO_REUSEADDR allows stealing a port (orig).
 - A socket bound to a multicast group also gets unicast to its port, as Winsock cannot bind to a group. TCP_DEFER_ACCEPT does nothing.
   A reset after which data was still unread loses that data (Windows). On `--network bridge`: no multicast, pktinfo on `lo` names eth0.
@@ -217,6 +217,9 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - From batch 1 (F170, F180 to F183), seen and not built: `docker top` shows the arguments and not the title that a program gave itself (`docker-api/src/extra.rs` reads the process table); `shutdown` of a socket does not reach a fork child that holds it too, and
   what one of them sets as SO_LINGER later the other does not learn; SO_REUSEPORT is forgotten in the child; on the host's network the listener of a daemon whose parent has ended is not in /proc/net/tcp;
   packet sockets show TCP over IPv4 of this container only, no UDP, no FIN, no SOCK_DGRAM, no TPACKET_V3; code that was changed already and is then moved with mremap does not run (`remap.rs`).
+- F185, limits: where Windows refuses the sender's address, a UDP socket moves between 0.0.0.0 and the container's address. Datagrams that are unread then are lost, a fork child
+  that shares the socket keeps the old one, and answers from outside that are under way are lost if the socket talks to both sides by turns. Why Windows refuses for a while is not known.
+- **F169** (found by reading, not measured): a signal to a process that was just forked can be lost, or end it (`sigbox::listen`; card in the archive).
 - **F184** (fork, so alone in a batch): the rest of a unix stream message that was read in part is in the reader's process only (`rx.pending`, `Unix::from_bytes`), a fork child would lose it. Found by reading, not measured.
 - inotify: mmap writes, fallocate and changes made
   by Windows are silent.

@@ -3083,3 +3083,8 @@ Linux's side is measured in Docker (kernel 6.18) for each; the full cards are in
 * **Run 51843513147 (`5cbe4d9`, level 1, 2026-12-25): gate green with `s3-net-bridge-refused`, 20 of 20 images, `freeradius` for the first time (89 s).** Whether Windows refused on that machine is not known, since the engine no longer says so.
 
 **Batch 1 of step 6 is done but for the merge:** F170, F180, F181, F182, F183, and F185 on top, are fixed and green at level 1 on `claude/gracious-cray-cde6gv`. Engine code goes into `main` after a full run, and the next one is due from 2026-12-26 18:27 UTC.
+
+### All documents compared with the code (2026-12-25)
+
+`ARCHITECTURE.md` now names every module (28 were missing). `REMAINING.md` had containerd as unproven, IP_RECVERR as open and LTP as impossible to build; `containerd.md` named a workflow that is gone.
+Found by it: the arm64 fixtures never run on our engine (`REMAINING.md` §8), and the 35 images marked FAIL are all from the push `7b0abb8`, so batch 2 begins with running them again.

@@ -132,13 +132,13 @@ high risk: it goes alone into a batch, never together with others.
 
 ## 4. File structure
 
-    README.md  CLAUDE.md  HANDOFF.md        entry points, HANDOFF under 120 lines
+    CLAUDE.md  HANDOFF.md                   entry points, HANDOFF under 120 lines
     crates/                                 as now
       engine-syscalls/src/{fs,net,process,memory,ipc,signal,time,proc}/
     tests/{fixtures,truth,conformance}/
     scripts/{ci,dev,debug}/
     docs/
-      PIPELINE.md  ARCHITECTURE.md  REMAINING.md  docker-api.md  containerd.md
+      PIPELINE.md  ARCHITECTURE.md  REMAINING.md  agent-brief.md  docker-api.md  containerd.md
       archive/                              not needed for the present goal
 
 Moved on 2026-12-25 (step 1). Older texts name the old places:
@@ -155,7 +155,7 @@ Moved on 2026-12-25 (step 1). Older texts name the old places:
 | `tests/record`, `tests/sweep-linux.tsv` | `tests/truth/images`, `tests/truth/images/linux.tsv` |
 | `tests/sweep-windows.tsv` | `tests/status.tsv` |
 
-`engine-syscalls/src/` follows in step 4. Moves and changes of content never share a commit, so that history stays readable.
+`engine-syscalls/src/` followed in step 4. Moves and changes of content never share a commit, so that history stays readable.
 
 ## 5. Order of work
 

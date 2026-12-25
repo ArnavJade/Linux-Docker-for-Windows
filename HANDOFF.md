@@ -85,14 +85,14 @@ Two builds with different layouts of the shared sections must not run in one con
 
 `[n]`: section of `docs/REMAINING.md`. The full lists as of 2026-12-25 are at the end of the archive.
 
-- **Images that fail:** `tests/status.tsv`. The core set passes, `crac`, `rspamd`, `tcpdump` and `freeradius` too since 2026-12-25. Most FAILs in the table are of the broken push `7b0abb8` and need only a new run. SQL Server answers a query; CLR, Agent and load were not tried.
+- **Images that fail:** `tests/status.tsv`. The core set passes, `crac`, `rspamd`, `tcpdump` and `freeradius` too since 2026-12-25. The 35 FAILs in the table are all of the broken push `7b0abb8` and passed one push before it: run them again first, in two parts (20 at most). SQL Server answers a query; CLR, Agent and load were not tried.
 - **Where hard failures come from:** the bytes of a `syscall` in data (F134, F161, F164). An unexplained crash, or a call that returns 0xC0000005: look at `plan.rs`, `judge.rs`, `mem/jit.rs` first, and run `scripts/dev/corpus.sh IMAGE`.
   A program with addresses of its own: `ARENA_BASE`, `PROGRAMS`, `ensure_most` in `mem.rs` (D172).
 - **Open faults, found by reading:** F169 (a signal to a child that was just forked), F184 (a unix message read in part before a fork). `s3-redis-bgsave` waits a fixed 1.5 s for the disk, as `s3-postgres` did (F168).
 - **LTP, 15 left:** setns/clone of namespaces, ptrace08 to 10, epoll01, inotify09, timerfd_settime02 (hang), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02 [5].
-- **gVisor:** ports bound twice, `/proc`, ptrace and seccomp per thread, keys, packet sockets, multicast, tty jobs, aio's ring; ACLs (D163) and IP_RECVERR (D180) were built after its last run [5, 10].
+- **gVisor:** ports bound twice, `/proc`, ptrace and seccomp per thread, keys, multicast, tty jobs, aio's ring; ACLs (D163), IP_RECVERR (D180) and packet sockets (F183) were built after its last run [5, 10].
 - **Security: do not run images you do not trust** (D120 to D123): a container reaches the host's loopback and LAN, can fill the disk without `--storage-opt size=`, can hold mutexes that all containers share, and can cross bridge networks (D127) [1].
-- **arm64:** the containerd shim, ptrace, FP16 [8]. **Speed:** fork + exec about 28 ms, 0.12 s with 300 MB [4], `fs:` stubs [9]; pipes that are full, ptys, inotify and the console are polled every 10 ms (D124).
+- **arm64:** no step of the gate runs the fixtures on our engine, though Linux's answers are stored; the containerd shim, ptrace, FP16 [8]. **Speed:** fork + exec about 28 ms, 0.12 s with 300 MB [4], `fs:` stubs [9]; pipes that are full, ptys, inotify and the console are polled every 10 ms (D124).
 - **Not explained:** the redb hang between processes, avoided by the gate (C16) [10]; `-m 64m` is too small for a shell pipeline; `owner.lock of ... could be had after` in a log means F157 again.
 
 ## 8. CI on GitHub
@@ -116,4 +116,4 @@ A test that changes between two runs of the same code is a finding, not noise (F
 
 ## 9. Next steps
 
-`docs/PIPELINE.md` §5, the step marked **next**. First the full run and the merge of §2; then pick batch 2 (§7: what `tests/status.tsv` shows as FAIL on the present engine, F184, F169).
+`docs/PIPELINE.md` §5, the step marked **next**. First the full run and the merge of §2; then batch 2: run the 35 images that failed at `7b0abb8`, and pick its causes from what still fails, F184 and F169.

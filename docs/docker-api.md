@@ -157,7 +157,7 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
 - tmpfs is on disk; `size=` is a limit (ENOSPC). `StorageOpt: {size}` works,
   other storage options are ignored. `:nocopy` and volume `driver_opts` are ignored.
 - Volume contents are not readable as files on Windows; use `docker cp`.
-- `top` has fixed `ps -ef` columns (ps_args ignored); stats one-shot sleeps 250 ms between two samples.
+- `top` has fixed `ps -ef` columns (ps_args ignored) and shows the arguments of a program, not a title that it gave itself later; stats one-shot sleeps 250 ms between two samples.
 - docker cp: no `copyUIDGID` (files keep the archive's uid/gid). A paused container is read and written by a helper
   outside its frozen job, which the broker refuses: its bind mounts fail (500). `--storage-opt` is checked per file.
 - json-file log (`logfile.rs`): one entry per line, `max-size` / `max-file` rotation, replay reads line by line.
