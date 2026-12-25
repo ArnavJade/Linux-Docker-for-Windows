@@ -1,9 +1,10 @@
 //! kill(2), tkill, tgkill, rt_sig[tg]queueinfo and pidfd_send_signal: who may signal
 //! whom, and how it reaches a process or thread of this or another process.
 use crate::signal::{SIGCONT, SigInfo};
+use crate::sys::ok;
 use crate::vfs::FileKind;
 use crate::vfs::OpenFile;
-use crate::{Process, R};
+use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
@@ -307,4 +308,23 @@ pub fn pidfd_send_signal(p: &Process, fd: u64, sig: u64, at: u64, flags: u64) ->
         return Err(ESRCH); // reaped
     }
     to_process(p, pid, info).map(|_| 0)
+}
+
+pub(crate) fn sys_tgkill(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    ok(crate::sigsend::tkill(
+        p,
+        Some(a[0] as i32),
+        a[1] as i32,
+        a[2],
+    )?)
+}
+
+pub(crate) fn sys_rt_tgsigqueueinfo(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    ok(crate::sigsend::queue(
+        p,
+        a[0] as i32,
+        Some(a[1] as i32),
+        a[2],
+        a[3],
+    )?)
 }

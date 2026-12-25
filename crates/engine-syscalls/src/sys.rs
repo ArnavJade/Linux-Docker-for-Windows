@@ -16,7 +16,7 @@ use crate::{
 };
 use engine_abi::errno::*;
 use engine_abi::flags::*;
-use engine_abi::{KSigaction, Sysinfo, Timespec, Timeval, Utsname};
+use engine_abi::{Sysinfo, Timespec, Timeval, Utsname};
 use engine_cpu::ThreadCtx;
 use engine_vfs::inode::{Data, Inode};
 use std::sync::Arc;
@@ -256,99 +256,15 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         240..=245 => ok(crate::mqueue::call(p, nr, a)?),
         11 => memory::munmap(p, a[0], a[1]),
         12 => ok(p.mem.brk(a[0])),
-        13 => {
-            let sig = a[0] as usize;
-            if a[3] != 8 || !(1..=64).contains(&sig) || (a[1] != 0 && (sig == 9 || sig == 19)) {
-                return Err(EINVAL);
-            }
-            let new = if a[1] != 0 {
-                Some(read_val::<KSigaction>(m, a[1])?)
-            } else {
-                None
-            };
-            let old = {
-                let mut s = p.sig.lock().unwrap();
-                let old = s.actions[sig];
-                if let Some(n) = new {
-                    s.actions[sig] = n;
-                }
-                old
-            };
-            if a[2] != 0 {
-                write_val(m, a[2], &old)?;
-            }
-            if new.is_some_and(|n| crate::signal::wants_watch(sig, &n)) {
-                crate::watch_faults();
-            }
-            ok(0)
-        }
+        13 => crate::sigcalls::sys_rt_sigaction(p, a),
         // rt_sigprocmask / rt_sigsuspend with a sigset of another size
         14 if a[3] != 8 => Err(EINVAL),
         130 if a[1] != 8 => Err(EINVAL),
-        14 => {
-            let old = crate::signal::mask();
-            if a[1] != 0 {
-                let set: u64 = read_val(m, a[1])?;
-                crate::signal::set_mask(match a[0] as u32 {
-                    SIG_BLOCK => old | set,
-                    SIG_UNBLOCK => old & !set,
-                    SIG_SETMASK => set,
-                    _ => return Err(EINVAL),
-                });
-            }
-            if a[2] != 0 {
-                write_val(m, a[2], &old)?;
-            }
-            ok(0)
-        }
-        15 => Ok(match p.sigreturn(ctx)? {
-            Some(nr) => Flow::Restart(nr),
-            None => Flow::Resume,
-        }),
-        127 => {
-            if a[1] > 8 {
-                return Err(EINVAL);
-            }
-            let set = (p.pending_set() & crate::signal::mask()).to_le_bytes();
-            write(m, a[0], &set[..a[1] as usize])?;
-            ok(0)
-        }
-        128 => {
-            // rt_sigtimedwait(set, info, timeout, size)
-            let set: u64 = read_val(m, a[0])?;
-            let timeout = if a[2] != 0 {
-                Some(read_ts(p, a[2])?)
-            } else {
-                None
-            };
-            let deadline = crate::signal::deadline(timeout);
-            loop {
-                if let Some(si) = p.take_pending(set) {
-                    if a[1] != 0 {
-                        write(m, a[1], &si.bytes())?;
-                    }
-                    return ok(si.signo as u64);
-                }
-                if p.signal_pending() {
-                    return Err(EINTR);
-                }
-                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                    return Err(EAGAIN);
-                }
-                crate::waiter::sleep(&[], deadline);
-            }
-        }
-        130 => {
-            // rt_sigsuspend(mask): wait for a signal with a temporary mask
-            let tmp: u64 = read_val(m, a[0])?;
-            let old = crate::signal::mask();
-            crate::signal::set_mask(tmp);
-            while !p.signal_pending() {
-                crate::waiter::sleep(&[], None);
-            }
-            crate::signal::set_suspend_restore(Some(old));
-            Err(EINTR)
-        }
+        14 => crate::sigcalls::sys_rt_sigprocmask(p, a),
+        15 => crate::sigcalls::sys_rt_sigreturn(p, ctx),
+        127 => crate::sigcalls::sys_rt_sigpending(p, a),
+        128 => crate::sigcalls::sys_rt_sigtimedwait(p, a),
+        130 => crate::sigcalls::sys_rt_sigsuspend(p, a),
         16 => {
             let r = p.ioctl(a[0], a[1] as u32, a[2])?;
             if a[1] as u32 == 0x5452 {
@@ -501,12 +417,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         324 => memory::membarrier(a[0], a[1]),
         462 => memory::mseal(p, a[0], a[1], a[2]),
         32 | 33 | 292 => crate::files::dup(p, nr, a),
-        34 => {
-            while !p.signal_pending() {
-                crate::waiter::sleep(&[], None);
-            }
-            Err(EINTR)
-        }
+        34 => crate::sigcalls::sys_pause(p),
         35 => crate::clock::sys_nanosleep(p, a),
         36 => crate::timer::sys_getitimer(p, a),
         37 => crate::timer::sys_alarm(p, a),
@@ -520,28 +431,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         226 => crate::timer::sys_timer_delete(p, a),
         283 => crate::timer::sys_timerfd_create(p, a),
         286 | 287 => crate::timer::sys_timerfd(p, nr, a),
-        282 | 289 => {
-            // signalfd(fd, *mask, sizemask[, flags]); fd -1 creates, else updates
-            let flags = if nr == 289 { a[3] as u32 } else { 0 };
-            if a[2] != 8 || flags & !(O_CLOEXEC | O_NONBLOCK) != 0 {
-                return Err(EINVAL);
-            }
-            let mask =
-                read_val::<u64>(m, a[1])? & !(crate::signal::bit(9) | crate::signal::bit(19));
-            if a[0] as i32 != -1 {
-                let f = p.fd(a[0])?;
-                let FileKind::SignalFd(cur) = &f.kind else {
-                    return Err(EINVAL);
-                };
-                cur.store(mask, Ordering::Relaxed);
-                return ok(a[0] as i32 as u64);
-            }
-            let f = OpenFile::new(
-                FileKind::SignalFd(mask.into()),
-                O_RDWR | (flags & O_NONBLOCK),
-            );
-            ok(p.fds.lock().unwrap().insert(f, flags & O_CLOEXEC != 0)?)
-        }
+        282 | 289 => crate::sigcalls::sys_signalfd(p, nr, a),
         39 => ok(p.pid),
         186 => ok(crate::current_tid()),
         40 => crate::files::sendfile(p, a),
@@ -748,20 +638,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         }
         62 => ok(crate::sigsend::kill(p, a[0] as i32, a[1])?),
         200 => ok(crate::sigsend::tkill(p, None, a[0] as i32, a[1])?),
-        234 => ok(crate::sigsend::tkill(
-            p,
-            Some(a[0] as i32),
-            a[1] as i32,
-            a[2],
-        )?),
+        234 => crate::sigsend::sys_tgkill(p, a),
         129 => ok(crate::sigsend::queue(p, a[0] as i32, None, a[1], a[2])?),
-        297 => ok(crate::sigsend::queue(
-            p,
-            a[0] as i32,
-            Some(a[1] as i32),
-            a[2],
-            a[3],
-        )?),
+        297 => crate::sigsend::sys_rt_tgsigqueueinfo(p, a),
         63 => {
             let mut u = Utsname {
                 sysname: [0; 65],
@@ -1330,10 +1209,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             ok(0)
         }
-        131 => {
-            crate::signal::sigaltstack(p, a[0], a[1], ctx.regs.rsp)?;
-            ok(0)
-        }
+        131 => crate::sigcalls::sys_sigaltstack(p, ctx, a),
         // personality: kept and handed on. shortcut: only STICKY_TIMEOUTS changes anything
         135 => {
             let new = a[0] as u32;
