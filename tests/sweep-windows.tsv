@@ -19,7 +19,7 @@ baseimage	PASS	34d314a	2026-12-25T03:02	34d314a
 bazel	PASS	ae3ae9c	2026-12-25T04:35	ae3ae9c
 bgsave	PASS	ed02f65	2026-12-25T05:21	ae3ae9c
 bind9	PASS	ad28b99	2026-12-25T04:48	ad28b99
-bitcoin	never run	-	-	-
+bitcoin	PASS	d702c5e	2026-12-25T05:54	d702c5e
 bun	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 busybox	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 caddy	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
@@ -28,7 +28,7 @@ centos5	PASS	ae3ae9c	2026-12-25T04:35	ae3ae9c
 chroma	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
 chrome	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
 chrony	PASS	eb318e8	2026-12-25T05:07	eb318e8
-clamav	never run	-	-	-
+clamav	PASS	d702c5e	2026-12-25T05:54	d702c5e
 clickhouse	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
 clojure	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
 cmake	PASS	ad28b99	2026-12-25T04:48	ad28b99
@@ -40,7 +40,7 @@ consul	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 coturn	PASS	ad28b99	2026-12-25T04:48	ad28b99
 couchbase	never run	-	-	-
 couchdb	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
-crac	FAIL	11ed24f	2026-12-25T05:36	-
+crac	FAIL	d702c5e	2026-12-25T05:54	-
 crate	PASS	3659f6e	2026-12-25T02:37	7d96599
 crystal	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 cups	PASS	eb318e8	2026-12-25T05:07	eb318e8
@@ -68,13 +68,14 @@ eventstore	PASS	34d314a	2026-12-25T03:02	34d314a
 fedora	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
 ffmpeg	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
 filebrowser	PASS	870a669	2026-12-24T23:14	870a669
-fio	never run	-	-	-
+fio	FAIL	d702c5e	2026-12-25T05:54	-
 firebird	PASS	34d314a	2026-12-25T03:02	34d314a
 firefox	PASS	ae3ae9c	2026-12-25T04:35	ae3ae9c
 flink	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9
 fluentbit	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 foundationdb	PASS	e9800fd	2026-12-25T03:55	e9800fd
-freeswitch	never run	-	-	-
+freeradius	never run	-	-	-
+freeswitch	PASS	d702c5e	2026-12-25T05:54	d702c5e
 freshrss	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9
 gcc	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
 gdb	PASS	e9800fd	2026-12-25T03:55	e9800fd
@@ -88,20 +89,21 @@ go	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 gogs	PASS	870a669	2026-12-24T23:14	870a669
 gorace	PASS	34d314a	2026-12-25T03:02	34d314a
 gotify	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9
-gradle	FAIL	11ed24f	2026-12-25T05:36	-
+gradle	PASS	d702c5e	2026-12-25T05:54	d702c5e
 grafana	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 groovy	PASS	870a669	2026-12-24T23:14	870a669
 haproxy	PASS	3659f6e	2026-12-25T02:37	40b7b2a
 haskell	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9
-haxe	never run	-	-	-
+haxe	PASS	d702c5e	2026-12-25T05:54	d702c5e
 hello	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
+hitch	never run	-	-	-
 homeassistant	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 httpbin	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9
 httpd	PASS	ed02f65	2026-12-25T05:21	40b7b2a
 ignite	PASS	e9800fd	2026-12-25T03:55	e9800fd
 imagemagick	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
 influx	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
-influxdb3	never run	-	-	-
+influxdb3	PASS	d702c5e	2026-12-25T05:54	d702c5e
 iperf	PASS	e9800fd	2026-12-25T03:55	e9800fd
 iproute	PASS	ae3ae9c	2026-12-25T04:35	e9800fd
 jaeger	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
@@ -114,6 +116,7 @@ kafka	PASS	7d96599	2026-12-24T23:47	40b7b2a
 kafkanative	PASS	ae3ae9c	2026-12-25T04:35	ae3ae9c
 kali	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
 kaniko	PASS	ae3ae9c	2026-12-25T04:35	ae3ae9c
+kapacitor	never run	-	-	-
 keycloak	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
 kibana	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
 kong	PASS	9a6dd84	2026-12-24T20:29	9a6dd84
@@ -128,7 +131,7 @@ manticore	PASS	c42f3dd	2026-12-25T00:11	c42f3dd
 mariadb	PASS	ae3ae9c	2026-12-25T04:35	40b7b2a
 matomo	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9
 maven	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
-mediamtx	never run	-	-	-
+mediamtx	PASS	d702c5e	2026-12-25T05:54	d702c5e
 mediawiki	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
 meili	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 memcached	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
@@ -136,7 +139,7 @@ memgraph	PASS	34d314a	2026-12-25T03:02	34d314a
 metabase	PASS	7d96599	2026-12-24T23:47	7d96599
 minecraft	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
 minio	PASS	34d314a	2026-12-25T03:02	34d314a
-monetdb	never run	-	-	-
+monetdb	PASS	d702c5e	2026-12-25T05:54	d702c5e
 mongo	PASS	658512c	2026-12-24T22:09	40b7b2a
 mono	PASS	eb318e8	2026-12-25T05:07	c42f3dd
 mosquitto	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
@@ -189,6 +192,7 @@ portainer	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 postfix	PASS	107251f	2026-12-25T03:21	107251f
 postgis	PASS	870a669	2026-12-24T23:14	870a669
 postgres	PASS	ed02f65	2026-12-25T05:21	40b7b2a
+powerdns	never run	-	-	-
 powershell	PASS	3659f6e	2026-12-25T02:37	c6c3ea9
 prometheus	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 pulsar	never run	-	-	-
@@ -213,6 +217,7 @@ rethink	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
 rocky	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
 ros	PASS	c42f3dd	2026-12-25T00:11	c42f3dd
 rqlite	PASS	c42f3dd	2026-12-25T00:11	c42f3dd
+rspamd	never run	-	-	-
 rstudio	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9
 rsync	PASS	ad28b99	2026-12-25T04:48	ad28b99
 ruby	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
@@ -226,21 +231,22 @@ semeru	PASS	c42f3dd	2026-12-25T00:11	c42f3dd
 solr	PASS	40b7b2a	2026-12-24T19:17	40b7b2a
 sonarqube	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
 spark	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9
+spiped	never run	-	-	-
 sqlitewal	PASS	eb318e8	2026-12-25T05:07	eb318e8
 squid	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
 sshd	PASS	ed02f65	2026-12-25T05:21	ae3ae9c
 strace	PASS	e9800fd	2026-12-25T03:55	e9800fd
-stressfs	never run	-	-	-
-stressipc	never run	-	-	-
-stressmem	never run	-	-	-
-stressproc	never run	-	-	-
+stressfs	PASS	d702c5e	2026-12-25T05:54	d702c5e
+stressipc	FAIL	d702c5e	2026-12-25T05:54	-
+stressmem	PASS	d702c5e	2026-12-25T05:54	d702c5e
+stressproc	FAIL	d702c5e	2026-12-25T05:54	-
 sudo	PASS	ae3ae9c	2026-12-25T04:35	ae3ae9c
 supervisord	PASS	e9800fd	2026-12-25T03:55	e9800fd
 surreal	PASS	7b0abb8	2026-12-24T20:02	40b7b2a
 suse	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
 swaggerui	PASS	870a669	2026-12-24T23:14	870a669
 swift	FAIL	7b0abb8	2026-12-24T20:02	40b7b2a
-swipl	never run	-	-	-
+swipl	PASS	d702c5e	2026-12-25T05:54	d702c5e
 syncthing	PASS	9a6dd84	2026-12-24T20:29	7b0abb8
 tarantool	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9
 tcpdump	FAIL	e9800fd	2026-12-25T03:55	-
