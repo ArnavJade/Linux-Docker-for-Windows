@@ -154,7 +154,9 @@ jobs:
           # the end of each log of a failed step (PowerShell writes UTF-16)
           mkdir -p why; for n in $(sed -n 's/^\(FAIL\|HANG\) \([^ ]*\) .*/\2/p' all.txt | sort -u); do
             l=.harness/logs/$n.log; [ -e "$l" ] || continue
-            iconv -f UTF-16 -t UTF-8 "$l" > l.txt 2> /dev/null || cp "$l" l.txt
+            # LE by name: as "UTF-16" iconv leaves out every byte order mark, also one that is the fault (F172)
+            u8() { if [ "$(head -c2 "$l" | od -An -tx1)" = " ff fe" ]; then iconv -f UTF-16LE -t UTF-8 "$l"; else cat "$l"; fi; }
+            u8 | sed '1s/^\xef\xbb\xbf//; s/\xef\xbb\xbf/<BOM>/g; s/\x00/<NUL>/g' > l.txt
             echo "## $n"
             tr -d '\r\000' < l.txt | grep -E '^(error|test .*FAILED|failures:)|panicked|assert|winlinux:' -A2 | cut -c1-250 | head -40 || true
             echo "  ..."; tr -d '\r\000' < l.txt | tail -5 | cut -c1-250

@@ -20,11 +20,14 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $root
 New-Item -ItemType Directory -Force .harness/logs | Out-Null
+# PowerShell 5.1 begins what it pipes to a program with a byte order mark if the console is at UTF-8 at that moment, and
+# winlinux sets that while it runs: the shards share one console (F172). Without a mark, whatever the console is at.
+[Console]::InputEncoding = New-Object Text.UTF8Encoding $false
 
 # --- Toolchain -----------------------------------------------------------
 # rust-toolchain.toml selects x86_64-pc-windows-gnu (no MSVC here) and the
 # musl target for fixtures. raw-dylib is avoided via vendor/windows-link (HANDOFF.md).
-rustup show active-toolchain | Out-Null
+if (-not $env:GATE_PREBUILT) { rustup show active-toolchain | Out-Null }
 if ($Setup) { Write-Host 'setup ok'; exit 0 }
 
 $Shards = 3
