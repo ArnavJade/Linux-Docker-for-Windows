@@ -8,12 +8,19 @@ use iced_x86::{
     OpKind,
 };
 
+/// Is [addr, addr+len) in the page, and does the program think that it is its own? What a system
+/// call puts there is lost too.
+pub fn covers(mem: &GuestMemory, addr: u64, len: usize) -> bool {
+    let end = addr.saturating_add(len as u64);
+    (WINDOWS_PAGE..WINDOWS_PAGE + PAGE).contains(&addr)
+        && end <= WINDOWS_PAGE + PAGE
+        && (mem.vma_at(addr)).is_some_and(|(_, v)| v.flags & THEIRS != 0)
+}
+
 /// The guest wanted to write to `addr`. If that is in the page, its registers are as if it had;
 /// false: a fault like others.
 pub fn skip_write(mem: &GuestMemory, addr: u64, regs: &mut GuestRegs) -> bool {
-    let ours = addr & !(PAGE - 1) == WINDOWS_PAGE
-        && (mem.vma_at(addr)).is_some_and(|(_, v)| v.flags & THEIRS != 0);
-    if !ours {
+    if !covers(mem, addr, 1) {
         return false;
     }
     let mut code = [0u8; 15];

@@ -9,6 +9,9 @@ unsafe extern "C" {
     fn munmap(a: usize, n: usize) -> i32;
     fn getppid() -> i32;
     fn fork() -> i32;
+    fn open(path: *const u8, flags: i32) -> i32;
+    fn read(fd: i32, to: *mut u8, n: usize) -> isize;
+    fn clock_gettime(id: i32, to: *mut u8) -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn _exit(c: i32) -> !;
 }
@@ -79,6 +82,11 @@ fn main() {
         p.add(0x30).write_bytes(0, 64);
         std::ptr::copy_nonoverlapping(b"C:\\Windows".as_ptr(), p.add(0x30), 10);
         std::hint::black_box(p.cast::<u64>().read_volatile());
+        // system calls write there as well
+        let fd = open(c"/dev/urandom".as_ptr().cast(), 0);
+        assert_eq!(read(fd, p.add(0x330), 4), 4);
+        assert_eq!(clock_gettime(0, p.add(0x100)), 0);
+        assert_eq!(syscall(228, 0, p.add(0x100) as u64), 0);
         let pid = fork();
         if pid == 0 {
             p.add(8).write_volatile(1);
