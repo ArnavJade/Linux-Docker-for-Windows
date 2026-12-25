@@ -67,6 +67,11 @@ pub struct ThreadSig {
     /// Who traces it (ptrace.rs), and that the tracer wants it to stop.
     pub trace: std::sync::Mutex<Option<Arc<crate::ptrace::Link>>>,
     pub trap: std::sync::atomic::AtomicBool,
+    /// With --strace: how many calls it has made, the number of the one that it is in plus one
+    /// (0: none), and that it shall say where it is (`strace::watch`).
+    pub calls: AtomicU64,
+    pub doing: AtomicU64,
+    pub show: std::sync::atomic::AtomicBool,
 }
 
 impl Default for ThreadSig {
@@ -81,6 +86,9 @@ impl Default for ThreadSig {
             comm: Default::default(),
             trace: Default::default(),
             trap: false.into(),
+            calls: 0.into(),
+            doing: 0.into(),
+            show: false.into(),
         }
     }
 }

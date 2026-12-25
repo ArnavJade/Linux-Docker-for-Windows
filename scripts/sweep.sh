@@ -201,6 +201,18 @@ groovy|60|^gr-3$|groovy:4-jdk21||groovy -e 'println "gr-${1+2}"'
 oracle|40|^ol-9|oraclelinux:9||. /etc/os-release; rpm -qa | wc -l; echo ol-$VERSION_ID
 sbcl|40|^cl-3$|clfoundation/sbcl:2.2.4||sbcl --noinform --eval '(progn (format t "cl-~a~%" (+ 1 2)) (exit))'
 rakudo|60|^raku-3$|rakudo-star:latest||raku -e 'say "raku-{1+2}"'
+openresty|40|^resty-3$|openresty/openresty:1.27.1.1-alpine-fat||resty -e 'print("resty-" .. 1 + 2)'
+rqlite|60|"sqlite3"|rqlite/rqlite:8.34.0||@4001 /status
+unit|40|Unit|unit:1.34.1-minimal||@80 /
+semeru|60|^j9-OpenJ9-3$|ibm-semeru-runtimes:open-21-jdk||cd /tmp && echo 'class A{public static void main(String[] a){System.out.println("j9-"+System.getProperty("java.vm.name").replaceAll(".*OpenJ9.*","OpenJ9")+"-"+(1+2));}}' >A.java && java A.java
+geth|60|"result":"0x539"|ethereum/client-go:v1.14.12||geth --dev --http >/tmp/l 2>&1 & for i in $(seq 40); do wget -qO- --header 'Content-Type: application/json' --post-data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' http://127.0.0.1:8545 && break; sleep 1; done; tail -5 /tmp/l
+pgadmin|150|^PING|dpage/pgadmin4:8.14|-e PGADMIN_DEFAULT_EMAIL=a@example.com -e PGADMIN_DEFAULT_PASSWORD=x12345 -e PGADMIN_LISTEN_PORT=8080 -e PGADMIN_LISTEN_ADDRESS=0.0.0.0|@8080 /misc/ping
+netdata|90|"version"|netdata/netdata:v2.1||@19999 /api/v1/info
+nodeexporter|40|node_memory_MemTotal_bytes|prom/node-exporter:v1.8.2||@9100 /metrics
+tidb|60|"connections"|pingcap/tidb:v8.5.0||@10080 /status
+manticore|60|^[^0-9]*3[^0-9]*$|manticoresearch/manticore:6.3.8||searchd --nodetach >/tmp/l 2>&1 & for i in $(seq 30); do sleep 1; mysql -h127.0.0.1 -P9306 -Ne "select 1+2" && break; done; tail -5 /tmp/l
+redpanda|120|^redpanda-topic|redpandadata/redpanda:v24.3.1||rpk redpanda start --mode dev-container --smp 1 >/tmp/l 2>&1 & for i in $(seq 40); do sleep 2; rpk topic create redpanda-topic && break; done; rpk topic list; tail -5 /tmp/l
+ros|60|^/rosout|ros:jazzy-ros-core||. /opt/ros/jazzy/setup.sh && ros2 topic list
 T
 }
 
@@ -227,6 +239,7 @@ one() {
     log=$L/sweep-$n.trace NAME=--strace s=$(date +%s); [ "$to" -le 120 ] || to=120; go
     P=python3; timeout 20 python3 -c '' </dev/null 2>/dev/null || P=python # Windows' python3 may be a link to its shop
     timeout 300 $P scripts/diverge.py tests/record/$n.gz $log >$L/sweep-$n.why 2>&1 </dev/null
+    grep '^winlinux: busy' $log | head -80 >>$L/sweep-$n.why
     gzip -f $log
   fi
   echo "$r $n rc=$code $took"

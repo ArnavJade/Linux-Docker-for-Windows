@@ -50,7 +50,15 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
         // Calls that may block: also log the entry so a hang shows where each thread sits.
         crate::strace::line(p, &format!("{t} ..."));
     }
+    let sig = p.strace.then(crate::signal::thread_sig);
+    if let Some(s) = &sig {
+        s.doing.store(nr + 1, SeqCst);
+        s.calls.fetch_add(1, SeqCst);
+    }
     let r = call(p, ctx, nr, a);
+    if let Some(s) = &sig {
+        s.doing.store(0, SeqCst);
+    }
     edges(p, nr, &a, &r);
     if let Some(t) = &text {
         crate::strace::line(p, &format!("{t} = {}", crate::strace::result(&r)));

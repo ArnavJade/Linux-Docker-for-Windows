@@ -12,13 +12,13 @@ grep -v '^PASS' sweep-summary.txt | while read -r r n rest; do
   echo "## $r $n $rest"
   l=sweep-$n.log; [ "$r" = PULL-FAIL ] && l=sweep-$n.pull.log
   # where the calls first differ from those on Linux
-  [ ! -s sweep-$n.why ] || clean < sweep-$n.why | head -60
+  [ ! -s sweep-$n.why ] || clean < sweep-$n.why | head -130
   # what we do not implement, then what went wrong, then the end
   # a crash of a program with its callers (`post_mortem` in lib.rs), in order: the last one
   clean < "$l" | awk '/winlinux: guest fault/ { b = ""; k = 0 } /winlinux: guest fault|winlinux:   / { if (k++ < 48) b = b $0 "\n" } END { printf "%s", b }'
   clean < "$l" | grep -E 'winlinux|not implemented|panicked' | grep -v 'winlinux:   ' | sort | uniq -c | sort -rn | head -6
   clean < "$l" | grep -iE 'error|fatal|exception|cannot|denied|unsupported' | grep -v winlinux | head -6
-  echo "  ..."; clean < "$l" | grep -v 'winlinux:   ' | tail -8
+  echo "  ..."; clean < "$l" | grep -v 'winlinux:   ' | tail -40
 done > why.txt
 for f in sweep-*.why; do # of tests that passed, with TRACE=1
   n=${f#sweep-}; n=${n%.why}

@@ -1286,6 +1286,9 @@ impl Process {
             }
         }
         let mut reg = Unregister(self, tid);
+        if self.strace {
+            strace::watch(self);
+        }
         if ptrace::begin(self)
             && let Some(sig) = self.deliver_pending(ctx)
         {
@@ -1443,6 +1446,9 @@ impl Process {
                     }
                 }
                 CpuStopReason::Interrupted => {
+                    if self.strace && signal::thread_sig().show.swap(false, Ordering::SeqCst) {
+                        strace::busy(self, tid, &self.where_is(ctx));
+                    }
                     if let Some(sig) = self.deliver_pending(ctx) {
                         return ThreadEnd::Group(Exit::Signal(sig as i32));
                     }
@@ -1545,6 +1551,18 @@ impl Process {
         let (s, v) = self.mem.vma_at(a)?;
         let off = v.backing.as_ref().map_or(0, |b| b.offset);
         Some(format!("{} +{:#x}", v.name, a - s + off))
+    }
+
+    /// The place, code and callers of a thread that is stopped in guest code.
+    fn where_is(&self, ctx: &ThreadCtx) -> String {
+        let rip = ctx.regs.rip;
+        let place = self.place_of(rip).unwrap_or_else(|| "unmapped".into());
+        let code: String = (rip..rip + 32)
+            .map_while(|a| guest::read_val::<u8>(&self.mem, a).ok())
+            .map(|b| format!(" {b:02x}"))
+            .collect();
+        let more = self.post_mortem(ctx);
+        format!("computes at {rip:#x} [{place}], code{code}\n{more}")
     }
 
     /// What a debugger would show first of a thread that is about to end with its process:

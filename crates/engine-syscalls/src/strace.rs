@@ -128,6 +128,82 @@ pub fn call(p: &Process, nr: u64, a: &[u64; 6]) -> String {
     s
 }
 
+/// What `watch` found out about a thread, each line with a mark that scripts look for.
+pub fn busy(p: &Process, tid: u32, text: &str) {
+    let lines = text.lines().map(|l| {
+        let l = l.trim_start_matches("winlinux:").trim_start();
+        format!("winlinux: busy {} {tid}: {l}\n", p.pid)
+    });
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), lines.collect::<String>().as_bytes());
+}
+
+/// A trace shows calls. A thread that makes none for 15 s and does not sleep in one either is
+/// asked where it is, three times: it runs in circles, or the engine does.
+pub fn watch(p: &std::sync::Arc<Process>) {
+    use engine_cpu::cpu::{Kick, ThreadCtx, interrupt};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    static ON: AtomicBool = AtomicBool::new(false);
+    if ON.swap(true, SeqCst) {
+        return;
+    }
+    let p = std::sync::Arc::downgrade(p);
+    let look = move || {
+        // thread -> its calls when last seen, and how often it was asked since
+        let mut seen = std::collections::HashMap::<u32, (u64, u32)>::new();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            let Some(p) = p.upgrade() else { return };
+            let mut said = Vec::new();
+            for (&tid, t) in p.gthreads.lock().unwrap().iter() {
+                let (calls, doing) = (t.sig.calls.load(SeqCst), t.sig.doing.load(SeqCst));
+                let s = seen.entry(tid).or_insert((u64::MAX, 0));
+                if s.0 != calls {
+                    *s = (calls, 0);
+                    continue;
+                }
+                if s.1 == 3 || t.ctx == 0 || t.sig.asleep.load(SeqCst) {
+                    continue;
+                }
+                s.1 += 1;
+                if doing != 0 {
+                    let name = engine_abi::sysno::name(doing - 1).unwrap_or("?");
+                    said.push((tid, format!("is in {name} for long, and does not sleep")));
+                    continue;
+                }
+                t.sig.show.store(true, SeqCst);
+                // SAFETY: an entry is removed, under this lock, before its thread frees its
+                // ctx or exits.
+                let k = unsafe { interrupt(t.handle as _, t.ctx as *mut ThreadCtx) };
+                if k != Kick::Armed {
+                    t.sig.show.store(false, SeqCst);
+                    // SAFETY: as above; numbers that may be old, for a human to read.
+                    let (rip, at, kind) = unsafe {
+                        let c = t.ctx as *const ThreadCtx;
+                        let r = |f: *const u64| std::ptr::read_volatile(f);
+                        (
+                            r(&raw const (*c).regs.rip),
+                            r(&raw const (*c).fault_addr),
+                            r(&raw const (*c).fault_access),
+                        )
+                    };
+                    said.push((
+                        tid,
+                        format!(
+                            "is in the engine, not in a call; it left its code at {rip:#x}, \
+                             last fault at {at:#x} (kind {kind})"
+                        ),
+                    ));
+                }
+            }
+            // not under the lock: whoever reads our output may be slow
+            said.iter().for_each(|(tid, s)| busy(&p, *tid, s));
+        }
+    };
+    let _ = std::thread::Builder::new()
+        .name("strace-watch".into())
+        .spawn(look);
+}
+
 /// One write for each line: else those of several processes mix.
 pub fn line(p: &Process, text: &str) {
     line_of(p, crate::current_tid(), text);
