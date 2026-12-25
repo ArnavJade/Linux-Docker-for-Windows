@@ -591,7 +591,12 @@ impl Sock {
     /// The last close: notes the name of a connection that we close before the peer does. True:
     /// the handle stays open.
     pub(crate) fn leave(&self) -> bool {
-        if self.ty != 1 || !matches!(self.conn.get(), UP | ANSWERED) {
+        // Linux does nothing before the last close: a fork child or the receiver of SCM_RIGHTS
+        // may go on with the connection
+        if self.ty != 1
+            || !matches!(self.conn.get(), UP | ANSWERED)
+            || !crate::unix::last_handle(self.s() as _)
+        {
             return false;
         }
         let first = match self.conn.shut_wr.load(SeqCst) {

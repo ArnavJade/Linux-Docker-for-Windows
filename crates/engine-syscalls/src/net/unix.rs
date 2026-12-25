@@ -2258,8 +2258,9 @@ fn close_fds(msg: &[u8]) -> bool {
     !dups.is_empty()
 }
 
-/// No other handle, in any process, refers to the pipe end.
-fn last_handle(h: HANDLE) -> bool {
+/// No other handle, in any process, refers to the pipe end or socket; false if Windows does
+/// not say.
+pub(crate) fn last_handle(h: HANDLE) -> bool {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtQueryObject(h: HANDLE, class: u32, info: *mut u32, len: u32, got: *mut u32) -> i32;

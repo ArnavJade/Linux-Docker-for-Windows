@@ -3,6 +3,8 @@
 // child. Prints "net OK".
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 unsafe extern "C" {
@@ -15,11 +17,171 @@ unsafe extern "C" {
     fn listen(fd: i32, queue: i32) -> i32;
     fn getsockopt(fd: i32, level: i32, name: i32, val: *mut u8, len: *mut u32) -> i32;
     fn lseek(fd: i32, at: i64, whence: i32) -> i64;
+    fn sendmsg(fd: i32, m: *const Msg, flags: i32) -> isize;
+    fn recvmsg(fd: i32, m: *mut Msg, flags: i32) -> isize;
+}
+
+/// struct msghdr
+#[repr(C)]
+struct Msg {
+    name: usize,
+    namelen: u32,
+    iov: *mut [usize; 2],
+    iovlen: usize,
+    control: *mut [u32; 6],
+    controllen: usize,
+    flags: i32,
+}
+
+/// struct linger as two ints: {onoff, seconds}
+fn option(s: &TcpStream, level: i32, name: i32, v: &[i32]) {
+    // SAFETY: a buffer of that length.
+    let r = unsafe { setsockopt(s.as_raw_fd(), level, name, v.as_ptr(), 4 * v.len() as u32) };
+    assert_eq!(r, 0, "setsockopt {level}/{name}: {}", std::io::Error::last_os_error());
+}
+
+/// A connection over loopback: (the client, the accepted end). The client waits 5 s at most.
+fn connection() -> (TcpStream, TcpStream) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let s = l.accept().unwrap().0;
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    (c, s)
+}
+
+/// Neither data nor an end nor a reset has come to `c`.
+fn quiet(c: &mut TcpStream, case: &str) {
+    c.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+    let got = c.read(&mut [0]).map_err(|e| e.kind());
+    assert_eq!(got, Err(ErrorKind::WouldBlock), "{case}: the peer must see nothing yet");
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+}
+
+/// The parent closes its copy of a connection right after fork(), with `opt` set for the last
+/// close. The child goes on with it, the peer sees nothing of the parent's close, and `end` (what
+/// read() gives: Ok(0) or the error) is what the child's close, the last one, does.
+fn parent_lets_go(case: &str, (level, name): (i32, i32), opt: &[i32], end: Result<usize, i32>) {
+    let (mut c, mut s) = connection();
+    option(&s, level, name, opt);
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // SAFETY: fork/waitpid/_exit with valid arguments; the child does not unwind.
+    unsafe {
+        let pid = fork();
+        if pid == 0 {
+            let mut b = [0u8; 2];
+            let ok = s.read_exact(&mut b).is_ok()
+                && s.write_all(b"from-child").is_ok()
+                && s.read_exact(&mut b).is_ok();
+            _exit(!ok as i32);
+        }
+        drop(s);
+        quiet(&mut c, case);
+        c.write_all(b"go").unwrap_or_else(|e| panic!("{case}: send to the child: {e}"));
+        let mut got = [0u8; 10];
+        c.read_exact(&mut got).unwrap_or_else(|e| panic!("{case}: the child's answer: {e}"));
+        assert_eq!(&got, b"from-child", "{case}");
+        c.write_all(b"ok").unwrap_or_else(|e| panic!("{case}: send to the child: {e}"));
+        let mut st = -1;
+        assert_eq!(waitpid(pid, &mut st, 0), pid, "{case}");
+        assert_eq!(st, 0, "{case}: the child could not use the connection");
+        let got = c.read(&mut [0]).map_err(|e| e.raw_os_error().unwrap_or(0));
+        assert_eq!(got, end, "{case}: the last close");
+    }
+}
+
+fn parent_closes_with_linger2() {
+    parent_lets_go("parent's close with TCP_LINGER2 = 5", (6, 8), &[5], Ok(0));
+}
+
+/// The child's close resets: SO_LINGER is the socket's, not the parent's descriptor's.
+fn parent_closes_with_linger0() {
+    parent_lets_go("parent's close with SO_LINGER {1, 0}", (1, 13), &[1, 0], Err(104));
+}
+
+/// A child that exec()s closes its copy of a close-on-exec connection: the parent's goes on.
+fn spawned_child_lets_go() {
+    let case = "exec with TCP_LINGER2 = 5";
+    let (mut c, mut s) = connection();
+    option(&s, 6, 8, &[5]);
+    let st = std::process::Command::new("/bin/true").status().unwrap();
+    assert!(st.success(), "{case}: {st}");
+    quiet(&mut c, case);
+    s.write_all(b"after").unwrap_or_else(|e| panic!("{case}: send: {e}"));
+    let mut got = [0u8; 5];
+    c.read_exact(&mut got).unwrap_or_else(|e| panic!("{case}: receive: {e}"));
+    assert_eq!(&got, b"after", "{case}");
+}
+
+/// The sender of a connection over SCM_RIGHTS, with SO_LINGER {1, 0}, closes it before the
+/// receiver has taken it: nothing happens to the connection.
+fn scm_rights_sender_lets_go() {
+    let case = "SCM_RIGHTS with SO_LINGER {1, 0}";
+    let (mine, theirs) = UnixStream::pair().unwrap();
+    let (mut go, gone) = UnixStream::pair().unwrap();
+    for s in [&theirs, &gone] {
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    }
+    // SAFETY: the child takes one descriptor and writes to it; messages point at valid locals
+    // of the lengths given; it does not unwind.
+    unsafe {
+        // before there is a connection, so that the child has no copy of its own
+        let pid = fork();
+        if pid == 0 {
+            drop(mine);
+            let (mut byte, mut ctl) = (0u8, [0u32; 6]);
+            let mut iov = [&raw mut byte as usize, 1];
+            let mut m = Msg {
+                name: 0,
+                namelen: 0,
+                iov: &mut iov,
+                iovlen: 1,
+                control: &mut ctl,
+                controllen: 24,
+                flags: 0,
+            };
+            // waits first, so that the sender has closed before the descriptor is taken
+            if (&gone).read_exact(&mut [0]).is_err()
+                || recvmsg(theirs.as_raw_fd(), &mut m, 0) != 1
+                || m.controllen < 20
+            {
+                _exit(1);
+            }
+            let mut s = TcpStream::from_raw_fd(ctl[4] as i32);
+            let ok = s.write_all(b"got-it").is_ok() && (&theirs).read_exact(&mut [0]).is_ok();
+            _exit(2 * !ok as i32);
+        }
+        drop((theirs, gone));
+        let (mut c, s) = connection();
+        option(&s, 1, 13, &[1, 0]);
+        let mut byte = b'f';
+        let mut iov = [&raw mut byte as usize, 1];
+        // cmsg_len, SOL_SOCKET, SCM_RIGHTS, the descriptor
+        let mut ctl = [20u32, 0, 1, 1, s.as_raw_fd() as u32, 0];
+        let m = Msg {
+            name: 0,
+            namelen: 0,
+            iov: &mut iov,
+            iovlen: 1,
+            control: &mut ctl,
+            controllen: 24,
+            flags: 0,
+        };
+        assert_eq!(sendmsg(mine.as_raw_fd(), &m, 0), 1, "{case}: sendmsg");
+        drop(s);
+        quiet(&mut c, case);
+        go.write_all(b"g").unwrap();
+        let mut got = [0u8; 6];
+        c.read_exact(&mut got).unwrap_or_else(|e| panic!("{case}: the receiver's data: {e}"));
+        assert_eq!(&got, b"got-it", "{case}");
+        (&mine).write_all(b"k").unwrap();
+        let mut st = -1;
+        assert_eq!(waitpid(pid, &mut st, 0), pid, "{case}");
+        assert_eq!(st, 0, "{case}: the receiver");
+    }
 }
 
 /// Asks `ip` with an ICMP socket of type `ty` (2 = datagram, 3 = raw), as ping does; the answer.
 fn ping(ip: [u8; 4], ty: i32) -> Vec<u8> {
-    use std::os::fd::FromRawFd;
     // SAFETY: a new socket, which the UdpSocket then owns: the same calls serve both.
     let s = unsafe {
         let fd = socket(2, ty, 1);
@@ -59,7 +221,7 @@ fn listen_shared(family: i32, port: u16) -> std::io::Result<TcpListener> {
         {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(std::os::fd::FromRawFd::from_raw_fd(fd))
+        Ok(FromRawFd::from_raw_fd(fd))
     }
 }
 
@@ -265,5 +427,10 @@ fn main() {
             assert_eq!(st, 0, "{here:?}");
         }
     }
+    parent_closes_with_linger2();
+    spawned_child_lets_go();
+    // what Windows does about SO_LINGER {1, 0} of a socket that two hold is not documented
+    parent_closes_with_linger0();
+    scm_rights_sender_lets_go();
     println!("net OK");
 }
