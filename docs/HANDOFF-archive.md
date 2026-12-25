@@ -2623,3 +2623,81 @@ Three wrong ideas before it (exceptions of Windows on the guest's stack, `iretq`
 **F152** The .NET Framework in it has 15 `mov reg, gs:[0x1480]`, checks at start that they are still that, and puts the right number in; it also compiles such reads. The rewriter leaves those 15 alone. `mem/jit.rs` replaces their first two bytes by 0F B9 or 0F FF (undefined, says which half of the registers) when a page runs after a write, and gives them back before the next; the handler does the read. shortcut: some microseconds each.
 **F153** SO_REUSEPORT on a bridge: `0.0.0.0:135`, then `[::]:135`. Port 135 is held by Windows itself, so ours is another one there, and a socket that was moved like that was not known as one that shares; also IPv4 and IPv6 were looked up under different names. Fixture `net` has both (on Windows' own network 135 is refused, as before).
 * The test `reserve_early_reports_a_taken_range` failed once in CI because Windows had something at the one address it tried; it tries several now.
+
+### Session 15, 2026-12-25, evening: sanitizers, 21 more images, ping
+
+**D172** The arena is 3 TiB from 0x7a00_0000_0000 on, a position-independent program is near 0x5600_0000_0000 with its heap behind it (`place_program`), as on Linux. Before, all was in 16 TiB from 0x6000_0000_0000 on. AddressSanitizer keeps its heap at 0x5000_0000_0000 (before 2023 at 0x6000_0000_0000), ThreadSanitizer accepts programs only at 0x5500..0x5680 and libraries from 0x7a00 on.
+**D173** A MAP_FIXED mapping of 1 TiB or more need not be free on the host (`ensure_most`): shadow memory is terabytes at fixed places, also where Windows has heaps and DLLs, and is used only for addresses that are the program's own. What cannot be reserved is noted as mapped; `commit` reserves pages that are used after all. Fixture `shadow`, tests `asan`, `tsan`, `gorace`.
+**D174** `icmp.rs`: sockets with IPPROTO_ICMP (raw and datagram) are a UDP socket of Windows' connected to itself; echo requests go out with IcmpSendEcho, which needs no administrator, and the answer is sent into that socket. Before, `ping` and Java's `isReachable` worked for administrators at most.
+**D175** Container ids are random. They were the clock, so two that start in one tick would have shared a directory.
+**F154** Dovecot passes a connection to another process and compares its inode number there. Ours was made of the Windows handle, so it differed after fork and SCM_RIGHTS. It is now a number of its own among the options, which both copy.
+**F155** `getsockopt(IP_OPTIONS)` of a socket without any is of length 0. We gave four zeros; sshd closes connections that have IP options.
+**F156** `lseek` on a socket is ESPIPE; we said 0.
+**F157** `winlinux run` ended with "claim container: ... used by another process (os error 32)" once more (F112), at `owner.lock` of a new container. None of our own code can hold that file then: `sweep_containers` leaves young directories alone, `collect_blobs` cannot run beside a claim. Not proven: a virus scanner looks at the new file. The claim waits up to 2 s now and says so with WINLINUX_WARN.
+**F158** Two fixtures raced: `sysvipc` gave a forked child 30 ms, `conform` a new thread 100 ms to be asleep. A child that comes later gets EINVAL instead of EIDRM on real Linux too (tried). Both now say when they are about to sleep. For `conform` this is inferred: if its futex part fails again, look at `futex.rs`.
+* A guest fault in the log of `conform` at an address of the program that is "unmapped" is part of the test (`execs`: a broken ELF is found after the old program is gone).
+* s6nginx cannot be recorded in a cloud session: Docker there has no IPv6 and nginx wants `[::]:80`. pihole needs `STRACE_OPTS=-D` (its init must be PID 1).
+**D176** A static program that maps code (`mmap` or `mprotect` with PROT_EXEC) gets it as it is in the file. Our changes (`syscall` to a jump) are made when the code first runs: until then its pages may not execute, and the fault leads to `memory::first_run` (`mem::LATER`, `patch_late`). Valgrind maps programs and libraries itself and translates what it reads there; it read our jumps and followed them into memory that it did not know. Programs with an interpreter are not affected, so an ordinary start costs nothing. shortcut: a program that reads its code after it ran sees the changes.
+**D177** The registry client asks Windows for the root certificates (`RootCerts::PlatformVerifier`). It brought Mozilla's list, with which schannel refused gcr.io, and which knows nothing of the certificate that a company's proxy or virus scanner uses.
+**D178** `IcmpSendEcho` gives nothing in the sandbox (restricted token, low integrity: the ICMP device refuses it). The supervisor asks (`ping` of broker.rs). Corrects D174.
+**F159** A forked child opened its pty again by name, while fork had already returned in the parent. sshd closes the slave right after fork, and for a moment nobody held it: the master saw a hang-up, sshd closed it, and the output of `ssh -tt` was lost. The child gets the handles of the section and of the event that says "open" now, as with pipes. Fixture `pty`.
+**F160** On the Windows runner `diverge.py` named errors after Python's table, which has other numbers there (61 is not ENODATA): reports listed calls that ended the same. The table is in the script now.
+* **D179** Sparse files (`engine-vfs/sparse.rs`): a file gets NTFS holes only where that saves space
+  (ftruncate or a write 64 KiB or more behind its end, PUNCH_HOLE); st_blocks, SEEK_DATA and SEEK_HOLE
+  tell of them. What a program writes into a hole through a mapping is unknown to Windows until the page
+  is written back, so such a file is marked (NOT_CONTENT_INDEXED) and counts as all data from then on.
+  Size limits still count holes. NTFS gives the first unit of an empty file space with its first bytes,
+  wherever those are: SEEK_DATA then says 0, as it may.
+* **D180** The error queue of UDP sockets (`errqueue.rs`: IP_RECVERR, MSG_ERRQUEUE) knows only "port
+  unreachable": Winsock names no other ICMP message. `/proc/net/{snmp,sockstat,unix,arp,...}` and what
+  sysfs says of interfaces are in `procnet.rs`; ss gets the inode numbers of other processes' sockets
+  through `procask.rs`.
+* **D181** The vsyscall page (glibc before 2.14, static Go of old): nothing is mapped there; the exception
+  handler answers a call of its three addresses, and `/proc/self/maps` has the line, by which glibc 2.12
+  decides (CentOS 5).
+* **F161** Free Pascal pads functions with zeroes; decoded, `00 00` swallowed the `push rbp` behind it, so
+  `judge.rs` took the code around `syscall` for a table and left it: the call went to Windows' own kernel
+  and gave 0xC0000005 for `fork`. Zeroes behind a ret or jmp are now padding up to a multiple of 16
+  (`plan.rs` `sweep`). The corpus check found 90 more calls in 2712 files and no new error.
+* **F162** QEMU's user mode reads `err` of the ucontext (bit 1: a write) and `trapno` to tell a write to
+  code that it has translated from a real fault. Ours was always 0. Now trapno, err and cr2 are those of
+  the processor (fixture `sigerrs`).
+* **F163** Aerospike wants 15000 file descriptors; Docker gives 1024 by default since version 29, and so do we:
+  the test sets `ulimit -n`, as its users do. It also reads `/sys/.../cpuN/node0/cpuN`: links added.
+* **F164** F147 explained: Mono's trampolines are `call`, then a byte and the address of a method, and never come
+  back. For the heap address 0x5600_0105_0FE0 those bytes decode as `or al, ah; syscall`; `mem/jit.rs`
+  followed the code behind the call and wrote `ud2` into the address. Whether that happened depended on where
+  the heap was, hence the hang that came and went; now it was a crash whose report had the address with 0F 0B
+  in it. Behind a `call` a `syscall` counts only if something loads its number again.
+* **F165** A forked child knew the port of an inherited socket but not the address that `bind` had asked for, so on a
+  bridge network `getsockname` said the container's own address instead of 0.0.0.0. nginx (USR2, binary upgrade)
+  finds its inherited sockets by that name, did not, and bound them anew: EADDRINUSE. `Sock.bound` is in the
+  snapshot now (`fork.rs`), fixture `net`.
+* **D182** Wine's ELF half gets the moved page of KUSER_SHARED_DATA too (`userland.rs` `move_page_of_wine`, D170): in
+  files `.../wine/...so` the address 0x7ffe0000 is changed in code (`mov [rsp+n], imm32`, `movzx r32, [r64+0x7ffe0274]`)
+  and in variables that hold it (newer Wine has a static pointer; that part has only a unit test). Such code is
+  copied and patched for each process, not shown from the image. Wine 1.8.7 (`tianon/wine:64`) sets up its prefix,
+  runs `cmd`, child processes and the registry.
+* **D183** `PAGEMAP_SCAN` (ioctl of /proc/PID/pagemap, Linux 6.7; `procself.rs`), fixture `conform`. Only code of a file
+  counts as "as in the file" (PAGE_IS_FILE); other private pages of files count as changed, since we do not know
+  who wrote to them. smaps says nothing of our stubs and calls patched code Private_Clean.
+* **F166** CRaC (`crac` in sweep.sh) does not restore. Checkpointing works. What stands in the way, from the Linux recording:
+  (a) the restorer copies the text of libwarp.so out of memory to 0x8_01f7_1000 and runs it there: the copy has our
+  `jmp` to stubs that are not in reach any more. Way out: recognise the copy (same length and bytes as a mapped file's
+  code) and read the file's bytes into it; (b) stubs for that copy have no place: Java's heap ends at 0x8_0000_0000 and the
+  restorer maps the 4 GiB behind itself with MAP_FIXED. Way out: only `ud2` there, if the code needs no `fs:`;
+  (c) it maps the libraries in ascending order with MAP_FIXED, so stubs right behind one are overwritten by the next.
+  Way out: put them above the arena (0x7d00_0000_0000). All three are built now (D184 to D186); see there for how far it gets.
+* **D184** Stubs of a process that is restored: a MAP_FIXED mapping of a file's code where nothing was makes `stubs_away()`
+  put all later stubs behind the arena, where no program maps. A copy that the program makes of a file's code and then makes
+  executable is read from the file again and gets `ud2` only (`copy_of_code`, `rewrite_copy`). In a static program code is changed
+  when it first runs (`patch_late`), so there the copy has to be looked at **before** that: `s3-jit-fixture` failed for it on Windows at `11ed24f`.
+* **D185** The program is told its own address behind a system call, not the one in our stub (`cpu.rs` `shown_rip`: signal frames, ptrace,
+  seccomp's data), and one that it hands back is turned round (`real_rip`: sigreturn, PTRACE_SETREGS). CRaC saves those of all
+  threads; in the restored process the stubs are elsewhere, and all of them jumped into nothing. Such a stub has the address behind
+  its jump to the entry. Fixture `sigerrs` (`interrupted_at`), unit test `a_place_in_a_stub_has_one_in_the_program`.
+* **D186** A MAP_FIXED mapping of 256 MiB and more takes what is free (`mem.rs` `ensure_free`): somewhere in Java's old heap range
+  Windows may have a few pages of its own. A page that is really used there still gives ENOMEM.
+* **F167** gradle had never passed on Windows (three sweeps), and nobody had noticed (`tests/sweep-windows.tsv` shows such things now): it lists `/proc/self/map_files` to see whether the C library is musl. There was
+  none, so it loaded the library for glibc. The directory is there now (`memory.rs` `map_files`, fixture `conform`). `diverge.py` had that call as
+  its first item; the log of the test itself showed only the end of a stack trace.

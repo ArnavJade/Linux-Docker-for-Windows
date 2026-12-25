@@ -274,7 +274,16 @@ fn futexes() {
     const PRIV: usize = 128;
     static W: AtomicU32 = AtomicU32::new(0);
     let sleeper = |op: usize, a: &'static [usize]| {
-        let t = std::thread::spawn(move || f(&W, op, a));
+        // on a busy machine a thread alone can take 100 ms to start
+        let up = std::sync::Arc::new(AtomicU32::new(0));
+        let up2 = up.clone();
+        let t = std::thread::spawn(move || {
+            up2.store(1, SeqCst);
+            f(&W, op, a)
+        });
+        while up.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
         std::thread::sleep(Duration::from_millis(100));
         t
     };
@@ -550,6 +559,66 @@ fn procfs() {
 }
 
 /// One look each at calls whose checks or answers were wrong once.
+/// PAGEMAP_SCAN of two private pages of which the first was written, and of our own code.
+fn page_kinds(map: &File, two: usize) {
+    const ANY: u64 = 0x3C; // FILE, PRESENT, SWAPPED, PFNZERO
+    let scan = |a: &mut [u64; 12]| sc(16, &[map.as_raw_fd() as usize, 0xc060_6610, a.as_ptr() as usize]);
+    let mut found = [[0u64; 3]; 4];
+    let vec = found.as_mut_ptr() as u64;
+    let (lo, hi) = (two as u64, two as u64 + 8192);
+    let ask = [96, 0, lo, hi, 0, vec, 4, 0, 0, 0, ANY, ANY];
+    let mut a = ask;
+    match scan(&mut a) {
+        Err(25) => return, // before Linux 6.7
+        r => assert_eq!(r, Ok(1), "PAGEMAP_SCAN"),
+    }
+    let look = |i: usize| {
+        // SAFETY: an entry of `found`, which the kernel has written.
+        unsafe { std::ptr::read_volatile((vec as *const [u64; 3]).add(i)) }
+    };
+    assert_eq!((look(0), a[4]), ([lo, lo + 4096, 8], hi));
+    // the other one: not present; both: nothing asked
+    let mut a = ask;
+    (a[8], a[9], a[10]) = (8, 8, 0);
+    assert_eq!((scan(&mut a), look(0)), (Ok(1), [lo + 4096, hi, 0]));
+    let mut a = ask;
+    (a[10], a[11]) = (0, 0);
+    assert_eq!((scan(&mut a), look(0)), (Ok(1), [lo, hi, 0]));
+    // no room for the second run, or enough with one page
+    let mut a = ask;
+    (a[6], a[10]) = (1, 0);
+    assert_eq!((scan(&mut a), look(0), a[4]), (Ok(1), [lo, lo + 4096, 8], lo + 4096));
+    let mut a = ask;
+    (a[7], a[10], a[11]) = (1, 0, 0);
+    assert_eq!((scan(&mut a), look(0), a[4]), (Ok(1), [lo, lo + 4096, 0], lo + 4096));
+    // a page of code is as it is in the file
+    let code = page_kinds as fn(&File, usize) as usize as u64 & !4095;
+    let mut a = ask;
+    (a[2], a[3], a[11]) = (code, code + 1, 12);
+    assert_eq!((scan(&mut a), look(0)), (Ok(1), [code, code + 4096, 12]));
+    for (i, v) in [(0, 95), (1, 4), (2, lo + 1), (5, 0), (9, 0x200)] {
+        let mut a = ask;
+        a[i] = v;
+        assert_eq!(scan(&mut a), Err(EINVAL), "{i}");
+    }
+}
+
+/// /proc/self/map_files has a link for each mapping of a file, named by its addresses in `maps`.
+fn map_files() {
+    let exe = std::fs::read_link("/proc/self/exe").unwrap();
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let of_exe = maps.lines().find(|l| l.ends_with(exe.to_str().unwrap())).unwrap();
+    let name = of_exe.split(' ').next().unwrap();
+    let name = name.split('-').map(|a| a.trim_start_matches('0')).collect::<Vec<_>>().join("-");
+    let there: Vec<_> = std::fs::read_dir("/proc/self/map_files")
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(there.contains(&name), "{name}: {there:?}");
+    assert_eq!(std::fs::read_link(format!("/proc/self/map_files/{name}")).unwrap(), exe);
+    assert!(std::fs::read_link("/proc/self/map_files/1000-2000").is_err());
+}
+
 fn small() {
     let bad = usize::MAX;
     let mut b = [0u64; 32];
@@ -583,6 +652,8 @@ fn small() {
     assert_eq!(map.read_at(&mut pages, two as u64 / 512).unwrap(), 16);
     assert_eq!((pages[7] >> 7, pages[15] >> 7), (1, 0), "pagemap");
     assert_eq!(map.read_at(&mut pages, 3).unwrap_err().raw_os_error(), Some(EINVAL));
+    page_kinds(&map, two);
+    map_files();
     // time: only looked at
     assert_eq!(sc(96, &[at, bad - 4095]), Err(EFAULT));
     assert_eq!(sc(164, &[at, 0]), Err(EPERM), "settimeofday");

@@ -4,7 +4,7 @@
 //! with values of its own, but here Windows has the real one there and never lets go. The address
 //! is always a constant in the code (14,540 times `[0x7ffe....]` in SQL Server 2022, 1050 times in
 //! `mov r64, imm64`), so it is changed to that of a free place before the code runs.
-//! shortcut: Wine's half that is an ELF program has the constant too, and is not looked at.
+//! Wine's half that is ELF programs has the address too: in code, or in the variable that holds it.
 use crate::mem::GuestMemory;
 
 const PAGE: u64 = 0x7ffe_0000;
@@ -22,6 +22,8 @@ fn constants(code: &[u8]) -> Vec<usize> {
             [.., 0xB8..=0xBF] => true,
             // mov qword ptr [rsp+disp8], imm32
             [.., 0x48, 0xC7, 0x44, 0x24, _] => true,
+            // movzx r32, [r64+disp32], an entry of a table in the page
+            [.., 0x0F, 0xB6 | 0xB7, modrm] if modrm >> 6 == 2 && modrm & 7 != 4 => true,
             _ => false,
         }
     };
@@ -37,9 +39,31 @@ fn constants(code: &[u8]) -> Vec<usize> {
 /// The memory must be writable.
 pub fn move_page(mem: &GuestMemory, start: u64, len: u64) {
     mem.keep_out();
+    change(mem, start, len, constants);
+}
+
+/// Is `path` one of Wine's own libraries?
+pub fn is_wine(path: &str) -> bool {
+    path.contains("/wine/") && path.ends_with(".so")
+}
+
+/// The same for a part of such a library, which is `code` or variables.
+pub fn move_page_of_wine(mem: &GuestMemory, start: u64, len: u64, code: bool) {
+    change(mem, start, len, if code { constants } else { pointers });
+}
+
+/// As `constants`, for variables that hold the address of the page.
+fn pointers(data: &[u8]) -> Vec<usize> {
+    let all = data.as_chunks::<8>().0.iter().enumerate();
+    all.filter(|(_, w)| **w == PAGE.to_le_bytes())
+        .map(|(i, _)| i * 8 + 2)
+        .collect()
+}
+
+fn change(mem: &GuestMemory, start: u64, len: u64, find: fn(&[u8]) -> Vec<usize>) {
     // SAFETY: the caller has mapped it for writing, and nobody runs it yet.
     let code = unsafe { std::slice::from_raw_parts_mut(start as *mut u8, len as usize) };
-    let all = constants(code);
+    let all = find(code);
     if all.is_empty() {
         return;
     }
@@ -80,6 +104,11 @@ mod tests {
             constants(&[0x48, 0xC7, 0x44, 0x24, 0x40, 0, 0, 0xFE, 0x7F]),
             [7]
         );
+        // movzx eax, byte ptr [rcx+0x7ffe0274]
+        assert_eq!(constants(&[0x0F, 0xB6, 0x81, 0x74, 2, 0xFE, 0x7F]), [5]);
+        let mut data = [0; 24];
+        data[8..16].copy_from_slice(&PAGE.to_le_bytes());
+        assert_eq!(pointers(&data), [10]);
         // a longer number; lea ecx, [rax+0x7ffe0003], an error code; not in the page
         let mut other = long;
         other[8] = 1;

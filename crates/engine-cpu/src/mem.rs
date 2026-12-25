@@ -31,16 +31,23 @@ pub const PAGE: u64 = 0x1000;
 pub static AS_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 pub static DATA_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 const GRAN: u64 = 0x10000;
-// Where Linux has its mappings, too: above 0x4000_0000_0000, below which SQL Server for Linux takes
-// everything for itself. Windows puts its own things below 3 TiB and above 0x7000_0000_0000 or so.
-const ARENA_BASE: u64 = 0x6000_0000_0000;
+/// A MAP_FIXED mapping from this size on need not be free on the host: see `ensure_most`.
+const VAST: u64 = 1 << 40;
+/// The same for the address range of a heap: see `ensure_free`.
+const LARGE: u64 = 1 << 28;
+// As on Linux: programs near 0x5555_5555_4000, all else as high as possible. AddressSanitizer and
+// ThreadSanitizer (also `go build -race`) end or map over us if it is not so: the first takes 0x5000..
+// or, before 2023, 0x6000.. for its heap, the second wants us in 0x5500..0x5680 and from 0x7a00 on.
+// Windows puts its own things below 3 TiB and from 0x7df0_0000_0000 on.
+const ARENA_BASE: u64 = 0x7a00_0000_0000;
+/// Not 0x5555_5555_4000, where Wine's own loader may be.
+const PROGRAMS: std::ops::Range<u64> = 0x5600_0000_0000..0x5601_0000_0000;
 /// Largest heap (brk) growth; `map_near` keeps stubs out of this window.
 pub const BRK_MAX: u64 = 1 << 30;
-// 16 TiB of address space, reserved only (no cost until committed): MariaDB 11
-// reserves innodb_buffer_pool_size_max = 8 TiB up front (PROT_NONE, NORESERVE).
-const ARENA_SIZE: u64 = 0x1000_0000_0000;
-/// Mappings that do not fit into the arena go here; reserved when first asked for. Scylla takes
-/// 32 TiB to cut 16 aligned ones out of them.
+// 3 TiB of address space, reserved only (no cost until committed).
+const ARENA_SIZE: u64 = 0x0300_0000_0000;
+/// Mappings that do not fit into the arena go here; reserved when first asked for. MariaDB 11 takes
+/// 8 TiB (innodb_buffer_pool_size_max), Scylla 32 TiB to cut 16 aligned ones out of them.
 const HUGE: std::ops::Range<u64> = 0x1000_0000_0000..0x4000_0000_0000;
 /// Not from 0x4000_0000_0000 on, where SQL Server puts a page of its own; not at 0x55.., where Wine is.
 const SHARED_BASE: u64 = 0x4100_0000_0000;
@@ -65,6 +72,8 @@ pub const GUARD: u32 = 16;
 pub const BEYOND: u32 = 64;
 /// MAP_GROWSDOWN
 pub const GROWSDOWN: u32 = 32;
+/// Code of a file that is as in the file until it runs, see `patch_late`.
+pub const LATER: u32 = 128;
 /// Linux's stack_guard_gap, kept free below a mapping that grows down.
 const GUARD_GAP: u64 = 256 * PAGE;
 
@@ -106,7 +115,15 @@ impl Vma {
         if self.flags & GUARD != 0 {
             PROT_NONE
         } else {
-            self.prot
+            self.host_prot(self.prot)
+        }
+    }
+
+    /// What pages with `prot` get: one that waits for its first run must fault then.
+    fn host_prot(&self, prot: u32) -> u32 {
+        match self.flags & LATER != 0 && prot & PROT_EXEC != 0 {
+            true => prot & !PROT_EXEC | PROT_READ,
+            false => prot,
         }
     }
 }
@@ -198,6 +215,10 @@ struct Inner {
     lock_new: bool,
     /// `map_near` keeps away from what is near, see `keep_out`.
     keep_out: bool,
+    /// Where `map_near` puts the next stubs, 0 = near the code; see `stubs_away`.
+    away: u64,
+    /// See `patch_late`.
+    late: bool,
     /// Pages of code that the program writes itself: how often they changed (`jit.rs`).
     flips: BTreeMap<u64, u16>,
     /// Parts of large accessible private mappings that nobody has touched yet: start -> end.
@@ -309,7 +330,8 @@ impl Inner {
             .is_some_and(|(_, v)| v.end > lo)
     }
 
-    /// Calls `f(chunk_lo, chunk_hi)` for each part of [lo,hi) within one reservation.
+    /// Calls `f(chunk_lo, chunk_hi)` for each part of [lo,hi) within one reservation; what is not
+    /// reserved (`ensure_most`) is left out.
     fn chunks(
         &self,
         lo: u64,
@@ -321,13 +343,17 @@ impl Inner {
             let (rlo, rhi) = if cur >= self.arena.0 && cur < self.arena.1 {
                 self.arena
             } else {
-                let (&s, &e) = self
-                    .extra
-                    .range(..=cur)
-                    .next_back()
-                    .filter(|(_, e)| **e > cur)
-                    .ok_or(ENOMEM)?;
-                (s, e)
+                match self.extra.range(..=cur).next_back() {
+                    Some((&s, &e)) if e > cur => (s, e),
+                    _ => {
+                        let next = self.extra.range(cur..).next().map_or(hi, |(&s, _)| s);
+                        cur = match cur < self.arena.0 {
+                            true => next.min(self.arena.0),
+                            false => next,
+                        };
+                        continue;
+                    }
+                }
             };
             let cut = self.cuts.range(cur + 1..).next().copied();
             let end = hi.min(rhi).min(cut.unwrap_or(hi));
@@ -363,6 +389,22 @@ impl Inner {
             at = end;
         }
         Ok(())
+    }
+
+    /// The shadow memory of a sanitizer: terabytes at a fixed place, also where Windows has
+    /// something. It is never touched there, as the memory that it would describe is not ours. So
+    /// what cannot be had stays unreserved; `commit` reserves the pages that are used after all.
+    /// shortcut: a program that does touch such a place meets the host's memory.
+    fn ensure_most(&mut self, lo: u64, hi: u64) {
+        if self.ensure_reserved(lo, hi).is_ok() {
+            return;
+        }
+        let mut at = lo.max(4 * VAST); // Windows needs room for more below
+        while at < hi {
+            let end = (at + 1).next_multiple_of(VAST).min(hi);
+            let _ = self.ensure_reserved(at, end);
+            at = end;
+        }
     }
 
     fn find_free_top_down(&self, len: u64) -> Option<u64> {
@@ -436,22 +478,35 @@ impl Inner {
             return self.commit(lo, hi, prot);
         }
         let mut cur = lo;
-        while cur < hi {
-            let (state, end) = region(cur);
-            let end = end.min(hi);
-            if state == MEM_COMMIT {
-                self.commit(cur, end, prot)?;
-            } else {
-                self.forget(cur, end);
-                self.untouched.insert(cur, end);
+        self.forget(lo, hi);
+        let mut there = Vec::new();
+        self.chunks(lo, hi, |a, b| {
+            let mut cur = a;
+            while cur < b {
+                let (state, end) = region(cur);
+                if state == MEM_COMMIT {
+                    there.push((cur, end.min(b)));
+                }
+                cur = end;
             }
-            cur = end;
+            Ok(())
+        })?;
+        for (a, b) in there {
+            self.commit(a, b, prot)?;
+            if cur < a {
+                self.untouched.insert(cur, a);
+            }
+            cur = b;
+        }
+        if cur < hi {
+            self.untouched.insert(cur, hi);
         }
         Ok(())
     }
 
     /// Pages for writing and running are not executable until they run (`jit.rs`).
     fn commit(&mut self, lo: u64, hi: u64, prot: u32) -> Result<(), i32> {
+        self.ensure_reserved(lo, hi)?;
         self.forget(lo, hi);
         let host = match win_prot(prot) {
             PAGE_EXECUTE_READWRITE => PAGE_READWRITE,
@@ -563,8 +618,30 @@ impl Inner {
                 .or_else(|| self.find_free_huge(len))
                 .ok_or(ENOMEM)?,
         };
-        self.ensure_reserved(start, start + len)?;
+        match at {
+            At::Fixed(_) if !shared && len >= VAST => self.ensure_most(start, start + len),
+            At::Fixed(_) if !shared && len >= LARGE => self.ensure_free(start, start + len),
+            _ => self.ensure_reserved(start, start + len)?,
+        }
         Ok(start)
+    }
+
+    /// The heap of a restored Java (CRaC) has to go where it was, and somewhere in those gigabytes
+    /// Windows may have a few pages of its own. Reserves what is free; the rest cannot be used
+    /// (`commit` fails there).
+    fn ensure_free(&mut self, lo: u64, hi: u64) {
+        if self.ensure_reserved(lo, hi).is_ok() {
+            return;
+        }
+        let mut at = lo & !(GRAN - 1);
+        while at < hi {
+            let (state, end) = region(at);
+            let end = (end & !(GRAN - 1)).min((hi + GRAN - 1) & !(GRAN - 1));
+            if state == MEM_FREE && end > at {
+                let _ = self.ensure_reserved(at, end);
+            }
+            at = end.max(at + GRAN);
+        }
     }
 
     /// Nothing is at [a, a + len), ours or the host's; the range is then reserved.
@@ -810,6 +887,8 @@ impl GuestMemory {
                 cuts: BTreeSet::new(),
                 lock_new: false,
                 keep_out: false,
+                away: 0,
+                late: false,
                 flips: BTreeMap::new(),
                 untouched: BTreeMap::new(),
             }),
@@ -907,6 +986,9 @@ impl GuestMemory {
     pub fn fault_in(&self, addr: u64, need: u32, rip: u64) -> Option<bool> {
         let mut m = self.inner.lock().unwrap();
         let (_, v) = m.vmas.range(..=addr).next_back()?;
+        if v.end > addr && v.flags & LATER != 0 && need == PROT_EXEC {
+            return Some(false);
+        }
         if !v.shared {
             if v.end > addr && v.flags & BEYOND != 0 && v.prot & need != 0 {
                 return Some(false);
@@ -1057,21 +1139,20 @@ impl GuestMemory {
         true
     }
 
-    /// Finds a free arena range of `len` bytes (bottom-up from `from`), without mapping it.
-    pub fn find_free_bottom_up(&self, len: u64) -> Result<u64, i32> {
-        let m = self.inner.lock().unwrap();
-        let mut cur = m.arena.0;
-        for (&s, v) in m.vmas.range(m.arena.0..m.arena.1) {
+    /// Where a program of `len` bytes can go, with room for its heap behind it.
+    pub fn place_program(&self, len: u64) -> Result<u64, i32> {
+        let mut m = self.inner.lock().unwrap();
+        let (mut cur, end) = match m.ensure_reserved(PROGRAMS.start, PROGRAMS.end) {
+            Ok(()) => (PROGRAMS.start, PROGRAMS.end),
+            Err(_) => m.arena, // the host has something there
+        };
+        for (&s, v) in m.vmas.range(cur..end) {
             if s >= cur + len {
                 break;
             }
             cur = cur.max(v.end);
         }
-        if cur + len <= m.arena.1 {
-            Ok(cur)
-        } else {
-            Err(ENOMEM)
-        }
+        (cur + len <= end).then_some(cur).ok_or(ENOMEM)
     }
 
     /// Maps `len` bytes as close as possible to [lo, hi) (within ~1 GiB), e.g. for
@@ -1094,6 +1175,15 @@ impl GuestMemory {
                     return Ok(a);
                 }
                 at -= GRAN;
+            }
+        }
+        let mut away = self.inner.lock().unwrap().away;
+        while away != 0 && away + len < lo + WINDOW - GRAN {
+            let got = self.map(away, len, prot, false, true, name);
+            away = (away + len).next_multiple_of(GRAN);
+            if let Ok(a) = got {
+                self.inner.lock().unwrap().away = away;
+                return Ok(a);
             }
         }
         for i in 0..(1u64 << 14) {
@@ -1123,8 +1213,8 @@ impl GuestMemory {
     /// exec: unmaps everything, sealed or not.
     pub fn clear(&self) {
         let mut m = self.inner.lock().unwrap();
-        (m.lock_new, m.keep_out) = (false, false);
-        (m.brk_base, m.brk_cur) = (0, 0); // `map_near` keeps away from the heap
+        (m.lock_new, m.keep_out, m.late) = (false, false, false);
+        (m.brk_base, m.brk_cur, m.away) = (0, 0, 0); // `map_near` keeps away from the heap
         let _ = m.unmap(0, 1 << 47);
     }
 
@@ -1160,7 +1250,7 @@ impl GuestMemory {
                 if own && prot & PROT_WRITE != 0 {
                     Inner::unpatch(cur, end);
                 }
-                m.commit_lazily(cur, end, prot)?;
+                m.commit_lazily(cur, end, v.host_prot(prot))?;
                 if own && prot & (PROT_EXEC | PROT_WRITE) == PROT_EXEC {
                     m.arm(cur, end);
                 }
@@ -1187,6 +1277,35 @@ impl GuestMemory {
     /// DLL. It gives each of its processes 2 GiB, which it fills from the bottom.
     pub fn keep_out(&self) {
         self.inner.lock().unwrap().keep_out = true;
+    }
+
+    /// The program puts files at places that it knows from before, one after the other (CRaC
+    /// restores a process): where nothing is yet something will be. Stubs go behind the arena.
+    pub fn stubs_away(&self) {
+        let mut m = self.inner.lock().unwrap();
+        if m.away == 0 {
+            m.away = m.arena.1;
+        }
+    }
+
+    /// The program may read code instead of running it: Valgrind maps programs and libraries
+    /// itself and translates what it finds there, which must not be our changes. So files that
+    /// are mapped from now on are changed when they first run.
+    pub fn patch_late(&self) {
+        self.inner.lock().unwrap().late = true;
+    }
+
+    pub fn patches_late(&self) -> bool {
+        self.inner.lock().unwrap().late
+    }
+
+    /// [lo, hi) waits for its first run, or no longer. To be said before it gets PROT_EXEC.
+    pub fn set_later(&self, lo: u64, hi: u64, on: bool) {
+        let mut m = self.inner.lock().unwrap();
+        m.carve(lo, hi);
+        for (_, v) in m.vmas.range_mut(lo..hi) {
+            v.flags = v.flags & !LATER | if on { LATER } else { 0 };
+        }
     }
 
     /// The highest 64 KiB in `r` that Windows does not use: those taken before if there are any,

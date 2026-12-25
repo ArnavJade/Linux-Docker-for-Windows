@@ -35,6 +35,8 @@ dontneed_refills_private_file_pages
 elf::code_ranges_tests::only_exec_sections_inside_the_mapping
 elf::stack_tests::argv_then_envp_strings_are_contiguous
 elf::tests::segments_stay_in_their_memory
+errqueue::tests::a_refused_datagram_is_queued
+errqueue::tests::the_news_for_traceroute
 exec_sweep_policy
 fork::tests::changed_runs
 fork::tests::runs_leave_out_zeros_and_skipped_pages
@@ -58,8 +60,10 @@ moves::tests::paths_follow
 mprotect_mixed_shared_private_applies_both
 net::tests::sockaddr_family_translation
 net::tests::tcp_loopback_roundtrip
+netlink::tests::a_get_finds_the_one_that_it_names
 netlink::tests::adapters_survive_the_broker
 netlink::tests::getlink_dump_ends_with_done_and_has_lo
+netlink::tests::routes_lead_to_the_right_interface
 netlink::tests::unknown_request_gets_error
 peer::tests::nobody_else_opens_processes
 peer::tests::only_our_programs
@@ -71,6 +75,9 @@ procfs::tests::cpuinfo_and_stat_look_like_linux
 procfs::tests::net_tables_have_headers
 procfs::tests::sysctl_tree
 procfs::tests::what_images_open
+procnet::tests::a_row_finds_its_socket
+procnet::tests::counters_have_as_many_values_as_names
+procnet::tests::unix_rows_and_what_a_process_sends
 procself::tests::paths_and_modes
 proctab::tests::stat_line_has_52_fields
 pty::tests::canonical_editing_echo_and_eof
@@ -96,6 +103,7 @@ seccomp_profile::tests::rules_follow_arguments_and_capabilities
 seccomp_profile::tests::security_options
 seccomp_profile::tests::what_is_refused
 spares::tests::keys_share_the_places
+sparse::tests::next_data_or_hole
 supervise::tests::program_name_is_cut_off
 sweep_removes_only_dead_containers
 sysno::tests::table_is_aligned

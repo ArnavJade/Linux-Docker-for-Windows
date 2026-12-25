@@ -201,6 +201,12 @@ pub fn keep(section: HANDLE) -> Res<()> {
     call(&[&b"keep"[..], &(section as u64).to_le_bytes()]).map(drop)
 }
 
+/// Sends an echo request, which our token may not; the TTL of the answer.
+pub fn ping(to: [u8; 4], ttl: u8, data: &[u8]) -> Option<u8> {
+    let r = call(&[&b"ping"[..], &to, &[ttl], data]).ok()?;
+    r.first()?.first().copied()
+}
+
 /// The bind mounts of this container, resolved by the supervisor, and the other settings
 /// it hands over as JSON.
 pub fn settings() -> Res<serde_json::Value> {
@@ -219,6 +225,8 @@ pub struct Broker {
     pub settings: String,
     /// Answers `net`: the host's adapters (engine-syscalls, netlink.rs).
     pub net: fn() -> Msg,
+    /// Answers `ping`: address, TTL, data (engine-syscalls, icmp.rs); the TTL of the answer.
+    pub ping: fn([u8; 4], u8, &[u8]) -> Option<u8>,
     /// Answers `plan`.
     pub plan: Plan,
     pub spares: Arc<Spares>,
@@ -358,6 +366,16 @@ fn answer(b: &Arc<Broker>, client: &Owned, m: &Msg) -> Res<Msg> {
             ])
         }
         b"net" => Ok((b.net)()),
+        b"ping" => {
+            let [_, to, ttl, data] = &m[..] else {
+                return Err(EINVAL);
+            };
+            let (Ok(to), [ttl]) = (to[..].try_into(), &ttl[..]) else {
+                return Err(EINVAL);
+            };
+            let ttl = (b.ping)(to, *ttl, data).ok_or(EHOSTUNREACH)?;
+            Ok(vec![vec![ttl]])
+        }
         b"keep" => {
             let h = take(client, handle_value(m, 1)?)?;
             let size = crate::named::section_size(h.0).ok_or(EINVAL)?;

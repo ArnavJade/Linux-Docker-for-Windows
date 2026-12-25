@@ -152,7 +152,7 @@ fn own(arm: bool, nr: u64, x86: u64, ip: u64, args: &[u64; 6]) -> Verdict {
             AUDIT_ARCH_X86_64
         };
         data[4..8].copy_from_slice(&arch.to_le_bytes());
-        data[8..16].copy_from_slice(&ip.to_le_bytes());
+        data[8..16].copy_from_slice(&engine_cpu::cpu::shown_rip(ip).to_le_bytes());
         for (k, a) in args.iter().enumerate() {
             data[16 + 8 * k..24 + 8 * k].copy_from_slice(&a.to_le_bytes());
         }

@@ -91,8 +91,15 @@ fn main() {
         assert_eq!(rd_all(tfd, 0), b"abcdefg");
         // readlink shows the deleted path
         let mut lb = [0u8; 128];
-        let n = readlink(cs(&format!("/proc/self/fd/{tfd}")).as_ptr(), lb.as_mut_ptr(), 128);
-        assert!(n > 0 && lb[..n as usize].ends_with(b" (deleted)"), "readlink deleted");
+        let n = readlink(
+            cs(&format!("/proc/self/fd/{tfd}")).as_ptr(),
+            lb.as_mut_ptr(),
+            128,
+        );
+        assert!(
+            n > 0 && lb[..n as usize].ends_with(b" (deleted)"),
+            "readlink deleted"
+        );
 
         // open + rename + fork: the child's writes go to the renamed file
         let (a, b) = (cs("/tmp/fdid_a"), cs("/tmp/fdid_b"));
@@ -110,51 +117,88 @@ fn main() {
         let r2 = open(b.as_ptr(), 0, 0);
         assert!(r2 >= 0);
         assert_eq!(rd_all(r2, 0), b"renamed");
-        assert!(open(a.as_ptr(), 0, 0) < 0, "old path must not be re-created");
+        assert!(
+            open(a.as_ptr(), 0, 0) < 0,
+            "old path must not be re-created"
+        );
         unlink(b.as_ptr());
 
-        // SCM_RIGHTS of an unlinked temp file to a forked process
-        let mut sv = [0i32; 2];
-        assert_eq!(socketpair(1, 1, 0, sv.as_mut_ptr()), 0);
-        let pid = fork();
-        if pid == 0 {
-            close(sv[0]);
-            let mut data = [0u8; 1];
-            let mut iov = Iov { base: data.as_mut_ptr(), len: 1 };
-            let mut ctl = [0u64; 8];
-            let mut m = Msg {
+        // SCM_RIGHTS of an unlinked temp file to a forked process, and of sockets, which keep their
+        // inode number (Dovecot compares it)
+        let ino = |fd: i32| {
+            let mut b = [0u8; 128];
+            let n = readlink(
+                cs(&format!("/proc/self/fd/{fd}")).as_ptr(),
+                b.as_mut_ptr(),
+                128,
+            );
+            let meta = std::fs::metadata(format!("/proc/self/fd/{fd}")).unwrap();
+            let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+            let name = String::from_utf8_lossy(&b[..n as usize]).into_owned();
+            assert!(
+                !name.starts_with("socket") || name == format!("socket:[{ino}]"),
+                "{name} {ino}"
+            );
+            ino
+        };
+        let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (unix, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let of = |s: &dyn std::os::fd::AsRawFd| s.as_raw_fd();
+        assert_ne!(ino(of(&tcp)), ino(of(&unix)));
+        for tfd in [tfd, of(&tcp), of(&unix)] {
+            let there = ino(tfd);
+            let mut sv = [0i32; 2];
+            assert_eq!(socketpair(1, 1, 0, sv.as_mut_ptr()), 0);
+            let pid = fork();
+            if pid == 0 {
+                close(sv[0]);
+                let mut data = [0u8; 1];
+                let mut iov = Iov {
+                    base: data.as_mut_ptr(),
+                    len: 1,
+                };
+                let mut ctl = [0u64; 8];
+                let mut m = Msg {
+                    name: std::ptr::null_mut(),
+                    namelen: 0,
+                    iov: &mut iov,
+                    iovlen: 1,
+                    ctl: ctl.as_mut_ptr() as *mut u8,
+                    ctllen: 64,
+                    flags: 0,
+                };
+                assert!(recvmsg(sv[1], &mut m, 0) >= 0, "recvmsg");
+                assert!(m.ctllen >= 20, "no fd received");
+                let fd = *(ctl.as_ptr() as *const u8).add(16).cast::<i32>();
+                assert_eq!((ino(tfd), ino(fd)), (there, there));
+                if tfd != of(&tcp) && tfd != of(&unix) {
+                    assert_eq!(rd_all(fd, 0), b"abcdefg");
+                }
+                _exit(0);
+            }
+            close(sv[1]);
+            let mut data = *b"x";
+            let mut iov = Iov {
+                base: data.as_mut_ptr(),
+                len: 1,
+            };
+            let mut ctl = [0u64; 3]; // cmsghdr (16) + fd (4), padded to 24
+            ctl[0] = 20; // cmsg_len
+            ctl[1] = 1 | (1 << 32); // SOL_SOCKET, SCM_RIGHTS
+            *(ctl.as_mut_ptr().add(2) as *mut i32) = tfd;
+            let m = Msg {
                 name: std::ptr::null_mut(),
                 namelen: 0,
                 iov: &mut iov,
                 iovlen: 1,
                 ctl: ctl.as_mut_ptr() as *mut u8,
-                ctllen: 64,
+                ctllen: 24,
                 flags: 0,
             };
-            assert!(recvmsg(sv[1], &mut m, 0) >= 0, "recvmsg");
-            assert!(m.ctllen >= 20, "no fd received");
-            let fd = *(ctl.as_ptr() as *const u8).add(16).cast::<i32>();
-            assert_eq!(rd_all(fd, 0), b"abcdefg");
-            _exit(0);
+            assert_eq!(sendmsg(sv[0], &m, 0), 1, "sendmsg");
+            wait_ok(pid);
+            close(sv[0]);
         }
-        close(sv[1]);
-        let mut data = *b"x";
-        let mut iov = Iov { base: data.as_mut_ptr(), len: 1 };
-        let mut ctl = [0u64; 3]; // cmsghdr (16) + fd (4), padded to 24
-        ctl[0] = 20; // cmsg_len
-        ctl[1] = 1 | (1 << 32); // SOL_SOCKET, SCM_RIGHTS
-        *(ctl.as_mut_ptr().add(2) as *mut i32) = tfd;
-        let m = Msg {
-            name: std::ptr::null_mut(),
-            namelen: 0,
-            iov: &mut iov,
-            iovlen: 1,
-            ctl: ctl.as_mut_ptr() as *mut u8,
-            ctllen: 24,
-            flags: 0,
-        };
-        assert_eq!(sendmsg(sv[0], &m, 0), 1, "sendmsg");
-        wait_ok(pid);
         let _ = (read, lseek);
     }
     println!("fdident OK");

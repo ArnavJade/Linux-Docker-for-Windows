@@ -112,10 +112,13 @@ impl Process {
 
     pub(crate) fn fstat_file(&self, f: &OpenFile) -> Stat {
         match &f.kind {
-            FileKind::Host { node, comps, .. } => {
+            FileKind::Host {
+                file, node, comps, ..
+            } => {
                 let mut s = self.live_stat(comps, node);
-                s.st_size = f.size() as i64;
-                s.st_blocks = crate::vfs::blocks(f.size());
+                let (size, holes) = file.size_holes();
+                s.st_size = size as i64;
+                s.st_blocks = crate::vfs::blocks(size - holes);
                 s
             }
             FileKind::Empty { node, comps } => self.live_stat(comps, node),
@@ -142,6 +145,11 @@ impl Process {
                         FileKind::Unix(u) => u.mode.load(Ordering::Relaxed),
                         _ => 0o777,
                     };
+                match &f.kind {
+                    FileKind::Unix(u) => s.st_ino = u.ino(),
+                    FileKind::Socket(k) => s.st_ino = k.ino(),
+                    _ => {}
+                }
                 s
             }
             FileKind::Epoll(_)
@@ -630,7 +638,9 @@ impl Process {
         }
         match &f.kind {
             FileKind::Stdio(_) if !f.is_tty() => return Err(ESPIPE),
-            FileKind::Pipe(_) => return Err(ESPIPE),
+            FileKind::Pipe(_) | FileKind::Socket(_) | FileKind::Unix(_) | FileKind::Netlink(_) => {
+                return Err(ESPIPE);
+            }
             FileKind::Stdio(_) | FileKind::Dev(_) => return ok(0),
             FileKind::Dir { snap, .. } => {
                 let off = match whence {
@@ -660,9 +670,15 @@ impl Process {
             SEEK_SET => off,
             SEEK_CUR => *pos as i64 + off,
             SEEK_END => size + off,
-            3 if off < size => off,  // SEEK_DATA
-            4 if off < size => size, // SEEK_HOLE
-            3 | 4 => return Err(ENXIO),
+            3 | 4 if !(0..size).contains(&off) => return Err(ENXIO),
+            // SEEK_DATA, SEEK_HOLE
+            3 | 4 => match &f.kind {
+                FileKind::Host { file, .. } => {
+                    file.seek(off as u64, whence == 4)?.ok_or(ENXIO)? as i64
+                }
+                _ if whence == 4 => size,
+                _ => off,
+            },
             _ => return Err(EINVAL),
         };
         if new < 0 {
@@ -743,6 +759,12 @@ impl Process {
             )
         {
             return crate::netlink::ifreq_ioctl(self, req, arg).map(Flow::Ret);
+        }
+        if let FileKind::Mem { path, .. } = &f.kind
+            && req == 0xc060_6610
+            && path.ends_with(b"/pagemap")
+        {
+            return crate::procself::pagemap_scan(self, path, arg).map(Flow::Ret);
         }
         if matches!(f.kind, FileKind::Dev(Dev::Random)) {
             return match req {
@@ -3829,6 +3851,11 @@ fn futex_waitv(p: &Process, a: [u64; 6]) -> R<Flow> {
 const REPLACED: i32 = -1225;
 
 pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
+    resize(p, f, len, true)
+}
+
+/// `truncate`; `holes`: what is added to the file need not have space.
+pub(crate) fn resize(p: &Process, f: &OpenFile, len: u64, holes: bool) -> R<Flow> {
     if (len as i64) < 0 {
         return Err(EINVAL);
     }
@@ -3860,7 +3887,10 @@ pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
             }
             crate::files::drop_privs(p, comps, node)?;
             if !file.resize(len)? {
-                let file = file.file()?;
+                let body = file;
+                let file = body.file()?;
+                // if it cannot be sparse, it gets the space
+                let _ = memory::change_mapped(p, file, || body.resizing(len, holes));
                 memory::set_len(p, file, len)?;
                 // also when the size stays
                 let _ = file.set_modified(std::time::SystemTime::now());

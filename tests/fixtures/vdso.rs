@@ -81,6 +81,18 @@ fn main() {
         "{line}"
     );
 
+    // the calls at fixed addresses before it, which some kernels are built without
+    if maps.contains("[vsyscall]") {
+        // SAFETY: a function with this C prototype.
+        let time: F2 = unsafe { std::mem::transmute(0xffff_ffff_ff60_0400u64) };
+        let day: F2 = unsafe { std::mem::transmute(0xffff_ffff_ff60_0000u64) };
+        let (mut t, mut d) = (0i64, [0i64; 2]);
+        let r = time(&raw mut t as u64, 0);
+        assert!(r > 1_600_000_000 && r == t, "{r} {t}");
+        assert_eq!(day(&raw mut d as u64, 0), 0);
+        assert!((0..2).contains(&(d[0] - r)), "{d:?} {r}");
+    }
+
     let f = |name: &str| symbol(base, name).unwrap_or_else(|| panic!("no {name}"));
     // SAFETY: functions with these C prototypes.
     let gettime: F2 = unsafe { std::mem::transmute(f("__vdso_clock_gettime")) };

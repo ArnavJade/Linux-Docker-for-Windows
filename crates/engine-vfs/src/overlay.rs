@@ -791,17 +791,28 @@ impl Overlay {
     /// from the host file (NTFS updates them on every write, from any process); ctime
     /// is the later of that and the record's; atime is the record's (`accessed`).
     pub fn size_times(&self, n: &Node) -> (u64, [(i64, u32); 3]) {
+        let (size, _, times) = self.measure(n);
+        (size, times)
+    }
+
+    /// `size_times`, and between them the bytes of the size that take no space (sparse.rs).
+    pub fn measure(&self, n: &Node) -> (u64, u64, [(i64, u32); 3]) {
         if n.layer == HOST {
-            return hostfs::size_times(n);
+            return hostfs::measure(n);
         }
         if let Some((_, v)) = self.vol_node(n) {
-            return v.ov.size_times(&untag(n));
+            return v.ov.measure(&untag(n));
         }
+        let mut holes = 0;
         let i = &n.inode;
         let (mut size, mut m, mut c) = (i.size, (i.mtime, i.mtime_nsec), (i.ctime, i.ctime_nsec));
         if i.data == Data::Upper {
-            let md = std::fs::metadata(self.upper_file(n.ino));
+            let p = self.upper_file(n.ino);
+            let md = std::fs::metadata(&p);
             size = md.as_ref().map_or(0, |m| m.len());
+            if let Ok(m) = &md {
+                holes = crate::sparse::holes(m, || std::fs::File::open(&p));
+            }
             if let Some(t) = md.ok().and_then(|m| m.modified().ok()) {
                 m = unix_time(t);
                 c = c.max(m);
@@ -810,7 +821,7 @@ impl Overlay {
         // a later change of the record has decided about it
         let read = self.atimes.lock().unwrap().get(&n.ino).copied();
         let a = read.filter(|t| n.layer == 0 && *t >= (i.ctime, i.ctime_nsec));
-        (size, [a.unwrap_or((i.atime, i.atime_nsec)), m, c])
+        (size, holes, [a.unwrap_or((i.atime, i.atime_nsec)), m, c])
     }
 
     /// Stores the atimes of `accessed`; before the process ends.

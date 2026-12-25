@@ -64,7 +64,7 @@ fn in_teb(i: &Instruction) -> bool {
 }
 
 /// Code does not simply go on behind it.
-fn ends(i: &Instruction) -> bool {
+pub(crate) fn ends(i: &Instruction) -> bool {
     use FlowControl::*;
     let f = i.flow_control();
     matches!(
@@ -78,7 +78,7 @@ fn is_reg(i: &Instruction, k: u32, r: Register) -> bool {
 }
 
 /// Puts what may be the number of a system call into rax.
-fn loads_number(i: &Instruction) -> bool {
+pub(crate) fn loads_number(i: &Instruction) -> bool {
     use Code::*;
     i.op_count() > 1
         && is_reg(i, 0, Register::RAX)

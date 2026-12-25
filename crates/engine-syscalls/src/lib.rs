@@ -6,6 +6,7 @@ pub mod bridge;
 pub mod cgroup;
 mod cred;
 mod dest;
+mod errqueue;
 mod eventfd;
 pub mod events;
 mod files;
@@ -14,6 +15,7 @@ pub mod fpos;
 pub mod futex;
 pub mod futex_shared;
 pub mod guest;
+pub mod icmp;
 pub mod inotify;
 pub mod locks;
 mod memfd;
@@ -29,6 +31,7 @@ pub mod ports;
 mod procask;
 pub mod procctl;
 pub mod procfs;
+mod procnet;
 pub mod procself;
 pub mod proctab;
 pub mod ptrace;
@@ -681,9 +684,9 @@ impl Process {
                 None => format!("pipe:[{}]", h.id().unwrap_or(0)).into_bytes(),
             },
             FileKind::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
-            FileKind::Unix(u) => format!("socket:[{:p}]", u as *const _).into_bytes(),
-            FileKind::Socket(s) => format!("socket:[{}]", s.s()).into_bytes(),
-            FileKind::Netlink(n) => format!("socket:[{:p}]", n as *const _).into_bytes(),
+            FileKind::Unix(u) => format!("socket:[{}]", u.ino()).into_bytes(),
+            FileKind::Socket(s) => format!("socket:[{}]", s.ino()).into_bytes(),
+            FileKind::Netlink(n) => format!("socket:[{}]", n.ino).into_bytes(),
             FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
             FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
             FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
@@ -933,6 +936,9 @@ impl Process {
             Some(d) => Some(load_elf(&self.mem, self.cpu(), &d.source(), false)?),
             None => None,
         };
+        if interp.is_none() && !arm {
+            self.mem.patch_late(); // the program is its own loader, if it loads anything
+        }
         self.mem.set_brk_base(brk_base_after(&self.mem, main.hi));
         timing("exec: interpreter loaded + rewritten");
         let rsp = build_stack(&self.mem, &argv, &envp, &path, &main, interp.as_ref())?;
@@ -1352,7 +1358,7 @@ impl Process {
                                 code: 1, // SYS_SECCOMP
                                 pid: 0,
                                 status: nr as i32,
-                                addr: ctx.regs.rip,
+                                addr: engine_cpu::cpu::shown_rip(ctx.regs.rip),
                                 value: data as u64,
                                 uid: 0,
                             };
@@ -1482,6 +1488,9 @@ impl Process {
                     }
                     let (sig, si_code) = match past_eof {
                         Some(true) => continue,
+                        Some(false) if need == PROT_EXEC && memory::first_run(self, addr) => {
+                            continue;
+                        }
                         Some(false) if memory::has_grown(self, addr) => continue,
                         Some(false) => (7, 2), // SIGBUS, BUS_ADRERR
                         None => signal::fault_signal(code, access),

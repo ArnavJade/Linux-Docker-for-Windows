@@ -139,6 +139,8 @@ if ($Stage -ge 0) {
     $tos = if ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').InstallationType -like 'Server*') { '-e', 'HOST_WITHOUT_TOS=1' }
     Invoke-Expect 's3-inet-fixture' '^inet OK$' { & $wl run @tos --host-elf target/fixtures/inet alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
+    # IP_RECVERR, ICMP for traceroute, inodes and counters in /proc/net, what `ip` asks by netlink
+    Invoke-Expect 's3-netdiag-fixture' '^netdiag OK$' { & $wl run --host-elf target/fixtures/netdiag alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
     # madvise/mprotect/mincore/mlock/msync semantics (D-G3..D-G11)
     Invoke-Expect 's3-memadv-fixture' '^memadv OK$' { & $wl run --host-elf target/fixtures/memadv alpine:3.20 }
@@ -160,6 +162,12 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-vdso-fixture' '^vdso OK$' { & $wl run --host-elf target/fixtures/vdso alpine:3.20 }
     # a GS base of the program's own, and the page that Windows keeps for itself (userland.rs)
     Invoke-Expect 's3-gs-fixture' '^gs OK$' { & $wl run --host-elf target/fixtures/gs alpine:3.20 }
+    # terabytes at fixed places, as programs built with a sanitizer have them (mem.rs, ensure_most)
+    Invoke-Expect 's3-shadow-fixture' '^shadow OK$' { & $wl run --host-elf target/fixtures/shadow alpine:3.20 }
+    # holes take no space: ftruncate, st_blocks, SEEK_HOLE, PUNCH_HOLE (sparse.rs); also on a tmpfs and a bind mount
+    Invoke-Expect 's3-sparse-fixture' '^sparse OK$' { & $wl run --host-elf target/fixtures/sparse alpine:3.20 }
+    Invoke-Expect 's3-sparse-tmpfs' '^sparse OK$' { & $wl run --tmpfs /tmp --host-elf target/fixtures/sparse alpine:3.20 }
+    Invoke-Expect 's3-sparse-mount' '^sparse OK$' { & $wl run -v "$PWD/target:/d" -e DIR=/d --host-elf target/fixtures/sparse alpine:3.20 }
     # raw syscall instructions in code that the program writes itself (mem/jit.rs)
     Invoke-Expect 's3-jit-fixture' '^jit OK$' { & $wl run --host-elf target/fixtures/jit alpine:3.20 }
     # core-dump bit, SIGSEGV for an unwritable frame, queued signals and argument checks

@@ -26,4 +26,4 @@ echo "$(wc -l <"$D/list.txt") different programs and libraries"
 [ -s "$D/list.txt" ] || exit 1
 export RUSTUP_TOOLCHAIN=stable WINLINUX_CORPUS="Z:$D/list.txt" CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER="$PWD/scripts/cross.sh wine"
 cargo test --release --target x86_64-pc-windows-gnu -p engine-cpu --test corpus -- --ignored --nocapture 2>&1 |
-  grep -E '^(missed|torn|error|[0-9]+ system|test .*(ok|FAILED)$)'
+  grep -E '^(missed\??|torn|error|[0-9]+ system|test .*(ok|FAILED)$)'
