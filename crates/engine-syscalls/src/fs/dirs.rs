@@ -1,11 +1,13 @@
 //! getdents, and the directories a process stands in: cwd and root.
 use crate::guest::write;
+use crate::perm::MAY_EXEC;
 use crate::sys::ok;
-use crate::vfs::FileKind;
+use crate::vfs::{FileKind, join};
 use crate::{Flow, Process, R};
 use engine_abi::DIRENT64_NAME_OFFSET;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
+use std::sync::Arc;
 
 impl Process {
     /// getdents64 and, with `old`, getdents: d_type in the last byte of the record.
@@ -62,4 +64,50 @@ impl Process {
         write(&self.mem, buf, &out[..w])?;
         ok(w)
     }
+}
+
+pub(crate) fn sys_getcwd(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    crate::moves::catch_up(p);
+    let cwd = p.cwd.lock().unwrap().clone();
+    let root = p.root.lock().unwrap();
+    let mut cwd = match cwd.strip_prefix(root.as_slice()) {
+        Some(rest) => join(rest),
+        None => [b"(unreachable)", &join(&cwd)[..]].concat(), // cwd outside the chroot
+    };
+    cwd.push(0);
+    if cwd.len() as u64 > a[1] {
+        return Err(ERANGE);
+    }
+    write(m, a[0], &cwd)?;
+    ok(cwd.len())
+}
+
+pub(crate) fn sys_chdir(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let path = p.path_arg(a[0])?;
+    p.set_cwd(&path)?;
+    ok(0)
+}
+
+pub(crate) fn sys_fchdir(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    crate::moves::catch_up(p);
+    let f = p.fd(a[0])?;
+    let comps = match &f.kind {
+        FileKind::Dir { node, .. } => {
+            if node.is_some() {
+                p.may(&p.fd_node(a[0])?.1.inode, MAY_EXEC)?;
+            }
+            f.comps().unwrap_or_default()
+        }
+        _ => return Err(ENOTDIR),
+    };
+    *p.cwd.lock().unwrap() = comps;
+    crate::proctab::update(p);
+    ok(0)
+}
+
+pub(crate) fn sys_chroot(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let path = p.path_arg(a[0])?;
+    p.set_root(&path)?;
+    ok(0)
 }
