@@ -858,6 +858,8 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code == EXCEPTION_ACCESS_VIOLATION
         && ctx.regs.fs_base != 0
         && rdfsbase() != ctx.regs.fs_base
+        // not after a jump to nowhere: there are no instructions to look at
+        && rec.ExceptionInformation[1] as u64 != c.Rip
         && uses_fs_segment(c.Rip)
     {
         wrfsbase(ctx.regs.fs_base);

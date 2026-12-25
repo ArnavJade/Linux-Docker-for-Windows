@@ -1603,9 +1603,13 @@ impl Process {
             r.r15
         );
         let word = |a: u64| guest::read_val::<u64>(&self.mem, a).ok();
-        let top = (0..12).map_while(|i| word(r.rsp.wrapping_add(i * 8)));
-        let top: Vec<String> = top.map(|w| format!("{w:x}")).collect();
-        _ = writeln!(s, "winlinux:   stack: {}", top.join(" "));
+        // what is below belonged to those that have returned: after a wrong return, who it was
+        for (what, from) in [("stack", 0), ("below the stack", -48i64), ("below", -24)] {
+            let all = (from..from + if from == 0 { 12 } else { 24 }).map(|i| i * 8);
+            let all = all.map_while(|o| word(r.rsp.wrapping_add_signed(o)));
+            let all: Vec<String> = all.map(|w| format!("{w:x}")).collect();
+            _ = writeln!(s, "winlinux:   {what}: {}", all.join(" "));
+        }
         let mut by_frame = Vec::new();
         let mut fp = r.rbp;
         while by_frame.len() < 32

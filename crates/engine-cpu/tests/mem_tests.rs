@@ -396,8 +396,11 @@ fn copy_guest_survives_concurrent_unmap() {
 #[test]
 fn reserve_early_reports_a_taken_range() {
     let m = mem();
-    let at = 0x7_1400_0000;
-    m.map(at, 0xebe0_0000, PROT_NONE, true, false, "").unwrap();
+    // Windows may have something of its own in any one of these
+    let mut places = (7..40u64).map(|i| i << 32 | 0x1400_0000);
+    let at = places
+        .find(|&at| (m.map(at, 0xebe0_0000, PROT_NONE, true, false, "")).is_ok())
+        .unwrap();
     assert!(m.outside().contains(&(at, at + 0xebe0_0000)));
     assert!(!reserve_early(&[(at + 0x1_0000, at + 0x2_0000)]));
     // part of a reserved range commits like any other memory
