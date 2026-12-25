@@ -1,9 +1,10 @@
 //! The futex calls: checks and decoding of the arguments, robust lists. The queues are in futex.rs.
 use crate::clock::{now, read_ts};
-use crate::guest::{read_val, slice, slice_mut};
+use crate::guest::{read_val, slice, slice_mut, write_val};
 use crate::sys::ok;
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 
 /// The thread `tid` ends: marks the futexes of its robust list `head` that it still holds
@@ -293,4 +294,28 @@ pub(crate) fn futex_waitv(p: &Process, a: [u64; 6]) -> R<Flow> {
     let wants = wants.iter().map(want).collect::<R<Vec<_>>>()?;
     let i = (p.futex).wait_any(&wants, deadline, &|| p.signal_pending())?;
     ok(i as u64)
+}
+
+pub(crate) fn sys_set_robust_list(a: [u64; 6]) -> R<Flow> {
+    crate::signal::thread_sig().robust.store(a[0], SeqCst);
+    ok(0)
+}
+
+/// get_robust_list
+pub(crate) fn sys_get_robust_list(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let sig = match a[0] as u32 {
+        0 => crate::signal::thread_sig(),
+        t => {
+            let own = p.gthreads.lock().unwrap().get(&t).map(|t| t.sig.clone());
+            // shortcut: of another process only whether we may ask
+            own.ok_or_else(|| match crate::proctab::get(t) {
+                Some(i) if !crate::procself::may_access(p, &i) => EPERM,
+                _ => ESRCH,
+            })?
+        }
+    };
+    write_val(m, a[2], &24u64)?;
+    write_val(m, a[1], &sig.robust.load(SeqCst))?;
+    ok(0)
 }

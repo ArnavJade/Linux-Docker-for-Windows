@@ -4,7 +4,7 @@ use crate::attr::{UTIME_OMIT, no_owner};
 use crate::clock::read_ts;
 use crate::clone::{clone_thread, clone3};
 use crate::futex_call::{futex, futex_waitv};
-use crate::guest::{cstr, fill, read_val, slice_mut, write, write_val};
+use crate::guest::{cstr, fill, read_val, write, write_val};
 use crate::perm::{MAY_EXEC, MAY_WRITE};
 use crate::poll::{leave_rest, wait_ready};
 use crate::procctl::watch_parent_death;
@@ -223,34 +223,11 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         31 => ok(crate::sysvshm::shmctl(p, a[0] as i32, a[1], a[2])?),
         67 => ok(crate::sysvshm::shmdt(p, a[0])?),
         64 => ok(crate::sysvipc::semget(p, a[0] as i32, a[1] as i32, a[2])?),
-        65 | 220 => {
-            let t = nr == 220 && a[3] != 0;
-            let t = t.then(|| read_ts(p, a[3])).transpose()?;
-            ok(crate::sysvipc::semop(
-                p,
-                a[0] as i32,
-                a[1],
-                a[2] & 0xffff_ffff,
-                t,
-            )?)
-        }
-        66 => ok(crate::sysvipc::semctl(
-            p,
-            a[0] as i32,
-            a[1] as i32,
-            a[2],
-            a[3],
-        )?),
+        65 | 220 => crate::sysvipc::sys_semop(p, nr, a),
+        66 => crate::sysvipc::sys_semctl(p, a),
         68 => ok(crate::sysvipc::msgget(p, a[0] as i32, a[1])?),
         69 => ok(crate::sysvipc::msgsnd(p, a[0] as i32, a[1], a[2], a[3])?),
-        70 => ok(crate::sysvipc::msgrcv(
-            p,
-            a[0] as i32,
-            a[1],
-            a[2],
-            a[3] as i64,
-            a[4],
-        )?),
+        70 => crate::sysvipc::sys_msgrcv(p, a),
         71 => ok(crate::sysvipc::msgctl(p, a[0] as i32, a[1], a[2])?),
         206..=210 | 333 => crate::aio::call(p, nr, a),
         240..=245 => ok(crate::mqueue::call(p, nr, a)?),
@@ -513,26 +490,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             })?;
             ok(p.fds.lock().unwrap().insert(file, true)?)
         }
-        22 | 293 => {
-            let flags = if nr == 293 { a[1] as u32 } else { 0 };
-            if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT) != 0 {
-                return Err(EINVAL);
-            }
-            slice_mut(m, a[0], 8)?; // EFAULT before there are fds
-            let [r, w] = crate::ring::pipe();
-            let fl = flags & O_NONBLOCK;
-            let cloexec = flags & O_CLOEXEC != 0;
-            let (fr, fw) = {
-                let mut t = p.fds.lock().unwrap();
-                let fr = t.insert(OpenFile::new(FileKind::Pipe(r), O_RDONLY | fl), cloexec)?;
-                let fw = t
-                    .insert(OpenFile::new(FileKind::Pipe(w), O_WRONLY | fl), cloexec)
-                    .inspect_err(|_| _ = t.close(fr))?;
-                (fr, fw)
-            };
-            write_val(m, a[0], &[fr, fw])?;
-            ok(0)
-        }
+        22 | 293 => crate::ring::sys_pipe(p, nr, a),
         59 | 322 => {
             let (dirfd, pathp, argv, envp, flags) = if nr == 59 {
                 (AT_FDCWD, a[0], a[1], a[2], 0)
@@ -1574,27 +1532,8 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             p.set_times(t, times)
         }
         273 if a[1] != 24 => Err(EINVAL),
-        273 => {
-            crate::signal::thread_sig().robust.store(a[0], SeqCst);
-            ok(0)
-        }
-        // get_robust_list
-        274 => {
-            let sig = match a[0] as u32 {
-                0 => crate::signal::thread_sig(),
-                t => {
-                    let own = p.gthreads.lock().unwrap().get(&t).map(|t| t.sig.clone());
-                    // shortcut: of another process only whether we may ask
-                    own.ok_or_else(|| match crate::proctab::get(t) {
-                        Some(i) if !crate::procself::may_access(p, &i) => EPERM,
-                        _ => ESRCH,
-                    })?
-                }
-            };
-            write_val(m, a[2], &24u64)?;
-            write_val(m, a[1], &sig.robust.load(SeqCst))?;
-            ok(0)
-        }
+        273 => crate::futex_call::sys_set_robust_list(a),
+        274 => crate::futex_call::sys_get_robust_list(p, a),
         213 | 291 => {
             if nr == 291 && a[0] as u32 & !O_CLOEXEC != 0 || nr == 213 && a[0] as i32 <= 0 {
                 return Err(EINVAL);
