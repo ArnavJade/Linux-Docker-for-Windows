@@ -57,7 +57,7 @@ fn system_calls_are_patched_as_they_should() {
                 let covers = |&(o, n): &(u32, u8)| (o..o + n.max(2) as u32).contains(&(at as u32));
                 let place = from + at as u64;
                 let Some(load) = certain(code, at) else {
-                    if likely(code, at) && !plan.patches.iter().any(|p| covers(p)) {
+                    if likely(code, at) && !plan.patches.iter().any(covers) {
                         doubtful += 1;
                         println!("missed? {path} {place:#x}");
                     }
