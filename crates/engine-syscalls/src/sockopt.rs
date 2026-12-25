@@ -569,7 +569,11 @@ impl Sock {
             (true, true) => "ap",
         };
         let name = |port: u16, how: &str| {
-            let ip: String = addr[4..].iter().map(|b| format!("{b:02x}")).collect();
+            // on a bridge `::` is an IPv4 address too, which a socket of either kind can share
+            let own = crate::bridge::net().and_then(|_| crate::bridge::ip_of(addr));
+            let own = own.map(|ip| ip.octets().to_vec());
+            let ip = own.unwrap_or_else(|| addr[4..].to_vec());
+            let ip: String = ip.iter().map(|b| format!("{b:02x}")).collect();
             format!("Local\\winlinux-share-{}-{port}-{ip}-{how}", self.ty)
         };
         let asked = u16::from_be_bytes([addr[2], addr[3]]);

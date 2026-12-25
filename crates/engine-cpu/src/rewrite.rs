@@ -116,6 +116,11 @@ fn jmp_abs(out: &mut Vec<u8>, target: u64) {
 pub fn is_fs_site(i: &Instruction) -> bool {
     let reg_ok = |r: Register| r == Register::None || r.is_gpr64();
     matches!(i.memory_segment(), Register::FS | Register::GS)
+        // .NET Framework has 15 `mov reg, gs:[0x1480]`, looks whether they are still that and
+        // puts the right number in: see mem/jit.rs
+        && !(i.memory_segment() == Register::GS
+            && i.memory_displacement64() == 0x1480
+            && (i.memory_base(), i.memory_index()) == (Register::None, Register::None))
         // the scratch register is restored behind the instruction: no call or jmp fs:[..]
         && i.flow_control() == FlowControl::Next
         && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory)

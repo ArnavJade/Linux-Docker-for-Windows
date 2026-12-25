@@ -4,6 +4,8 @@
 //! it each time it runs after a write. A page that only became executable is looked at when it
 //! holds the bytes of a `syscall`. Here a `syscall` becomes `ud2`, as there may be no room for
 //! a jump, and becomes a `syscall` again before the guest can write to the page.
+//! With a Windows userland (`keep_out`) the same is done to `mov reg, gs:[n]`: the .NET Framework
+//! in SQL Server compiles it into its code, and there gs: is our own thread block.
 use super::*;
 use crate::cpu;
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, OpKind};
@@ -24,6 +26,16 @@ fn has_syscall(b: &[u8]) -> bool {
     let mut blocks = b.chunks(64).zip(next.chunks(64));
     blocks
         .any(|(a, n)| (a.iter().zip(n)).fold(false, |f, (x, y)| f | ((*x == 0x0F) & (*y == 0x05))))
+}
+
+/// Where a `mov reg, gs:[n]` starts whose first byte is in the first page of `b`.
+fn gs_movs(b: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let is = |w: &[u8]| {
+        matches!(*w, [0x65, 0x48 | 0x4C, 0x8B, modrm, 0x25, _, n, 0, 0]
+            if modrm & 0xC7 == 4 && n < 0x20)
+    };
+    let all = b.windows(9).take(PAGE as usize).enumerate();
+    all.filter(move |(_, w)| is(w)).map(|(i, _)| i)
 }
 
 pub(super) fn host_prot(page: u64) -> u32 {
@@ -119,19 +131,25 @@ impl Inner {
     pub(super) fn unpatch(lo: u64, hi: u64) {
         for at in cpu::take_ud2_sites(lo, hi) {
             // SAFETY: a private mapping that is readable, under the lock.
-            if unsafe { (at as *const [u8; 2]).read() } == UD2 {
-                Self::poke(at, SYSCALL);
+            match unsafe { (at as *const [u8; 2]).read() } {
+                UD2 => Self::poke(at, SYSCALL),
+                [0x0F, cpu::GS_MOV] => Self::poke(at, [0x65, 0x48]),
+                [0x0F, cpu::GS_MOV_HIGH] => Self::poke(at, [0x65, 0x4C]),
+                _ => {}
             }
         }
     }
 
     /// A private anonymous [lo, hi) became executable, but not writable: pages with the bytes
-    /// of a `syscall` wait for `turn`.
+    /// of a `syscall`, or what else `turn` changes, wait for it.
     pub(super) fn arm(&self, lo: u64, hi: u64) {
         for page in (lo..hi).step_by(PAGE as usize) {
-            // SAFETY: committed and readable; one byte of the next page, if it is part of this.
-            let n = (hi - page).min(PAGE + 1) as usize;
-            if has_syscall(unsafe { std::slice::from_raw_parts(page as *const u8, n) }) {
+            // SAFETY: committed and readable; 8 bytes of the next page, if it is part of this.
+            let n = (hi - page).min(PAGE + 8) as usize;
+            let code = unsafe { std::slice::from_raw_parts(page as *const u8, n) };
+            if has_syscall(&code[..n.min(PAGE as usize + 1)])
+                || self.keep_out && gs_movs(code).next().is_some()
+            {
                 Self::set(page, PAGE_READONLY);
             }
         }
@@ -188,6 +206,14 @@ impl Inner {
             for at in sites(code, (at as usize).min(n)) {
                 cpu::register_ud2_site(page + at as u64);
                 Self::poke(page + at as u64, UD2);
+            }
+        }
+        if self.keep_out {
+            for at in gs_movs(code).collect::<Vec<_>>() {
+                let high = code[at + 1] == 0x4C;
+                cpu::register_ud2_site(page + at as u64);
+                let mark = if high { cpu::GS_MOV_HIGH } else { cpu::GS_MOV };
+                Self::poke(page + at as u64, [0x0F, mark]);
             }
         }
         let host = if both && self.flips.get(&page).is_some_and(|n| *n > FLIPS) {

@@ -82,7 +82,7 @@ fn main() {
         p.copy_from_nonoverlapping(b"MZ".as_ptr(), 2);
         p.add(0x3C).cast::<u32>().write(0x80);
         p.add(0x80).copy_from_nonoverlapping(b"PE\0\0".as_ptr(), 4);
-        let code: [&[u8]; 3] = [
+        let code: [&[u8]; 4] = [
             // mov eax, 9; mov rax, gs:[rax*8]; add rax, gs:[0x48]; ret
             &[0xB8, 9, 0, 0, 0, 0x65, 0x48, 0x8B, 0x04, 0xC5, 0, 0, 0, 0,
               0x65, 0x48, 0x03, 0x04, 0x25, 0x48, 0, 0, 0, 0xC3],
@@ -90,6 +90,8 @@ fn main() {
             &[0x48, 0xB8, 0, 0, 0xFE, 0x7F, 0, 0, 0, 0, 0xC3],
             // mov rax, [0x7ffe0330]; ret
             &[0x48, 0x8B, 0x04, 0x25, 0x30, 3, 0xFE, 0x7F, 0xC3],
+            // mov rax, gs:[0x1480]; ret
+            &[0x65, 0x48, 0x8B, 0x04, 0x25, 0x80, 0x14, 0, 0, 0xC3],
         ];
         for (i, c) in code.iter().enumerate() {
             p.add(4096 + 64 * i).copy_from_nonoverlapping(c.as_ptr(), c.len());
@@ -113,6 +115,21 @@ fn main() {
         let mut st = -1;
         assert_eq!((waitpid(pid, &mut st, 0), st), (pid, 0));
         assert_eq!(munmap(page, 4096), 0);
+        // .NET Framework puts the number into its last instruction when it starts, after a look at it
+        let dll = p.add(4096);
+        assert_eq!(mprotect(dll, 4096, 7), 0);
+        assert_eq!(std::slice::from_raw_parts(dll.add(192), 7), &code[3][..7]);
+        dll.add(192 + 5).cast::<u32>().write_unaligned(0x48);
+        assert_eq!(mprotect(dll, 4096, 5), 0);
+        assert_eq!((f(3), f(0)), (7, 14));
+        // and compiles such reads into code of its own: mov r9, gs:[n]; mov rax, r9; ret
+        let jit = mmap(0, 4096, 7, 0x22, -1, 0) as *mut u8;
+        let read = [0x65, 0x4C, 0x8B, 0x0C, 0x25, 0x48, 0, 0, 0, 0x4C, 0x89, 0xC8, 0xC3];
+        jit.copy_from_nonoverlapping(read.as_ptr(), read.len());
+        let g: extern "C" fn() -> u64 = std::mem::transmute(jit);
+        assert_eq!(g(), 7);
+        jit.add(5).write(0x58);
+        assert_eq!(g(), 9);
     }
     println!("gs OK");
 }
