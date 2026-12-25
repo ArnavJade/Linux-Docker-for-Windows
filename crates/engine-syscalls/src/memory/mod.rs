@@ -278,8 +278,7 @@ pub fn first_run(p: &Process, addr: u64) -> bool {
         .protect(start, v.end - start, PROT_READ | PROT_WRITE)
         .is_ok()
         && rewrite_mapped(p, start, v.end).is_ok();
-    p.mem.set_later(start, v.end, false);
-    p.mem.protect(start, v.end - start, v.prot).is_ok() && done
+    p.mem.run_now(start, v.end, v.prot).is_ok() && done
 }
 
 /// The guest touched the page of `addr` behind the end of a mapped file: is it there by now?

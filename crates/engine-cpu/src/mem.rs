@@ -1225,7 +1225,10 @@ impl GuestMemory {
             return Err(EINVAL);
         }
         let hi = addr.checked_add(page_up(len)).ok_or(ENOMEM)?;
-        let mut m = self.inner.lock().unwrap();
+        Self::protect_in(&mut self.inner.lock().unwrap(), addr, hi, prot)
+    }
+
+    fn protect_in(m: &mut Inner, addr: u64, hi: u64, prot: u32) -> Result<(), i32> {
         m.sealed(addr, hi)?;
         let mut cur = addr;
         while cur < hi {
@@ -1289,8 +1292,9 @@ impl GuestMemory {
     }
 
     /// The program may read code instead of running it: Valgrind maps programs and libraries
-    /// itself and translates what it finds there, which must not be our changes. So files that
-    /// are mapped from now on are changed when they first run.
+    /// itself and translates what it finds there, which must not be our changes. Or it moves the
+    /// code before it runs (CRaC), and our jumps are relative. So files that are mapped from now on
+    /// are changed when they first run.
     pub fn patch_late(&self) {
         self.inner.lock().unwrap().late = true;
     }
@@ -1301,11 +1305,22 @@ impl GuestMemory {
 
     /// [lo, hi) waits for its first run, or no longer. To be said before it gets PROT_EXEC.
     pub fn set_later(&self, lo: u64, hi: u64, on: bool) {
-        let mut m = self.inner.lock().unwrap();
+        Self::set_later_in(&mut self.inner.lock().unwrap(), lo, hi, on);
+    }
+
+    fn set_later_in(m: &mut Inner, lo: u64, hi: u64, on: bool) {
         m.carve(lo, hi);
         for (_, v) in m.vmas.range_mut(lo..hi) {
             v.flags = v.flags & !LATER | if on { LATER } else { 0 };
         }
+    }
+
+    /// [lo, hi) has its changes and gets `prot`. At one blow: a thread that comes to the same code
+    /// in between would find neither the flag nor PROT_EXEC, and die.
+    pub fn run_now(&self, lo: u64, hi: u64, prot: u32) -> Result<(), i32> {
+        let mut m = self.inner.lock().unwrap();
+        Self::set_later_in(&mut m, lo, hi, false);
+        Self::protect_in(&mut m, lo, hi, prot)
     }
 
     /// The highest 64 KiB in `r` that Windows does not use: those taken before if there are any,
