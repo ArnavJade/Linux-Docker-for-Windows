@@ -3,8 +3,10 @@
 //! shortcut: bind mounts keep no xattrs (EOPNOTSUPP).
 use crate::guest::{copy, cstr};
 use crate::perm::{CAP_FOWNER, CAP_FSETID, CAP_SYS_ADMIN, MAY_WRITE, S_ISGID, S_ISVTX};
+use crate::vfs::{Target, VNode};
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
+use engine_abi::flags::AT_FDCWD;
 use engine_vfs::acl;
 
 const XATTR_CREATE: u64 = 1;
@@ -126,4 +128,32 @@ pub fn change(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
     })?;
     crate::inotify::attrib(&comps);
     Ok(Flow::Ret(0))
+}
+
+/// Node for the xattr calls: variant 0 = path (follow), 1 = lpath, 2 = fd.
+pub(crate) fn xattr_node(
+    p: &Process,
+    variant: u64,
+    arg: u64,
+) -> R<(Vec<Vec<u8>>, engine_vfs::Node)> {
+    if variant == 2 {
+        if p.fd(arg)?.is_path() {
+            return Err(EBADF);
+        }
+        return p.fd_node(arg).map_err(|e| match e {
+            EPERM => ENODATA,
+            e => e,
+        });
+    }
+    let path = p.path_arg(arg)?;
+    match p.lookup(AT_FDCWD, &path, variant == 0)? {
+        Target::Ov { comps, node } => Ok((comps, node)),
+        Target::OvMissing { .. } => Err(ENOENT),
+        // the magic link of an O_PATH descriptor, or of any file
+        Target::Virt {
+            node: VNode::FdLink(fd, _),
+            ..
+        } if variant == 0 => p.file_node(&*p.link_file(fd)?).map_err(|_| EOPNOTSUPP),
+        Target::Virt { .. } => Err(EOPNOTSUPP),
+    }
 }
