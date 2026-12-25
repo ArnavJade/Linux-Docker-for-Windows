@@ -515,7 +515,7 @@
    "verify_commands": [],
    "passes": false,
    "verified_commit": null,
-   "notes": "LTP 916 of 967 and gate ALL GREEN at 078bf66, 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a); sweep: 197 tests, 154 recorded on Linux (D166); all that failed at 40b7b2a pass now (F134-F139); of 48 added since only mssql fails (needs gs:, F146), mono hung twice (F147); next: docs/FASTER.md; HANDOFF 9, 10"
+   "notes": "LTP 917 of 967 and gate ALL GREEN at 373b72f, 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a); sweep: 197 tests, 154 recorded on Linux (D166); all that failed at 40b7b2a pass now (F134-F139); of 48 added since only mssql fails (needs gs:, F146), mono hung twice (F147); next: docs/FASTER.md; HANDOFF 9, 10"
   }
  ]
 }
