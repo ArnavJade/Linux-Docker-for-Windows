@@ -623,6 +623,15 @@ fn sched_setattr_refusals() {
         assert_eq!(now(), (3, 15));
         assert_eq!(attr(5, -14), 0);
         assert_eq!(now(), (5, 15));
+        // a process of somebody else
+        // SAFETY: plain calls; a valid sched_attr.
+        unsafe {
+            let parent = getppid() as i64;
+            assert_eq!(syscall(117, 1000, 1000, 1000), 0);
+            let a = [48u32, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            assert_eq!(syscall(314, parent, a.as_ptr(), 0i64), -1);
+            assert_eq!(errno(), 1, "sched_setattr of another user's process");
+        }
         0
     });
     assert_eq!(wait(child), (child, 0));

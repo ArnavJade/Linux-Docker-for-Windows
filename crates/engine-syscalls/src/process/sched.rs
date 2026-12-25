@@ -237,6 +237,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<u64> {
                 return Err(EPERM);
             }
             check_policy(p, policy, prio)?;
+            mine(p, a[0] as u32)?;
             // nice is for OTHER and BATCH; a refusal is EPERM here, EACCES from setpriority
             if matches!(policy, 0 | 3) {
                 set_nice(p, s, read_val(m, a[1] + 16)?).map_err(|_| EPERM)?;
