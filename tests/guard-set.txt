@@ -1,0 +1,14 @@
+# Images that run with every batch (level 1, docs/PIPELINE.md §3.1): fast ones that together show 59 % of what the recorded
+# images share, among them each C library, .NET, Java, Go, the sanitizers, a browser and code that a program writes itself.
+scylla
+pihole
+ravendb
+tsan
+gorace
+gradle
+erldist
+firefox
+makepkg
+openmpi
+sshd
+mono

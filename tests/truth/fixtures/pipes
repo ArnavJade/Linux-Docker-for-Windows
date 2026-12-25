@@ -1,0 +1,22 @@
+key: 4f320fee17d18df9728b2f9764f3215cf24a8c14455b53890ec7ad598894ad99
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk clock_nanosleep clone close dup execve exit exit_group fchmod fcntl fork fstat futex getdents64 gettid ioctl kill mknod mmap mprotect munmap open pipe pipe2 poll prlimit64 read readlink rt_sigaction rt_sigprocmask rt_sigreturn set_tid_address setitimer sigaltstack stat tee unlink vmsplice wait4 write
+--
+round trip 0: 22.21 us
+round trip 1: 22.95 us
+round trip 2: 22.90 us
+blocks: 58 ms
+capacity: 3 ms
+  writer killed: 295.511µs
+  reader killed: 1.800827ms
+hangup: 3 ms
+fifo_open: 1105 ms
+fifo_crowd: 3 ms
+full pipe -> poll -> write -> poll: 344.347µs at worst
+200 pipes in a poll: 658.845µs at worst
+wakeups: 231 ms
+limit: 0 ms
+look_then_read: 9 ms
+pipes OK

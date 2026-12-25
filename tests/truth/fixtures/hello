@@ -1,0 +1,8 @@
+key: 84ebf96188a511ec4f76527ec42f68e623512cbd2ead7aed41be2dee9d2563ad
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk execve exit_group mmap mprotect munmap poll rt_sigaction rt_sigprocmask set_tid_address sigaltstack write
+--
+hello from linux: args=["/hello", "x"]
+sum=4999950000

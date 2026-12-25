@@ -1,0 +1,7 @@
+key: 4905ae99d9904f078b9b378a2f2a651ed9d5f7d6a8c61ad942b3245306a8b485
+exit: 0
+kernel: 7.0.0-1024-azure
+date: 2026-12-25
+calls: accept arch_prctl bind brk close connect execve exit_group fork getpeername getsockname getsockopt listen mmap mprotect munmap open pipe2 poll recvfrom recvmsg rt_sigaction rt_sigprocmask sendto set_tid_address setsockopt shutdown sigaltstack socket socketpair splice wait4 write
+--
+sockets OK

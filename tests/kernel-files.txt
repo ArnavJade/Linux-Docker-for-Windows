@@ -1,5 +1,5 @@
-# Files of /proc and /sys that the recorded images (tests/record) find on Linux, from
-# `scripts/diverge.py --files tests/record/*.gz`: the test `what_images_open` in procfs.rs looks
+# Files of /proc and /sys that the recorded images (tests/truth/images) find on Linux, from
+# `scripts/debug/diverge.py --files tests/truth/images/*.gz`: the test `what_images_open` in procfs.rs looks
 # for them. Not here: /proc/PID, /proc/net and cgroups (cgroup v1 on the machine that recorded),
 # and what depends on the machine. With a "-": not made here, and no image is known to need it.
 /proc/cmdline

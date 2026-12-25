@@ -1,4 +1,4 @@
-# gVisor syscall test cases that must keep passing in winlinux (scripts/gvisor.sh, workflow gvisor).
+# gVisor syscall test cases that must keep passing in winlinux (scripts/ci/gvisor.sh, workflow gvisor).
 accept_bind_stream_test:AllUnixDomainSockets/AllSocketPairTest.BoundSenderAddrCoalesced/0
 accept_bind_stream_test:AllUnixDomainSockets/AllSocketPairTest.BoundSenderAddrCoalesced/1
 accept_bind_stream_test:AllUnixDomainSockets/AllSocketPairTest.BoundSenderAddrCoalesced/2

@@ -1,0 +1,7 @@
+key: af3d72879ff185b6eb406f87190794715dacf648be3e95873204c79fa63c0a61
+exit: 0
+kernel: 7.0.0-1020-azure
+date: 2026-12-25
+calls: brk clock_nanosleep clone close execve exit_group fcntl fstat getdents64 getpid ioctl kill mmap mprotect munmap nanosleep newfstatat openat ppoll read readlinkat rt_sigaction rt_sigprocmask rt_sigreturn set_tid_address setpgid setsid sigaltstack wait4 write
+--
+pty OK

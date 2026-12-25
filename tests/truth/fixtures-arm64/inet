@@ -1,0 +1,7 @@
+key: 8beb2e3acd2ef2cd69e5692968fc7442f9d978d7bb29f979046c0c62ffa01d4b
+exit: 0
+kernel: 7.0.0-1020-azure
+date: 2026-12-25
+calls: accept bind brk clock_nanosleep clone close connect execve exit exit_group fcntl fstat futex getpeername getsockname getsockopt gettid ioctl listen mmap mprotect munmap openat ppoll read recvfrom recvmsg rt_sigaction rt_sigprocmask sendmsg sendto set_tid_address setsockopt shutdown sigaltstack socket write
+--
+inet OK

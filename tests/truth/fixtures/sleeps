@@ -1,0 +1,33 @@
+key: 30babe6438d1360354d4417b111237759195fda64b776b6bec001d35cd5c24c4
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk clock_gettime clock_nanosleep epoll_create1 epoll_pwait execve exit_group futex gettid mmap mprotect munmap nanosleep poll rt_sigaction rt_sigprocmask select set_tid_address sigaltstack write
+--
+nanosleep 1 ms: over min 80 median 102 p90 165 max 234 us
+nanosleep 2 ms: over min 82 median 138 p90 167 max 292 us
+nanosleep 10 ms: over min 85 median 157 p90 226 max 302 us
+nanosleep 25 ms: over min 139 median 195 p90 282 max 282 us
+nanosleep 100 ms: over min 150 median 177 p90 193 max 193 us
+select 1 ms: over min 69 median 98 p90 165 max 222 us
+select 2 ms: over min 97 median 118 p90 173 max 258 us
+select 10 ms: over min 110 median 168 p90 242 max 294 us
+select 25 ms: over min 151 median 185 p90 211 max 211 us
+select 100 ms: over min 194 median 214 p90 381 max 381 us
+poll 1 ms: over min 72 median 90 p90 124 max 197 us
+poll 2 ms: over min 71 median 124 p90 149 max 292 us
+poll 10 ms: over min 118 median 160 p90 202 max 208 us
+poll 25 ms: over min 132 median 187 p90 223 max 223 us
+poll 100 ms: over min 222 median 244 p90 255 max 255 us
+epoll_wait 1 ms: over min 79 median 120 p90 160 max 241 us
+epoll_wait 2 ms: over min 88 median 133 p90 170 max 299 us
+epoll_wait 10 ms: over min 120 median 155 p90 185 max 211 us
+epoll_wait 25 ms: over min 97 median 209 p90 228 max 228 us
+epoll_wait 100 ms: over min 217 median 263 p90 263 max 263 us
+futex 1 ms: over min 74 median 79 p90 91 max 128 us
+futex 2 ms: over min 76 median 98 p90 128 max 245 us
+futex 10 ms: over min 114 median 145 p90 161 max 206 us
+futex 25 ms: over min 172 median 201 p90 258 max 258 us
+futex 100 ms: over min 157 median 171 p90 174 max 174 us
+1 s sleep: 1.000211641s, 26.821µs CPU
+sleeps OK

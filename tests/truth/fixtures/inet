@@ -1,0 +1,7 @@
+key: f193474fc3b836152417a1b8d655d9e14996e635c43b6d35ebc15c49ff308f84
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: accept arch_prctl bind brk clock_nanosleep clone close connect execve exit exit_group fcntl fstat futex getpeername getsockname getsockopt gettid ioctl listen mmap mprotect munmap open poll read recvfrom recvmsg rt_sigaction rt_sigprocmask sendmsg sendto set_tid_address setsockopt shutdown sigaltstack socket write
+--
+inet OK

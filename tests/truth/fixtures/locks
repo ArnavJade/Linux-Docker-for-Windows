@@ -1,0 +1,7 @@
+key: 27fca4ae687faa58d0ce0c8210c20c772acb22f10eb38ed7a6cdd1250dcd0933
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk clock_nanosleep close dup execve exit_group fcntl flock fork getpid mmap mprotect munmap open pipe poll read rt_sigaction rt_sigprocmask set_tid_address sigaltstack wait4 write
+--
+locks OK

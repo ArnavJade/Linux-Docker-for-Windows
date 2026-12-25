@@ -1,4 +1,4 @@
-# gVisor's syscall tests (test/syscalls/linux) as static binaries in /t, for scripts/gvisor.sh.
+# gVisor's syscall tests (test/syscalls/linux) as static binaries in /t, for scripts/ci/gvisor.sh.
 # Built in CI only; CI caches the image by the hash of this file.
 FROM ubuntu:22.04 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \

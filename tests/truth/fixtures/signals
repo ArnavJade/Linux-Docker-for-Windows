@@ -1,0 +1,7 @@
+key: 38a2d484dce5470fdec5757947f5189e1f8d2d7fced52645c58dc92e9e77d0b2
+exit: 7
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk clone execve exit exit_group futex getpid gettid kill mmap mprotect munmap nanosleep poll restart_syscall rt_sigaction rt_sigprocmask rt_sigreturn set_tid_address sigaltstack stat tgkill tkill write
+--
+signals OK

@@ -98,7 +98,7 @@
    ],
    "verify_commands": [
     "cargo test -p engine-cpu -p engine-syscalls",
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 1"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 1"
    ],
    "passes": true,
    "verified_commit": "9b96d9e"
@@ -118,7 +118,7 @@
    ],
    "verify_commands": [
     "cargo test -p engine-cpu -p engine-syscalls",
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 1"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 1"
    ],
    "passes": true,
    "verified_commit": "9b96d9e"
@@ -138,7 +138,7 @@
    ],
    "verify_commands": [
     "cargo test -p engine-cpu -p engine-syscalls",
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 1"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 1"
    ],
    "passes": true,
    "verified_commit": "9b96d9e"
@@ -159,7 +159,7 @@
    ],
    "verify_commands": [
     "cargo test -p engine-cpu -p engine-syscalls",
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 1"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 1"
    ],
    "passes": true,
    "verified_commit": "9b96d9e"
@@ -179,7 +179,7 @@
     "see design doc \u00a75 Stage 2"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 3"
    ],
    "passes": true,
    "verified_commit": "540277f",
@@ -199,7 +199,7 @@
     "see design doc \u00a75 Stage 2"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 2"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 2"
    ],
    "passes": true,
    "verified_commit": "a875e58",
@@ -220,7 +220,7 @@
     "see design doc \u00a75 Stage 2"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 3",
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 3",
     "cargo test -p engine-cpu --test cpu_tests"
    ],
    "passes": true,
@@ -241,7 +241,7 @@
     "see design doc \u00a75 Stage 2"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 3"
    ],
    "passes": true,
    "verified_commit": "0c19729",
@@ -281,7 +281,7 @@
     "see design doc \u00a75 Stage 3"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 3"
    ],
    "passes": true,
    "verified_commit": "8381aec",
@@ -301,7 +301,7 @@
     "see design doc \u00a75 Stage 3"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 3"
    ],
    "passes": true,
    "verified_commit": "0c19729",
@@ -321,7 +321,7 @@
     "see design doc \u00a75 Stage 3"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 3"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 3"
    ],
    "passes": true,
    "verified_commit": "540277f",
@@ -341,7 +341,7 @@
     "see design doc \u00a75 Stage 4"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 4"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 4"
    ],
    "passes": true,
    "verified_commit": "0c19729",
@@ -361,7 +361,7 @@
     "see design doc \u00a75 Stage 4"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 5"
    ],
    "passes": true,
    "verified_commit": "58c6480",
@@ -381,7 +381,7 @@
     "see design doc \u00a75 Stage 4"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 5"
    ],
    "passes": true,
    "verified_commit": "95db4e2",
@@ -401,11 +401,11 @@
     "see design doc \u00a75 Stage 5"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 5"
    ],
    "passes": true,
    "verified_commit": "5b8efed",
-   "notes": "docs/S5-docker-api.md"
+   "notes": "docs/docker-api.md"
   },
   {
    "id": "S5-02",
@@ -421,11 +421,11 @@
     "see design doc \u00a75 Stage 5"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 5"
    ],
    "passes": true,
    "verified_commit": "5b8efed",
-   "notes": "exec, attach, tty, resize with the real docker CLI; docs/S5-docker-api.md"
+   "notes": "exec, attach, tty, resize with the real docker CLI; docs/docker-api.md"
   },
   {
    "id": "S5-03",
@@ -441,7 +441,7 @@
     "see design doc \u00a75 Stage 5"
    ],
    "verify_commands": [
-    "powershell -NoProfile -File scripts/init.ps1 -Stage 5"
+    "powershell -NoProfile -File scripts/ci/init.ps1 -Stage 5"
    ],
    "passes": true,
    "verified_commit": "5b8efed",
@@ -463,7 +463,7 @@
    "verify_commands": [],
    "passes": true,
    "verified_commit": "787b153",
-   "notes": "scripts/containerd-test.sh in CI with containerd 2.0.7 and 2.4.3; docs/S5-containerd.md"
+   "notes": "scripts/ci/containerd-test.sh in CI with containerd 2.0.7 and 2.4.3; docs/containerd.md"
   },
   {
    "id": "S6-01",
@@ -515,7 +515,7 @@
    "verify_commands": [],
    "passes": false,
    "verified_commit": null,
-   "notes": "LTP 918 of 967 and gate ALL GREEN at 3659f6e, 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a); sweep: 197 tests, 154 recorded on Linux (D166); all that failed at 40b7b2a pass now (F134-F139); the 48 added since passed too, mssql last at 87c125e (D170, D171, F148-F153); mono hung twice (F147); next: docs/FASTER.md; HANDOFF 9, 10"
+   "notes": "LTP 918 of 967 and gate ALL GREEN at 3659f6e, 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a); sweep: 197 tests, 154 recorded on Linux (D166); all that failed at 40b7b2a pass now (F134-F139); the 48 added since passed too, mssql last at 87c125e (D170, D171, F148-F153); mono hung twice (F147); next: docs/archive/FASTER.md; HANDOFF 9, 10"
   }
  ]
 }

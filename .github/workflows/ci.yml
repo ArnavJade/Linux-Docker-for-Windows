@@ -1,0 +1,385 @@
+# Everything that runs on Windows, with one build of the engine for all of it (docs/PIPELINE.md §3.1).
+#   level 1, a push to claude/**: the short steps of the gate with all fixtures, 12 images that guard, and those that
+#     use what changed, at most 20 in all
+#   level 2, a push to main, "[level: 2]" or by hand: the whole gate, LTP, containerd, 20 images of the core set
+# "[gate: REGEX]", "[sweep: NAMES]" and "[trace]" ask for less or for something special: scripts/ci/plan.py.
+# Results: annotations, and tests/status.tsv after scripts/dev/status.py. Linux is not asked here (linux-reference.yml).
+name: ci
+on:
+  push:
+    branches: [main, "claude/**"]
+    paths: ["crates/**", "vendor/**", "Cargo.*", "rust-toolchain.toml", "tests/fixtures/**", "tests/truth/fixtures*/**", "tests/truth/ltp/**",
+            "tests/conformance/**", "tests/java/**", "tests/*.txt", "scripts/ci/**", "scripts/dev/build-fixtures.ps1", "scripts/debug/diverge.py",
+            "!scripts/ci/probe.sh", "!scripts/ci/gvisor.sh", ".github/workflows/ci.yml"]
+  workflow_dispatch:
+    inputs:
+      level:
+        description: "1 or 2; empty: 2, or only the images named below"
+      names:
+        description: "Tests of scripts/ci/sweep.sh, at most 20"
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    outputs:
+      level: ${{ steps.plan.outputs.level }}
+      gate: ${{ steps.plan.outputs.gate }}
+      gate_only: ${{ steps.plan.outputs.gate_only }}
+      gate_docker: ${{ steps.plan.outputs.gate_docker }}
+      names: ${{ steps.plan.outputs.names }}
+      shards: ${{ steps.plan.outputs.shards }}
+      of: ${{ steps.plan.outputs.of }}
+      containerd: ${{ steps.plan.outputs.containerd }}
+      ltp: ${{ steps.plan.outputs.ltp }}
+      trace: ${{ steps.plan.outputs.trace }}
+      cache: ${{ steps.truth.outputs.cache }}
+      programs: ${{ steps.programs.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # which commits are not in main, and what do they concern?
+      - name: Plan
+        id: plan
+        env:
+          MESSAGE: ${{ github.event.head_commit.message }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          LEVEL: ${{ inputs.level }}
+          NAMES: ${{ inputs.names }}
+        run: |
+          python scripts/ci/plan.py --test
+          python scripts/ci/plan.py | tr -d '\r' | tee -a $GITHUB_OUTPUT
+          echo "::notice title=plan::$(python scripts/ci/plan.py | tr -d '\r' | awk '{printf "%s%%0A", $0}')"
+      - name: Linux truth
+        id: truth
+        run: |
+          python scripts/ci/truth.py check || { echo "::error title=no Linux truth::scripts/dev/cross.sh fixtures, else the workflow linux-reference and truth.py import"; exit 1; }
+          echo "cache=$(python scripts/ci/truth.py cache | tr -d '\r')" >> $GITHUB_OUTPUT
+      - uses: actions/cache/restore@v4
+        id: programs
+        with:
+          path: ref/
+          key: ${{ steps.truth.outputs.cache }}
+          enableCrossOsArchive: true # Linux wrote it
+          lookup-only: true
+      - name: Build
+        run: |
+          set -o pipefail
+          bash scripts/ci/toolchain.sh 2>&1 | tail -3
+          powershell -NoProfile -File scripts/dev/build-fixtures.ps1 > fixtures.log 2>&1 & fixtures=$!
+          cargo build --release -p cli-runner -p docker-api -p containerd-shim 2>&1 | tee build.log ||
+            { echo "::error title=build::$(tail -c 3000 build.log | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
+          wait $fixtures || { cat fixtures.log; echo "::error title=fixtures::$(tail -c 3000 fixtures.log | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: winlinux
+          path: target/release/*.exe
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixtures
+          path: target/fixtures/
+          if-no-files-found: error
+          retention-days: 7
+
+  # scripts/ci/init.ps1; and proof from Windows' own audit log that nothing of ours opens lsass.exe,
+  # as a virus scanner once suspected (D159)
+  gate:
+    needs: build
+    if: needs.build.outputs.gate == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      GATE_KEEP_GOING: 1
+      GATE_PREBUILT: 1
+      GATE_LEVEL: ${{ needs.build.outputs.level }}
+      GATE_DOCKER: ${{ needs.build.outputs.gate_docker == 'true' && '1' || '' }}
+      GATE_ONLY: ${{ needs.build.outputs.gate_only }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit who opens lsass.exe
+        shell: pwsh
+        run: |
+          # Windows gives lsass.exe an audit entry for reads of its memory. Kernel objects and
+          # handle manipulation, by id: the names are translated.
+          auditpol /set /subcategory:"{0CCE921F-69AE-11D9-BED3-505054503030}" /success:enable /failure:enable
+          auditpol /set /subcategory:"{0CCE9223-69AE-11D9-BED3-505054503030}" /success:enable /failure:enable
+          wevtutil sl Security /ms:1073741824
+      - uses: actions/download-artifact@v4
+        with:
+          name: winlinux
+          path: target/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: fixtures
+          path: target/fixtures
+      - name: What was built is here
+        run: |
+          for f in release/winlinux.exe release/winlinux-dockerd.exe release/containerd-shim-winlinux-v1.exe fixtures/hello fixtures/hello_nopie; do
+            test -s target/$f || { echo "::error title=artifact::no target/$f"; exit 1; }
+          done
+      - name: Toolchain
+        if: env.GATE_LEVEL != '1'
+        run: bash scripts/ci/toolchain.sh
+      - name: Gate
+        id: gate
+        timeout-minutes: 90
+        shell: powershell
+        run: powershell -NoProfile -File scripts/ci/init.ps1 -Stage 6 | Tee-Object gate.txt; exit $LASTEXITCODE
+      - name: Failures
+        if: always() && steps.gate.outcome != 'success'
+        shell: bash
+        run: |
+          set +e # a grep that finds nothing must not end this
+          # Annotations can be read through the API without a login; logs cannot.
+          say() { # LEVEL TITLE, text on stdin
+            echo "::$1 title=$2::$(sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"
+          }
+          iconv -f UTF-16 -t UTF-8 gate.txt > g.txt 2> /dev/null || cp gate.txt g.txt
+          # (cat goes on without a file that is not there, sort does not)
+          cat g.txt .harness/logs/shard-*.txt .harness/logs/step-*.hangs 2> /dev/null | tr -d '\r\000' | sort -u > all.txt
+          { grep '^FAIL' all.txt; cat .harness/logs/step-*.hangs | tr -d '\r'; } 2> /dev/null | cut -c1-150 | head -c 3800 | say error failed
+          # where each part of the gate was when it ended
+          tail -n 2 .harness/logs/shard-*.txt | tr -d '\r\000' | say notice "last steps"
+          # the end of each log of a failed step (PowerShell writes UTF-16)
+          mkdir -p why; for n in $(sed -n 's/^\(FAIL\|HANG\) \([^ ]*\) .*/\2/p' all.txt | sort -u); do
+            l=.harness/logs/$n.log; [ -e "$l" ] || continue
+            # LE by name: as "UTF-16" iconv leaves out every byte order mark, also one that is the fault (F172)
+            u8() { if [ "$(head -c2 "$l" | od -An -tx1)" = " ff fe" ]; then iconv -f UTF-16LE -t UTF-8 "$l"; else cat "$l"; fi; }
+            u8 | sed '1s/^\xef\xbb\xbf//; s/\xef\xbb\xbf/<BOM>/g; s/\x00/<NUL>/g' > l.txt
+            echo "## $n"
+            tr -d '\r\000' < l.txt | grep -E '^(error|test .*FAILED|failures:)|panicked|assert|winlinux:' -A2 | cut -c1-250 | head -40 || true
+            echo "  ..."; tr -d '\r\000' < l.txt | tail -5 | cut -c1-250
+          done > why.txt
+          split -C 3600 -d why.txt why/
+          i=0; for f in why/*; do
+            [ $i -lt 18 ] || break
+            say $(echo notice warning | cut -d' ' -f$((i / 9 + 1))) "why $(basename $f)" < $f; i=$((i + 1))
+          done
+      # for comparison: the exes of the last green run of main
+      - name: Older programs
+        id: old
+        if: always() && env.GATE_LEVEL == '2'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&status=success&per_page=1" -q '.workflow_runs[0].id // empty' || true)
+          echo "id=${id:-51782031574}" >> $GITHUB_OUTPUT # conformance of 2a3129f, kept until 2027-01-01
+      - uses: actions/download-artifact@v4
+        if: always() && env.GATE_LEVEL == '2'
+        continue-on-error: true
+        with:
+          name: winlinux
+          path: old
+          run-id: ${{ steps.old.outputs.id }}
+          github-token: ${{ github.token }}
+      - name: Speed
+        if: always() && env.GATE_LEVEL == '2'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          old=old/winlinux.exe; [ -e $old ] || { old=; echo "::warning title=speed::no older winlinux.exe to compare with"; }
+          bash scripts/ci/bench.sh $old target/release/winlinux.exe 2> bench.err > bench.txt || true
+          echo "::notice title=microseconds::$(cat bench.txt <(tail -3 bench.err) | tr -d '\r' | awk '{printf "%s%%0A", $0}')"
+      - name: Who opened lsass.exe
+        if: always()
+        shell: pwsh
+        run: |
+          $n = @{}; $ours = @()
+          Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4656, 4663 } -ErrorAction SilentlyContinue | ForEach-Object {
+            $d = @{}; ([xml]$_.ToXml()).Event.EventData.Data | ForEach-Object { $d[$_.Name] = $_.'#text' }
+            if ($d.ObjectName -notlike '*lsass.exe') { return }
+            $who = $d.ProcessName -replace '.*\\([^\\]+\\[^\\]+)$', '$1'
+            $n["$who $($d.AccessMask)"]++
+            if ($d.ProcessName -match 'winlinux|\\target\\' -and $d.ProcessName -notlike '*\old\*') { $ours += $who }
+          }
+          $text = ($n.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name) x$($_.Value)" }) -join '%0A'
+          $first = (Get-WinEvent -LogName Security -Oldest -MaxEvents 1).TimeCreated
+          Write-Host "::notice title=opened lsass.exe since $first::$text%0A(nobody else)"
+          if ($ours) { Write-Host "::error title=we opened lsass.exe::$($ours | Sort-Object -Unique)"; exit 1 }
+      # what programs that steal passwords from memory call (D161)
+      - name: Our programs cannot read the memory of others
+        if: always()
+        run: |
+          set -- target/release/*.exe; [ $# -ge 4 ] && [ -s "$1" ] || { echo "::error title=no programs to look at::$*"; exit 1; }
+          bad=$(grep -aoE '(Read|Write)ProcessMemory|Nt(Read|Write)VirtualMemory|MiniDumpWriteDump|CreateRemoteThread|SeDebugPrivilege' "$@" | sort -u || true)
+          [ -z "$bad" ] || { echo "::error title=calls to other processes' memory::${bad//$'\n'/%0A}"; exit 1; }
+      - name: Microsoft Defender on our programs
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          $o = foreach ($f in Get-Item target/release/winlinux*.exe) { & $mp -Scan -ScanType 3 -File $f.FullName -DisableRemediation | Select-Object -Last 3 }
+          Write-Host "::notice title=Defender::$($o -join '%0A')"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gate-logs
+          path: .harness/logs/
+          retention-days: 7
+          include-hidden-files: true
+
+  # real images of scripts/ci/sweep.sh, at most 20, so never all of them (the user's rule)
+  images:
+    needs: build
+    if: needs.build.outputs.shards != '[]'
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.build.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: winlinux
+          path: target/release
+      - name: Sweep
+        timeout-minutes: 25 # the report comes also after this
+        env:
+          NAMES: ${{ needs.build.outputs.names }}
+          TRACE: ${{ needs.build.outputs.trace }} # compare all of them with Linux
+          SHARD: ${{ matrix.shard }}/${{ needs.build.outputs.of }}
+        run: CLEAN=1 bash scripts/ci/sweep.sh -j 2 $NAMES
+      - name: Report
+        if: always()
+        run: bash scripts/ci/sweep-report.sh .harness/logs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sweep-${{ matrix.shard }}
+          path: .harness/logs/
+          include-hidden-files: true
+          retention-days: 90
+      - name: All passed
+        env:
+          NAMES: ${{ needs.build.outputs.names }}
+        run: |
+          s=.harness/logs/sweep-summary.txt; all=$(wc -w <<< "$NAMES") of=${{ needs.build.outputs.of }} me=${{ matrix.shard }}
+          want=$(((all + (me == 0 ? 0 : of - me)) / of)) # sweep.sh counts from 1 and takes i % of == me
+          pass=$(grep -c '^PASS' $s || true); echo "$pass of $want passed"
+          ! grep -v '^PASS' $s && [ "$pass" = "$want" ]
+
+  # `ctr run` with an unmodified containerd: our shim, snapshotter and differ (docs/containerd.md). The oldest one we support and the newest.
+  containerd:
+    needs: build
+    if: needs.build.outputs.containerd == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: 2.0.7
+            sha256: 67dce9c6f37b9ee50feaef996a68003789cf08f5dca387aa60252b4ff641d56f
+          - version: 2.4.3
+            sha256: 5bfd01a0f19604b6d8e06cdeeed5bb9add98eb72c3dc1a13533d0f35ce673966
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: winlinux
+          path: target/release
+      - name: containerd
+        run: |
+          curl -sSfL --retry 5 -o containerd.tar.gz https://github.com/containerd/containerd/releases/download/v${{ matrix.version }}/containerd-${{ matrix.version }}-windows-amd64.tar.gz
+          echo "${{ matrix.sha256 }}  containerd.tar.gz" | sha256sum -c
+          mkdir -p containerd && tar -xzf containerd.tar.gz -C containerd
+      - name: Test
+        run: bash scripts/ci/containerd-test.sh containerd/bin target/release
+
+  # LTP's system call tests that pass on Linux (tests/truth/ltp). GitHub drops a cache that nobody used for 7 days:
+  # then the programs are built again; Linux is not asked again.
+  ltp-programs:
+    needs: build
+    if: needs.build.outputs.ltp == 'true' && needs.build.outputs.programs != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t ltp - < tests/conformance/ltp.Dockerfile && mkdir -p ref && docker save ltp -o ref/ltp.tar
+      - uses: actions/cache/save@v4
+        with:
+          path: ref/
+          key: ${{ needs.build.outputs.cache }}
+  ltp:
+    needs: [build, ltp-programs]
+    # a job that was skipped would skip this one as well
+    if: "!cancelled() && needs.build.outputs.ltp == 'true' && needs.build.result == 'success' && (needs.ltp-programs.result == 'success' || needs.ltp-programs.result == 'skipped')"
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: winlinux
+          path: target/release
+      - uses: actions/cache/restore@v4
+        with:
+          path: ref/
+          key: ${{ needs.build.outputs.cache }}
+          enableCrossOsArchive: true
+          fail-on-cache-miss: true
+      - name: Load the image
+        run: |
+          target/release/winlinux-dockerd.exe --host tcp://127.0.0.1:2375 > dockerd.log 2>&1 &
+          curl -sf --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:2375/_ping
+          curl -sf -X POST --data-binary @ref/ltp.tar http://127.0.0.1:2375/images/load || { cat dockerd.log; exit 1; }
+      - name: Run
+        run: J=3 SHARD=${{ matrix.shard }}/10 bash scripts/ci/conformance.sh out ltp:latest tests/truth/ltp/results.txt
+      - name: Compare
+        run: |
+          # Annotations can be read through the API without a login; logs cannot.
+          say() { # LEVEL TITLE, text on stdin
+            echo "::$1 title=$2::$(sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"
+          }
+          awk '$2 == "PASS" { print $1 }' out/results.txt | tr -d '\r' | sort > out/pass.txt
+          # what each test that did not pass complained about, in pieces of what an annotation holds
+          awk '$2 != "PASS" { f = "out/log/" $1; print "## " $1, $2; k = 0; n = 0
+            while ((getline l < f) > 0) {
+              gsub(/\r|\033\[[0-9;]*m/, "", l); last[n++ % 3] = l
+              if (k < 7 && l ~ /TFAIL|TBROK|TCONF|TWARN|FAIL|winlinux:|not found|rror|panick/) { print substr(l, 1, 180); k++ }
+            }
+            if (!k) for (i = (n > 3 ? n - 3 : 0); i < n; i++) print "  | " substr(last[i % 3], 1, 180)
+            close(f) }' out/results.txt > out/why.txt
+          tr -d '\r' < out/results.txt | sed 's/^/RESULT ltp /' # for scripts/dev/status.py
+          mkdir -p why && split -C 3600 -d out/why.txt why/
+          i=0; for f in why/*; do
+            [ $i -lt 27 ] || break
+            say $(echo notice warning error | cut -d' ' -f$((i / 9 + 1))) "why ${{ matrix.shard }}-$(basename $f)" < $f; i=$((i + 1))
+          done
+          tr '\n' ' ' < out/pass.txt | say notice "pass ${{ matrix.shard }} on $PROCESSOR_IDENTIFIER"
+          # expected ones of this shard that did not pass
+          bad=$(comm -12 <(tr -d '\r' < tests/conformance/ltp.txt | sort) <(awk '$2 != "PASS" { print $1 }' out/results.txt | tr -d '\r' | sort))
+          [ -n "$bad" ] || exit 0
+          # Some measure milliseconds, on a machine that others share: once more, alone. What
+          # passes only then is named, so that a test that has become flaky does not go unseen.
+          awk 'NR == FNR { b[$1]; next } $1 in b { print $1, "PASS" }' <(echo "$bad") out/results.txt > again.txt
+          J=1 SHARD=0/1 bash scripts/ci/conformance.sh again ltp:latest again.txt || true
+          flaky=$(awk '$2 == "PASS" { print $1 }' again/results.txt | tr -d '\r')
+          [ -z "$flaky" ] || sed 's/.*/RESULT ltp & PASS/' <<< "$flaky"
+          [ -z "$flaky" ] || echo "$flaky" | tr '\n' ' ' | say warning "passed only when run again, alone"
+          bad=$(comm -23 <(echo "$bad") <(echo "$flaky" | sort))
+          [ -z "$bad" ] || { echo "$bad" | tr '\n' ' ' | say error "these used to pass"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: winlinux-results-${{ matrix.shard }}
+          path: out/

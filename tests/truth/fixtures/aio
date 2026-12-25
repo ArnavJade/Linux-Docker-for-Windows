@@ -1,0 +1,7 @@
+key: 4fc14812bf62746b0abb8b205b5d655b74aee4077f5ea9ef71159508929d6a15
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-25
+calls: arch_prctl brk clock_nanosleep clone close eventfd2 execve exit exit_group fork futex getpid gettid io_cancel io_destroy io_getevents io_pgetevents io_setup io_submit mmap mprotect munmap open pipe poll read rt_sigaction rt_sigprocmask rt_sigreturn set_tid_address setitimer sigaltstack unlink wait4 write
+--
+aio OK

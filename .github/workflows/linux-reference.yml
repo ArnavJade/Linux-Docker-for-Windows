@@ -1,53 +1,46 @@
+# Asks real Linux what tests/truth lacks, and only that (scripts/ci/truth.py). By hand: most of it can be
+# recorded in a cloud container; what its kernel cannot do, arm64 and LTP are recorded here.
+# The answer is in the log: `python3 scripts/ci/truth.py import RUN_ID` puts it into the checkout.
 name: linux-reference
 on:
-  push:
-    paths: ["tests/fixtures/**", "scripts/build-fixtures.ps1", ".github/workflows/linux-reference.yml"]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   fixtures:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: ubuntu-latest, suite: fixtures, target: x86_64-unknown-linux-musl }
+          - { on: ubuntu-24.04-arm, suite: fixtures-arm64, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.on }}
     timeout-minutes: 30
-    env:
-      RUSTUP_TOOLCHAIN: stable   # rust-toolchain.toml pins the Windows one
     steps:
       - uses: actions/checkout@v4
-      - name: Build fixtures
-        shell: pwsh
+      - name: Record what is missing
         run: |
-          rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
-          ./scripts/build-fixtures.ps1
-      - name: Run on real Linux and record strace
+          if python3 scripts/ci/truth.py check ${{ matrix.suite }}; then exit 0; fi
+          V=$(sed -nE 's/^channel = "([0-9.]+)-.*/\1/p' rust-toolchain.toml) # that file names the Windows one
+          rustup toolchain install $V --profile minimal --target ${{ matrix.target }}
+          command -v strace > /dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq strace; }
+          rc=0; python3 scripts/ci/truth.py record ${{ matrix.suite }} || rc=1
+          python3 scripts/ci/truth.py export
+          exit $rc
+  ltp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record what is missing
+        id: ltp
         run: |
-          mkdir -p out
-          printf 'FROM alpine:3.20\nRUN apk add --no-cache strace\n' | docker build -t ref -
-          # A fixture is pid 1 and ignores the SIGTERM of a plain `timeout`: kill the container.
-          run() { # SECONDS LOG DOCKER-ARGS...
-            local t=$1 log=$2; shift 2
-            # Docker's own seccomp filter hides what the kernel does (clone3 is ENOSYS under it).
-            timeout -k 1 "$t" docker run --rm --name fx --security-opt seccomp=unconfined --tmpfs /q:size=1m -v "$PWD/target/fixtures:/f:ro" -v "$PWD/out:/out" "$@" > "$log" 2>&1
-            local rc=$?
-            docker rm -f fx >/dev/null 2>&1
-            return $rc
-          }
-          fail=""
-          for src in tests/fixtures/*.rs; do
-            n=$(basename "$src" .rs)
-            case $n in hello|sys_basic) continue;; esac   # no "NAME OK" line / needs arguments
-            rc=0; run 60 out/$n.txt ref /f/$n || rc=$?
-            if grep -q "^$n OK" out/$n.txt; then echo "ok   $n"
-            else
-              echo "FAIL $n (exit $rc)"; tail -5 out/$n.txt
-              fail="$fail%0A== $n (exit $rc)%0A$(tail -c 600 out/$n.txt | sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"
-            fi
-            run 60 /dev/null --cap-add SYS_PTRACE ref strace -f -o /out/$n.strace /f/$n || true
-          done
-          # Annotations can be read through the API without a login; logs cannot.
-          if [ -n "$fail" ]; then echo "::error title=fixtures that fail on Linux::$fail"; exit 1; fi
-          echo "::notice title=fixtures::all pass on Linux"
-      - uses: actions/upload-artifact@v4
-        if: always()
+          if python3 scripts/ci/truth.py check ltp; then exit 0; fi
+          python3 scripts/ci/truth.py record ltp
+          echo "cache=$(python3 scripts/ci/truth.py cache)" >> $GITHUB_OUTPUT
+          python3 scripts/ci/truth.py export
+      - uses: actions/cache/save@v4
+        if: steps.ltp.outputs.cache
         with:
-          name: linux-reference
-          path: out/
+          path: ref/
+          key: ${{ steps.ltp.outputs.cache }}

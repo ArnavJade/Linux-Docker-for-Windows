@@ -1,0 +1,11 @@
+key: 320e1854edabdee6fc545354d4bf872f44e4ae6a826627cb000d887c68ada47f
+exit: 0
+kernel: 7.0.0-1020-azure
+date: 2026-12-25
+calls: brk clock_gettime execve exit_group mmap mprotect munmap ppoll rt_sigaction rt_sigprocmask set_tid_address sigaltstack write
+--
+integer 37 ms, sum 8df74ca467d4ec66, wall 37 ms
+memory 36 ms, sum 73018a33e8, wall 36 ms
+calls 4 ms, sum cb228, wall 3 ms
+indirect 29 ms, sum 342c7b69ef01ef7a, wall 29 ms
+a64bench OK
