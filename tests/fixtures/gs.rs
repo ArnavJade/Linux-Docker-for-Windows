@@ -81,13 +81,16 @@ fn main() {
         p.copy_from_nonoverlapping(b"MZ".as_ptr(), 2);
         p.add(0x3C).cast::<u32>().write(0x80);
         p.add(0x80).copy_from_nonoverlapping(b"PE\0\0".as_ptr(), 4);
-        // mov rax, gs:[0x48]; add rax, 1; ret
-        let code = [0x65, 0x48, 0x8B, 0x04, 0x25, 0x48, 0, 0, 0, 0x48, 0x83, 0xC0, 1, 0xC3];
+        // mov eax, 9; mov rax, gs:[rax*8]; add rax, gs:[0x48]; ret
+        let code = [
+            0xB8, 9, 0, 0, 0, 0x65, 0x48, 0x8B, 0x04, 0xC5, 0, 0, 0, 0,
+            0x65, 0x48, 0x03, 0x04, 0x25, 0x48, 0, 0, 0, 0xC3,
+        ];
         p.add(4096).copy_from_nonoverlapping(code.as_ptr(), code.len());
         assert_eq!(mprotect(p, 4096, 1), 0);
         assert_eq!(mprotect(p.add(4096), 4096, 5), 0);
         let f: extern "C" fn() -> u64 = std::mem::transmute(p.add(4096));
-        assert_eq!(f(), 8);
+        assert_eq!(f(), 14);
     }
 
     const PAGE: usize = 0x7ffe_0000;
