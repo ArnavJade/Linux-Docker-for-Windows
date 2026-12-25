@@ -1,6 +1,6 @@
 # gVisor's syscall tests: built once (cached), run in Docker on Linux as the reference (cached), then
 # the cases that pass there in winlinux, split over several runners. Fails when a case of
-# tests/conformance/gvisor.txt no longer passes. Results: annotations, see scripts/gvisor.sh.
+# tests/conformance/gvisor.txt no longer passes. Results: annotations, see scripts/ci/gvisor.sh.
 name: gvisor
 on:
   push:
@@ -17,7 +17,7 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
-      - run: bash scripts/gvisor.sh selftest
+      - run: bash scripts/ci/gvisor.sh selftest
       - uses: actions/cache/restore@v4
         id: bin
         with:
@@ -43,18 +43,18 @@ jobs:
         id: ref
         with:
           path: ref/
-          key: gvisor-ref-${{ hashFiles('tests/conformance/gvisor.Dockerfile', 'scripts/gvisor.sh') }}
+          key: gvisor-ref-${{ hashFiles('tests/conformance/gvisor.Dockerfile', 'scripts/ci/gvisor.sh') }}
       - name: Reference run
         if: steps.ref.outputs.cache-hit != 'true'
         run: |
           [ "${{ steps.bin.outputs.cache-hit }}" != true ] || docker load -i bin/gvisor.tar
-          RUNNER=docker J=4 bash scripts/gvisor.sh run ref gvisor
+          RUNNER=docker J=4 bash scripts/ci/gvisor.sh run ref gvisor
       - uses: actions/cache/save@v4
         if: steps.ref.outputs.cache-hit != 'true'
         with:
           path: ref/
-          key: gvisor-ref-${{ hashFiles('tests/conformance/gvisor.Dockerfile', 'scripts/gvisor.sh') }}
-      - run: LABEL=linux bash scripts/gvisor.sh report ref
+          key: gvisor-ref-${{ hashFiles('tests/conformance/gvisor.Dockerfile', 'scripts/ci/gvisor.sh') }}
+      - run: LABEL=linux bash scripts/ci/gvisor.sh report ref
       - uses: actions/upload-artifact@v4
         with:
           name: reference
@@ -109,9 +109,9 @@ jobs:
           curl -sf --retry 20 --retry-delay 1 --retry-connrefused http://127.0.0.1:2375/_ping
           curl -sf -X POST --data-binary @bin/gvisor.tar http://127.0.0.1:2375/images/load || { cat dockerd.log; exit 1; }
       - name: Run
-        run: J=3 SHARD=${{ matrix.shard }}/10 DEADLINE=5400 EXPECT=tests/conformance/gvisor.txt bash scripts/gvisor.sh run out gvisor:latest ref/results.tsv
+        run: J=3 SHARD=${{ matrix.shard }}/10 DEADLINE=5400 EXPECT=tests/conformance/gvisor.txt bash scripts/ci/gvisor.sh run out gvisor:latest ref/results.tsv
       - name: Report
-        run: LABEL=${{ matrix.shard }} PACK=1 bash scripts/gvisor.sh report out tests/conformance/gvisor.txt
+        run: LABEL=${{ matrix.shard }} PACK=1 bash scripts/ci/gvisor.sh report out tests/conformance/gvisor.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

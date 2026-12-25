@@ -1,6 +1,6 @@
 #!/bin/bash
 # Annotations with the results in the folder DIR of a sweep.sh: they can be read through
-# GitHub's API without a login, logs cannot. Usage: scripts/sweep-report.sh DIR
+# GitHub's API without a login, logs cannot. Usage: scripts/ci/sweep-report.sh DIR
 cd "$1" || exit 1
 say() { # LEVEL TITLE, text on stdin
   echo "::$1 title=$2::$(sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"

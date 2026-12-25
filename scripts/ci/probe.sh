@@ -13,7 +13,7 @@ worker() { # exe, phase, number, end in seconds, options of run
   export WINLINUX_ROOT="$D/root-$e"
   while [ $SECONDS -lt $end ]; do
     i=$((i + 1)); f=r/$ph-$w-$i
-    timeout 150 ${!e} run "$@" -v "$D/scripts:/s:ro" postgres:16-alpine sh /s/pg-rounds.sh $((15400 + w)) > $f.txt 2> $f.err
+    timeout 150 ${!e} run "$@" -v "$D/scripts/ci:/s:ro" postgres:16-alpine sh /s/pg-rounds.sh $((15400 + w)) > $f.txt 2> $f.err
     rc=$?
     grep -a '^@' $f.txt >> r/$ph.all || echo "@ rc=$rc no answer" >> r/$ph.all
     grep -aq '^@ ok ' $f.txt && [ $rc = 0 ] && rm $f.txt $f.err

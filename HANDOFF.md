@@ -5,16 +5,16 @@
 >
 > | Need | Where |
 > |---|---|
-> | How to build what is left (designs, traps, exit gates) | `docs/research/REMAINING.md`, only the section of your task |
-> | Why something was built this way: any `D12` / `F34` number here or in a code comment | `grep -n -A25 "\*\*D12\*\*" docs/HANDOFF-archive.md` (findings: `"\*\*F34"`) |
+> | How to build what is left (designs, traps, exit gates) | `docs/REMAINING.md`, only the section of your task |
+> | Why something was built this way: any `D12` / `F34` number here or in a code comment | `grep -n -A25 "\*\*D12\*\*" docs/archive/HANDOFF-archive.md` (findings: `"\*\*F34"`) |
 > | **How we work and what comes next: levels of testing, cause cards, agents, order of work** | `docs/PIPELINE.md` |
-| The tools that find a cause (trace against Linux, corpus) | `docs/FASTER.md` |
-> | dockerd endpoints and limits | `docs/S5-docker-api.md` |
-> | Original design document (881 KB, mostly images) | `Native Linux Containers on Windows.md`: use grep, never read it whole |
+| The tools that find a cause (trace against Linux, corpus) | `docs/archive/FASTER.md` |
+> | dockerd endpoints and limits | `docs/docker-api.md` |
+> | Original design document (881 KB, mostly images) | `docs/archive/original-design.md`: use grep, never read it whole |
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D187, F171.
+> `docs/archive/HANDOFF-archive.md`. Next free numbers: D187, F171.
 
 ## 1. Goal
 
@@ -38,7 +38,7 @@ All tickets but S6-03 (conformance, goes on) are done. Status per ticket:
 | Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`; 127.0.0.1, ::1 and the own address each with their own ports, D168), `-p`, container DNS, NETLINK_ROUTE dumps, ping (D178), the UDP error queue (D180), AF_UNIX with SCM_RIGHTS |
 | Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, `--cap-add/--cap-drop/--privileged`, seccomp filters, Docker's default profile (D154) or your own, no-new-privileges, chroot; no process has a handle to read or write the memory of another (D159, D161) |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, pause (`job.rs`), OOMKilled, log rotation (`logfile.rs`), networks, volumes, healthchecks, restart policies, plain `docker build` and `compose build` over BuildKit's protocol (D140), here-documents, secrets, `RUN --mount`) |
-| containerd | `containerd-shim-winlinux-v1` and snapshotter: `ctr run` works with containerd 2.0.7 and 2.4.3 on GitHub's Windows runner (`docs/S5-containerd.md`) |
+| containerd | `containerd-shim-winlinux-v1` and snapshotter: `ctr run` works with containerd 2.0.7 and 2.4.3 on GitHub's Windows runner (`docs/containerd.md`) |
 
 About 88 % of the goal (estimate: common images 95 %, exact Linux behaviour 80 %, Docker integration 89 %, security 69 %,
 arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch: §11.
@@ -51,7 +51,7 @@ arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch
   raw-dylib**. Signs of raw-dylib: "error calling dlltool" in the build, or a crash at startup in an
   unknown module. `vendor/windows-link` replaces windows-link for this reason, and `schannel` is
   pinned to `=0.1.27`. Pin an older version or avoid the crate (F4).
-- Linux fixtures: `tests/fixtures/*.rs`, built with rust-lld by `scripts/build-fixtures.ps1` into
+- Linux fixtures: `tests/fixtures/*.rs`, built with rust-lld by `scripts/dev/build-fixtures.ps1` into
   `target/fixtures/NAME` and `NAME_nopie`; add new ones to `init.ps1` (`run_fixtures.rs`, that is `cargo test`, only runs those that
   do not fork). A fixture also runs on real Linux in CI: assert only what Linux does.
 - Bash tool: put `MSYS_NO_PATHCONV=1` before `winlinux.exe` commands with Linux paths; host paths for
@@ -62,7 +62,7 @@ arm64 80 %, self-modifying code 90 %; 25 of 26 tickets). What is on which branch
 - Data: `%LOCALAPPDATA%\winlinux`, or `WINLINUX_ROOT`. Use a root of your own to test prune/rmi.
 - **The machine above is out of use for now** (F121): its Sophos reported winlinux.exe as "Creds_4a (T1003.001)", credential dumping, on
   2026-12-24, and the local repository is gone. Do not run or copy the exe there until its administrators have allowed it. Work from
-  a Linux machine instead: `scripts/cross.sh build|clippy|test|fixtures` (comments in the file), Windows only in CI (`gate`, §10).
+  a Linux machine instead: `scripts/dev/cross.sh build|clippy|test|fixtures` (comments in the file), Windows only in CI (`gate`, §10).
   A new cloud container needs first: `apt-get install -y gcc-mingw-w64-x86-64 wine64`, `rustup target add --toolchain stable x86_64-pc-windows-gnu x86_64-unknown-linux-musl`, and a running `dockerd` for the fixtures.
 - The release exe cannot be rebuilt while a winlinux or dockerd process runs (F63). `timeout` in Git
   Bash can leave processes behind (F19): stop only those you started.
@@ -126,26 +126,26 @@ token → guest. Syscall: patched site → stub → `sys::dispatch` → result i
 
 ## 6. Commands and debugging
 
-- Quick gate, before each commit: `powershell -NoProfile -File scripts/init.ps1`, must print
-  `ALL GREEN`. `-Stage 5` adds all real-image steps, `-Stage 6` arm64. Real programs: `bash scripts/sweep.sh -j 2 [NAME...]`
+- Quick gate, before each commit: `powershell -NoProfile -File scripts/ci/init.ps1`, must print
+  `ALL GREEN`. `-Stage 5` adds all real-image steps, `-Stage 6` arm64. Real programs: `bash scripts/ci/sweep.sh -j 2 [NAME...]`
   (`elastic` alone, about 150 s).
-- **An image fails: do not guess.** `[sweep: NAME]` in a commit message runs it on Windows, traces it and says where it first differs from Linux (`docs/FASTER.md`, E3, E5).
+- **An image fails: do not guess.** `[sweep: NAME]` in a commit message runs it on Windows, traces it and says where it first differs from Linux (`docs/archive/FASTER.md`, E3, E5).
 - `winlinux run --strace IMAGE CMD`: every syscall as `[strace PID TID] name(paths, fd<file>, ...) = result`; a last line that ends in `...` is where a thread
-  is blocked. `scripts/diverge.py tests/record/NAME.gz OUTPUT` compares it with Linux. `WINLINUX_WARN=1`: unimplemented calls. `WINLINUX_TIMING=1`: fork/exec phases.
+  is blocked. `scripts/debug/diverge.py tests/truth/images/NAME.gz OUTPUT` compares it with Linux. `WINLINUX_WARN=1`: unimplemented calls. `WINLINUX_TIMING=1`: fork/exec phases.
 - One fixture: `winlinux run --security-opt seccomp=unconfined --host-elf target/fixtures/NAME alpine:3.20` (some need calls that
   Docker's profile refuses), parameters with `-e K=V`.
 - Something fails only here and not without `--security-opt seccomp=unconfined`: see `seccomp::profile` (D154).
-- Hang: first `scripts/stackscan.ps1 -ProcessId PID` for each winlinux.exe of the container, while it hangs. A Go
+- Hang: first `scripts/debug/stackscan.ps1 -ProcessId PID` for each winlinux.exe of the container, while it hangs. A Go
   program prints its goroutines on `winlinux exec CID kill -QUIT PID`. `--strace` can hide a race (F95).
 - Only fails in the sandbox? Compare with `WINLINUX_NO_SANDBOX=1` (for `run` and `exec`). Who denied
-  it: `cdbX64.exe -p PID -cf scripts/nt-denied.cdb < /dev/null` (F73).
-- Races: `scripts/stress.sh 10` (F90). A failure in 1 of 40 runs is a bug, not noise.
+  it: `cdbX64.exe -p PID -cf scripts/debug/nt-denied.cdb < /dev/null` (F73).
+- Races: `scripts/debug/stress.sh 10` (F90). A failure in 1 of 40 runs is a bug, not noise.
 - CI (LTP, fixtures on real Linux) and how to read its results: §10.
 
 ## 7. What remains
 
 Letters A to F are the issue numbers used in `docs/research/`. Details and designs for each line:
-`docs/research/REMAINING.md`, section in brackets.
+`docs/REMAINING.md`, section in brackets.
 
 **Tickets**
 - S6-03 conformance runs: LTP and gVisor run in CI; numbers in §10, reasons per test in the CI results [5]
@@ -173,7 +173,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 
 
 **Smaller gaps** by area: [10]. dockerd (`build -o`, cache export, swarm): "Shortcuts" in
-`docs/S5-docker-api.md`.
+`docs/docker-api.md`.
 
 **Seen, not explained**
 - A process that is watched by the supervisor (D150) cannot be opened with cdb: use `WINLINUX_NO_SANDBOX=1` to debug the engine.
@@ -183,7 +183,7 @@ Letters A to F are the issue numbers used in `docs/research/`. Details and desig
 
 ## 8. Research
 
-`docs/research/REMAINING.md` is the research for the open work, cropped from the original document
+`docs/REMAINING.md` is the research for the open work, cropped from the original document
 and corrected with what we measured. The notes per area behind it (`A-io-ipc`, `B-process-signals`,
 `C-filesystem`, `D-memory-cpu`, `E-F-tty-containment`) also describe work that is done since: read
 only the section REMAINING.md names, and check the code before you believe an "open" there.
@@ -199,27 +199,27 @@ The list below is background and the material for step 6.
 - Open faults of the engine, found by reading, material for step 6: F169 (a signal to a child that was just forked), F170 (TCP_LINGER2 after fork). `s3-postgres` is settled (F168).
 
 **What the user wants (2026-12-24):** all images run, whatever it costs in performance; the cause of a failure is shown by tools, not guessed; little GitHub: **never all of the
-nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
+nearly 150 images there**. How: `docs/archive/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
 
-**Where it stands (session 15, 2026-12-25).** `scripts/sweep.sh` has 197 tests, 154 of them recorded on Linux. Every image that failed at `40b7b2a` has passed since, and so have the 48 added after it
+**Where it stands (session 15, 2026-12-25).** `scripts/ci/sweep.sh` has 197 tests, 154 of them recorded on Linux. Every image that failed at `40b7b2a` has passed since, and so have the 48 added after it
 (each in a sweep of its group, not all with the newest engine). Left or doubtful:
 
 a. **mssql (SQL Server) answers a query since `87c125e`** (70 s with its start; D170, D171, F148 to F153): the last image without a pass. It brings a whole Windows userland, which `userland.rs`, `mem/jit.rs` and the `gs:` part of `rewrite.rs` make possible.
    Wine itself runs too (1.8.7; D182). Not tried: SQL CLR, Agent, full text search, a database under load.
 b. **The bytes of a `syscall` in data** are what most of the hard failures were (F134, F161, F164): a table that is patched breaks the program, a real call that is
-   taken for data runs into Windows' own kernel. mono's hang (F147) was the first kind. An unexplained crash or a call that returns 0xC0000005: look there first (`plan.rs`, `judge.rs`, `mem/jit.rs`), and run `scripts/corpus.sh IMAGE`.
+   taken for data runs into Windows' own kernel. mono's hang (F147) was the first kind. An unexplained crash or a call that returns 0xC0000005: look there first (`plan.rs`, `judge.rs`, `mem/jit.rs`), and run `scripts/dev/corpus.sh IMAGE`.
 c. **Where memory lies changed (D172):** programs near 0x5600_0000_0000, all else from 0x7a00_0000_0000 on. gcc's sanitizers and `go build -race` run since. If a program with addresses of its own fails, look at `ARENA_BASE`, `PROGRAMS` and `ensure_most` in `mem.rs` first.
    `winlinux: owner.lock of ... could be had after` in a log means that F157 happened again and the wait helped.
 d. **Known not to run:** `tcpdump` (needs AF_PACKET) and `crac` (Java's checkpoint: saves, does not restore; three causes and ways out in F166).
-   Still to do: the tests without a recording, on a machine with Docker and internet; and new images in groups of 10 to 15 with the tools of `docs/FASTER.md`, §4.
+   Still to do: the tests without a recording, on a machine with Docker and internet; and new images in groups of 10 to 15 with the tools of `docs/archive/FASTER.md`, §4.
 e. gVisor's group of POSIX ACLs (30 cases, D163) has not run since it was built.
 
 Further, as before:
 
 0. **Only a person with access to the company's Sophos Central can say what exactly triggered Creds_4a** (threat graph of 2026-12-24 07:10): the cause we removed
    (D159, D161) is inferred. If it names another program or call, start there.
-1. `git switch main` (all of session 17 is merged), `git log --oneline -8`, `git status`. `.archify/` and
-   `.harness/{sweep,ci-mem,ctr2}/` are leftovers that the last commit of `s14` added; nothing needs them. Run the quick gate, or `scripts/cross.sh clippy`, `test`, `fixtures`.
+1. `git switch main` (all of session 17 is merged), `git log --oneline -8`, `git status`. `docs/archive/archify/` and
+   `.harness/{sweep,ci-mem,ctr2}/` are leftovers that the last commit of `s14` added; nothing needs them. Run the quick gate, or `scripts/dev/cross.sh clippy`, `test`, `fixtures`.
 2. Read the CI results of the last push (§10), first `gate`: it is what the Windows machine did. **Push in batches**, not to try something: a push that touches `crates/`
    starts 15 runners, and we do not want to be blocked for abuse. `[skip ci]`, `[sweep: NAMES]` and `[gate: REGEX]` in the message make it less (§10). What fails in `linux-reference` is a fault of the fixture, not of the engine.
 3. After each merge of a branch: build, the fixtures, quick gate; after the last one `init.ps1 -Stage 6`.
@@ -227,7 +227,7 @@ Further, as before:
 4. Pin tests that passed in two rounds: 7184 cases of gVisor are in `tests/conformance/gvisor.txt` (`67cd97f` and `6de103a`). LTP is pinned up to `9519b1c`.
 5. Then the largest groups of failures (§11, "Work left by group") and §7.
 
-**Several agents at once** (worked in session 12): rules in `.harness/notes/agent-brief.md`; give each one its own area and
+**Several agents at once** (worked in session 12): rules in `docs/agent-brief.md`; give each one its own area and
 `isolation: worktree`, and tell it to run `git merge --ff-only main` first. Limits measured: 8 building agents bring this machine
 to 100 % CPU, a `git status` then takes minutes, and time-measuring tests lie. 4 or 5 are better. Merge each branch
 as soon as its first commit works: eight unmerged branches at the end are the price of not doing that.
@@ -242,11 +242,11 @@ sign in again (one `git push` in their own terminal). The repository is public: 
 **annotations** can be read without a login, but log files and artifacts cannot (HTTP 403). So every workflow writes
 what matters into annotations. If a new workflow or step can fail, make it do the same, else its reason is lost.
 
-**The tool:** `scripts/ci-results.sh`
+**The tool:** `scripts/dev/ci-results.sh`
 
 ```
-bash scripts/ci-results.sh COMMIT              # states of all jobs of that commit, 1 request
-bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one workflow run into NAME/<job>.txt, 1 request PER JOB
+bash scripts/dev/ci-results.sh COMMIT              # states of all jobs of that commit, 1 request
+bash scripts/dev/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one workflow run into NAME/<job>.txt, 1 request PER JOB
                                                # SUITE: last column of the states
 ```
 
@@ -295,7 +295,7 @@ comm -3 .harness/ltp/pass.txt .harness/ltp-NAME/pass.txt
 ```
 
 A test that changes between two rounds on the same code is a real finding, not noise: this is how F96 and F97 were found.
-gVisor results are packed: `bash scripts/gvisor.sh unpack DIR > DIR/results.tsv` makes a table of them.
+gVisor results are packed: `bash scripts/ci/gvisor.sh unpack DIR > DIR/results.tsv` makes a table of them.
 
 **In a cloud session** `gh api` has a login. Logs of a finished job: `gh api repos/arnavjade/linux-docker-for-windows/actions/jobs/JOB/logs` (ids: `.../actions/runs/RUN/jobs`).
 Artifacts cannot be downloaded there (another host).
@@ -308,14 +308,14 @@ if the annotations do not hold the reason. Never ask for a token or a password.
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `gate` | push that touches `crates/`, fixtures or `init.ps1`, to `main` or `claude/**` | `init.ps1 -Stage 6` on Windows with `GATE_KEEP_GOING=1` (all failures in one run); who opened lsass.exe (Windows' audit log: must not be us); Defender on our exes; `scripts/bench.sh` against an older exe; `gate-watch.ps1` ends a step after 7 min and writes what hung |
+| `gate` | push that touches `crates/`, fixtures or `init.ps1`, to `main` or `claude/**` | `init.ps1 -Stage 6` on Windows with `GATE_KEEP_GOING=1` (all failures in one run); who opened lsass.exe (Windows' audit log: must not be us); Defender on our exes; `scripts/ci/bench.sh` against an older exe; `gate-watch.ps1` ends a step after 7 min and writes what hung |
 | `linux-reference` | push that changes fixtures | all fixtures on real Linux (Docker), about 2 min |
 | `arm64-reference` | push that changes fixtures | the arm64 fixtures on a real arm64 Linux |
 | `conformance` | push that touches `crates/`, `tests/conformance/` or itself; not on `wip/**` | LTP on Linux (cached), then in winlinux on 10 runners, about 12 min. A pinned test that fails runs once more, alone; the warning `passed only when run again` names those |
-| `probe` | push that changes `scripts/probe.sh`, on `claude/**` | builds, fetches the exe of `56a00f7` and runs that script on Windows: for single questions (write them there); lines with `##` are in the annotation; 10 to 20 min |
-| `containerd` | push to `main`, `claude/**`, `wip/containerd` | `scripts/containerd-test.sh` with two versions of containerd, about 5 min |
+| `probe` | push that changes `scripts/ci/probe.sh`, on `claude/**` | builds, fetches the exe of `56a00f7` and runs that script on Windows: for single questions (write them there); lines with `##` are in the annotation; 10 to 20 min |
+| `containerd` | push to `main`, `claude/**`, `wip/containerd` | `scripts/ci/containerd-test.sh` with two versions of containerd, about 5 min |
 | `gvisor` | push to `wip/gvisor`, or by hand | gVisor's syscall tests, 1 to 3 hours |
-| `sweep` | only with `[sweep: NAMES]` in the message of the last commit, or by hand; 1 to 20 names | these tests of `scripts/sweep.sh` on one Windows runner; gate, LTP and containerd stay off. Linux is not asked again: `tests/sweep-linux.tsv` |
+| `sweep` | only with `[sweep: NAMES]` in the message of the last commit, or by hand; 1 to 20 names | these tests of `scripts/ci/sweep.sh` on one Windows runner; gate, LTP and containerd stay off. Linux is not asked again: `tests/truth/images/linux.tsv` |
 
 **To look at a few failed steps only**, end the commit message with `[gate: s3-inet|s5-.*-tests]` (a regex of step names): the gate then builds, pulls and runs only those (about 15 instead of 45 minutes), and LTP's ten runners stay off.
 The next push without it runs everything.

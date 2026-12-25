@@ -1,13 +1,13 @@
 #!/bin/bash
 # Records tests of sweep.sh in Docker on Linux: output, exit code, image digest and all system calls
-# (E3 in docs/FASTER.md), for diverge.py to compare a `winlinux run --strace` with.
-# Usage: scripts/record.sh [-o DIR] NAME...     DIR/NAME.{out,trace.gz,meta}, default target/record;
-# without -o, what passed is condensed into tests/record/NAME.gz and its line in tests/record/list.tsv.
+# (E3 in docs/archive/FASTER.md), for diverge.py to compare a `winlinux run --strace` with.
+# Usage: scripts/dev/record.sh [-o DIR] NAME...     DIR/NAME.{out,trace.gz,meta}, default target/record;
+# without -o, what passed is condensed into tests/truth/images/NAME.gz and its line in tests/truth/images/list.tsv.
 # RMI=1 deletes images that were not there before. Containers of a cloud session have no internet:
 # tests that download something fail there and are not kept.
 # STRACE_OPTS: more for strace, such as "-e inject=chown:error=EPERM", to try what an error of ours does.
 set -uo pipefail
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")/../.." || exit 1
 O=target/record KEEP=1; [ "${1:-}" = -o ] && { O=$2 KEEP=; shift 2; }
 mkdir -p "$O" target/strace; O=$(cd "$O" && pwd); T=$PWD/target/strace
 # strace with its libraries and loader: the image may have none, or others
@@ -15,8 +15,8 @@ cp -Lu "$(command -v strace)" "$T/" || exit 1
 ldd "$T/strace" | grep -oE '/[^ ]+' | xargs -I{} cp -Lu {} "$T/"
 rc=0
 for n; do
-  bash scripts/sweep-names.sh "$n" >/dev/null || { rc=1; continue; }
-  IFS='|' read -r _ to pat img opts cmd <<<"$(grep "^$n|" scripts/sweep.sh)"
+  bash scripts/ci/sweep-names.sh "$n" >/dev/null || { rc=1; continue; }
+  IFS='|' read -r _ to pat img opts cmd <<<"$(grep "^$n|" scripts/ci/sweep.sh)"
   docker image inspect "$img" >/dev/null 2>&1 && had=1 || had=
   docker image inspect "$img" >/dev/null 2>&1 || docker pull -q "$img" >/dev/null || { echo "PULL-FAIL $n"; rc=1; continue; }
   port= path= end= args=()
@@ -50,9 +50,9 @@ for n; do
     "$(docker image inspect -f '{{index .RepoDigests 0}}' "$img")" $r "$code" "$(date -u +%F)" >"$O/$n.meta"
   echo "$r $n rc=$code $(($(date +%s) - s))s, $(zcat "$O/$n.trace.gz" | wc -l) calls, $(du -h "$O/$n.trace.gz" | cut -f1)"
   if [ -n "$KEEP" ] && [ $r = PASS ]; then
-    L=tests/record/list.tsv; mkdir -p tests/record
-    python3 scripts/diverge.py --condense "$O/$n.trace.gz" >tests/record/$n.gz
-    if [ $(stat -c %s tests/record/$n.gz) -gt 1000000 ]; then echo "$n: too large to keep"; rm tests/record/$n.gz; continue; fi
+    L=tests/truth/images/list.tsv; mkdir -p tests/truth/images
+    python3 scripts/debug/diverge.py --condense "$O/$n.trace.gz" >tests/truth/images/$n.gz
+    if [ $(stat -c %s tests/truth/images/$n.gz) -gt 1000000 ]; then echo "$n: too large to keep"; rm tests/truth/images/$n.gz; continue; fi
     { grep -v "^$n	" $L 2>/dev/null; printf '%s\t%s\t%s\t%s\n' "$n" "$code" "$(date -u +%F)" "$(sed -n 's/^digest\t//p' "$O/$n.meta")"; } | sort >$L.new; mv $L.new $L
   fi
   [ -z "${RMI:-}" ] || [ -n "$had" ] || docker rmi -f "$img" >/dev/null 2>&1

@@ -3,7 +3,7 @@
 #   -Arch aarch64: those that are valid on arm64 Linux, into target/fixtures-arm64.
 param([ValidateSet('x86_64', 'aarch64')][string]$Arch = 'x86_64')
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $out = Join-Path $root 'target/fixtures'
 $sources = Get-ChildItem (Join-Path $root 'tests/fixtures/*.rs')
 if ($Arch -eq 'aarch64') {

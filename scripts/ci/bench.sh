@@ -1,5 +1,5 @@
 #!/bin/bash
-# What a new process costs, in two builds by turns on the same machine: scripts/bench.sh OLD.exe NEW.exe
+# What a new process costs, in two builds by turns on the same machine: scripts/ci/bench.sh OLD.exe NEW.exe
 # Microseconds for one (least of 5 rounds): a fork, a program, a pipe with a program, a fork of a
 # process with 300 MB. Pull debian:bookworm-slim and python:3.12-slim first.
 export MSYS_NO_PATHCONV=1

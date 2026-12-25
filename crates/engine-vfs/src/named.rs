@@ -88,7 +88,7 @@ pub fn directory() -> io::Result<HANDLE> {
     Ok(*dir as HANDLE)
 }
 
-/// Are we under Wine? Only the engine's own tests are (`scripts/cross.sh`).
+/// Are we under Wine? Only the engine's own tests are (`scripts/dev/cross.sh`).
 pub fn wine() -> bool {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     let ntdll = crate::sandbox::wide("ntdll.dll");

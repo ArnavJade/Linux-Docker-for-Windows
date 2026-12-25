@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs the tests of a conformance image (tests/conformance/*.Dockerfile), each in its own container.
-#   scripts/conformance.sh OUT IMAGE [LIST]
+#   scripts/ci/conformance.sh OUT IMAGE [LIST]
 # RUN: the command that starts a container (default: winlinux run, seccomp unconfined as the
 # reference runs). J: how many at once.
 # SHARD=I/N: run only every N-th test, starting at I (from 0).

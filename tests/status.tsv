@@ -1,4 +1,4 @@
-# test	last result on Windows	at commit	when (UTC)	first passed at; written by scripts/sweep-history.py
+# test	last result on Windows	at commit	when (UTC)	first passed at; written by scripts/dev/sweep-history.py
 acltar	PASS	ae3ae9c	2026-12-25T04:35	ae3ae9c
 activemq	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9
 adguard	PASS	c6c3ea9	2026-12-24T22:46	c6c3ea9

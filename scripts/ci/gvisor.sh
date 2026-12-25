@@ -1,12 +1,12 @@
 #!/bin/bash
 # gVisor's syscall tests (/t/*_test of tests/conformance/gvisor.Dockerfile), one result per test case.
-#   scripts/gvisor.sh run OUT IMAGE [REF]   writes OUT/results.tsv: binary:Suite.Case STATE COMPLAINT
+#   scripts/ci/gvisor.sh run OUT IMAGE [REF]   writes OUT/results.tsv: binary:Suite.Case STATE COMPLAINT
 #       REF: results.tsv of real Linux; only the cases that pass there are run.
 #       RUNNER=docker | path of winlinux.exe   J=containers at once   SHARD=I/N   DEADLINE=seconds
 #       EXPECT=list: a listed case that does not pass is run once more, alone.
-#   scripts/gvisor.sh report OUT [LIST]     GitHub annotations; fails if a case of LIST did not pass
-#   scripts/gvisor.sh unpack DIR            results.tsv from the files of scripts/ci-results.sh
-#   scripts/gvisor.sh selftest
+#   scripts/ci/gvisor.sh report OUT [LIST]     GitHub annotations; fails if a case of LIST did not pass
+#   scripts/ci/gvisor.sh unpack DIR            results.tsv from the files of scripts/dev/ci-results.sh
+#   scripts/ci/gvisor.sh selftest
 export MSYS_NO_PATHCONV=1 PYTHONUTF8=1
 py=python3; $py -c '' 2>/dev/null || py=python
 exec "$py" - "$@" <<'EOF_PY'

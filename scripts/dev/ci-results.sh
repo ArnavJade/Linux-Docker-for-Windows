@@ -1,7 +1,7 @@
 #!/bin/bash
 # State and results of the CI runs of a commit, without a login (60 requests an hour!).
-#   scripts/ci-results.sh [COMMIT]      states only, 1 request
-#   scripts/ci-results.sh COMMIT OUT SUITE   all annotations of one workflow run to OUT/<job>.txt, 1 request per job.
+#   scripts/dev/ci-results.sh [COMMIT]      states only, 1 request
+#   scripts/dev/ci-results.sh COMMIT OUT SUITE   all annotations of one workflow run to OUT/<job>.txt, 1 request per job.
 #     SUITE is the last column of the states: two runs of one commit have jobs of the same name.
 api=https://api.github.com/repos/ArnavJade/Linux-Docker-for-Windows
 sha=$(git rev-parse "${1:-HEAD}")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What each test of sweep.sh did last on Windows, from the logs of all sweeps on GitHub.
 
-    python3 scripts/sweep-history.py            # reads logs (no runner is started), writes tests/sweep-windows.tsv
+    python3 scripts/dev/sweep-history.py            # reads logs (no runner is started), writes tests/status.tsv
 
 Needs `gh api` with a login. Logs that were read are kept in .harness/logs/sweeps. GitHub drops logs
 after 90 days: what the table says of older runs stays."""
@@ -9,7 +9,7 @@ import json, os, re, subprocess
 
 REPO = "repos/arnavjade/linux-docker-for-windows/actions"
 KEEP = ".harness/logs/sweeps"
-TABLE = "tests/sweep-windows.tsv"
+TABLE = "tests/status.tsv"
 
 
 def api(path):
@@ -50,10 +50,10 @@ for run in sorted(runs(), key=lambda r: r["created_at"]):
             if result == "PASS" and passed.get(name, "-") == "-":
                 passed[name] = commit
 
-table = re.search(r"<<'T'\n(.*?)\nT\n", open("scripts/sweep.sh").read(), re.S)[1]
+table = re.search(r"<<'T'\n(.*?)\nT\n", open("scripts/ci/sweep.sh").read(), re.S)[1]
 names = [line.split("|")[0] for line in table.split("\n") if "|" in line]
 with open(TABLE, "w") as f:
-    f.write("# test\tlast result on Windows\tat commit\twhen (UTC)\tfirst passed at; written by scripts/sweep-history.py\n")
+    f.write("# test\tlast result on Windows\tat commit\twhen (UTC)\tfirst passed at; written by scripts/dev/sweep-history.py\n")
     for n in sorted(names):
         f.write("\t".join([n, *last.get(n, ("never run", "-", "-")), passed.get(n, "-")]) + "\n")
 for what, those in [

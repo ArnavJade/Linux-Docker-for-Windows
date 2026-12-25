@@ -2,7 +2,7 @@
 # For each thread: suspend, read RIP/RSP, scan up to 64 KiB of stack for values that
 # point into winlinux.exe and symbolize them with llvm-nm. Scanned values include
 # stale ones, so read the first few frames per thread as the likely call chain.
-# Usage: powershell -NoProfile -File scripts/stackscan.ps1 -ProcessId <pid> [-Frames 12]
+# Usage: powershell -NoProfile -File scripts/debug/stackscan.ps1 -ProcessId <pid> [-Frames 12]
 param([Parameter(Mandatory)][int]$ProcessId, [int]$Frames = 12)
 $ErrorActionPreference = 'Stop'
 # Reading another process's memory from PowerShell is also what tools that steal passwords do:

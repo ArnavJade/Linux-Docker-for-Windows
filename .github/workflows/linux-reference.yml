@@ -1,7 +1,7 @@
 name: linux-reference
 on:
   push:
-    paths: ["tests/fixtures/**", "scripts/build-fixtures.ps1", ".github/workflows/linux-reference.yml"]
+    paths: ["tests/fixtures/**", "scripts/dev/build-fixtures.ps1", ".github/workflows/linux-reference.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -17,7 +17,7 @@ jobs:
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
-          ./scripts/build-fixtures.ps1
+          ./scripts/dev/build-fixtures.ps1
       - name: Run on real Linux and record strace
         run: |
           mkdir -p out

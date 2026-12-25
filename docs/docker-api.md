@@ -28,7 +28,7 @@ winlinux run -t ... docker run -it ...     # -t = guest pty for the CLI containe
 winlinux run -v D:\dir:/work -w /work -e DOCKER_HOST=... docker:cli docker compose up -d
 ```
 Use a private `WINLINUX_ROOT` for the daemon when you test `rmi`/`prune`: the default store is
-shared with every other worktree. The gate (`scripts/init.ps1 -Stage 5`, steps `s5-cli-*`) runs
+shared with every other worktree. The gate (`scripts/ci/init.ps1 -Stage 5`, steps `s5-cli-*`) runs
 version, run, exec (+exit code), ps filters, top, cp, volume/network, events and compose up/exec/down.
 
 PASS (manually, real CLI): version, info, pull, images, run (fg, -d, -i piped stdin, --rm, --name, -e,

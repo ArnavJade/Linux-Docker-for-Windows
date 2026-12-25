@@ -1,14 +1,14 @@
 #!/bin/bash
-# Real-image compatibility sweep. Usage (Git Bash): scripts/sweep.sh [-j N] [NAME...]
+# Real-image compatibility sweep. Usage (Git Bash): scripts/ci/sweep.sh [-j N] [NAME...]
 # Every test is one container on the bridge network; PASS = its output matches the
 # pattern. Logs: .harness/logs/sweep-NAME.log. A test whose command starts with
 # `@PORT PATH [ARGS]` leaves the image's own command running and fetches that URL through -p.
 # SHARD=I/N runs every N-th test from the I-th. CLEAN=1 gives each test an own store and deletes
 # it. W=docker runs them in Docker on Linux, to see whether a test is right.
-# A test that fails runs once more with --strace, and diverge.py compares that with tests/record
-# (docs/FASTER.md): sweep-NAME.why. TRACE=1 does so for all tests, to see what differs anyway.
+# A test that fails runs once more with --strace, and diverge.py compares that with tests/truth/images
+# (docs/archive/FASTER.md): sweep-NAME.why. TRACE=1 does so for all tests, to see what differs anyway.
 export MSYS_NO_PATHCONV=1
-cd "$(dirname "$0")/.." || exit 1
+cd "$(dirname "$0")/../.." || exit 1
 W=${W:-target/release/winlinux.exe} L=.harness/logs J=3 # W=docker: the reference
 [ $W = docker ] && L=$L/docker
 mkdir -p $L
@@ -312,7 +312,7 @@ one() {
   log=$L/sweep-$n.log
   # an image on disk is used as it is: every pull counts against Docker Hub's rate limit
   if [ -n "$CLEAN" ]; then
-    export WINLINUX_ROOT=$PWD/.harness/sweep/$n
+    export WINLINUX_ROOT=$PWD/.harness/tmp/sweep/$n
     [ $W = docker ] || trap 'rm -rf "$WINLINUX_ROOT"' EXIT
   fi
   { [ $W = docker ] && docker image inspect "$img" >/dev/null 2>&1; } ||
@@ -324,12 +324,12 @@ one() {
   [ -z "$NAME" ] || { docker rm -fv sweep-$n >/dev/null 2>&1; [ -z "$CLEAN" ] || docker rmi -f "$img" >/dev/null 2>&1; }
   r=FAIL; tr -d '\r' <"$log" | grep -qE "$pat" && r=PASS
   took=$(($(date +%s) - s))s code=$rc
-  if [ $W != docker ] && [ -f tests/record/$n.gz ] && { [ $r = FAIL ] || [ -n "$TRACE" ]; }; then
+  if [ $W != docker ] && [ -f tests/truth/images/$n.gz ] && { [ $r = FAIL ] || [ -n "$TRACE" ]; }; then
     # a program that polls all the time (scylla) would fill the disk
     export WINLINUX_STRACE_MAX=150000
     log=$L/sweep-$n.trace NAME=--strace s=$(date +%s); [ "$to" -le 120 ] || to=120; go
     P=python3; timeout 20 python3 -c '' </dev/null 2>/dev/null || P=python # Windows' python3 may be a link to its shop
-    timeout 300 $P scripts/diverge.py tests/record/$n.gz $log >$L/sweep-$n.why 2>&1 </dev/null
+    timeout 300 $P scripts/debug/diverge.py tests/truth/images/$n.gz $log >$L/sweep-$n.why 2>&1 </dev/null
     grep '^winlinux: busy' $log | head -80 >>$L/sweep-$n.why
     gzip -f $log
   fi

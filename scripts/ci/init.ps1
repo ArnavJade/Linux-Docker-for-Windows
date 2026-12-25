@@ -15,7 +15,7 @@
 #>
 param([switch]$Setup, [switch]$Quick, [int]$Stage = -1, [switch]$Serial, [string]$Shard = '')
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $PSScriptRoot
+$root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 Set-Location $root
 New-Item -ItemType Directory -Force .harness/logs | Out-Null
 
@@ -103,7 +103,7 @@ function Invoke-Expect($name, $pattern, [scriptblock]$cmd) {
 
 Invoke-Step 'fmt' { cargo fmt --all --check }
 Invoke-Step 'clippy' { cargo clippy --workspace --all-targets -- -D warnings }
-Invoke-Step 'build-fixtures' { powershell -NoProfile -File scripts/build-fixtures.ps1 }
+Invoke-Step 'build-fixtures' { powershell -NoProfile -File scripts/dev/build-fixtures.ps1 }
 Invoke-Step 'unit-tests' { cargo test --workspace --no-fail-fast }
 
 if ($Stage -ge 0) {
@@ -240,7 +240,7 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-alarm-spin' '^ok$' { & $wl run python:3.12-slim python3 -c 'import signal,os; signal.signal(14, lambda *a: print(chr(111)+chr(107), flush=True) or os._exit(0)); signal.alarm(1); sum(1 for _ in iter(int,1))' }
     Invoke-Expect 's3-python-mp-pool' '^\[1, 4, 9\]$' { & $wl run python:3.12-slim python3 -c 'import multiprocessing as m; print(m.Pool(2).map(abs,[-1,-4,-9]))' }
     # C-G1..G3: racing mkdir/O_EXCL have one winner, racing copy-ups lose no write, rename-over is never ENOENT
-    Invoke-Expect 's3-fs-races' '^races mkdir=4 excl=4 copyup=X{16} missing=0 final=v40$' { & $wl run alpine:3.20 sh -c ((Get-Content -Raw scripts/fs-races.sh) -replace '\r', '') }
+    Invoke-Expect 's3-fs-races' '^races mkdir=4 excl=4 copyup=X{16} missing=0 final=v40$' { & $wl run alpine:3.20 sh -c ((Get-Content -Raw scripts/ci/fs-races.sh) -replace '\r', '') }
     # C-G6/C-G7: st_ino survives copy-up; a write moves the file's mtime, a create the dir's
     Invoke-Expect 's3-fs-ino-times' '^fs-meta-ok$' { & $wl run alpine:3.20 sh -c 'a=$(stat -c %i /etc/passwd); m=$(stat -c %Y /etc/passwd); d=$(stat -c %Y /etc); sleep 1.1; echo x >> /etc/passwd; touch /etc/n; [ $(stat -c %i /etc/passwd) = $a ] && [ $(stat -c %Y /etc/passwd) -gt $m ] && [ $(stat -c %Y /etc) -gt $d ] && echo fs-meta-ok' }
     Invoke-Expect 's3-mkdir-p-root' '^ok$' { & $wl run alpine:3.20 sh -c 'mkdir -p /proc /tmp/a/b && echo ok' }

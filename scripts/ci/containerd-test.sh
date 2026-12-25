@@ -1,7 +1,7 @@
 #!/bin/bash
-# Runs containers through containerd with our plugins, as docs/S5-containerd.md sets it up.
+# Runs containers through containerd with our plugins, as docs/containerd.md sets it up.
 # For CI, which needs no login to read annotations: failures go there, with the logs.
-#   scripts/containerd-test.sh CONTAINERD_BIN_DIR WINLINUX_BIN_DIR
+#   scripts/ci/containerd-test.sh CONTAINERD_BIN_DIR WINLINUX_BIN_DIR
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' # /bin/echo is not C:\Program Files\Git\bin\echo
 export PATH="$(cd "$1" && pwd):$(cd "$2" && pwd):$PATH"
 dir=$PWD/ctrd-test

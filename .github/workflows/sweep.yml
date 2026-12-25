@@ -1,7 +1,7 @@
-# A few real images of scripts/sweep.sh on Windows, on one runner. Runs only when it is asked for by
+# A few real images of scripts/ci/sweep.sh on Windows, on one runner. Runs only when it is asked for by
 # name: "[sweep: nginx mysql etcd]" in the message of the last commit, or by hand; at most 20, so
-# never all of them (the user's rule, docs/FASTER.md). Whether a test passes on real Linux is in
-# tests/sweep-linux.tsv and is not run again. Results: annotations.
+# never all of them (the user's rule, docs/archive/FASTER.md). Whether a test passes on real Linux is in
+# tests/truth/images/linux.tsv and is not run again. Results: annotations.
 name: sweep
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       names:
-        description: "Tests of scripts/sweep.sh, at most 20"
+        description: "Tests of scripts/ci/sweep.sh, at most 20"
         required: true
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
         env:
           MESSAGE: ${{ github.event.head_commit.message }}
           NAMES: ${{ inputs.names }}
-        run: bash scripts/sweep-names.sh "${NAMES:-$MESSAGE}" > names.txt
+        run: bash scripts/ci/sweep-names.sh "${NAMES:-$MESSAGE}" > names.txt
       - name: Build
         run: |
           rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --target x86_64-unknown-linux-musl
@@ -39,10 +39,10 @@ jobs:
         timeout-minutes: 25 # 12 images took 3; the report comes also after this
         env:
           TRACE: ${{ contains(github.event.head_commit.message, '[trace]') && '1' || '' }} # compare all of them with Linux
-        run: CLEAN=1 bash scripts/sweep.sh -j 2 $(cat names.txt)
+        run: CLEAN=1 bash scripts/ci/sweep.sh -j 2 $(cat names.txt)
       - name: Report
         if: always()
-        run: bash scripts/sweep-report.sh .harness/logs
+        run: bash scripts/ci/sweep-report.sh .harness/logs
       - uses: actions/upload-artifact@v4
         if: always()
         with:

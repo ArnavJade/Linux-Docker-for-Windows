@@ -1,4 +1,4 @@
-# image	new behaviours	covered so far, %; 1149 shared behaviours of 243 images; written by scripts/core-set.py
+# image	new behaviours	covered so far, %; 1149 shared behaviours of 243 images; written by scripts/dev/core-set.py
 selenium	308	26.8
 stressipc	129	38.0
 couchbase	95	46.3

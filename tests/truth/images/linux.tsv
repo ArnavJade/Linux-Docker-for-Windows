@@ -1,4 +1,4 @@
-# Do the tests of scripts/sweep.sh pass in Docker on real Linux? (workflow sweep, commit 7b0abb8, 2026-12-24). Do not run them there
+# Do the tests of scripts/ci/sweep.sh pass in Docker on real Linux? (workflow sweep, commit 7b0abb8, 2026-12-24). Do not run them there
 # again; only a test whose line in sweep.sh changed needs it. name, result, exit code (- = web server, was stopped), seconds with the pull
 adminer	PASS	-	9
 amazon	PASS	0	22

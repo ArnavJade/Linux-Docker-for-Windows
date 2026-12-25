@@ -1,4 +1,4 @@
-//! `--strace`: a line for each system call, made so that `scripts/diverge.py` can lay it beside
+//! `--strace`: a line for each system call, made so that `scripts/debug/diverge.py` can lay it beside
 //! a recording from Linux (`strace -X raw -y`): `[strace PID TID] name(arguments) = result`.
 use crate::{Flow, Process, R, guest};
 use std::fmt::Write;

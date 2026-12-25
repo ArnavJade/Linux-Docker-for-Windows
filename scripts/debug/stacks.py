@@ -1,4 +1,4 @@
-"""Stacks of all processes of ours, with names, for scripts/probe.sh on a CI machine: a
+"""Stacks of all processes of ours, with names, for scripts/ci/probe.sh on a CI machine: a
 debugger that only looks (cdb -pv), names from the symbol tables of our programs.
 Reads the memory of other processes: not for a machine whose virus scanner is not yours."""
 import bisect, glob, os, re, subprocess, sys

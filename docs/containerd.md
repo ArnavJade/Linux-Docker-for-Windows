@@ -62,7 +62,7 @@ In Git Bash put `MSYS_NO_PATHCONV=1` before it.
 - `cargo test -p containerd-shim`: protocols, spec mapping, the snapshotter through its pipe.
 - `cargo test -p containerd-shim -- --ignored` (needs `alpine:3.20` and `WINLINUX_EXE`): the test plays containerd
   against the real programs.
-- Workflow `containerd`: `scripts/containerd-test.sh` with the real containerd 2.0.7 and 2.4.3 on Windows. containerd is not
+- Workflow `containerd`: `scripts/ci/containerd-test.sh` with the real containerd 2.0.7 and 2.4.3 on Windows. containerd is not
   installed on the development machine.
 
 ## Design

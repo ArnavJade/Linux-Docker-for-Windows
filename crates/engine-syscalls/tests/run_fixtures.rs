@@ -1,4 +1,4 @@
-//! Runs the Linux fixtures (tests/fixtures, built by scripts/build-fixtures.ps1) on a
+//! Runs the Linux fixtures (tests/fixtures, built by scripts/dev/build-fixtures.ps1) on a
 //! scratch overlay with a tiny seeded rootfs. Fixtures missing => test fails with a hint.
 use engine_syscalls::Process;
 use engine_vfs::inode::Inode;
@@ -11,7 +11,7 @@ fn fixture(name: &str) -> Vec<u8> {
         .join("../../target/fixtures")
         .join(name);
     std::fs::read(&p)
-        .unwrap_or_else(|e| panic!("{}: {e} (run scripts/build-fixtures.ps1)", p.display()))
+        .unwrap_or_else(|e| panic!("{}: {e} (run scripts/dev/build-fixtures.ps1)", p.display()))
 }
 
 fn rootfs(tag: &str) -> (Overlay, PathBuf) {

@@ -1,10 +1,10 @@
 # `ctr run` with an unmodified containerd on Windows: our shim, snapshotter and differ
-# (docs/S5-containerd.md). The oldest containerd we support and the newest one.
+# (docs/containerd.md). The oldest containerd we support and the newest one.
 name: containerd
 on:
   push:
     branches: [main, "claude/**", wip/containerd]
-    paths: ["crates/**", "Cargo.lock", "scripts/containerd-test.sh", ".github/workflows/containerd.yml"]
+    paths: ["crates/**", "Cargo.lock", "scripts/ci/containerd-test.sh", ".github/workflows/containerd.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -41,4 +41,4 @@ jobs:
           echo "${{ matrix.sha256 }}  containerd.tar.gz" | sha256sum -c
           mkdir -p containerd && tar -xzf containerd.tar.gz -C containerd
       - name: Test
-        run: bash scripts/containerd-test.sh containerd/bin target/release
+        run: bash scripts/ci/containerd-test.sh containerd/bin target/release

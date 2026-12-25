@@ -1,4 +1,4 @@
-# The Linux Test Project's syscall tests, for scripts/conformance.sh. Built in CI only.
+# The Linux Test Project's syscall tests, for scripts/ci/conformance.sh. Built in CI only.
 FROM ubuntu:24.04 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates git build-essential autoconf automake m4 pkgconf bison flex linux-libc-dev

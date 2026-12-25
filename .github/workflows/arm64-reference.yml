@@ -2,7 +2,7 @@
 name: arm64-reference
 on:
   push:
-    paths: ["tests/fixtures/**", "scripts/build-fixtures.ps1", ".github/workflows/arm64-reference.yml"]
+    paths: ["tests/fixtures/**", "scripts/dev/build-fixtures.ps1", ".github/workflows/arm64-reference.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
         shell: pwsh
         run: |
           rustup toolchain install stable --profile minimal --target aarch64-unknown-linux-musl
-          ./scripts/build-fixtures.ps1 -Arch aarch64
+          ./scripts/dev/build-fixtures.ps1 -Arch aarch64
       - name: Run on real Linux
         run: |
           fail=""

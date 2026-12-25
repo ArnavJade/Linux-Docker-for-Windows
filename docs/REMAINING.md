@@ -2,7 +2,7 @@
 
 For agents. Read only the section of your task; numbers match the `[n]` in `HANDOFF.md` §7.
 
-Cropped from `Native Linux Containers on Windows.md` ("the original", unchanged, still the full
+Cropped from `docs/archive/original-design.md` ("the original", unchanged, still the full
 source) to what is not built yet, with the corrections we learned while building. Longer designs are
 in the notes per area next to this file; each section names the part to read. Those notes were
 written before much of the work was done: check the code before you believe an "open" there.
@@ -251,7 +251,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - F3 capabilities: done but for CAP_NET_ADMIN's calls and a few others (table in note 2.3.3); every port is for everybody, as Docker sets it.
 - F5 registry: done (D130). Left: a partial blob is not kept for the next pull; push sends layers of the same registry again.
 
-**dockerd:** list in `docs/S5-docker-api.md`, "Shortcuts".
+**dockerd:** list in `docs/docker-api.md`, "Shortcuts".
 
 ## Sources
 

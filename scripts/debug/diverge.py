@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Where did a program first go another way than on Linux? (E3 in docs/FASTER.md)
+"""Where did a program first go another way than on Linux? (E3 in docs/archive/FASTER.md)
 
-    scripts/diverge.py LINUX OURS [-n N] [-v]
-    scripts/diverge.py --condense LINUX > FILE      what a comparison needs of it, some KB
-    scripts/diverge.py --files tests/record/*.gz    the files of /proc and /sys that they found
+    scripts/debug/diverge.py LINUX OURS [-n N] [-v]
+    scripts/debug/diverge.py --condense LINUX > FILE      what a comparison needs of it, some KB
+    scripts/debug/diverge.py --files tests/truth/images/*.gz    the files of /proc and /sys that they found
 
-LINUX: tests/record/NAME.gz of scripts/record.sh, or a trace (strace -f -X raw -y); OURS: another one, or the output of
+LINUX: tests/truth/images/NAME.gz of scripts/dev/record.sh, or a trace (strace -f -X raw -y); OURS: another one, or the output of
 `winlinux run --strace` (it may hold the program's own output, too). In the order of our run:
 1. calls with an outcome (success, or which error) that the same call never had on Linux. "The same" is
    its name, the paths in it, what kind of file it is about, and the option it asks for; not the thread,

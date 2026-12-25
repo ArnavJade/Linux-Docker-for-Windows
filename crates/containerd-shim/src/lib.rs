@@ -1,6 +1,6 @@
 //! What containerd needs to run Linux containers through winlinux.exe: the runtime shim
 //! `containerd-shim-winlinux-v1.exe` (shim, task, spec) and `winlinux-snapshotter.exe`
-//! (snapshots), with the protocols they speak (pb, ttrpc, grpc, pipe). docs/S5-containerd.md.
+//! (snapshots), with the protocols they speak (pb, ttrpc, grpc, pipe). docs/containerd.md.
 pub mod grpc;
 pub mod pb;
 pub mod pipe;

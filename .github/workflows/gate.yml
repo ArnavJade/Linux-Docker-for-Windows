@@ -1,11 +1,11 @@
-# scripts/init.ps1 -Stage 6 (what a developer's Windows machine did) and the unit tests, all steps
+# scripts/ci/init.ps1 -Stage 6 (what a developer's Windows machine did) and the unit tests, all steps
 # even when some fail; and proof from Windows' own audit log that nothing of ours opens lsass.exe,
 # as a virus scanner once suspected (D159). Results: annotations.
 name: gate
 on:
   push:
     branches: [main, "claude/**"]
-    paths: ["crates/**", "Cargo.lock", "tests/fixtures/**", "scripts/init.ps1", "scripts/gate-watch.ps1", ".github/workflows/gate.yml"]
+    paths: ["crates/**", "Cargo.lock", "tests/fixtures/**", "scripts/ci/init.ps1", "scripts/ci/gate-watch.ps1", ".github/workflows/gate.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -43,7 +43,7 @@ jobs:
         run: |
           # "[gate: REGEX]" in the message of the last commit: only the steps that match
           if ($env:MESSAGE -match '\[gate: ([^\]]+)\]') { $env:GATE_ONLY = $Matches[1] }
-          powershell -NoProfile -File scripts/init.ps1 -Stage 6 | Tee-Object gate.txt; exit $LASTEXITCODE
+          powershell -NoProfile -File scripts/ci/init.ps1 -Stage 6 | Tee-Object gate.txt; exit $LASTEXITCODE
       - name: Failures
         if: always() && steps.gate.outcome != 'success'
         shell: bash
@@ -88,7 +88,7 @@ jobs:
         shell: bash
         run: |
           old=old/winlinux.exe; [ -e $old ] || old=
-          bash scripts/bench.sh $old target/release/winlinux.exe 2> bench.err > bench.txt || true
+          bash scripts/ci/bench.sh $old target/release/winlinux.exe 2> bench.err > bench.txt || true
           echo "::notice title=microseconds::$(cat bench.txt <(tail -3 bench.err) | tr -d '\r' | awk '{printf "%s%%0A", $0}')"
       - name: Who opened lsass.exe
         if: always()
