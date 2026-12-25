@@ -2,8 +2,10 @@
 //! (proctab.rs) and read back; Windows schedules as it likes.
 //! shortcut: per process, not per thread.
 use crate::guest::{read_val, write, write_val};
-use crate::{Process, R};
+use crate::sys::ok;
+use crate::{Flow, Process, R};
 use engine_abi::errno::*;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
 const CAP_SYS_ADMIN: u32 = crate::perm::CAP_SYS_ADMIN;
@@ -249,4 +251,19 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<u64> {
         }
         _ => return Err(ENOSYS),
     })
+}
+
+pub(crate) fn sys_sched_yield() -> R<Flow> {
+    std::thread::yield_now();
+    ok(0)
+}
+
+pub(crate) fn sys_getcpu(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    for (at, v) in [(a[0], crate::sched::cpu(p)), (a[1], 0)] {
+        if at != 0 {
+            write_val(m, at, &v)?;
+        }
+    }
+    ok(0)
 }

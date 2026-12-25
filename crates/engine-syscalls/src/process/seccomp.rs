@@ -9,7 +9,7 @@
 //!
 //! The container's own profile is Docker's default one (`profile`), or a custom one
 //! (`seccomp_profile.rs`), which counts as one more filter.
-use crate::guest::read_val;
+use crate::guest::{read_val, write};
 use crate::seccomp_profile::Profile;
 use crate::sys::ok;
 use crate::{Flow, Process, R};
@@ -392,6 +392,24 @@ pub(crate) fn seccomp_strict(p: &Process) -> R<Flow> {
     crate::seccomp::strict()?;
     crate::proctab::update(p);
     ok(0)
+}
+
+/// seccomp(op, flags, args): strict, filter, GET_ACTION_AVAIL, GET_NOTIF_SIZES
+pub(crate) fn sys_seccomp(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    match a[0] {
+        0 if a[1] != 0 || a[2] != 0 => Err(EINVAL),
+        0 => seccomp_strict(p),
+        1 => seccomp_filter(p, a[1], a[2]),
+        2 if a[1] != 0 => Err(EINVAL),
+        2 => crate::seccomp::action_avail(read_val::<u32>(m, a[2])?).map(|_| Flow::Ret(0)),
+        3 if a[1] != 0 => Err(EINVAL),
+        3 => {
+            write(m, a[2], &[80, 0, 24, 0, 64, 0])?; // seccomp_notif / _resp / data sizes
+            ok(0)
+        }
+        _ => Err(EINVAL),
+    }
 }
 
 #[cfg(test)]

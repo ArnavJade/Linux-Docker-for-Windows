@@ -2,18 +2,14 @@
 //! lines is a function `sys_NAME` in the file of its area.
 use crate::attr::{UTIME_OMIT, no_owner};
 use crate::clock::read_ts;
-use crate::clone::{clone_thread, clone3};
+use crate::clone::clone3;
 use crate::futex_call::{futex, futex_waitv};
-use crate::guest::{cstr, fill, read_val, write, write_val};
+use crate::guest::{fill, read_val, write, write_val};
 use crate::perm::{MAY_EXEC, MAY_WRITE};
 use crate::poll::{leave_rest, wait_ready};
-use crate::procctl::watch_parent_death;
 use crate::rlimit::prlimit;
-use crate::seccomp::{seccomp_filter, seccomp_strict};
 use crate::vfs::{FileKind, OpenFile, Target, getrandom, join, stat_to_statx};
-use crate::{
-    CAP_LAST, CAP_SETPCAP, Flow, Process, R, SEC_KEEP_CAPS, SEC_NO_AMBIENT_RAISE, guest, memory,
-};
+use crate::{Flow, Process, R, memory};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_abi::{Sysinfo, Timespec, Timeval, Utsname};
@@ -375,10 +371,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             restore_mask(old, &r);
             r
         }
-        24 => {
-            std::thread::yield_now();
-            ok(0)
-        }
+        24 => crate::sched::sys_sched_yield(),
         25 => memory::mremap(p, a),
         216 => memory::remap_file_pages(p, a),
         26 => memory::msync(p, a[0], a[1], a[2]),
@@ -425,175 +418,22 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         41..=55 | 288 | 299 | 307 => crate::net::call(p, nr, a),
         275 | 276 | 326 => crate::splice::call(p, nr, a),
         278 => crate::files::vmsplice(p, a),
-        56 => {
-            use crate::fork::CLONE_PIDFD;
-            if a[0] & crate::fork::CLONE_THREAD != 0 {
-                if a[0] & CLONE_PIDFD != 0 {
-                    return Err(EINVAL);
-                }
-                return ok(clone_thread(p, ctx, a)?);
-            }
-            crate::fork::check_flags(p, a[0], a[4])?;
-            // CLONE_PIDFD: the pidfd goes to *parent_tid, which CLONE_PARENT_SETTID excludes.
-            let (ptid, pidfd) = if a[0] & CLONE_PIDFD != 0 {
-                if a[0] & crate::fork::CLONE_PARENT_SETTID != 0 {
-                    return Err(EINVAL);
-                }
-                (0, a[2])
-            } else {
-                (a[2], 0)
-            };
-            ok(crate::fork::fork(
-                p, ctx, a[0], a[1], ptid, a[3], a[4], pidfd,
-            )?)
-        }
+        56 => crate::clone::sys_clone(p, ctx, a),
         57 => ok(crate::fork::fork(p, ctx, 17, 0, 0, 0, 0, 0)?),
-        58 => ok(crate::fork::fork(
-            p,
-            ctx,
-            crate::fork::CLONE_VFORK | 17,
-            0,
-            0,
-            0,
-            0,
-            0,
-        )?),
+        58 => crate::clone::sys_vfork(p, ctx),
         435 => clone3(p, ctx, a),
-        434 => {
-            // pidfd_open(pid, flags): PIDFD_NONBLOCK == O_NONBLOCK
-            if a[1] & !(O_NONBLOCK as u64) != 0 || a[0] as i32 <= 0 {
-                return Err(EINVAL);
-            }
-            let pf = crate::pidfd::PidFd::open(p, a[0] as u32)?;
-            let f = OpenFile::new(FileKind::PidFd(pf), O_RDWR | (a[1] as u32 & O_NONBLOCK));
-            ok(p.fds.lock().unwrap().insert(f, true)? as u64)
-        }
+        434 => crate::pidfd::sys_pidfd_open(p, a),
         424 => ok(crate::sigsend::pidfd_send_signal(
             p, a[0], a[1], a[2], a[3],
         )?),
-        // pidfd_getfd: the same open file description, as SCM_RIGHTS passes it
-        438 => {
-            let f = p.fd(a[0])?;
-            let FileKind::PidFd(q) = &f.kind else {
-                return Err(EBADF);
-            };
-            if a[2] != 0 {
-                return Err(EINVAL);
-            }
-            if q.exited() {
-                return Err(ESRCH);
-            }
-            let other = if q.pid == p.pid { 0 } else { q.pid };
-            let file = p.link_file((other, a[1] as i32)).map_err(|e| match e {
-                EACCES => EPERM,
-                e => e,
-            })?;
-            ok(p.fds.lock().unwrap().insert(file, true)?)
-        }
+        438 => crate::pidfd::sys_pidfd_getfd(p, a),
         22 | 293 => crate::ring::sys_pipe(p, nr, a),
-        59 | 322 => {
-            let (dirfd, pathp, argv, envp, flags) = if nr == 59 {
-                (AT_FDCWD, a[0], a[1], a[2], 0)
-            } else {
-                (a[0] as i32, a[1], a[2], a[3], a[4] as u32)
-            };
-            if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
-                return Err(EINVAL);
-            }
-            let path = p.path_arg(pathp)?;
-            let argv = guest::str_array(m, argv)?;
-            let envp = guest::str_array(m, envp)?;
-            Ok(Flow::Exec(p.execveat(dirfd, &path, argv, envp, flags)?))
-        }
+        59 | 322 => crate::clone::sys_execve(p, nr, a),
         60 => Ok(Flow::ThreadExit((a[0] & 0xff) as i32)),
         231 => Ok(Flow::Exit((a[0] & 0xff) as i32)),
         101 => crate::ptrace::call(p, a),
-        61 => {
-            // WNOHANG|WUNTRACED|WCONTINUED|__WNOTHREAD|__WALL|__WCLONE
-            if a[2] as u32 & !0xe000_000b != 0 {
-                return Err(EINVAL);
-            }
-            use crate::fork::Sel;
-            let sel = match a[0] as i32 {
-                i32::MIN => return Err(ESRCH),
-                -1 => Sel::Any,
-                0 => Sel::Pgrp(crate::proctab::my_ids(p).0),
-                n if n < 0 => Sel::Pgrp(n.unsigned_abs()),
-                n => Sel::Pid(n as u32),
-            };
-            // the __W* options are the sign bit and its neighbours of an int
-            let opts = a[2] as u32 as u64 & !1;
-            let (pid, status) = crate::fork::wait(p, sel, a[2] & 1 != 0, false, true, opts)?;
-            if a[1] != 0 && pid != 0 {
-                write_val(m, a[1], &status)?;
-            }
-            if a[3] != 0 {
-                let ru = if pid != 0 {
-                    crate::rusage::last_reaped()
-                } else {
-                    [0; 18]
-                };
-                write_val(m, a[3], &ru)?;
-            }
-            ok(pid)
-        }
-        247 => {
-            // waitid(idtype, id, infop, options); options: WNOHANG|WSTOPPED|WEXITED|
-            // WCONTINUED|WNOWAIT|__W*; at least one of WEXITED|WSTOPPED|WCONTINUED.
-            let o = a[3] as u32 as u64;
-            if o & !0xe100_000f != 0 || o & 0xe == 0 {
-                return Err(EINVAL);
-            }
-            use crate::fork::Sel;
-            let id = a[1] as i32;
-            let sel = match a[0] {
-                0 => Sel::Any,
-                1 if id > 0 => Sel::Pid(id as u32),
-                2 if id == 0 => Sel::Pgrp(crate::proctab::my_ids(p).0),
-                2 if id > 0 => Sel::Pgrp(id as u32),
-                3 => match &p.fd(a[1])?.kind {
-                    FileKind::PidFd(pf) => Sel::Pid(pf.pid),
-                    _ => return Err(EBADF),
-                },
-                _ => return Err(EINVAL),
-            };
-            // A nonblocking pidfd never blocks: EAGAIN (Linux 5.4+) unless WNOHANG was given.
-            let pidfd_nb = a[0] == 3 && p.fd(a[1])?.nonblock();
-            let (cpid, status) = crate::fork::wait(
-                p,
-                sel,
-                o & 1 != 0 || pidfd_nb,
-                o & 0x100_0000 != 0,
-                o & 4 != 0,
-                o & 0xe000_000a,
-            )?;
-            if cpid == 0 && pidfd_nb && o & 1 == 0 {
-                return Err(EAGAIN);
-            }
-            if a[2] != 0 {
-                let mut si = [0u8; 128];
-                if cpid != 0 {
-                    let (code, st) = if status == 0xffff {
-                        (6i32, 18) // CLD_CONTINUED by SIGCONT
-                    } else if status & 0xff == 0x7f && crate::ptrace::is_tracee(cpid) {
-                        (4, status >> 8) // CLD_TRAPPED
-                    } else if status & 0xff == 0x7f {
-                        (5, (status >> 8) & 0xff) // CLD_STOPPED
-                    } else {
-                        crate::fork::chld_code(status)
-                    };
-                    si[0..4].copy_from_slice(&17i32.to_le_bytes());
-                    si[8..12].copy_from_slice(&code.to_le_bytes());
-                    si[16..20].copy_from_slice(&cpid.to_le_bytes());
-                    si[24..28].copy_from_slice(&st.to_le_bytes());
-                }
-                write(m, a[2], &si)?;
-            }
-            if a[4] != 0 && cpid != 0 {
-                write_val(m, a[4], &crate::rusage::last_reaped())?;
-            }
-            ok(0)
-        }
+        61 => crate::wait::sys_wait4(p, a),
+        247 => crate::wait::sys_waitid(p, a),
         62 => ok(crate::sigsend::kill(p, a[0] as i32, a[1])?),
         200 => ok(crate::sigsend::tkill(p, None, a[0] as i32, a[1])?),
         234 => crate::sigsend::sys_tgkill(p, a),
@@ -1012,11 +852,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         159 | 305 => crate::clock::sys_adjtimex(p, nr, a),
         97 => prlimit(p, 0, a[0], 0, a[1]),
         160 => prlimit(p, 0, a[0], a[1], 0),
-        98 => {
-            let r = crate::rusage::rusage(a[0] as i32).ok_or(EINVAL)?;
-            write_val(m, a[1], &r)?;
-            ok(0)
-        }
+        98 => crate::rusage::sys_getrusage(p, a),
         99 => {
             // same source as /proc/meminfo and /proc/uptime
             let (total, _, free, swap, swap_free) = crate::vfs::host_mem();
@@ -1038,146 +874,25 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             write_val(m, a[0], &si)?;
             ok(0)
         }
-        100 => {
-            let (tms, ticks) = crate::rusage::times();
-            if a[0] != 0 {
-                write_val(m, a[0], &tms)?;
-            }
-            ok(ticks)
-        }
+        100 => crate::rusage::sys_times(p, a),
         110 => ok(crate::proctab::ppid(p)),
         102 => ok(p.cred.lock().unwrap().uid[0]),
         107 => ok(p.cred.lock().unwrap().uid[1]),
         104 => ok(p.cred.lock().unwrap().gid[0]),
         108 => ok(p.cred.lock().unwrap().gid[1]),
-        105 | 106 => {
-            // setuid/setgid: privileged sets all three, otherwise only the effective id
-            let mut c = p.cred.lock().unwrap();
-            let v = a[0] as u32;
-            if v == u32::MAX {
-                return Err(EINVAL);
-            }
-            let new = if c.may_set(nr == 106) {
-                [v; 3]
-            } else {
-                [u32::MAX, v, u32::MAX]
-            };
-            c.set(nr == 106, new)?;
-            drop(c);
-            crate::proctab::update(p);
-            ok(0)
-        }
-        113 | 114 => {
-            // setreuid/setregid: saved id follows the new effective id when real changes
-            let mut c = p.cred.lock().unwrap();
-            c.set_re(nr == 114, a[0] as u32, a[1] as u32)?;
-            drop(c);
-            crate::proctab::update(p);
-            ok(0)
-        }
-        117 | 119 => {
-            let new = [a[0] as u32, a[1] as u32, a[2] as u32];
-            p.cred.lock().unwrap().set(nr == 119, new)?;
-            crate::proctab::update(p);
-            ok(0)
-        }
-        116 => {
-            let mut c = p.cred.lock().unwrap();
-            if !c.may_set(true) {
-                return Err(EPERM);
-            }
-            if a[0] > 65536 {
-                return Err(EINVAL);
-            }
-            c.groups = (0..a[0])
-                .map(|i| read_val::<u32>(m, a[1] + i * 4))
-                .collect::<R<_>>()?;
-            ok(0)
-        }
-        115 => {
-            if (a[0] as i32) < 0 {
-                return Err(EINVAL);
-            }
-            let c = p.cred.lock().unwrap();
-            let n = c.groups.len() as u64;
-            if a[0] != 0 {
-                if a[0] < n {
-                    return Err(EINVAL);
-                }
-                for (i, g) in c.groups.iter().enumerate() {
-                    write_val(m, a[1] + i as u64 * 4, g)?;
-                }
-            }
-            ok(n)
-        }
+        105 | 106 => crate::cred::sys_setuid(p, nr, a),
+        113 | 114 => crate::cred::sys_setreuid(p, nr, a),
+        117 | 119 => crate::cred::sys_setresuid(p, nr, a),
+        116 => crate::cred::sys_setgroups(p, a),
+        115 => crate::cred::sys_getgroups(p, a),
         122 | 123 => ok(p.cred.lock().unwrap().set_fs(nr == 123, a[0] as u32)),
-        109 => {
-            // setpgid(pid, pgid): self or a child, not a session leader.
-            let pid = if a[0] == 0 { p.pid } else { a[0] as u32 };
-            let pgid = if a[1] == 0 { pid } else { a[1] as u32 };
-            if (a[1] as i32) < 0 {
-                return Err(EINVAL);
-            }
-            let t = crate::proctab::get(pid).ok_or(ESRCH)?;
-            let (_, my_sid) = crate::proctab::my_ids(p);
-            if pid != p.pid && t.ppid != p.pid {
-                return Err(ESRCH);
-            }
-            if pid != p.pid && t.state & crate::proctab::EXECED != 0 {
-                return Err(EACCES);
-            }
-            if t.sid == pid || t.sid != my_sid {
-                return Err(EPERM);
-            }
-            if pgid != pid
-                && !crate::proctab::list()
-                    .iter()
-                    .any(|i| i.pgid == pgid && i.sid == my_sid)
-            {
-                return Err(EPERM);
-            }
-            crate::proctab::set_pgid(pid, pgid);
-            ok(0)
-        }
+        109 => crate::session::sys_setpgid(p, a),
         111 => ok(crate::proctab::my_ids(p).0), // getpgrp
-        112 => {
-            // setsid: EPERM for a group leader
-            if crate::proctab::my_ids(p).0 == p.pid {
-                return Err(EPERM);
-            }
-            crate::proctab::set_sid(p);
-            ok(p.pid)
-        }
-        121 | 124 => {
-            // getpgid / getsid
-            let i = if a[0] == 0 || a[0] as u32 == p.pid {
-                crate::proctab::my_ids(p)
-            } else {
-                crate::proctab::get(a[0] as u32)
-                    .map(|i| (i.pgid, i.sid))
-                    .ok_or(ESRCH)?
-            };
-            ok(if nr == 121 { i.0 } else { i.1 })
-        }
-        118 | 120 => {
-            let c = p.cred.lock().unwrap();
-            let ids = if nr == 118 { c.uid } else { c.gid };
-            for (&at, v) in a[..3].iter().zip(ids) {
-                write_val(m, at, &v)?;
-            }
-            ok(0)
-        }
+        112 => crate::session::sys_setsid(p),
+        121 | 124 => crate::session::sys_getpgid(p, nr, a),
+        118 | 120 => crate::cred::sys_getresuid(p, nr, a),
         131 => crate::sigcalls::sys_sigaltstack(p, ctx, a),
-        // personality: kept and handed on. shortcut: only STICKY_TIMEOUTS changes anything
-        135 => {
-            let new = a[0] as u32;
-            let old = &p.attrs.persona;
-            ok(if new == !0 {
-                old.load(SeqCst)
-            } else {
-                old.swap(new, SeqCst)
-            })
-        }
+        135 => crate::procctl::sys_personality(p, a),
         137 | 138 => {
             const TMPFS: i64 = 0x0102_1994;
             let of_path = |path: &[u8]| match path {
@@ -1232,183 +947,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         140..=148 | 203 | 204 | 251 | 252 | 314 | 315 => ok(crate::sched::call(p, nr, a)?),
-        272 => {
-            use crate::fork::*;
-            const ALONE: u64 = CLONE_THREAD | CLONE_SIGHAND | CLONE_VM;
-            const APART: u64 = CLONE_FS | 0x400 | 0x40000; // FILES, SYSVSEM
-            if a[0] & !(ALONE | APART | NAMESPACES) != 0 {
-                return Err(EINVAL);
-            }
-            let threads = p.threads.load(SeqCst) > 1;
-            if a[0] & ALONE != 0 && threads {
-                return Err(EINVAL);
-            }
-            // shortcut: a thread cannot leave the file table or directory of the others
-            if a[0] & NAMESPACES != 0 || a[0] & APART != 0 && threads {
-                return Err(EPERM);
-            }
-            ok(0)
-        }
-        157 => match a[0] {
-            // PR_SET_NAME names the calling thread; the process comm (ps, pidof,
-            // /proc/<pid>/comm) is the main thread's (B-G18).
-            15 => {
-                let name: Vec<u8> = cstr(m, a[1], 16)?.into_iter().take(15).collect();
-                p.set_comm(crate::current_tid(), &name);
-                ok(0)
-            }
-            16 => {
-                let mut c = p.comm_of(crate::current_tid());
-                c.resize(16, 0);
-                write(m, a[1], &c)?;
-                ok(0)
-            }
-            1 => {
-                if a[1] > 64 {
-                    return Err(EINVAL);
-                }
-                let old = p.pdeathsig.swap(a[1] as u32, Ordering::SeqCst);
-                if old == 0 && a[1] != 0 {
-                    watch_parent_death(p);
-                }
-                ok(0)
-            }
-            2 => {
-                write_val(m, a[1], &(p.pdeathsig.load(Ordering::SeqCst) as i32))?;
-                ok(0)
-            }
-            4 if a[1] <= 1 => {
-                p.attrs.dumpable.store(a[1] == 1, Ordering::SeqCst);
-                ok(0)
-            }
-            35 if a[3..5] == [0; 2] => Err(EPERM), // SET_MM takes CAP_SYS_RESOURCE
-            36 => {
-                crate::proctab::set_state(crate::proctab::SUBREAPER, a[1] != 0);
-                ok(0)
-            }
-            37 => {
-                let on = crate::proctab::get(p.pid)
-                    .is_some_and(|i| i.state & crate::proctab::SUBREAPER != 0);
-                write_val(m, a[1], &(on as i32))?;
-                ok(0)
-            }
-            3 => ok(p.attrs.dumpable.load(Ordering::SeqCst)),
-            7 => ok((p.cred.lock().unwrap().caps.sec & SEC_KEEP_CAPS != 0) as u64),
-            8 if a[1] <= 1 => {
-                let k = &mut p.cred.lock().unwrap().caps;
-                if k.sec & SEC_KEEP_CAPS << 1 != 0 {
-                    return Err(EPERM); // locked
-                }
-                k.sec = k.sec & !SEC_KEEP_CAPS | (a[1] as u32 * SEC_KEEP_CAPS);
-                ok(0)
-            }
-            23 if a[1] <= CAP_LAST => ok((p.cred.lock().unwrap().caps.bnd >> a[1]) & 1),
-            24 if a[1] <= CAP_LAST => {
-                let k = &mut p.cred.lock().unwrap().caps;
-                if k.eff & CAP_SETPCAP == 0 {
-                    return Err(EPERM);
-                }
-                k.bnd &= !(1 << a[1]);
-                ok(0)
-            }
-            38 if a[1] == 1 && a[2..5] == [0; 3] => {
-                p.cred.lock().unwrap().caps.nnp = true; // one-way, kept over fork/exec
-                crate::proctab::update(p);
-                ok(0)
-            }
-            39 if a[1..5] == [0; 4] => ok(p.cred.lock().unwrap().caps.nnp as u64),
-            21 => ok(crate::seccomp::mode() as u64),
-            22 => match a[1] {
-                1 => seccomp_strict(p),
-                2 => seccomp_filter(p, 0, a[2]),
-                _ => Err(EINVAL),
-            },
-            // GET/SET_SECUREBITS: bits are followed by their locks, which stay
-            27 => ok(p.cred.lock().unwrap().caps.sec as u64),
-            28 => {
-                const LOCKS: u32 = 0xaa;
-                let k = &mut p.cred.lock().unwrap().caps;
-                let new = a[1] as u32;
-                if k.eff & CAP_SETPCAP == 0
-                    || a[1] > 0xff
-                    || (k.sec & LOCKS) >> 1 & (k.sec ^ new) != 0
-                    || k.sec & LOCKS & !new != 0
-                {
-                    return Err(EPERM);
-                }
-                k.sec = new;
-                ok(0)
-            }
-            // SET, GET_TIMERSLACK (ns; 0 = the default). shortcut: kept, not used, and per
-            // process
-            29 => {
-                let [now, default] = &p.attrs.slack;
-                let v = if a[1] == 0 {
-                    default.load(SeqCst)
-                } else {
-                    a[1]
-                };
-                now.store(v, SeqCst);
-                ok(0)
-            }
-            30 => ok(p.attrs.slack[0].load(SeqCst)),
-            // GET, SET_TSC: rdtsc always works (only the kernel can forbid it: CR4.TSD)
-            25 => {
-                write_val(m, a[1], &1u32)?;
-                ok(0)
-            }
-            26 if a[1] == 1 => ok(0),
-            // MCE_KILL to the default, MCE_KILL_GET, SET and GET_THP_DISABLE
-            33 if a[1..5] == [0; 4] => ok(0),
-            34 if a[1..5] == [0; 4] => ok(2),
-            41 if a[2..5] == [0; 3] => {
-                p.attrs.no_thp.store(a[1] != 0, SeqCst);
-                ok(0)
-            }
-            42 if a[1..5] == [0; 4] => ok(p.attrs.no_thp.load(SeqCst) as u64),
-            // PR_CAP_AMBIENT: IS_SET, RAISE, LOWER, CLEAR_ALL
-            47 => {
-                let k = &mut p.cred.lock().unwrap().caps;
-                let one = 1u64.checked_shl(a[2] as u32).unwrap_or(0);
-                match a[1] {
-                    1..=3 if a[2] > CAP_LAST || a[3] != 0 || a[4] != 0 => return Err(EINVAL),
-                    4 if a[2..5] != [0; 3] => return Err(EINVAL),
-                    1 => return ok((k.amb & one != 0) as u64),
-                    2 if k.perm & k.inh & one == 0 || k.sec & SEC_NO_AMBIENT_RAISE != 0 => {
-                        return Err(EPERM);
-                    }
-                    2 => k.amb |= one,
-                    3 => k.amb &= !one,
-                    4 => k.amb = 0,
-                    _ => return Err(EINVAL),
-                }
-                ok(0)
-            }
-            _ => Err(EINVAL),
-        },
-        158 => match a[0] {
-            // not in the lower half: no address of a program
-            ARCH_SET_FS | ARCH_SET_GS if a[1] >= (1 << 47) - 4096 => Err(EPERM),
-            ARCH_SET_FS => {
-                ctx.regs.fs_base = a[1];
-                ok(0)
-            }
-            ARCH_SET_GS => {
-                ctx.regs.gs_base = a[1];
-                ok(0)
-            }
-            ARCH_GET_FS => {
-                write_val(m, a[1], &ctx.regs.fs_base)?;
-                ok(0)
-            }
-            ARCH_GET_GS => {
-                write_val(m, a[1], &ctx.regs.gs_base)?;
-                ok(0)
-            }
-            0x1011 => ok(1),       // ARCH_GET_CPUID: cpuid works
-            0x1012 => Err(ENODEV), // ARCH_SET_CPUID: and cannot be made to fault
-            _ => Err(EINVAL),
-        },
+        272 => crate::clone::sys_unshare(p, a),
+        157 => crate::procctl::sys_prctl(p, a),
+        158 => crate::procctl::sys_arch_prctl(p, ctx, a),
         191..=193 => {
             let name = crate::xattr::name(m, a[1])?;
             let node = xattr_node(p, nr - 191, a[0])?.1;
@@ -1459,10 +1000,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         202 => futex(p, a),
         449 => futex_waitv(p, a),
         78 | 217 => p.getdents(a[0], a[1], a[2], nr == 78),
-        218 => {
-            crate::set_clear_tid(a[0]);
-            ok(crate::current_tid())
-        }
+        218 => crate::clone::sys_set_tid_address(a),
         228 => crate::clock::sys_clock_gettime(p, a),
         229 => crate::clock::sys_clock_getres(p, a),
         230 => crate::clock::sys_clock_nanosleep(p, a),
@@ -1644,91 +1182,15 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             i.rm(a[1] as i32)?;
             ok(0)
         }
-        125 | 126 => {
-            // capget/capset(hdr {version, pid}, data[n] {eff, perm, inh}).
-            let n = match read_val::<u32>(m, a[0])? {
-                0x1998_0330 => 1,
-                0x2007_1026 | 0x2008_0522 => 2,
-                _ => {
-                    write_val(m, a[0], &0x2008_0522u32)?; // preferred version
-                    // libcap probes with data == NULL: success after the write-back.
-                    return if nr == 125 && a[1] == 0 {
-                        ok(0)
-                    } else {
-                        Err(EINVAL)
-                    };
-                }
-            };
-            let pid = read_val::<i32>(m, a[0] + 4)?;
-            if pid < 0 {
-                return Err(EINVAL);
-            }
-            let me = pid == 0 || pid as u32 == p.pid;
-            if !me && (nr == 126 || crate::proctab::get(pid as u32).is_none()) {
-                return Err(if nr == 126 { EPERM } else { ESRCH });
-            }
-            if a[1] == 0 {
-                return ok(0);
-            }
-            let mut c = p.cred.lock().unwrap();
-            if nr == 125 {
-                // shortcut: another pid reports our own sets, until caps live in the proctab.
-                let k = c.caps;
-                for i in 0..n {
-                    let w = |v: u64| (v >> (32 * i)) as u32;
-                    write_val(m, a[1] + 12 * i, &[w(k.eff), w(k.perm), w(k.inh)])?;
-                }
-                return ok(0);
-            }
-            let mut new = [0u64; 3];
-            for i in 0..n {
-                let d = read_val::<[u32; 3]>(m, a[1] + 12 * i)?;
-                for (v, x) in new.iter_mut().zip(d) {
-                    *v |= (x as u64) << (32 * i);
-                }
-            }
-            let [eff, perm, inh] = new;
-            let k = &mut c.caps;
-            let setpcap = k.eff & CAP_SETPCAP != 0;
-            if perm & !k.perm != 0
-                || eff & !perm != 0
-                || (!setpcap && inh & !(k.inh | k.perm) != 0)
-                || inh & !(k.inh | k.bnd) != 0
-            {
-                return Err(EPERM);
-            }
-            (k.eff, k.perm, k.inh) = (eff, perm, inh);
-            k.amb &= perm & inh;
-            ok(0)
-        }
+        125 | 126 => crate::cred::sys_capget(p, nr, a),
         285 => crate::files::fallocate(p, a),
         451 => crate::files::cachestat(p, a),
         139 => crate::files::sysfs(p, a),
         136 => crate::files::ustat(p, a),
         153 => Err(EPERM), // vhangup: Docker grants no CAP_SYS_TTY_CONFIG
         302 => prlimit(p, a[0] as u32, a[1], a[2], a[3]),
-        309 => {
-            for (at, v) in [(a[0], crate::sched::cpu(p)), (a[1], 0)] {
-                if at != 0 {
-                    write_val(m, at, &v)?;
-                }
-            }
-            ok(0)
-        }
-        // seccomp(op, flags, args): strict, filter, GET_ACTION_AVAIL, GET_NOTIF_SIZES
-        317 => match a[0] {
-            0 if a[1] != 0 || a[2] != 0 => Err(EINVAL),
-            0 => seccomp_strict(p),
-            1 => seccomp_filter(p, a[1], a[2]),
-            2 if a[1] != 0 => Err(EINVAL),
-            2 => crate::seccomp::action_avail(read_val::<u32>(m, a[2])?).map(|_| Flow::Ret(0)),
-            3 if a[1] != 0 => Err(EINVAL),
-            3 => {
-                write(m, a[2], &[80, 0, 24, 0, 64, 0])?; // seccomp_notif / _resp / data sizes
-                ok(0)
-            }
-            _ => Err(EINVAL),
-        },
+        309 => crate::sched::sys_getcpu(p, a),
+        317 => crate::seccomp::sys_seccomp(p, a),
         // GRND_NONBLOCK 1, GRND_RANDOM 2, GRND_INSECURE 4
         318 if a[2] & !7 != 0 || a[2] & 6 == 6 => Err(EINVAL),
         318 => {
@@ -1739,33 +1201,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             })?)
         }
         436 => crate::files::close_range(p, a),
-        // setns: only a namespace of the kind named can be refused for its rights
-        308 => {
-            let types = [
-                (&b"time"[..], 0x80),
-                (b"mnt", 0x2_0000),
-                (b"cgroup", 0x200_0000),
-                (b"uts", 0x400_0000),
-                (b"ipc", 0x800_0000),
-                (b"user", 0x1000_0000),
-                (b"pid", 0x2000_0000),
-                (b"net", 0x4000_0000),
-            ];
-            let want = a[1] as u32;
-            let fits = match &p.fd(a[0])?.kind {
-                FileKind::PidFd(_) => want != 0 && want & !0x7e02_0080 == 0,
-                // an opened /proc/PID/ns/NAME has the path "NAME:[inode]"; nobody may enter
-                // the user namespace that they are in
-                FileKind::Mem { path, .. } => types.iter().any(|(n, ty)| {
-                    let rest = path.strip_prefix(*n);
-                    rest.is_some_and(|r| r.starts_with(b":["))
-                        && *n != b"user"
-                        && [0, *ty].contains(&want)
-                }),
-                _ => false,
-            };
-            Err(if fits { EPERM } else { EINVAL })
-        }
+        308 => crate::clone::sys_setns(p, a),
         227 => crate::clock::sys_clock_settime(p, a),
         // What takes a capability that Docker does not grant: syslog, acct, swapon/off, reboot,
         // set{host,domain}name, iopl, ioperm, modules, quotactl, kexec, perf,

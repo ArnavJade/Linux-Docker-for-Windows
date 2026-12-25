@@ -104,6 +104,8 @@ mod sched;
 pub mod seccomp;
 #[path = "process/seccomp_profile.rs"]
 pub mod seccomp_profile;
+#[path = "process/session.rs"]
+mod session;
 #[path = "memory/shm.rs"]
 pub mod shm;
 #[path = "signal/sigbox.rs"]
@@ -139,6 +141,8 @@ mod udp;
 pub mod unix;
 #[path = "fs/vfs.rs"]
 pub mod vfs;
+#[path = "process/wait.rs"]
+mod wait;
 pub mod waiter;
 #[path = "process/window.rs"]
 mod window;
