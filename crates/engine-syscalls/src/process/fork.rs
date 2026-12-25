@@ -246,7 +246,8 @@ fn encode_file<T: Write>(
                 o.u64(put_h(h))?;
             }
         }
-        FileKind::Netlink(_) => o.u64(99)?,
+        // shortcut: not inherited; when a child reads its parent's capture
+        FileKind::Netlink(_) | FileKind::Packet(_) => o.u64(99)?,
         FileKind::Mq(m) => {
             o.u64(16)?;
             o.u64(put_h(m.handle()))?;

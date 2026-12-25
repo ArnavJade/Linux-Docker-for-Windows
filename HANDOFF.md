@@ -11,7 +11,7 @@
 > | dockerd, containerd | `docs/docker-api.md`, `docs/containerd.md` |
 > | Original design (881 KB) | `docs/archive/original-design.md`: grep, never read it whole |
 >
-> **Under 120 lines.** Change it in place; decisions (next: D191), findings (next: F180) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
+> **Under 120 lines.** Change it in place; decisions (next: D191), findings (next: F185) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
 
 ## 1. Goal
 
@@ -84,10 +84,10 @@ Two builds with different layouts of the shared sections must not run in one con
 
 `[n]`: section of `docs/REMAINING.md`. The full lists as of 2026-12-25 are at the end of the archive.
 
-- **Images that fail:** `tests/status.tsv`. Known not to run: `tcpdump` (AF_PACKET), `crac` (F166, D184 to D186). SQL Server answers a query; CLR, Agent and load were not tried.
+- **Images that fail:** `tests/status.tsv`. Known not to run on 2026-12-25: `tcpdump` (F183), `crac` (F182), `rspamd` (F180): batch 1 of step 6. SQL Server answers a query; CLR, Agent and load were not tried.
 - **Where hard failures come from:** the bytes of a `syscall` in data (F134, F161, F164). An unexplained crash, or a call that returns 0xC0000005: look at `plan.rs`, `judge.rs`, `mem/jit.rs` first, and run `scripts/dev/corpus.sh IMAGE`.
   A program with addresses of its own: `ARENA_BASE`, `PROGRAMS`, `ensure_most` in `mem.rs` (D172).
-- **Open faults, found by reading:** F169 (a signal to a child that was just forked), F170 (TCP_LINGER2 after fork). `s3-redis-bgsave` waits a fixed 1.5 s for the disk, as `s3-postgres` did (F168).
+- **Open faults, found by reading:** F169 (a signal to a child that was just forked), F184 (a unix message read in part before a fork). `s3-redis-bgsave` waits a fixed 1.5 s for the disk, as `s3-postgres` did (F168).
 - **LTP, 15 left:** setns/clone of namespaces, ptrace08 to 10, epoll01, inotify09, timerfd_settime02 (hang), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02 [5].
 - **gVisor:** ports bound twice, `/proc`, ptrace and seccomp per thread, keys, packet sockets, multicast, tty jobs, aio's ring; ACLs (D163) and IP_RECVERR (D180) were built after its last run [5, 10].
 - **Security: do not run images you do not trust** (D120 to D123): a container reaches the host's loopback and LAN, can fill the disk without `--storage-opt size=`, can hold mutexes that all containers share, and can cross bridge networks (D127) [1].

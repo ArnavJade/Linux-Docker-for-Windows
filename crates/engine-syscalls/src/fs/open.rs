@@ -142,7 +142,10 @@ impl Process {
                 }
                 let socket = matches!(
                     f.kind,
-                    FileKind::Socket(_) | FileKind::Unix(_) | FileKind::Netlink(_)
+                    FileKind::Socket(_)
+                        | FileKind::Unix(_)
+                        | FileKind::Netlink(_)
+                        | FileKind::Packet(_)
                 );
                 if socket && flags & O_PATH == 0 {
                     return Err(ENXIO);

@@ -471,6 +471,7 @@ impl Drop for Unix {
         let (st, rx) = (self.st.get_mut().unwrap(), self.rx.get_mut().unwrap());
         if let (Some(h), Some(l)) = (&st.conn, &st.link)
             && Arc::strong_count(h) == 1
+            && last_handle(h.0)
         {
             let unread = rx.pending.is_some()
                 || rx.raw.is_some()
@@ -2258,8 +2259,9 @@ fn close_fds(msg: &[u8]) -> bool {
     !dups.is_empty()
 }
 
-/// No other handle, in any process, refers to the pipe end.
-fn last_handle(h: HANDLE) -> bool {
+/// No other handle, in any process, refers to the pipe end or socket; false if Windows does
+/// not say.
+pub(crate) fn last_handle(h: HANDLE) -> bool {
     #[link(name = "ntdll")]
     unsafe extern "system" {
         fn NtQueryObject(h: HANDLE, class: u32, info: *mut u32, len: u32, got: *mut u32) -> i32;
