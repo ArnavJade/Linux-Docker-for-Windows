@@ -1,8 +1,7 @@
-//! Syscall dispatcher (x86-64 numbers): what static/dynamic musl and glibc programs
-//! need to start, do file I/O, fork/exec/wait and use pipes. Threads (CLONE_THREAD),
-//! sockets, epoll and signal delivery are later tickets and return ENOSYS for now.
+//! Syscall dispatcher (x86-64 numbers): one `match` for all calls. What takes more than a few
+//! lines is a function `sys_NAME` in the file of its area.
 use crate::attr::{UTIME_OMIT, no_owner};
-use crate::clock::{SETTABLE, interruptible_sleep, now, read_ts, ts, wake_alarm};
+use crate::clock::read_ts;
 use crate::clone::{clone_thread, clone3};
 use crate::futex_call::{futex, futex_waitv};
 use crate::guest::{cstr, fill, read_val, slice_mut, write, write_val};
@@ -11,7 +10,6 @@ use crate::poll::{leave_rest, wait_ready};
 use crate::procctl::watch_parent_death;
 use crate::rlimit::prlimit;
 use crate::seccomp::{seccomp_filter, seccomp_strict};
-use crate::timer::{read_itimerspec, write_itimerspec, write_itimerval};
 use crate::vfs::{FileKind, OpenFile, Target, getrandom, join, stat_to_statx};
 use crate::{
     CAP_LAST, CAP_SETPCAP, Flow, Process, R, SEC_KEEP_CAPS, SEC_NO_AMBIENT_RAISE, guest, memory,
@@ -509,132 +507,19 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             }
             Err(EINTR)
         }
-        35 => {
-            let d = read_ts(p, a[0])?;
-            interruptible_sleep(p, d, a[1])
-        }
-        36 => {
-            let s = p.timers.get(-(a[0] as i32) - 1)?;
-            write_itimerval(p, a[1], s)
-        }
-        37 => {
-            let (left, _) = p.timers.set_itimer(
-                p,
-                0,
-                Duration::from_secs(a[0] as u32 as u64),
-                Duration::ZERO,
-            )?;
-            // Linux rounds the old value to the nearest second, but never to 0 if armed.
-            let secs = (left + Duration::from_millis(500)).as_secs();
-            ok(if secs == 0 && !left.is_zero() {
-                1
-            } else {
-                secs
-            })
-        }
-        38 => {
-            let tv: [Timeval; 2] = read_val(m, a[1])?;
-            let d = |t: Timeval| -> R<Duration> {
-                if t.tv_sec < 0 || !(0..1_000_000).contains(&t.tv_usec) {
-                    return Err(EINVAL);
-                }
-                Ok(Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000))
-            };
-            let old = p.timers.set_itimer(p, a[0] as u32, d(tv[1])?, d(tv[0])?)?;
-            if a[2] != 0 {
-                write_itimerval(p, a[2], old)?;
-            }
-            ok(0)
-        }
-        222 => {
-            // timer_create(clock, sigevent*, *id): SIGEV_SIGNAL 0, NONE 1, THREAD 2 (what
-            // is behind it is the C library's), THREAD_ID 4
-            match a[0] as u32 {
-                4..=6 => return Err(EOPNOTSUPP),
-                c => {
-                    _ = clock_time(p, c)?;
-                    wake_alarm(p, c)?;
-                }
-            }
-            let (sig, value, tid) = if a[1] == 0 {
-                (14, None, None)
-            } else {
-                let ev: [u64; 2] = read_val(m, a[1])?;
-                let (signo, notify) = (ev[1] as u32, (ev[1] >> 32) as u32);
-                let good = (1..=64).contains(&signo);
-                match notify {
-                    1 => (0, Some(ev[0]), None),
-                    0 | 2 if good => (signo, Some(ev[0]), None),
-                    4 if good => {
-                        let tid: u32 = read_val(m, a[1] + 16)?;
-                        if !p.gthreads.lock().unwrap().contains_key(&tid) {
-                            return Err(EINVAL);
-                        }
-                        (signo, Some(ev[0]), Some(tid))
-                    }
-                    _ => return Err(EINVAL),
-                }
-            };
-            let id = p.timers.create(a[0] as u32, sig, value, tid)?;
-            if let Err(e) = write_val(m, a[2], &id) {
-                _ = p.timers.delete(id);
-                return Err(e);
-            }
-            ok(0)
-        }
+        35 => crate::clock::sys_nanosleep(p, a),
+        36 => crate::timer::sys_getitimer(p, a),
+        37 => crate::timer::sys_alarm(p, a),
+        38 => crate::timer::sys_setitimer(p, a),
+        222 => crate::timer::sys_timer_create(p, a),
         // the interval timers have negative numbers in `Timers`
         223..=226 if (a[0] as i32) < 0 => Err(EINVAL),
-        223 => {
-            let (v, iv) = read_itimerspec(p, a[2])?;
-            let old = p.timers.settime(p, a[0] as i32, a[1] & 1 != 0, v, iv)?;
-            if a[3] != 0 {
-                write_itimerspec(p, a[3], old)?;
-            }
-            ok(0)
-        }
-        224 => {
-            let s = p.timers.get(a[0] as i32)?;
-            write_itimerspec(p, a[1], s)
-        }
+        223 => crate::timer::sys_timer_settime(p, a),
+        224 => crate::timer::sys_timer_gettime(p, a),
         225 => ok(p.timers.overrun(a[0] as i32)?),
-        226 => {
-            p.timers.delete(a[0] as i32)?;
-            ok(0)
-        }
-        283 => {
-            // timerfd_create(clock, flags): TFD_NONBLOCK/TFD_CLOEXEC = O_ flags
-            if !matches!(a[0] as u32, 0 | 1 | 7 | 8 | 9)
-                || a[1] as u32 & !(O_CLOEXEC | O_NONBLOCK) != 0
-            {
-                return Err(EINVAL);
-            }
-            wake_alarm(p, a[0] as u32)?;
-            let t = crate::timer::TimerFd::new(a[0] as u32);
-            let f = OpenFile::new(FileKind::TimerFd(t), O_RDWR | (a[1] as u32 & O_NONBLOCK));
-            ok(p.fds
-                .lock()
-                .unwrap()
-                .insert(f, a[1] as u32 & O_CLOEXEC != 0)?)
-        }
-        286 | 287 => {
-            let f = p.fd(a[0])?;
-            let FileKind::TimerFd(t) = &f.kind else {
-                return Err(EINVAL);
-            };
-            if nr == 287 {
-                return write_itimerspec(p, a[1], t.get());
-            }
-            if a[1] & !3 != 0 {
-                return Err(EINVAL);
-            }
-            let (v, iv) = read_itimerspec(p, a[2])?;
-            let old = t.set(a[1] & 1 != 0, v, iv);
-            f.edge(0); // threads that wait for it must take the new time
-            if a[3] != 0 {
-                write_itimerspec(p, a[3], old)?;
-            }
-            ok(0)
-        }
+        226 => crate::timer::sys_timer_delete(p, a),
+        283 => crate::timer::sys_timerfd_create(p, a),
+        286 | 287 => crate::timer::sys_timerfd(p, nr, a),
         282 | 289 => {
             // signalfd(fd, *mask, sizemask[, flags]); fd -1 creates, else updates
             let flags = if nr == 289 { a[3] as u32 } else { 0 };
@@ -1285,64 +1170,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             ok(0)
         }
         95 => ok(p.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed)),
-        96 => {
-            if a[0] != 0 {
-                let n = now();
-                write_val(
-                    m,
-                    a[0],
-                    &Timeval {
-                        tv_sec: n.as_secs() as i64,
-                        tv_usec: n.subsec_micros() as i64,
-                    },
-                )?;
-            }
-            if a[1] != 0 {
-                write_val(m, a[1], &[0u32; 2])?; // struct timezone: UTC
-            }
-            ok(0)
-        }
-        // settimeofday: Docker grants no CAP_SYS_TIME
-        164 => {
-            if a[0] != 0 {
-                let tv: Timeval = read_val(m, a[0])?;
-                if !(0..1_000_000).contains(&tv.tv_usec) || !SETTABLE.contains(&tv.tv_sec) {
-                    return Err(EINVAL);
-                }
-            }
-            if a[1] != 0 {
-                read_val::<[u32; 2]>(m, a[1])?;
-            }
-            Err(EPERM)
-        }
-        // adjtimex, clock_adjtime(CLOCK_REALTIME): only looking is allowed
-        159 | 305 => {
-            let at = if nr == 159 { a[0] } else { a[1] };
-            let modes: u32 = read_val(m, at)?;
-            if nr == 305 && a[0] != 0 {
-                return Err(if (a[0] as i32) < 0 || a[0] > 11 {
-                    EINVAL
-                } else {
-                    EOPNOTSUPP
-                });
-            }
-            const ADJTIME: u32 = 0x8000;
-            const READONLY: u32 = 0x2000;
-            if modes & ADJTIME != 0 && modes & 1 == 0 {
-                return Err(EINVAL);
-            }
-            if modes != 0 && modes & (ADJTIME | READONLY) != ADJTIME | READONLY {
-                return Err(EPERM);
-            }
-            let n = now();
-            // struct timex: status STA_UNSYNC, no offset, an unknown error, USER_HZ ticks
-            let mut t = [0u64; 26];
-            (t[0], t[3], t[4]) = (modes as u64, 16_000_000, 16_000_000);
-            (t[5], t[6], t[7], t[8]) = (0x40, 2, 1, 32_768_000);
-            (t[9], t[10], t[11]) = (n.as_secs(), n.subsec_micros() as u64, 10_000);
-            write_val(m, at, &t)?;
-            ok(5) // TIME_ERROR: not synchronised
-        }
+        96 => crate::clock::sys_gettimeofday(p, a),
+        164 => crate::clock::sys_settimeofday(p, a),
+        159 | 305 => crate::clock::sys_adjtimex(p, nr, a),
         97 => prlimit(p, 0, a[0], 0, a[1]),
         160 => prlimit(p, 0, a[0], a[1], 0),
         98 => {
@@ -1791,13 +1621,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         237..=239 => memory::mempolicy(p, nr, a),
         310 | 311 => crate::procself::vm_rw(p, a, nr == 311),
         188..=190 | 197..=199 => crate::xattr::change(p, nr, a),
-        201 => {
-            let t = now().as_secs();
-            if a[0] != 0 {
-                write_val(m, a[0], &t)?;
-            }
-            ok(t)
-        }
+        201 => crate::clock::sys_time(p, a),
         202 => futex(p, a),
         449 => futex_waitv(p, a),
         78 | 217 => p.getdents(a[0], a[1], a[2], nr == 78),
@@ -1805,46 +1629,9 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             crate::set_clear_tid(a[0]);
             ok(crate::current_tid())
         }
-        228 => {
-            write_val(m, a[1], &ts(clock_time(p, a[0] as u32)?))?;
-            ok(0)
-        }
-        229 => {
-            clock_time(p, a[0] as u32)?;
-            if a[1] != 0 {
-                write_val(
-                    m,
-                    a[1],
-                    &Timespec {
-                        tv_sec: 0,
-                        tv_nsec: 1,
-                    },
-                )?;
-            }
-            ok(0)
-        }
-        230 => {
-            match a[0] as i32 {
-                // no sleeping on _RAW, _COARSE and the thread's CPU time
-                3..=6 => return Err(EOPNOTSUPP),
-                c if c > 11 || c == 10 => return Err(EINVAL),
-                _ => {}
-            }
-            let d = read_ts(p, a[2])?;
-            wake_alarm(p, a[0] as u32)?;
-            let d = if a[1] & 1 != 0 {
-                // TIMER_ABSTIME
-                let base = if a[0] as u32 == CLOCK_REALTIME {
-                    now()
-                } else {
-                    crate::timer::mono()
-                };
-                d.saturating_sub(base)
-            } else {
-                d
-            };
-            interruptible_sleep(p, d, if a[1] & 1 != 0 { 0 } else { a[3] })
-        }
+        228 => crate::clock::sys_clock_gettime(p, a),
+        229 => crate::clock::sys_clock_getres(p, a),
+        230 => crate::clock::sys_clock_nanosleep(p, a),
         257 => p.openat(a[0], a[1], a[2] as u32, a[3] as u32, 0),
         437 => p.openat2(a[0], a[1], a[2], a[3]),
         262 => {
@@ -2164,16 +1951,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
             };
             Err(if fits { EPERM } else { EINVAL })
         }
-        // clock_settime: the clock and the time before the right to set it
-        227 => {
-            let id = a[0] as i32;
-            if id > 0 {
-                return Err(EINVAL);
-            }
-            let t: Timespec = read_val(m, a[1])?;
-            let fits = (0..1_000_000_000).contains(&t.tv_nsec) && SETTABLE.contains(&t.tv_sec);
-            Err(if fits || id < 0 { EPERM } else { EINVAL })
-        }
+        227 => crate::clock::sys_clock_settime(p, a),
         // What takes a capability that Docker does not grant: syslog, acct, swapon/off, reboot,
         // set{host,domain}name, iopl, ioperm, modules, quotactl, kexec, perf,
         // fanotify, bpf, userfaultfd, mounts, pivot_root (callers such as unshare(1)

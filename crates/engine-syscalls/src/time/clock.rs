@@ -2,14 +2,14 @@
 use crate::guest::{read_val, write_val};
 use crate::sys::ok;
 use crate::{Flow, Process, R};
-use engine_abi::Timespec;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
+use engine_abi::{Timespec, Timeval};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The seconds that the clock can be set to: what fits in nanoseconds, less 30 years.
-pub(crate) const SETTABLE: std::ops::Range<i64> =
-    0..i64::MAX / 1_000_000_000 - 30 * 365 * 24 * 3600;
+const SETTABLE: std::ops::Range<i64> = 0..i64::MAX / 1_000_000_000 - 30 * 365 * 24 * 3600;
 
 pub(crate) fn now() -> Duration {
     Duration::from_nanos(engine_cpu::vdso::realtime())
@@ -71,7 +71,7 @@ pub(crate) fn clock_time(p: &Process, id: u32) -> R<std::time::Duration> {
 }
 
 /// nanosleep that returns EINTR (writing the remaining time to `rem`) on a signal.
-pub(crate) fn interruptible_sleep(p: &Process, d: Duration, rem: u64) -> R<Flow> {
+fn interruptible_sleep(p: &Process, d: Duration, rem: u64) -> R<Flow> {
     let end = crate::signal::deadline(Some(d));
     loop {
         let now = std::time::Instant::now();
@@ -86,4 +86,139 @@ pub(crate) fn interruptible_sleep(p: &Process, d: Duration, rem: u64) -> R<Flow>
         }
         crate::waiter::sleep(&[], end);
     }
+}
+
+pub(crate) fn sys_nanosleep(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let d = read_ts(p, a[0])?;
+    interruptible_sleep(p, d, a[1])
+}
+
+pub(crate) fn sys_gettimeofday(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    if a[0] != 0 {
+        let n = now();
+        write_val(
+            m,
+            a[0],
+            &Timeval {
+                tv_sec: n.as_secs() as i64,
+                tv_usec: n.subsec_micros() as i64,
+            },
+        )?;
+    }
+    if a[1] != 0 {
+        write_val(m, a[1], &[0u32; 2])?; // struct timezone: UTC
+    }
+    ok(0)
+}
+
+/// settimeofday: Docker grants no CAP_SYS_TIME
+pub(crate) fn sys_settimeofday(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    if a[0] != 0 {
+        let tv: Timeval = read_val(m, a[0])?;
+        if !(0..1_000_000).contains(&tv.tv_usec) || !SETTABLE.contains(&tv.tv_sec) {
+            return Err(EINVAL);
+        }
+    }
+    if a[1] != 0 {
+        read_val::<[u32; 2]>(m, a[1])?;
+    }
+    Err(EPERM)
+}
+
+/// adjtimex, clock_adjtime(CLOCK_REALTIME): only looking is allowed
+pub(crate) fn sys_adjtimex(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let at = if nr == 159 { a[0] } else { a[1] };
+    let modes: u32 = read_val(m, at)?;
+    if nr == 305 && a[0] != 0 {
+        return Err(if (a[0] as i32) < 0 || a[0] > 11 {
+            EINVAL
+        } else {
+            EOPNOTSUPP
+        });
+    }
+    const ADJTIME: u32 = 0x8000;
+    const READONLY: u32 = 0x2000;
+    if modes & ADJTIME != 0 && modes & 1 == 0 {
+        return Err(EINVAL);
+    }
+    if modes != 0 && modes & (ADJTIME | READONLY) != ADJTIME | READONLY {
+        return Err(EPERM);
+    }
+    let n = now();
+    // struct timex: status STA_UNSYNC, no offset, an unknown error, USER_HZ ticks
+    let mut t = [0u64; 26];
+    (t[0], t[3], t[4]) = (modes as u64, 16_000_000, 16_000_000);
+    (t[5], t[6], t[7], t[8]) = (0x40, 2, 1, 32_768_000);
+    (t[9], t[10], t[11]) = (n.as_secs(), n.subsec_micros() as u64, 10_000);
+    write_val(m, at, &t)?;
+    ok(5) // TIME_ERROR: not synchronised
+}
+
+pub(crate) fn sys_time(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let t = now().as_secs();
+    if a[0] != 0 {
+        write_val(m, a[0], &t)?;
+    }
+    ok(t)
+}
+
+pub(crate) fn sys_clock_gettime(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    write_val(m, a[1], &ts(clock_time(p, a[0] as u32)?))?;
+    ok(0)
+}
+
+pub(crate) fn sys_clock_getres(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    clock_time(p, a[0] as u32)?;
+    if a[1] != 0 {
+        write_val(
+            m,
+            a[1],
+            &Timespec {
+                tv_sec: 0,
+                tv_nsec: 1,
+            },
+        )?;
+    }
+    ok(0)
+}
+
+pub(crate) fn sys_clock_nanosleep(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    match a[0] as i32 {
+        // no sleeping on _RAW, _COARSE and the thread's CPU time
+        3..=6 => return Err(EOPNOTSUPP),
+        c if c > 11 || c == 10 => return Err(EINVAL),
+        _ => {}
+    }
+    let d = read_ts(p, a[2])?;
+    wake_alarm(p, a[0] as u32)?;
+    let d = if a[1] & 1 != 0 {
+        // TIMER_ABSTIME
+        let base = if a[0] as u32 == CLOCK_REALTIME {
+            now()
+        } else {
+            crate::timer::mono()
+        };
+        d.saturating_sub(base)
+    } else {
+        d
+    };
+    interruptible_sleep(p, d, if a[1] & 1 != 0 { 0 } else { a[3] })
+}
+
+/// clock_settime: the clock and the time before the right to set it
+pub(crate) fn sys_clock_settime(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let id = a[0] as i32;
+    if id > 0 {
+        return Err(EINVAL);
+    }
+    let t: Timespec = read_val(m, a[1])?;
+    let fits = (0..1_000_000_000).contains(&t.tv_nsec) && SETTABLE.contains(&t.tv_sec);
+    Err(if fits || id < 0 { EPERM } else { EINVAL })
 }
