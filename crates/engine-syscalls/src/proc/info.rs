@@ -123,6 +123,7 @@ impl Process {
             FileKind::Unix(u) => format!("socket:[{}]", u.ino()).into_bytes(),
             FileKind::Socket(s) => format!("socket:[{}]", s.ino()).into_bytes(),
             FileKind::Netlink(n) => format!("socket:[{}]", n.ino).into_bytes(),
+            FileKind::Packet(k) => format!("socket:[{}]", k.sock.ino()).into_bytes(),
             FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
             FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
             FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),

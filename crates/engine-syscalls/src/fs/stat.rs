@@ -39,7 +39,10 @@ impl Process {
             FileKind::Pty(t) if t.master => virt_stat(&self.file_path(f), &VNode::Ptmx),
             FileKind::Pty(t) if t.ctty => virt_stat(&self.file_path(f), &VNode::Dev(Dev::Tty)),
             FileKind::Pty(t) => virt_stat(&self.file_path(f), &VNode::Pts(t.n)),
-            FileKind::Unix(_) | FileKind::Socket(_) | FileKind::Netlink(_) => {
+            FileKind::Unix(_)
+            | FileKind::Socket(_)
+            | FileKind::Netlink(_)
+            | FileKind::Packet(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = S_IFSOCK
                     | match &f.kind {
@@ -49,6 +52,7 @@ impl Process {
                 match &f.kind {
                     FileKind::Unix(u) => s.st_ino = u.ino(),
                     FileKind::Socket(k) => s.st_ino = k.ino(),
+                    FileKind::Packet(k) => s.st_ino = k.sock.ino(),
                     _ => {}
                 }
                 s
@@ -250,7 +254,10 @@ pub(crate) fn sys_statfs(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
                 ..
             } => of_node(node, comps),
             // SOCKFS_MAGIC
-            FileKind::Unix(_) | FileKind::Socket(_) | FileKind::Netlink(_) => (0x534F_434B, 0, 0),
+            FileKind::Unix(_)
+            | FileKind::Socket(_)
+            | FileKind::Netlink(_)
+            | FileKind::Packet(_) => (0x534F_434B, 0, 0),
             _ => virt(&p.file_path(&f)),
         }
     };

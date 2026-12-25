@@ -23,6 +23,8 @@ a_large_mapping_is_committed_when_touched
 acl::tests::list_and_mode_go_together
 acl::tests::only_complete_lists
 arm64::tests::numbers
+bpf::tests::refuses_what_linux_refuses
+bpf::tests::what_tcpdump_attaches
 bridge::tests::pools_avoid_the_hosts_networks
 copy_guest_survives_concurrent_unmap
 cpu::tests::entry_page_is_at_its_fixed_address
@@ -66,6 +68,7 @@ netlink::tests::adapters_survive_the_broker
 netlink::tests::getlink_dump_ends_with_done_and_has_lo
 netlink::tests::routes_lead_to_the_right_interface
 netlink::tests::unknown_request_gets_error
+packet::tests::a_ring_is_checked_like_linux
 peer::tests::nobody_else_opens_processes
 peer::tests::only_our_programs
 perm::tests::classes_and_caps
@@ -110,6 +113,9 @@ sparse::tests::next_data_or_hole
 supervise::tests::program_name_is_cut_off
 sweep_removes_only_dead_containers
 sysno::tests::table_is_aligned
+tap::tests::a_side_that_comes_later_joins_the_connection
+tap::tests::frames_have_right_lengths_and_checksums
+tap::tests::only_ipv4_counts
 timer::tests::expire_counts_missed_intervals
 timer::tests::timerfd_interval_and_disarm
 userland::tests::addresses_are_told_from_numbers

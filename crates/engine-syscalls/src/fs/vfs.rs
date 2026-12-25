@@ -94,6 +94,8 @@ pub enum FileKind {
     Socket(crate::net::Sock),
     /// AF_NETLINK (NETLINK_ROUTE) socket, synthesized (netlink.rs).
     Netlink(crate::netlink::Netlink),
+    /// AF_PACKET (packet.rs).
+    Packet(Box<crate::packet::Packet>),
     /// POSIX message queue (mqueue.rs).
     Mq(crate::mqueue::Mq),
     /// One end of a software pseudo-terminal (pty.rs).
@@ -329,6 +331,7 @@ impl OpenFile {
                 }
                 n.recv(buf, false)?.0
             }
+            FileKind::Packet(k) => k.read(self.nonblock(), buf)?,
             FileKind::EventFd(e) => {
                 if buf.len() < 8 {
                     return Err(EINVAL);
@@ -499,6 +502,7 @@ impl OpenFile {
             }
             FileKind::Epoll(_)
             | FileKind::Socket(_)
+            | FileKind::Packet(_)
             | FileKind::TimerFd(_)
             | FileKind::PidFd(_)
             | FileKind::Inotify(_)
