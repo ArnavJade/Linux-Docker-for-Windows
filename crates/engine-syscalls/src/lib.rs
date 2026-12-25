@@ -108,6 +108,8 @@ pub mod seccomp_profile;
 mod session;
 #[path = "memory/shm.rs"]
 pub mod shm;
+#[path = "net/shutdown.rs"]
+mod shutdown;
 #[path = "signal/sigbox.rs"]
 pub mod sigbox;
 #[path = "signal/sigcalls.rs"]
@@ -123,6 +125,8 @@ pub mod splice;
 mod stat;
 mod strace;
 pub mod sys;
+#[path = "proc/sysinfo.rs"]
+mod sysinfo;
 #[path = "ipc/sysvipc.rs"]
 pub mod sysvipc;
 #[path = "ipc/sysvshm.rs"]

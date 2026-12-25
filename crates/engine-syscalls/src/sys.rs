@@ -4,15 +4,15 @@ use crate::attr::{UTIME_OMIT, no_owner};
 use crate::clock::read_ts;
 use crate::clone::clone3;
 use crate::futex_call::{futex, futex_waitv};
-use crate::guest::{fill, read_val, write, write_val};
+use crate::guest::{read_val, write, write_val};
 use crate::perm::{MAY_EXEC, MAY_WRITE};
 use crate::poll::{leave_rest, wait_ready};
 use crate::rlimit::prlimit;
-use crate::vfs::{FileKind, OpenFile, Target, getrandom, join, stat_to_statx};
+use crate::vfs::{FileKind, OpenFile, Target, join, stat_to_statx};
 use crate::{Flow, Process, R, memory};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
-use engine_abi::{Sysinfo, Timespec, Timeval, Utsname};
+use engine_abi::{Timespec, Timeval};
 use engine_cpu::ThreadCtx;
 use engine_vfs::inode::{Data, Inode};
 use std::sync::Arc;
@@ -405,16 +405,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         39 => ok(p.pid),
         186 => ok(crate::current_tid()),
         40 => crate::files::sendfile(p, a),
-        48 => {
-            let f = p.fd(a[0])?;
-            let r = crate::net::call(p, nr, a)?;
-            if a[1] != 1 && matches!(f.kind, FileKind::Unix(_)) {
-                // SHUT_RD, SHUT_RDWR: readable (end of file) and EPOLLRDHUP from now on
-                f.rd_shut.store(true, Ordering::SeqCst);
-                f.edge(0);
-            }
-            Ok(r)
-        }
+        48 => crate::shutdown::sys_shutdown(p, nr, a),
         41..=55 | 288 | 299 | 307 => crate::net::call(p, nr, a),
         275 | 276 | 326 => crate::splice::call(p, nr, a),
         278 => crate::files::vmsplice(p, a),
@@ -439,29 +430,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         234 => crate::sigsend::sys_tgkill(p, a),
         129 => ok(crate::sigsend::queue(p, a[0] as i32, None, a[1], a[2])?),
         297 => crate::sigsend::sys_rt_tgsigqueueinfo(p, a),
-        63 => {
-            let mut u = Utsname {
-                sysname: [0; 65],
-                nodename: [0; 65],
-                release: [0; 65],
-                version: [0; 65],
-                machine: [0; 65],
-                domainname: [0; 65],
-            };
-            let node = crate::procfs::uts_name(&p.hostname);
-            for (dst, src) in [
-                (&mut u.sysname, &b"Linux"[..]),
-                (&mut u.nodename, &node[..node.len().min(64)]),
-                (&mut u.release, b"6.6.0-winlinux"),
-                (&mut u.version, b"#1 SMP PREEMPT_DYNAMIC winlinux"),
-                (&mut u.machine, crate::arm64::machine()),
-                (&mut u.domainname, b"(none)"),
-            ] {
-                dst[..src.len()].copy_from_slice(src);
-            }
-            write_val(m, a[0], &u)?;
-            ok(0)
-        }
+        63 => crate::sysinfo::sys_uname(p, a),
         72 => {
             let r = p.fcntl(a[0], a[1] as u32, a[2])?;
             if a[1] as u32 == 4 {
@@ -853,27 +822,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         97 => prlimit(p, 0, a[0], 0, a[1]),
         160 => prlimit(p, 0, a[0], a[1], 0),
         98 => crate::rusage::sys_getrusage(p, a),
-        99 => {
-            // same source as /proc/meminfo and /proc/uptime
-            let (total, _, free, swap, swap_free) = crate::vfs::host_mem();
-            let si = Sysinfo {
-                // a started second counts, as in the kernel
-                uptime: crate::timer::mono().as_secs_f64().ceil() as i64,
-                totalram: total,
-                freeram: free,
-                totalswap: swap,
-                freeswap: swap_free,
-                procs: crate::proctab::list()
-                    .iter()
-                    .map(|i| i.threads.max(1))
-                    .sum::<u32>()
-                    .max(1) as u16,
-                mem_unit: 1,
-                ..Default::default()
-            };
-            write_val(m, a[0], &si)?;
-            ok(0)
-        }
+        99 => crate::sysinfo::sys_sysinfo(p, a),
         100 => crate::rusage::sys_times(p, a),
         110 => ok(crate::proctab::ppid(p)),
         102 => ok(p.cred.lock().unwrap().uid[0]),
@@ -1193,13 +1142,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         317 => crate::seccomp::sys_seccomp(p, a),
         // GRND_NONBLOCK 1, GRND_RANDOM 2, GRND_INSECURE 4
         318 if a[2] & !7 != 0 || a[2] & 6 == 6 => Err(EINVAL),
-        318 => {
-            let n = a[1].min(1 << 25) as usize;
-            ok(fill(m, a[0], n, false, |b| {
-                getrandom(b);
-                Ok(b.len())
-            })?)
-        }
+        318 => crate::sysinfo::sys_getrandom(p, a),
         436 => crate::files::close_range(p, a),
         308 => crate::clone::sys_setns(p, a),
         227 => crate::clock::sys_clock_settime(p, a),
@@ -1225,15 +1168,17 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         | 428..=433
         | 442
         | 443 => Err(EPERM),
-        _ => {
-            // libc does without rseq
-            if p.strace || nr != 334 && std::env::var_os("WINLINUX_WARN").is_some() {
-                eprintln!(
-                    "winlinux: unimplemented syscall {} ({nr})",
-                    engine_abi::sysno::name(nr).unwrap_or("?")
-                );
-            }
-            Err(ENOSYS)
-        }
+        _ => unimplemented(p, nr),
     }
+}
+
+fn unimplemented(p: &Arc<Process>, nr: u64) -> R<Flow> {
+    // libc does without rseq
+    if p.strace || nr != 334 && std::env::var_os("WINLINUX_WARN").is_some() {
+        eprintln!(
+            "winlinux: unimplemented syscall {} ({nr})",
+            engine_abi::sysno::name(nr).unwrap_or("?")
+        );
+    }
+    Err(ENOSYS)
 }
