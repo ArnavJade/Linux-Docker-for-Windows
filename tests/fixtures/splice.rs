@@ -138,7 +138,37 @@ fn socket_keeps_its_data() {
     }
 }
 
+/// What vmsplice cannot store stays in the pipe (fio tries a read-only map first).
+fn what_cannot_be_stored_stays() {
+    let (r, w) = mkpipe();
+    let bytes: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+    // mmap: two private anonymous pages, read-only
+    let ro = unsafe { syscall(9, 0i64, 8192i64, 1i64, 0x22i64, -1i64, 0i64) };
+    assert!(ro > 0, "mmap {}", errno());
+    let vmsplice = |base: usize, len: usize| {
+        let iov = [base, len];
+        let n = unsafe { syscall(VMSPLICE, r as i64, iov.as_ptr(), 1i64, 2i64) };
+        (n, if n < 0 { errno() } else { 0 })
+    };
+    wr(w, &bytes);
+    assert_eq!(vmsplice(ro as usize, 8192), (-1, 14));
+    let mut got = vec![0u8; 8192];
+    assert_eq!(vmsplice(got.as_mut_ptr() as usize, 8192), (8192, 0));
+    assert!(got == bytes);
+    // a hole after one page: that page is moved, the rest stays
+    let half = unsafe { syscall(9, 0i64, 8192i64, 3i64, 0x22i64, -1i64, 0i64) };
+    assert!(half > 0 && unsafe { syscall(10, half + 4096, 4096i64, 1i64) } == 0);
+    wr(w, &bytes);
+    assert_eq!(vmsplice(half as usize, 8192), (4096, 0));
+    assert_eq!(rd(r, 4096), &bytes[4096..]);
+    unsafe {
+        close(r);
+        close(w);
+    }
+}
+
 fn main() {
+    what_cannot_be_stored_stays();
     socket_keeps_its_data();
     let data: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
     std::fs::write("/tmp/sp-a", &data).unwrap();

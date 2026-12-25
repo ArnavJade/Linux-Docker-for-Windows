@@ -338,6 +338,10 @@ pub fn vmsplice(p: &Process, a: [u64; 6]) -> R<Flow> {
             }
         }
     }
+    // what cannot be stored stays in the pipe (fio tries a read-only map first)
+    // shortcut: Linux moves whole pages of the pipe, and faults only once there is data
+    let vs = up_to_hole(&p.mem, &vs, PROT_WRITE)?;
+    let want: u64 = vs.iter().map(|v| v.iov_len).sum();
     let mut buf = vec![0u8; want.min(1 << 20) as usize];
     let n = h.read(&mut buf, nonblock)?;
     let mut at = 0;
