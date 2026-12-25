@@ -31,6 +31,7 @@ const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const EINTR: i64 = 4;
 const EBADF: i64 = 9;
+const ENODEV: i64 = 19;
 const EAGAIN: i64 = 11;
 const EACCES: i64 = 13;
 const EFAULT: i64 = 14;
@@ -519,10 +520,50 @@ fn notifications(p: &str) {
     assert_eq!(unlink(&name), 0);
 }
 
+/// The descriptor's file: a line of 60 bytes in a file of 80, as `cat /dev/mqueue/NAME`.
+fn text(p: &str) {
+    let name = format!("{p}-text");
+    let fd = open(&name, CREAT | RDWR, 0o600, None);
+    assert!(fd >= 0, "mq_open {fd}");
+    let mut b = [0u8; 100];
+    let at = b.as_mut_ptr() as i64;
+    let line = |want: &str| {
+        let mut b = [0u8; 100];
+        let n = sys(17, [fd, b.as_mut_ptr() as i64, 100, 0, 0]); // pread
+        assert_eq!(String::from_utf8_lossy(&b[..n.max(0) as usize]), want, "{n}");
+    };
+    let empty = "QSIZE:0          NOTIFY:0     SIGNO:0     NOTIFY_PID:0     \n";
+    assert_eq!(sys(0, [fd, at, 100, 0, 0]), 60);
+    assert_eq!(&b[..60], empty.as_bytes());
+    assert_eq!(sys(0, [fd, at, 100, 0, 0]), 0); // the position is at the end
+    assert_eq!(sys(8, [fd, 0, 1, 0, 0]), 60);
+    assert_eq!(sys(8, [fd, 0, 2, 0, 0]), 80);
+    assert_eq!(sys(8, [fd, 6, 0, 0, 0]), 6);
+    assert_eq!(sys(0, [fd, at, 1, 0, 0]), 1);
+    assert_eq!(sys(18, [fd, at, 1, 0, 0]), -EINVAL); // pwrite
+    assert_eq!(sys(9, [0, 16, 1, 1, fd]), -ENODEV); // mmap, shared to read
+    assert_eq!(send(fd, b"hello", 1), 0);
+    assert_eq!(send(fd, b"xy", 9), 0);
+    line("QSIZE:7          NOTIFY:0     SIGNO:0     NOTIFY_PID:0     \n");
+    let by = |how: &str, signo: &str| {
+        format!("QSIZE:7          NOTIFY:{how}     SIGNO:{signo:<5} NOTIFY_PID:{:<6}\n", getpid())
+    };
+    assert_eq!(notify(fd, SIGEV_SIGNAL, SIGUSR1, 0), 0);
+    line(&by("0", "10"));
+    assert_eq!(unnotify(fd), 0);
+    assert_eq!(notify(fd, SIGEV_NONE, SIGUSR1, 0), 0);
+    line(&by("1", "0"));
+    assert_eq!(unnotify(fd), 0);
+    line("QSIZE:7          NOTIFY:0     SIGNO:0     NOTIFY_PID:0     \n");
+    close(fd);
+    assert_eq!(unlink(&name), 0);
+}
+
 fn all() {
     let p = format!("wl-mq-{}", getpid());
     names(&p);
     basics(&p);
+    text(&p);
     blocking(&p);
     others(&p);
     exec(&p);
