@@ -2,8 +2,8 @@
 //! container, under a named mutex; blocked calls wait in the futex table (futex_shared.rs)
 //! under keys of their own. The section and shm segments stay alive after their creator
 //! because a handle to them is given to the container's init (`keep`).
-//! shortcuts: 128 semaphore sets with 8192 semaphores in all, 128 queues of at most 64 KiB
-//! with headers, until a program needs more; msgrcv has no MSG_COPY.
+//! shortcuts: 128 semaphore sets with 8192 semaphores in all, 4096 queues (Linux: 32000) of at
+//! most 64 KiB with headers, until a program needs more; msgrcv has no MSG_COPY.
 use crate::clock::read_ts;
 use crate::guest::{copy, read_val, write, write_val};
 use crate::sys::ok;
@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::*;
 pub const SETS: usize = 128;
 pub const SEMS: usize = 8192;
 const UNDOS: usize = 2048;
-pub const QUEUES: usize = 128;
+pub const QUEUES: usize = 4096; // msgmni; stress-ng's msg holds over 1000 at once
 /// Bytes for the messages of one queue, each with a header of 16.
 const REGION: usize = 64 << 10;
 const MSGMAX: usize = 8192;
@@ -338,7 +338,7 @@ impl G {
     }
 
     fn queue(&self, id: i32) -> R<usize> {
-        let i = (id & 0x7f) as usize;
+        let i = id as usize % QUEUES;
         (id > 0 && self.t.queues[i].p.id == id)
             .then_some(i)
             .ok_or(EINVAL)
@@ -884,7 +884,11 @@ pub fn msgctl(p: &Process, id: i32, cmd: u64, buf: u64) -> R<u64> {
             ),
         };
         let max = (MSGMAX as i32, MSGMNB as i32);
-        write_val(m, buf, &[pool, map, max.0, max.1, 32000, 16, tql, 0xffff])?;
+        write_val(
+            m,
+            buf,
+            &[pool, map, max.0, max.1, QUEUES as i32, 16, tql, 0xffff],
+        )?;
         return Ok(g.t.queues.iter().rposition(|q| q.p.id != 0).unwrap_or(0) as u64);
     }
     let i = match cmd {

@@ -209,6 +209,23 @@ fn semaphores() {
     assert_eq!(semget(0x51, 0, 0), -ENOENT);
 }
 
+/// Far more queues at once than the 128 there were: stress-ng's msg holds over a thousand.
+fn many_queues() {
+    let ids: Vec<i64> = (0..1100).map(|_| sys(68, [0, 0o600, 0, 0, 0])).collect();
+    assert!(ids.iter().all(|&id| id >= 0), "msgget: {:?}", ids.iter().find(|&&id| id < 0));
+    let last = ids[ids.len() - 1];
+    assert_eq!(snd(last, 1, b"far", 0), 0);
+    assert_eq!(rcv(last, 64, 0, NOWAIT), Ok((1, b"far".to_vec())));
+    // struct msginfo: msgmni is its fifth int, and what /proc says
+    let mut info = [0i32; 8];
+    assert!(sys(71, [0, 3, info.as_mut_ptr() as i64, 0, 0]) >= 0);
+    let msgmni = std::fs::read_to_string("/proc/sys/kernel/msgmni").unwrap();
+    assert_eq!(info[4].to_string(), msgmni.trim());
+    for id in ids {
+        assert_eq!(sys(71, [id, RMID, 0, 0, 0]), 0);
+    }
+}
+
 fn messages() {
     let id = sys(68, [0x61, CREAT | 0o600, 0, 0, 0]);
     assert!(id >= 0, "msgget {id}");
@@ -428,6 +445,7 @@ fn main() {
     // in a child too: the objects then belong to a process that is not init
     semaphores();
     messages();
+    many_queues();
     outlive();
     wakes();
     let c = child(|| {
