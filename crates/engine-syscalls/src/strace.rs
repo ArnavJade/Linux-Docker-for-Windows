@@ -137,6 +137,31 @@ pub fn busy(p: &Process, tid: u32, text: &str) {
     let _ = std::io::Write::write_all(&mut std::io::stderr(), lines.collect::<String>().as_bytes());
 }
 
+/// The last fault that is not printed yet: thread and text.
+static FAULT: std::sync::Mutex<Option<(u32, String)>> = std::sync::Mutex::new(None);
+
+/// A fault that becomes a signal, which the program may handle: a server then writes a report of
+/// its own that does not say where it was. The first two are printed with their place and
+/// callers, of the others only the last (`last_fault`), as a JVM has thousands.
+pub fn fault(p: &Process, tid: u32, what: &str, place: impl Fn() -> String) {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    line_of(p, tid, &format!("--- {what} ---"));
+    let text = format!("fault, {what}, {}", place());
+    if SEEN.fetch_add(1, Relaxed) < 2 {
+        busy(p, tid, &text);
+    } else if let Ok(mut f) = FAULT.try_lock() {
+        *f = Some((tid, text));
+    }
+}
+
+/// For a program that ends with an error.
+pub fn last_fault(p: &Process) {
+    if let Some((tid, text)) = FAULT.try_lock().ok().and_then(|mut f| f.take()) {
+        busy(p, tid, &text);
+    }
+}
+
 /// A trace shows calls. A thread that makes none for 15 s and does not sleep in one either is
 /// asked where it is, three times: it runs in circles, or the engine does.
 pub fn watch(p: &std::sync::Arc<Process>) {

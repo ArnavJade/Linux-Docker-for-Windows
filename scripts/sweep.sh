@@ -195,7 +195,7 @@ crate|120|"cluster_name"|crate:5.9||@4200 / crate -Cdiscovery.type=single-node
 rabbit4|120|RabbitMQ Management|rabbitmq:4-management||@15672 /
 airflow|240|"scheduler"|apache/airflow:2.10.4||@8080 /health standalone
 nifi|240|^HTTP/1.1 [234]|apache/nifi:1.28.1|-e NIFI_WEB_HTTP_PORT=8080|@8080 /nifi/
-mono|60|^mono-3$|mono:6||cd /tmp && echo 'class A{static void Main(){System.Console.WriteLine("mono-"+(1+2));}}' >a.cs && mcs a.cs && mono a.exe
+mono|120|^mono-5-3$|mono:6||cd /tmp && echo 'class A{static void Main(string[] a){System.Console.WriteLine("mono-"+a[0]+"-"+(1+2));}}' >a.cs && for i in 1 2 3 4 5; do mcs a.cs && mono a.exe $i || break; date +%T; done
 racket|40|^rkt-3$|racket/racket:8.14||racket -e '(printf "rkt-~a\n" (+ 1 2))'
 groovy|60|^gr-3$|groovy:4-jdk21||groovy -e 'println "gr-${1+2}"'
 oracle|40|^ol-9|oraclelinux:9||. /etc/os-release; rpm -qa | wc -l; echo ol-$VERSION_ID

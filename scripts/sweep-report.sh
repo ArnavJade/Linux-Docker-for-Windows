@@ -23,7 +23,7 @@ done > why.txt
 for f in sweep-*.why; do # of tests that passed, with TRACE=1
   n=${f#sweep-}; n=${n%.why}
   [ -s "$f" ] && grep -q "^PASS $n " sweep-summary.txt || continue
-  echo "## passed, compared: $n"; clean < "$f" | head -16
+  echo "## passed, compared: $n"; clean < "$f" | head -16; clean < "$f" | sed 1,16d | grep "winlinux: busy" | head -70
 done >> why.txt
 split -C 3600 -d why.txt why/
 i=0; for f in why/*; do

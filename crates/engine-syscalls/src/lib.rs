@@ -1165,6 +1165,9 @@ impl Process {
             std::thread::sleep(std::time::Duration::from_secs(5));
         }
         ENDER.set(true);
+        if self.strace && e != Exit::Code(0) {
+            strace::last_fault(self);
+        }
         // as on Linux, the threads stop before what they hold is let go of
         self.stop_others();
         // Another thread may hold the table: give up after ~100 ms, never deadlock.
@@ -1512,6 +1515,11 @@ impl Process {
                         continue;
                     };
                     let sig = info.signo as u32;
+                    if self.strace {
+                        let (code, at) = (info.code, info.addr);
+                        let what = format!("signal {sig} code {code} address {at:#x}");
+                        strace::fault(self, tid, &what, || self.where_is(ctx));
+                    }
                     if signal::mask() & signal::bit(sig) == 0
                         && self.deliver(ctx, info) == signal::Delivery::Handler
                     {
