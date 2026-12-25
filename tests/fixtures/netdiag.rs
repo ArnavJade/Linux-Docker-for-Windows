@@ -1,0 +1,471 @@
+// What diagnostic programs ask about the network: refused datagrams in the error queue
+// (IP_RECVERR, as tracepath) and at a raw ICMP socket (traceroute), socket inode numbers and
+// counters in /proc/net, /sys/class/net/*/statistics, /proc/zoneinfo, and netlink requests of
+// `ip`. Prints "netdiag OK". Run with `winlinux run --host-elf target/fixtures/netdiag alpine:3.20`.
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixListener;
+
+unsafe extern "C" {
+    fn socket(d: i32, t: i32, p: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn setsockopt(fd: i32, l: i32, n: i32, v: *const i32, len: u32) -> i32;
+    fn getsockopt(fd: i32, l: i32, n: i32, v: *mut i32, len: *mut u32) -> i32;
+    fn recvmsg(fd: i32, m: *mut Msg, fl: i32) -> isize;
+    fn send(fd: i32, b: *const u8, n: usize, fl: i32) -> isize;
+    fn recv(fd: i32, b: *mut u8, n: usize, fl: i32) -> isize;
+    fn poll(p: *mut [i16; 4], n: u64, ms: i32) -> i32;
+    fn select(n: i32, r: *mut u64, w: *mut u64, e: *mut u64, t: *mut [i64; 2]) -> i32;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn _exit(code: i32) -> !;
+    fn __errno_location() -> *mut i32;
+}
+
+#[repr(C)]
+struct Msg {
+    name: *mut u8,
+    namelen: u32,
+    iov: *mut (*mut u8, usize),
+    iovlen: usize,
+    ctl: *mut u8,
+    ctllen: usize,
+    flags: i32,
+}
+
+const ENOENT: i32 = 2;
+const EAGAIN: i32 = 11;
+const ENODEV: i32 = 19;
+const EINVAL: i32 = 22;
+const EPROTONOSUPPORT: i32 = 93;
+const ESOCKTNOSUPPORT: i32 = 94;
+const ECONNREFUSED: i32 = 111;
+const DONTWAIT: i32 = 0x40;
+const ERRQUEUE: i32 = 0x2000;
+const ERR: i16 = 8;
+
+fn errno() -> i32 {
+    // SAFETY: always valid.
+    unsafe { *__errno_location() }
+}
+
+fn set(fd: i32, level: i32, name: i32, v: i32) {
+    // SAFETY: a valid int.
+    assert_eq!(unsafe { setsockopt(fd, level, name, &v, 4) }, 0, "{level} {name}: {}", errno());
+}
+
+fn so_error(fd: i32) -> i32 {
+    let (mut v, mut n) = (0, 4);
+    // SAFETY: a valid int and its length.
+    assert_eq!(unsafe { getsockopt(fd, 1, 4, &mut v, &mut n) }, 0);
+    v
+}
+
+/// revents, waiting up to `ms`.
+fn ready(fd: i32, events: i16, ms: i32) -> i16 {
+    let mut p = [fd as i16, 0, events, 0];
+    // SAFETY: one struct pollfd.
+    unsafe { poll(&mut p, 1, ms) };
+    p[3]
+}
+
+type Ctl = Vec<(i32, i32, Vec<u8>)>;
+
+/// recvmsg(): data, sender, control messages, msg_flags.
+fn take(fd: i32, room: usize, ctl_room: usize, fl: i32) -> Result<(Vec<u8>, Vec<u8>, Ctl, i32), i32> {
+    let (mut b, mut name, mut ctl) = (vec![0u8; room], [0u8; 28], vec![0u8; ctl_room]);
+    let mut iov = (b.as_mut_ptr(), room);
+    let mut m = Msg {
+        name: name.as_mut_ptr(),
+        namelen: 28,
+        iov: &mut iov,
+        iovlen: 1,
+        ctl: ctl.as_mut_ptr(),
+        ctllen: ctl_room,
+        flags: 0,
+    };
+    // SAFETY: everything in `m` points to live buffers of the given lengths.
+    let n = unsafe { recvmsg(fd, &mut m, fl) };
+    if n < 0 {
+        return Err(errno());
+    }
+    let (mut c, mut out) = (&ctl[..m.ctllen], Vec::new());
+    while c.len() >= 16 {
+        let int = |at: usize| i32::from_le_bytes(c[at..at + 4].try_into().unwrap());
+        let len = int(0) as usize;
+        out.push((int(8), int(12), c[16..len].to_vec()));
+        c = &c[((len + 7) & !7).min(c.len())..];
+    }
+    b.truncate(n as usize);
+    Ok((b, name[..m.namelen as usize].to_vec(), out, m.flags))
+}
+
+/// A port of 127.0.0.1 that nobody has.
+fn dead() -> (UdpSocket, u16) {
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = s.local_addr().unwrap().port();
+    (s, port)
+}
+
+fn sin(port: u16) -> Vec<u8> {
+    let mut a = vec![2, 0, 0, 0, 127, 0, 0, 1];
+    a[2..4].copy_from_slice(&port.to_be_bytes());
+    a.resize(16, 0);
+    a
+}
+
+/// struct sock_extended_err of ICMP 3/3 from 127.0.0.1.
+fn refusal() -> Vec<u8> {
+    [&[111, 0, 0, 0, 2, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0][..], &sin(0)].concat()
+}
+
+fn error_queue() {
+    let (gone, port) = dead();
+    let (gone2, port2) = dead();
+    drop((gone, gone2));
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.set_nonblocking(true).unwrap();
+    let fd = s.as_raw_fd();
+    let to = |port| s.send_to(b"hello", ("127.0.0.1", port)).map_err(|e| e.raw_os_error().unwrap());
+    let read = || {
+        // SAFETY: a valid buffer.
+        let n = unsafe { recv(fd, [0u8; 9].as_mut_ptr(), 9, 0) };
+        if n < 0 { Err(errno()) } else { Ok(n) }
+    };
+    // nobody asked: nobody hears
+    to(port).unwrap();
+    assert_eq!(ready(fd, 1, 200), 0);
+    assert_eq!(take(fd, 9, 200, ERRQUEUE), Err(EAGAIN));
+
+    set(fd, 0, 11, 1); // IP_RECVERR
+    set(fd, 0, 12, 1); // IP_RECVTTL
+    to(port).unwrap();
+    assert_eq!(ready(fd, 0, 3000), ERR);
+    // select() has it among the readable ones
+    let (mut set_r, mut wait) = ([0u64; 16], [3, 0]);
+    set_r[fd as usize / 64] = 1 << (fd % 64);
+    let null = std::ptr::null_mut();
+    // SAFETY: a set of 1024 bits and a struct timeval.
+    assert_eq!(unsafe { select(fd + 1, set_r.as_mut_ptr(), null, null, &mut wait) }, 1);
+    // the error is told once, the queue is still there
+    assert_eq!((read(), read()), (Err(ECONNREFUSED), Err(EAGAIN)));
+    assert_eq!(ready(fd, 1, 0), ERR);
+    let (data, name, ctl, flags) = take(fd, 9, 200, ERRQUEUE).unwrap();
+    assert_eq!((&data[..], name, flags), (&b"hello"[..], sin(port), ERRQUEUE));
+    assert_eq!(ctl, [(0, 2, vec![64, 0, 0, 0]), (0, 11, refusal())]);
+    assert_eq!((ready(fd, 1, 0), take(fd, 9, 200, ERRQUEUE)), (0, Err(EAGAIN)));
+
+    // two in the queue; the call after the first reports it
+    to(port).unwrap();
+    assert_eq!(ready(fd, 0, 3000), ERR);
+    assert_eq!(to(port2), Err(ECONNREFUSED));
+    to(port2).unwrap();
+    for _ in 0..300 {
+        if so_error(fd) == ECONNREFUSED {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (data, name, _, flags) = take(fd, 2, 0, ERRQUEUE).unwrap();
+    assert_eq!((&data[..], name, flags), (&b"he"[..], sin(port), ERRQUEUE | 0x28), "TRUNC, CTRUNC");
+    assert_eq!(so_error(fd), ECONNREFUSED, "of the one that is left");
+    assert_eq!(take(fd, 9, 200, ERRQUEUE).unwrap().1, sin(port2));
+    assert_eq!((so_error(fd), ready(fd, 1, 0)), (0, 0));
+
+    // switched off: the queue is empty
+    to(port).unwrap();
+    assert_eq!(ready(fd, 0, 3000), ERR);
+    set(fd, 0, 11, 0);
+    assert_eq!(take(fd, 9, 200, ERRQUEUE), Err(EAGAIN));
+    assert_eq!((so_error(fd), ready(fd, 1, 0)), (ECONNREFUSED, 0));
+
+    // the most that one datagram holds, as tracepath sends it; its first 520 bytes come back
+    set(fd, 0, 11, 1);
+    set(fd, 1, 7, 1 << 20);
+    assert_eq!(s.send_to(&[7; 65507], ("127.0.0.1", port)).unwrap(), 65507);
+    assert_eq!(ready(fd, 0, 3000), ERR);
+    assert_eq!(take(fd, 1000, 200, ERRQUEUE).unwrap().0, [7; 520]);
+    assert_eq!(so_error(fd), 0);
+
+    // datagrams still come and go
+    let (peer, live) = dead();
+    to(live).unwrap();
+    assert_eq!(peer.recv_from(&mut [0; 9]).unwrap(), (5, s.local_addr().unwrap()));
+    peer.send_to(b"yes", s.local_addr().unwrap()).unwrap();
+    assert_eq!((ready(fd, 1, 3000), read()), (1, Ok(3)));
+
+    // connected, and a receiver that waits
+    let c = UdpSocket::bind("127.0.0.1:0").unwrap();
+    set(c.as_raw_fd(), 0, 11, 1);
+    c.connect(("127.0.0.1", port)).unwrap();
+    c.send(b"one").unwrap();
+    assert_eq!(c.recv(&mut [0; 9]).unwrap_err().raw_os_error(), Some(ECONNREFUSED));
+    let (data, name, ctl, _) = take(c.as_raw_fd(), 9, 200, ERRQUEUE).unwrap();
+    assert_eq!((&data[..], name, ctl), (&b"one"[..], sin(port), vec![(0, 11, refusal())]));
+}
+
+fn error_queue_v6() {
+    let Ok(gone) = UdpSocket::bind("[::1]:0") else {
+        return; // no IPv6 here
+    };
+    let to = gone.local_addr().unwrap();
+    drop(gone);
+    let s = UdpSocket::bind("[::1]:0").unwrap();
+    let fd = s.as_raw_fd();
+    set(fd, 41, 25, 1); // IPV6_RECVERR
+    s.send_to(b"six", to).unwrap();
+    assert_eq!(ready(fd, 1, 3000), ERR);
+    let (data, name, ctl, _) = take(fd, 9, 200, ERRQUEUE).unwrap();
+    assert_eq!((&data[..], &name[..2], &name[2..4]), (&b"six"[..], &[10, 0][..], &to.port().to_be_bytes()[..]));
+    // ICMPv6 1/4 from ::1
+    let mut e = vec![111, 0, 0, 0, 3, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0];
+    e.resize(39, 0);
+    e.extend([1, 0, 0, 0, 0]);
+    assert_eq!(ctl, [(41, 25, e)]);
+}
+
+/// traceroute: a raw socket gets the ICMP message for the other one's datagram.
+fn raw_icmp() {
+    // SAFETY: no pointers.
+    let raw = unsafe { socket(2, 3, 1) };
+    assert!(raw >= 0, "raw ICMP socket: {}", errno());
+    let (gone, port) = dead();
+    drop(gone);
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = s.local_addr().unwrap().port();
+    s.send_to(b"0123456789", ("127.0.0.1", port)).unwrap();
+    loop {
+        assert_eq!(ready(raw, 1, 3000), 1, "no ICMP message");
+        let (p, name, _, _) = take(raw, 1500, 0, 0).unwrap();
+        // others may be about the machine's own traffic
+        if p.len() < 56 || p[20..22] != [3, 3] || p[48..50] != from.to_be_bytes() {
+            continue;
+        }
+        assert_eq!(name, sin(0));
+        assert_eq!((p.len(), p[9], &p[12..20]), (66, 1, &[127, 0, 0, 1, 127, 0, 0, 1][..]));
+        // the datagram's own headers
+        assert_eq!((p[28], p[37], &p[50..52]), (0x45, 17, &port.to_be_bytes()[..]));
+        assert_eq!(&p[56..], b"0123456789");
+        break;
+    }
+    // SAFETY: our fd.
+    unsafe { close(raw) };
+}
+
+fn text(path: &str) -> String {
+    std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{path}: {e}"))
+}
+
+fn inode(fd: i32) -> u64 {
+    let l = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+    let l = l.to_str().unwrap();
+    l.strip_prefix("socket:[").unwrap().strip_suffix(']').unwrap().parse().unwrap()
+}
+
+/// The inode column of the row whose local port (and state) this is.
+fn listed(file: &str, port: u16, state: &str) -> Option<u64> {
+    let t = text(&format!("/proc/net/{file}"));
+    t.lines().skip(1).find_map(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let here = f[1].ends_with(&format!(":{port:04X}")) && f[3] == state;
+        here.then(|| f[9].parse().unwrap())
+    })
+}
+
+fn inodes() {
+    let port = |l: &TcpListener| l.local_addr().unwrap().port();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    assert_eq!(listed("tcp", port(&l), "0A"), Some(inode(l.as_raw_fd())));
+    let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (a, _) = l.accept().unwrap();
+    let from = c.local_addr().unwrap().port();
+    assert_eq!(listed("tcp", from, "01"), Some(inode(c.as_raw_fd())));
+    assert_eq!(listed("tcp", port(&l), "01"), Some(inode(a.as_raw_fd())));
+    let (u, p) = dead();
+    assert_eq!(listed("udp", p, "07"), Some(inode(u.as_raw_fd())));
+
+    let path = "/tmp/netdiag.sock";
+    let x = UnixListener::bind(path).unwrap();
+    let t = text("/proc/net/unix");
+    let row = t.lines().find(|l| l.ends_with(path)).expect("the unix socket");
+    let f: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(f[1..], ["00000002", "00000000", "00010000", "0001", "01", &inode(x.as_raw_fd()).to_string(), path]);
+
+    // a socket of another process
+    let (mut r, mut w) = std::io::pipe().unwrap();
+    let (r2, w2) = std::io::pipe().unwrap();
+    // SAFETY: one thread; the child ends with _exit.
+    let pid = unsafe { fork() };
+    if pid == 0 {
+        drop(w2);
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ino = inode(l.as_raw_fd());
+        w.write_all(&[&(port(&l) as u64).to_le_bytes()[..], &ino.to_le_bytes()].concat()).unwrap();
+        let _ = (&r2).read(&mut [0]);
+        // SAFETY: as above.
+        unsafe { _exit(0) };
+    }
+    let mut b = [[0u8; 8]; 2];
+    r.read_exact(b.as_flattened_mut()).unwrap();
+    let [port, ino] = b.map(u64::from_le_bytes);
+    assert_eq!(listed("tcp", port as u16, "0A"), Some(ino), "of a child");
+    drop(w2);
+    // SAFETY: our child.
+    unsafe { waitpid(pid, std::ptr::null_mut(), 0) };
+}
+
+fn counters() {
+    let mut all = HashMap::new();
+    for f in ["snmp", "netstat"] {
+        let t = text(&format!("/proc/net/{f}"));
+        let lines: Vec<Vec<&str>> = t.lines().map(|l| l.split(' ').collect()).collect();
+        for l in lines.chunks(2) {
+            assert_eq!((l[0][0], l[0].len()), (l[1][0], l[1].len()), "{f}");
+            for (k, v) in l[0].iter().zip(&l[1]).skip(1) {
+                all.insert(format!("{}{k}", l[0][0]), v.parse::<i64>().unwrap());
+            }
+        }
+    }
+    for k in ["Ip:InReceives", "Icmp:InMsgs", "Udp:NoPorts", "UdpLite:InErrors", "TcpExt:ListenDrops", "IpExt:InOctets"] {
+        assert!(all.contains_key(k), "{k}");
+    }
+    assert_eq!((all["Ip:DefaultTTL"], all["Tcp:RtoMin"], all["Tcp:MaxConn"]), (64, 200, -1));
+
+    let _l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let t = text("/proc/net/sockstat");
+    let field = |line: &str, k: &str| -> i64 {
+        let l = t.lines().find(|l| l.starts_with(line)).unwrap_or_else(|| panic!("{line} in {t}"));
+        let mut w = l.split(' ').skip_while(|w| *w != k).skip(1);
+        w.next().unwrap().parse().unwrap()
+    };
+    assert!(field("sockets:", "used") > 0 && field("TCP:", "inuse") > 0, "{t}");
+    for k in ["UDP:", "UDPLITE:", "RAW:", "FRAG:"] {
+        field(k, "inuse");
+    }
+    // a kernel without IPv6 has none of these
+    if let Ok(t) = std::fs::read_to_string("/proc/net/snmp6") {
+        assert!(t.starts_with("Ip6InReceives                   \t"), "{t}");
+        assert!(text("/proc/net/sockstat6").starts_with("TCP6: inuse "));
+    }
+    let z = text("/proc/zoneinfo");
+    assert!(z.starts_with("Node 0, zone ") && z.contains("\n  pages free     "));
+    let low = z.lines().filter_map(|l| l.strip_prefix("        low      "));
+    assert!(low.map(|n| n.parse::<u64>().unwrap()).sum::<u64>() > 0);
+
+    let mut names: Vec<_> = std::fs::read_dir("/sys/class/net/lo/statistics")
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names.join(" "), "collisions multicast rx_bytes rx_compressed rx_crc_errors rx_dropped rx_errors rx_fifo_errors rx_frame_errors rx_length_errors rx_missed_errors rx_nohandler rx_over_errors rx_packets tx_aborted_errors tx_bytes tx_carrier_errors tx_compressed tx_dropped tx_errors tx_fifo_errors tx_heartbeat_errors tx_packets tx_window_errors");
+    for n in names {
+        let v = text(&format!("/sys/class/net/lo/statistics/{n}"));
+        assert!(v.trim_end().parse::<u64>().is_ok(), "{n}: {v}");
+    }
+    assert_eq!(text("/sys/class/net/lo/tx_queue_len"), "1000\n");
+}
+
+fn attr(ty: u16, data: &[u8]) -> Vec<u8> {
+    let mut b = (4 + data.len() as u16).to_le_bytes().to_vec();
+    b.extend(ty.to_le_bytes());
+    b.extend(data);
+    b.resize(b.len().next_multiple_of(4), 0);
+    b
+}
+
+/// Sends a request; the types and bodies of the first answer.
+fn ask(proto: i32, ty: u16, flags: u16, body: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    let mut m = (16 + body.len() as u32).to_le_bytes().to_vec();
+    m.extend(ty.to_le_bytes());
+    m.extend((flags | 1).to_le_bytes());
+    m.extend([1, 0, 0, 0, 0, 0, 0, 0]);
+    m.extend(body);
+    let mut b = vec![0u8; 65536];
+    // SAFETY: valid buffers, and a socket that is closed here.
+    let n = unsafe {
+        let fd = socket(16, 3, proto);
+        assert!(fd >= 0, "netlink {proto}: {}", errno());
+        assert_eq!(send(fd, m.as_ptr(), m.len(), 0), m.len() as isize);
+        let n = recv(fd, b.as_mut_ptr(), b.len(), DONTWAIT);
+        close(fd);
+        n
+    };
+    assert!(n > 0, "no answer to {ty}");
+    let (mut b, mut out) = (&b[..n as usize], Vec::new());
+    while b.len() >= 16 {
+        let len = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+        out.push((u16::from_le_bytes([b[4], b[5]]), b[16..len].to_vec()));
+        b = &b[len.next_multiple_of(4).min(b.len())..];
+    }
+    out
+}
+
+fn netlink() {
+    const ERROR: u16 = 2;
+    const DONE: u16 = 3;
+    let error = |a: Vec<(u16, Vec<u8>)>| {
+        assert_eq!(a[0].0, ERROR);
+        -i32::from_le_bytes(a[0].1[..4].try_into().unwrap())
+    };
+    let find = |mut b: &[u8], ty: u16| -> Option<Vec<u8>> {
+        while b.len() >= 4 {
+            let len = u16::from_le_bytes([b[0], b[1]]) as usize;
+            if u16::from_le_bytes([b[2], b[3]]) == ty {
+                return Some(b[4..len].to_vec());
+            }
+            b = &b[len.next_multiple_of(4).min(b.len())..];
+        }
+        None
+    };
+    // `ip neigh`: neighbours, if any, and an end
+    let a = ask(0, 30, 0x300, &[0; 12]);
+    assert!(a.iter().all(|m| [28, DONE].contains(&m.0)), "RTM_GETNEIGH: {a:?}");
+    // one interface: by index, by name, none
+    let link = |index: i32, name: &[u8]| {
+        let mut b = vec![0; 16];
+        b[4..8].copy_from_slice(&index.to_le_bytes());
+        if !name.is_empty() {
+            b.extend(attr(3, name));
+        }
+        ask(0, 18, 0, &b)
+    };
+    for a in [link(1, b""), link(0, b"lo\0")] {
+        assert_eq!((a.len(), a[0].0, a[0].1[4]), (1, 16, 1));
+        assert_eq!(find(&a[0].1[16..], 3).unwrap(), b"lo\0");
+    }
+    assert_eq!(error(link(987654, b"")), ENODEV);
+    assert_eq!(error(link(0, b"nope\0")), ENODEV);
+    assert_eq!(error(link(0, b"")), EINVAL);
+    // `ip route get 127.0.0.1`
+    let mut b = vec![2, 32, 0, 0, 0, 0, 0, 0, 0, 0x10, 0, 0];
+    b.extend(attr(1, &Ipv4Addr::LOCALHOST.octets()));
+    let a = ask(0, 26, 0, &b);
+    assert_eq!((a[0].0, a[0].1[7]), (24, 2), "a local route");
+    assert_eq!(find(&a[0].1[12..], 4).unwrap(), [1, 0, 0, 0]);
+    assert_eq!(find(&a[0].1[12..], 7).unwrap(), [127, 0, 0, 1]);
+    // `ip rule`: local, main, default
+    assert_eq!(ask(0, 34, 0x300, &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).iter().filter(|m| m.0 == 32).count(), 3);
+
+    // generic netlink: the controller knows itself, and nobody of this name
+    let family = |name: &[u8]| ask(16, 16, 0, &[&[3, 1, 0, 0][..], &attr(2, name)].concat());
+    assert_eq!(error(family(b"no-such-family\0")), ENOENT);
+    let a = family(b"nlctrl\0");
+    assert_eq!((a[0].0, a[0].1[0]), (16, 1));
+    assert_eq!(find(&a[0].1[4..], 1).unwrap(), [16, 0]);
+    // SAFETY: no pointers.
+    let bad = |ty, proto| unsafe { (socket(16, ty, proto), errno()) };
+    assert_eq!(bad(3, 99), (-1, EPROTONOSUPPORT));
+    assert_eq!(bad(1, 0), (-1, ESOCKTNOSUPPORT));
+}
+
+fn main() {
+    error_queue();
+    error_queue_v6();
+    raw_icmp();
+    inodes();
+    counters();
+    netlink();
+    println!("netdiag OK");
+}

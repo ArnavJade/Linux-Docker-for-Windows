@@ -235,12 +235,14 @@ fn encode_file<T: Write>(
                 o.u64(mask as u64)?;
             }
         }
-        // the receiver attaches to the same named pty (pty.rs) with its own token
         FileKind::Pty(t) => {
             o.u64(15)?;
             o.u64(t.n as u64)?;
             o.u64(t.master as u64)?;
             o.u64(t.ctty as u64)?;
+            for h in t.handles() {
+                o.u64(put_h(h))?;
+            }
         }
         FileKind::Netlink(_) => o.u64(99)?,
         FileKind::Mq(m) => {
@@ -455,7 +457,11 @@ fn decode_file<T: Read>(
             let n = i.u64().map_err(e)? as u32;
             let master = i.u64().map_err(e)? != 0;
             let ctty = i.u64().map_err(e)? != 0;
-            crate::pty::Pty::attach(&p.hostname, n, master, false)
+            let mut hs = [0; 2];
+            for h in &mut hs {
+                *h = get_h(i.u64().map_err(e)?);
+            }
+            crate::pty::Pty::from_handles(&p.hostname, n, master, hs)
                 .ok()
                 .map(|mut t| {
                     t.ctty = ctty;

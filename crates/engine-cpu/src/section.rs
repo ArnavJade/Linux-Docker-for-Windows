@@ -202,6 +202,33 @@ pub fn file_id(f: &File) -> u64 {
     (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64
 }
 
+/// The sparse file `f` is, or was, mapped for writing. What is written into a hole of it through
+/// memory takes space only later, and may not count as a hole until then: engine-vfs, sparse.rs
+/// knows the attribute as `UNSURE`. It stays, since a page can be written to the file long after
+/// the process that changed it has ended.
+pub fn tell_mapped(f: &File) {
+    mark(f.as_raw_handle() as usize)
+}
+
+fn mark(f: usize) {
+    const MARK: u32 = FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+    let mut b = FILE_BASIC_INFO::default();
+    let size = size_of_val(&b) as u32;
+    // SAFETY: an open handle of ours, and the structure that the class names.
+    unsafe {
+        if GetFileInformationByHandleEx(f as _, FileBasicInfo, (&raw mut b).cast(), size) == 0
+            || b.FileAttributes & (FILE_ATTRIBUTE_SPARSE_FILE | MARK) != FILE_ATTRIBUTE_SPARSE_FILE
+        {
+            return;
+        }
+        b = FILE_BASIC_INFO {
+            FileAttributes: b.FileAttributes | MARK,
+            ..Default::default() // times of 0 stay
+        };
+        SetFileInformationByHandle(f as _, FileBasicInfo, (&raw const b).cast(), size);
+    }
+}
+
 /// A piece of the address space that shows `obj` from `offset` on. All of it is ours; the
 /// part from `mapped` on is a placeholder without a view (beyond the end of the file).
 #[derive(Clone, Debug)]
@@ -226,6 +253,9 @@ impl View {
         let section = if o.ino == 0 {
             o.handle
         } else {
+            if o.write {
+                mark(o.handle);
+            }
             // SAFETY: a section over our own file handle; size 0 = the whole file.
             let s = unsafe {
                 CreateFileMappingW(

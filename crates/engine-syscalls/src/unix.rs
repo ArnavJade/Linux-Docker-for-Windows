@@ -415,6 +415,9 @@ struct St {
     token: Option<Handle>,
     backlog: Option<usize>,
     conn: Option<Arc<Handle>>,
+    /// Datagrams have no peer any more, though `conn` is there.
+    /// shortcut: a forked child or a receiver of the socket finds out for itself.
+    cut: bool,
     /// Datagram sendto() connection cache: (pipe name, client handle).
     dest: Option<(String, Handle)>,
     /// Pipe name connect() reached.
@@ -1171,6 +1174,7 @@ impl Unix {
         let mut st = self.st.lock().unwrap();
         st.link = link;
         st.conn = Some(Arc::new(h));
+        st.cut = false;
         st.peer = addr.to_vec();
         st.server = Some(name);
         *self.me.lock().unwrap() = me;
@@ -1381,9 +1385,8 @@ impl Unix {
                 }
                 let st = self.st.lock().unwrap();
                 match &st.conn {
-                    Some(h) => h.clone(),
-                    None if self.ty == DGRAM => return Err(EDESTADDRREQ),
-                    None => return Err(ENOTCONN),
+                    Some(h) if !st.cut => h.clone(),
+                    _ => return Err(ENOTCONN),
                 }
             }
         };
@@ -1396,7 +1399,10 @@ impl Unix {
             let m = msg(&from, fds, data);
             return match self.put_queued(link, h.0, sndbuf, data.len(), &m, nonblock) {
                 // a datagram peer that is gone refuses
-                Err(EPIPE) if self.ty == DGRAM && !self.over().1 => Err(ECONNREFUSED),
+                Err(EPIPE) if self.ty == DGRAM && !self.over().1 => {
+                    self.disconnect();
+                    Err(ECONNREFUSED)
+                }
                 r => r.map(|_| data.len()),
             };
         }
@@ -1880,7 +1886,20 @@ impl Unix {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.st.lock().unwrap().conn.is_some()
+        let st = self.st.lock().unwrap();
+        st.conn.is_some() && !st.cut
+    }
+
+    /// For /proc/net/unix: does it listen, is it connected, and its name.
+    pub(crate) fn listed(&self) -> (bool, bool, Vec<u8>) {
+        let st = self.st.lock().unwrap();
+        let up = st.conn.is_some() && !st.cut;
+        (st.backlog.is_some(), up, st.local.clone())
+    }
+
+    /// A datagram socket loses its peer; what that one has sent can still be read.
+    pub fn disconnect(&self) {
+        self.st.lock().unwrap().cut = true;
     }
 
     pub fn getopt(&self, level: u64, opt: u64) -> R<Vec<u8>> {

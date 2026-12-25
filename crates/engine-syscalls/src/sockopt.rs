@@ -1,7 +1,7 @@
 //! getsockopt / setsockopt of AF_INET(6) sockets with Linux's defaults and errors. What Winsock
 //! also has is passed on to it, the rest is remembered and read back.
 //! shortcut: an option is only remembered where Winsock has no equal (SO_REUSEADDR alone,
-//! IP_RECVERR, SO_TIMESTAMP, SO_BINDTODEVICE, ...); add behaviour when a program needs it.
+//! SO_BINDTODEVICE, ...); add behaviour when a program needs it.
 //! A forked child gets a copy, later changes are not shared.
 use crate::R;
 use crate::net::Sock;
@@ -381,6 +381,7 @@ impl Sock {
             | (IP, 8 | 12 | 13 | 20)
             | (IPV6, 49 | 51 | 66 | 74)
             | (TCP, 36) => self.ask_control(),
+            (IP, 11) | (IPV6, 25) => self.queue_errors(),
             _ => {}
         }
         Ok(())
@@ -512,6 +513,7 @@ impl Sock {
             }
         }
         self.ask_control();
+        self.queue_errors();
         if self.share.lock().unwrap().is_some() {
             let _ = self.win_set(0xffff, 4, &1i32.to_le_bytes());
         }
@@ -566,6 +568,7 @@ impl Sock {
         self.is_echo.store(opts.contains_key(&(ECHO, 0)), Relaxed);
         drop(opts);
         self.ask_control();
+        self.queue_errors();
     }
 
     /// accept(): Linux gives the new socket its listener's options, not its groups.

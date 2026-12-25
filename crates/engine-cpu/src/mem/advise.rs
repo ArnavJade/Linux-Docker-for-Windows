@@ -78,6 +78,11 @@ impl GuestMemory {
         }
         if let Some(v) = m.vmas.get_mut(&lo) {
             v.flags = flags;
+            let prot = v.page_prot();
+            if flags & LATER != 0 {
+                m.late = true;
+                let _ = m.commit_lazily(lo, hi, prot);
+            }
         }
     }
 

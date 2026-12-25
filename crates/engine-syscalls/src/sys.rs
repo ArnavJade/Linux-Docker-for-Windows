@@ -112,10 +112,13 @@ impl Process {
 
     pub(crate) fn fstat_file(&self, f: &OpenFile) -> Stat {
         match &f.kind {
-            FileKind::Host { node, comps, .. } => {
+            FileKind::Host {
+                file, node, comps, ..
+            } => {
                 let mut s = self.live_stat(comps, node);
-                s.st_size = f.size() as i64;
-                s.st_blocks = crate::vfs::blocks(f.size());
+                let (size, holes) = file.size_holes();
+                s.st_size = size as i64;
+                s.st_blocks = crate::vfs::blocks(size - holes);
                 s
             }
             FileKind::Empty { node, comps } => self.live_stat(comps, node),
@@ -667,9 +670,15 @@ impl Process {
             SEEK_SET => off,
             SEEK_CUR => *pos as i64 + off,
             SEEK_END => size + off,
-            3 if off < size => off,  // SEEK_DATA
-            4 if off < size => size, // SEEK_HOLE
-            3 | 4 => return Err(ENXIO),
+            3 | 4 if !(0..size).contains(&off) => return Err(ENXIO),
+            // SEEK_DATA, SEEK_HOLE
+            3 | 4 => match &f.kind {
+                FileKind::Host { file, .. } => {
+                    file.seek(off as u64, whence == 4)?.ok_or(ENXIO)? as i64
+                }
+                _ if whence == 4 => size,
+                _ => off,
+            },
             _ => return Err(EINVAL),
         };
         if new < 0 {
@@ -3836,6 +3845,11 @@ fn futex_waitv(p: &Process, a: [u64; 6]) -> R<Flow> {
 const REPLACED: i32 = -1225;
 
 pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
+    resize(p, f, len, true)
+}
+
+/// `truncate`; `holes`: what is added to the file need not have space.
+pub(crate) fn resize(p: &Process, f: &OpenFile, len: u64, holes: bool) -> R<Flow> {
     if (len as i64) < 0 {
         return Err(EINVAL);
     }
@@ -3867,7 +3881,10 @@ pub(crate) fn truncate(p: &Process, f: &OpenFile, len: u64) -> R<Flow> {
             }
             crate::files::drop_privs(p, comps, node)?;
             if !file.resize(len)? {
-                let file = file.file()?;
+                let body = file;
+                let file = body.file()?;
+                // if it cannot be sparse, it gets the space
+                let _ = memory::change_mapped(p, file, || body.resizing(len, holes));
                 memory::set_len(p, file, len)?;
                 // also when the size stays
                 let _ = file.set_modified(std::time::SystemTime::now());

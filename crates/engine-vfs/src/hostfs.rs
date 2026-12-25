@@ -16,6 +16,7 @@ use crate::broker::{self, Msg};
 use crate::inode::{Data, Inode};
 use crate::overlay::{Comps, Node, Res, io_errno, sys_time, unix_time};
 use crate::sandbox;
+use crate::sparse;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use std::fs::Metadata;
@@ -124,17 +125,22 @@ fn ask1(op: &str, args: Vec<Vec<u8>>) -> Res<Node> {
     ask(op, args)?.pop().ok_or(ENOENT)
 }
 
-/// A node on the wire: st_ino, then the inode (its data is the host path).
+/// A node on the wire: st_ino, holes, then the inode (its data is the host path).
 fn to_wire(n: &Node) -> Vec<u8> {
-    [&n.ino.to_le_bytes()[..], &n.inode.encode()].concat()
+    let numbers = [n.ino, n.inode.holes].map(u64::to_le_bytes);
+    [numbers.as_flattened(), &n.inode.encode()].concat()
 }
 
 fn from_wire(b: &[u8]) -> Res<Node> {
-    let (ino, inode) = b.split_first_chunk().ok_or(EIO)?;
+    let (ino, b) = b.split_first_chunk().ok_or(EIO)?;
+    let (holes, inode) = b.split_first_chunk().ok_or(EIO)?;
     Ok(Node {
         layer: HOST,
         ino: u64::from_le_bytes(*ino),
-        inode: Inode::decode(inode).ok_or(EIO)?,
+        inode: Inode {
+            holes: u64::from_le_bytes(*holes),
+            ..Inode::decode(inode).ok_or(EIO)?
+        },
         dirs: Vec::new(),
     })
 }
@@ -255,6 +261,7 @@ fn node(p: &Path, md: &Metadata) -> Node {
         inode: Inode {
             mode: if dir { S_IFDIR } else { S_IFREG } | if ro && !dir { 0o555 } else { 0o777 },
             size: md.len(),
+            holes: if dir { 0 } else { sparse::holes(md, || std::fs::File::open(p)) },
             mtime,
             mtime_nsec,
             atime,
@@ -308,8 +315,9 @@ fn readdir_path(dir: &Path) -> Res<Vec<(Vec<u8>, Node)>> {
     Ok(out)
 }
 
-/// Current size and [atime, mtime, ctime] (always read from the host: any process writes).
-pub fn size_times(n: &Node) -> (u64, [(i64, u32); 3]) {
+/// Current size, holes and [atime, mtime, ctime] (always read from the host: any process
+/// writes).
+pub fn measure(n: &Node) -> (u64, u64, [(i64, u32); 3]) {
     let n = host_path(n)
         .ok()
         .and_then(|p| stat(&p).ok().flatten())
@@ -317,6 +325,7 @@ pub fn size_times(n: &Node) -> (u64, [(i64, u32); 3]) {
     let i = &n.inode;
     (
         i.size,
+        i.holes,
         [
             (i.atime, i.atime_nsec),
             (i.mtime, i.mtime_nsec),

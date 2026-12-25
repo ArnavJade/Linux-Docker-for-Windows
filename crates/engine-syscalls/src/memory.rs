@@ -207,7 +207,8 @@ fn map_file(
     }
     // a file of the image is shown, until it is written to
     let whole = page_down(f.size().saturating_sub(off).min(len));
-    let code = prot & PROT_EXEC != 0;
+    let later = prot & PROT_EXEC != 0 && p.mem.patches_late();
+    let code = prot & PROT_EXEC != 0 && !later;
     let shown = match &f.kind {
         FileKind::Host { node, .. } if whole >= SHOWN && prot & PROT_WRITE == 0 => {
             show_image(p, node, at, (len, whole), code, off, &name)
@@ -236,6 +237,9 @@ fn map_file(
             ENOMEM
         })?;
     }
+    if later {
+        p.mem.set_later(start, start + len, true);
+    }
     if prot != PROT_READ | PROT_WRITE {
         p.mem.protect(start, len, prot)?;
     }
@@ -244,6 +248,26 @@ fn map_file(
         p.mem.beyond(start + have, start + len, true)?;
     }
     Ok(start)
+}
+
+/// Code that was left as it is in the file is about to run: now it is changed. False = the
+/// program may not run what is at `addr`.
+pub fn first_run(p: &Process, addr: u64) -> bool {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let Some((start, v)) = p.mem.vma_at(addr) else {
+        return false;
+    };
+    if v.flags & mem::LATER == 0 || v.prot & PROT_EXEC == 0 {
+        return v.prot & PROT_EXEC != 0; // another thread was faster
+    }
+    let done = p
+        .mem
+        .protect(start, v.end - start, PROT_READ | PROT_WRITE)
+        .is_ok()
+        && rewrite_mapped(p, start, v.end).is_ok();
+    p.mem.set_later(start, v.end, false);
+    p.mem.protect(start, v.end - start, v.prot).is_ok() && done
 }
 
 /// The guest touched the page of `addr` behind the end of a mapped file: is it there by now?
@@ -348,6 +372,19 @@ fn rewrite_exec(
     Ok(())
 }
 
+/// `rewrite_exec` of what is mapped at [lo, hi) and may be written.
+fn rewrite_mapped(p: &Process, lo: u64, hi: u64) -> R<()> {
+    let file = p.mem.vma_at(lo).and_then(|(s, v)| {
+        let b = v.backing?;
+        let f = b.file.downcast::<OpenFile>().ok()?;
+        Some((f, b.offset + (lo - s)))
+    });
+    rewrite_exec(p, lo, hi - lo, file.as_ref().map(|(f, o)| (&**f, *o))).map_err(|e| {
+        eprintln!("winlinux: rewrite at {lo:#x} failed: {e}");
+        ENOMEM
+    })
+}
+
 pub fn mprotect(p: &Process, addr: u64, len: u64, prot: u32) -> R<Flow> {
     if addr & 0xfff != 0 {
         return Err(EINVAL);
@@ -362,16 +399,12 @@ pub fn mprotect(p: &Process, addr: u64, len: u64, prot: u32) -> R<Flow> {
         // already executable are left alone (D-G4/D-G5, mem.rs exec_sweep_ranges).
         // Nothing behind a hole: mprotect stops there.
         for (lo, hi) in p.mem.exec_sweep_ranges(addr, p.mem.covered(addr, len)) {
+            if p.mem.patches_late() {
+                p.mem.set_later(lo, hi, true);
+                continue;
+            }
             p.mem.protect(lo, hi - lo, PROT_READ | PROT_WRITE)?;
-            let file = p.mem.vma_at(lo).and_then(|(s, v)| {
-                let b = v.backing?;
-                let f = b.file.downcast::<OpenFile>().ok()?;
-                Some((f, b.offset + (lo - s)))
-            });
-            rewrite_exec(p, lo, hi - lo, file.as_ref().map(|(f, o)| (&**f, *o))).map_err(|e| {
-                eprintln!("winlinux: rewrite at {lo:#x} failed: {e}");
-                ENOMEM
-            })?;
+            rewrite_mapped(p, lo, hi)?;
         }
     }
     p.mem.protect(addr, len, prot)?;
@@ -771,20 +804,32 @@ pub fn maps(mem: &mem::GuestMemory, smaps: bool) -> String {
             out += " \n";
         }
     }
+    if !smaps && !engine_cpu::a64::active() {
+        out += "ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0                  [vsyscall]\n";
+    }
     out
 }
 
 /// Changes the size of an open file. Windows does not shorten one that has views, so ours
 /// go for a moment. shortcut: EIO while another process has the file mapped.
 pub fn set_len(p: &Process, file: &std::fs::File, len: u64) -> R<()> {
-    let r = match file.set_len(len) {
+    let r = change_mapped(p, file, || file.set_len(len));
+    r.map_err(|e| engine_vfs::overlay::io_errno(&e))
+}
+
+/// `change`s an open file; when Windows refuses that because of views, again without ours.
+pub fn change_mapped(
+    p: &Process,
+    file: &std::fs::File,
+    change: impl Fn() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match change() {
         Err(e) if len_errno(&e) == MAPPED => {
             let id = engine_cpu::section::file_id(file);
-            p.mem.without_views(id, || file.set_len(len))
+            p.mem.without_views(id, change)
         }
         r => r,
-    };
-    r.map_err(|e| engine_vfs::overlay::io_errno(&e))
+    }
 }
 
 /// Not a Linux errno: the file has views (`len_errno`), for `open_node`.

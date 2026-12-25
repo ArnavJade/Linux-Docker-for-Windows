@@ -70,6 +70,8 @@ pub const GUARD: u32 = 16;
 pub const BEYOND: u32 = 64;
 /// MAP_GROWSDOWN
 pub const GROWSDOWN: u32 = 32;
+/// Code of a file that is as in the file until it runs, see `patch_late`.
+pub const LATER: u32 = 128;
 /// Linux's stack_guard_gap, kept free below a mapping that grows down.
 const GUARD_GAP: u64 = 256 * PAGE;
 
@@ -111,7 +113,15 @@ impl Vma {
         if self.flags & GUARD != 0 {
             PROT_NONE
         } else {
-            self.prot
+            self.host_prot(self.prot)
+        }
+    }
+
+    /// What pages with `prot` get: one that waits for its first run must fault then.
+    fn host_prot(&self, prot: u32) -> u32 {
+        match self.flags & LATER != 0 && prot & PROT_EXEC != 0 {
+            true => prot & !PROT_EXEC | PROT_READ,
+            false => prot,
         }
     }
 }
@@ -203,6 +213,8 @@ struct Inner {
     lock_new: bool,
     /// `map_near` keeps away from what is near, see `keep_out`.
     keep_out: bool,
+    /// See `patch_late`.
+    late: bool,
     /// Pages of code that the program writes itself: how often they changed (`jit.rs`).
     flips: BTreeMap<u64, u16>,
     /// Parts of large accessible private mappings that nobody has touched yet: start -> end.
@@ -852,6 +864,7 @@ impl GuestMemory {
                 cuts: BTreeSet::new(),
                 lock_new: false,
                 keep_out: false,
+                late: false,
                 flips: BTreeMap::new(),
                 untouched: BTreeMap::new(),
             }),
@@ -949,6 +962,9 @@ impl GuestMemory {
     pub fn fault_in(&self, addr: u64, need: u32, rip: u64) -> Option<bool> {
         let mut m = self.inner.lock().unwrap();
         let (_, v) = m.vmas.range(..=addr).next_back()?;
+        if v.end > addr && v.flags & LATER != 0 && need == PROT_EXEC {
+            return Some(false);
+        }
         if !v.shared {
             if v.end > addr && v.flags & BEYOND != 0 && v.prot & need != 0 {
                 return Some(false);
@@ -1164,7 +1180,7 @@ impl GuestMemory {
     /// exec: unmaps everything, sealed or not.
     pub fn clear(&self) {
         let mut m = self.inner.lock().unwrap();
-        (m.lock_new, m.keep_out) = (false, false);
+        (m.lock_new, m.keep_out, m.late) = (false, false, false);
         (m.brk_base, m.brk_cur) = (0, 0); // `map_near` keeps away from the heap
         let _ = m.unmap(0, 1 << 47);
     }
@@ -1201,7 +1217,7 @@ impl GuestMemory {
                 if own && prot & PROT_WRITE != 0 {
                     Inner::unpatch(cur, end);
                 }
-                m.commit_lazily(cur, end, prot)?;
+                m.commit_lazily(cur, end, v.host_prot(prot))?;
                 if own && prot & (PROT_EXEC | PROT_WRITE) == PROT_EXEC {
                     m.arm(cur, end);
                 }
@@ -1228,6 +1244,26 @@ impl GuestMemory {
     /// DLL. It gives each of its processes 2 GiB, which it fills from the bottom.
     pub fn keep_out(&self) {
         self.inner.lock().unwrap().keep_out = true;
+    }
+
+    /// The program may read code instead of running it: Valgrind maps programs and libraries
+    /// itself and translates what it finds there, which must not be our changes. So files that
+    /// are mapped from now on are changed when they first run.
+    pub fn patch_late(&self) {
+        self.inner.lock().unwrap().late = true;
+    }
+
+    pub fn patches_late(&self) -> bool {
+        self.inner.lock().unwrap().late
+    }
+
+    /// [lo, hi) waits for its first run, or no longer. To be said before it gets PROT_EXEC.
+    pub fn set_later(&self, lo: u64, hi: u64, on: bool) {
+        let mut m = self.inner.lock().unwrap();
+        m.carve(lo, hi);
+        for (_, v) in m.vmas.range_mut(lo..hi) {
+            v.flags = v.flags & !LATER | if on { LATER } else { 0 };
+        }
     }
 
     /// The highest 64 KiB in `r` that Windows does not use: those taken before if there are any,

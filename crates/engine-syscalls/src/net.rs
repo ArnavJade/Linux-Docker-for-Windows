@@ -11,6 +11,7 @@ use crate::events::{EPOLLIN, EPOLLOUT};
 use crate::guest::{copy, fill, read_val, slice, slice_mut, write, write_val};
 use crate::ports::Side;
 use crate::tcp::{LISTENING, WSAEWOULDBLOCK};
+use crate::udp::{WSAECONNRESET, WSAENETRESET};
 use crate::vfs::{FileKind, OpenFile};
 use crate::waiter::*;
 use crate::{Flow, Process, R};
@@ -78,10 +79,12 @@ pub fn poll_many(socks: &[(&Sock, u32)]) -> Vec<u32> {
         if rd_shut && shut_wr {
             out |= 0x10;
         }
-        if r & ws::POLLRDNORM != 0 && (!s.dgram.sent.load(Ordering::Relaxed) || s.sift()) {
+        let error =
+            || s.dgram.sent.load(Ordering::Relaxed) || s.dgram.recverr.load(Ordering::Relaxed);
+        if r & ws::POLLRDNORM != 0 && (!error() || s.sift()) {
             out |= 1;
         }
-        if s.ty == 2 && s.conn.failed() {
+        if s.ty == 2 && (s.conn.failed() || s.has_errors()) {
             out |= 8;
         }
         if r & ws::POLLWRNORM != 0 {
@@ -228,7 +231,7 @@ pub(crate) fn to_win(mut a: Vec<u8>) -> R<Vec<u8>> {
     Ok(a)
 }
 
-fn from_win(mut a: Vec<u8>) -> Vec<u8> {
+pub(crate) fn from_win(mut a: Vec<u8>) -> Vec<u8> {
     if a.len() >= 2 && u16::from_le_bytes([a[0], a[1]]) == WIN_AF_INET6 {
         a[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
     }
@@ -280,7 +283,9 @@ impl Sock {
             _ => return Err(ESOCKTNOSUPPORT),
         }
         if (domain, proto) == (AF_INET, 1) {
-            return Sock::echo(base);
+            let s = Sock::echo(base)?;
+            s.queue_errors();
+            return Ok(s);
         }
         // SAFETY: plain Winsock call.
         let s = unsafe {
@@ -301,24 +306,8 @@ impl Sock {
         if base == 2 {
             // Windows reports an ICMP port-unreachable as WSAECONNRESET on the
             // next recvfrom of an *unconnected* UDP socket; Linux never does (musl's
-            // resolver then fails when one nameserver is down). SIO_UDP_CONNRESET off.
-            const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
-            let off = 0u32;
-            let mut ret = 0u32;
-            // SAFETY: valid socket; 4-byte input buffer, no output.
-            unsafe {
-                ws::WSAIoctl(
-                    s,
-                    SIO_UDP_CONNRESET,
-                    &off as *const u32 as _,
-                    4,
-                    std::ptr::null_mut(),
-                    0,
-                    &mut ret,
-                    std::ptr::null_mut(),
-                    None,
-                )
-            };
+            // resolver then fails when one nameserver is down), but with IP_RECVERR.
+            sock.hear_refusals(false);
         }
         if domain == AF_INET6 {
             // Linux default is dual-stack (v6only=0); Windows defaults to v6only=1.
@@ -402,7 +391,7 @@ impl Sock {
         // whoever waits for an answer must have sent the question
         let _ = self.flush();
         // Windows tells of a datagram socket's error as of something to read
-        if self.ty == 2 && want & 1 == 0 && self.conn.get() == crate::tcp::UP && !self.sift() {
+        if self.hears() && want & 1 == 0 && !self.sift() {
             if self.conn.failed() {
                 return set.within(Duration::ZERO);
             }
@@ -506,9 +495,14 @@ impl Sock {
         mut ctl: Option<&mut Vec<u8>>,
     ) -> R<usize> {
         let oob = flags & MSG_OOB != 0 && self.ty == 1;
-        // nothing is ever queued there
         if flags & MSG_ERRQUEUE != 0 {
-            return Err(EAGAIN);
+            let f = self.take_failure().ok_or(EAGAIN)?;
+            let n = f.data.len().min(buf.len());
+            buf[..n].copy_from_slice(&f.data[..n]);
+            if let Some(a) = from {
+                *a = f.name;
+            }
+            return Ok(n);
         }
         self.flush()?;
         let nb = nonblock || flags & MSG_DONTWAIT != 0 || oob;
@@ -571,7 +565,15 @@ impl Sock {
                         Ok(0)
                     }
                     (-1, e) if self.ty == 1 => self.tcp_error(e, true),
-                    (-1, e) => Err(crate::udp::error(e)),
+                    (-1, e @ (WSAECONNRESET | WSAENETRESET)) => {
+                        if wflags & ws::MSG_PEEK != 0 {
+                            self.drop_error();
+                        } else if e == WSAECONNRESET {
+                            self.refused(&addr);
+                        }
+                        Err(self.conn.pending().map_or(WSAEWOULDBLOCK, |e| -e))
+                    }
+                    (-1, e) => Err(e),
                     (n, _) => Ok(n as usize),
                 }
             },
@@ -583,6 +585,7 @@ impl Sock {
         };
         if self.ty == 2 {
             self.dgram.read();
+            self.answered(&addr);
         }
         if let Some(w) = &whole {
             let k = n.min(buf.len());
@@ -682,6 +685,7 @@ impl Sock {
         }
         let wflags = (flags & MSG_OOB) as i32; // MSG_NOSIGNAL is implicit on Windows
         let len = buf.len().min(i32::MAX as usize) as i32;
+        let mut noted = false;
         let sent = self.block(
             nb,
             EPOLLOUT,
@@ -692,12 +696,19 @@ impl Sock {
                     return Err(-if peer { EPIPE } else { EDESTADDRREQ });
                 }
                 if self.ty == 2 {
+                    if self.dgram.sent.load(Ordering::Relaxed) && self.hears() {
+                        self.sift(); // is there an error of the last one?
+                    }
                     if self.conn.failed()
                         && let Some(e) = self.conn.pending()
                     {
                         return Err(-e);
                     }
                     self.dgram.sending();
+                    if !noted {
+                        noted = true;
+                        self.remember(to, buf);
+                    }
                 }
                 let (tp, tl) = to.map_or((std::ptr::null(), 0), |t| (t.as_ptr(), t.len() as i32));
                 let from = to.filter(|t| self.on_wildcard(t));
@@ -721,6 +732,11 @@ impl Sock {
                 }
             },
         );
+        match sent {
+            Ok(_) if self.ty == 2 => self.tell_raw(to, buf),
+            Err(_) if noted => self.forget(),
+            _ => {}
+        }
         match sent {
             Err(ENOTCONN) => Err(EDESTADDRREQ), // no peer given
             r => r,
@@ -1114,7 +1130,24 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
     let mut from = Vec::new();
     let mut mflags = 0i32;
     let mut ctllen = 0u64;
+    let control = || -> R<(u64, usize)> {
+        let (ctl, cap): (u64, u64) = (read_val(m, msg + 32)?, read_val(m, msg + 40)?);
+        let cap = if ctl == 0 { 0 } else { cap.min(1 << 16) };
+        Ok((ctl, cap as usize))
+    };
     let n = match &f.kind {
+        FileKind::Socket(s) if flags & MSG_ERRQUEUE != 0 => {
+            let e = s.take_failure().ok_or(EAGAIN)?;
+            let n = e.data.len().min(buf.len());
+            buf[..n].copy_from_slice(&e.data[..n]);
+            let (ctl, cap) = control()?;
+            let (c, fits) = s.failure_control(&e, cap);
+            write(m, ctl, &c)?;
+            ctllen = c.len() as u64;
+            mflags = crate::errqueue::flags(e.data.len(), n, fits);
+            from = e.name;
+            n
+        }
         FileKind::Socket(s) => {
             let asked = s.dgram.ctl.load(Ordering::Relaxed);
             let mut raw = Vec::new();
@@ -1124,12 +1157,7 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
                 mflags = MSG_TRUNC as i32;
             }
             if asked {
-                let (ctl, cap): (u64, u64) = (read_val(m, msg + 32)?, read_val(m, msg + 40)?);
-                let cap = if ctl == 0 {
-                    0
-                } else {
-                    cap.min(1 << 16) as usize
-                };
+                let (ctl, cap) = control()?;
                 let (c, fits) = s.control(&raw, &from, cap);
                 write(m, ctl, &c)?;
                 ctllen = c.len() as u64;
@@ -1151,12 +1179,7 @@ fn recvmsg(p: &Process, f: &OpenFile, msg: u64, flags: u32) -> R<usize> {
             } else {
                 write_val(m, msg + 8, &0u32)?;
             }
-            let (ctl, cap): (u64, u64) = (read_val(m, msg + 32)?, read_val(m, msg + 40)?);
-            let cap = if ctl == 0 {
-                0
-            } else {
-                cap.min(1 << 16) as usize
-            };
+            let (ctl, cap) = control()?;
             let (c, mflags) = crate::unix::cmsg_build(p, &r, u.passcred(), cap, flags)?;
             write(m, ctl, &c)?;
             write_val(m, msg + 40, &(c.len() as u64))?;
@@ -1203,10 +1226,15 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 return ok(p.fds.lock().unwrap().insert(f, ty & O_CLOEXEC != 0)?);
             }
             if a[0] == crate::netlink::AF_NETLINK {
-                if a[2] != 0 {
-                    return Err(EPROTONOSUPPORT); // only NETLINK_ROUTE
+                if !matches!(ty & 0xf, 2 | 3) {
+                    return Err(ESOCKTNOSUPPORT);
                 }
-                let n = crate::netlink::Netlink::new(p.pid);
+                // without the others ss reads /proc/net, and what else asks does without
+                let proto = a[2] as u32;
+                if !matches!(proto, crate::netlink::ROUTE | crate::netlink::GENERIC) {
+                    return Err(EPROTONOSUPPORT);
+                }
+                let n = crate::netlink::Netlink::new(p.pid, proto);
                 let f = OpenFile::new(FileKind::Netlink(n), O_RDWR | (ty & O_NONBLOCK));
                 return ok(p.fds.lock().unwrap().insert(f, ty & O_CLOEXEC != 0)?);
             }
@@ -1561,6 +1589,7 @@ fn netlink_call(
             let v = match (a[1], a[2]) {
                 (1, 3) => 1,   // SO_TYPE: SOCK_DGRAM-like (SOCK_RAW = 3)
                 (1, 39) => 16, // SO_DOMAIN: AF_NETLINK
+                (1, 38) => n.proto as i32,
                 _ => 212992i32,
             };
             write_val(m, a[3], &{ v })?;
@@ -1607,6 +1636,14 @@ fn unix_call(p: &Process, nr: u64, a: [u64; 6], f: &OpenFile, u: &crate::unix::U
         crate::unix::parse_addr(&copy(m, ptr, len as usize)?)
     };
     match nr {
+        // AF_UNSPEC: no peer any more
+        42 if (2..=110).contains(&a[2])
+            && u.ty == crate::unix::DGRAM
+            && read_val::<u16>(m, a[1])? == 0 =>
+        {
+            u.disconnect();
+            ok(0)
+        }
         42 => {
             u.connect(p, &addr(a[1], a[2])?, f.nonblock())?;
             ok(0)

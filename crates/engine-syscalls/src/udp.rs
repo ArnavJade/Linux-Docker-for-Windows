@@ -14,10 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Networking::WinSock as ws;
 
-const WSAECONNRESET: i32 = 10054;
+pub(crate) const WSAECONNRESET: i32 = 10054;
 /// A packet's hops ran out on the way: Linux says nothing about it.
-const WSAENETRESET: i32 = 10052;
-const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+pub(crate) const WSAENETRESET: i32 = 10052;
 /// Windows' names of the control messages.
 const PKTINFO: i32 = 19;
 const TTL: i32 = 21;
@@ -33,6 +32,9 @@ pub struct Dgram {
     stamp: AtomicU64,
     /// The association is gone, and with it the port that nobody had asked for.
     pub(crate) unnamed: AtomicBool,
+    /// IP_RECVERR or IPV6_RECVERR is on, and what it queued (errqueue.rs).
+    pub(crate) recverr: AtomicBool,
+    pub(crate) errors: crate::errqueue::Queue,
 }
 
 impl Dgram {
@@ -95,22 +97,8 @@ impl Sock {
             return Err(map_err(last()));
         }
         self.conn.set(if peer { UP } else { NEW });
-        // Linux tells of an unreachable port only where there is one peer
-        let (on, mut n) = (peer as u32, 0);
-        // SAFETY: valid socket; 4-byte input buffer, no output.
-        unsafe {
-            ws::WSAIoctl(
-                self.s(),
-                SIO_UDP_CONNRESET,
-                (&raw const on).cast(),
-                4,
-                std::ptr::null_mut(),
-                0,
-                &mut n,
-                std::ptr::null_mut(),
-                None,
-            )
-        };
+        // Linux tells of an unreachable port only where there is one peer, or IP_RECVERR
+        self.hear_refusals(self.hears());
         let asked = self.bound.lock().unwrap().as_ref().map(|b| port_of(b));
         let gone = !peer && asked.unwrap_or(0) == 0;
         self.dgram.unnamed.store(gone, SeqCst);
@@ -138,24 +126,19 @@ impl Sock {
         self.renew_at(0, Some(crate::bridge::with_ip(name, n.host_ip())));
     }
 
+    /// Does this socket get to know that a port was closed?
+    pub(crate) fn hears(&self) -> bool {
+        self.ty == 2 && (self.conn.get() == UP || self.dgram.recverr.load(Relaxed))
+    }
+
     /// Looks for an error among what there is to read, and keeps it for the next call.
     /// Is there a datagram?
     pub(crate) fn sift(&self) -> bool {
-        let recv = |flags| {
-            // SAFETY: valid socket, one byte of buffer.
-            let n = unsafe { ws::recv(self.s(), &mut 0u8, 1, flags) };
-            if n < 0 { last() } else { 0 }
-        };
         loop {
-            match recv(ws::MSG_PEEK) {
-                // a peek leaves the error there; if another thread was faster, this may drop a
-                // datagram, as any network may
-                e @ (WSAECONNRESET | WSAENETRESET) => {
-                    recv(0);
-                    if e == WSAECONNRESET {
-                        self.conn.fail(ECONNREFUSED);
-                    }
-                }
+            // SAFETY: valid socket, one byte of buffer.
+            let n = unsafe { ws::recv(self.s(), &mut 0u8, 1, ws::MSG_PEEK) };
+            match if n < 0 { last() } else { 0 } {
+                WSAECONNRESET | WSAENETRESET => self.drop_error(),
                 WSAEWOULDBLOCK | 10022 => return false,
                 _ => {
                     // whoever answers is there

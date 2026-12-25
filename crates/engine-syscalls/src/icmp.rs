@@ -1,5 +1,6 @@
 //! ICMP echo: what `ping` and Java's isReachable need of SOCK_RAW and SOCK_DGRAM sockets with
-//! IPPROTO_ICMP. Windows gives raw sockets to administrators only, but IcmpSendEcho to everyone.
+//! IPPROTO_ICMP. Windows gives raw sockets to administrators only, but IcmpSendEcho to every user: the
+//! supervisor calls it, as sandboxed processes may not.
 //! So such a socket is a UDP socket of Windows' that is connected to itself: an answer is sent to
 //! it, as an IPv4 packet, and poll, timeouts and fork work as with any other.
 //! shortcut: only answers to one's own questions arrive, no errors ("host unreachable") and
@@ -27,7 +28,7 @@ const MOST: usize = 65507 - IP;
 const PEEK: u32 = 2;
 
 /// The internet checksum.
-fn sum(b: &[u8]) -> [u8; 2] {
+pub(crate) fn sum(b: &[u8]) -> [u8; 2] {
     let words = b
         .chunks(2)
         .map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]) as u32);
@@ -57,7 +58,8 @@ fn answer(ask: &[u8], from: Ipv4Addr, ttl: u8) -> Vec<u8> {
 }
 
 /// Asks the host `to`; the TTL of its answer, None without one within 10 seconds.
-fn ask(to: Ipv4Addr, data: &[u8], ttl: u8) -> Option<u8> {
+pub fn ask(to: [u8; 4], ttl: u8, data: &[u8]) -> Option<u8> {
+    let len = u16::try_from(data.len()).ok()?;
     let mut out = vec![0u64; (size_of::<ICMP_ECHO_REPLY>() + data.len() + 32).div_ceil(8)];
     // SAFETY: plain integers and a null pointer.
     let mut o: IP_OPTION_INFORMATION = unsafe { std::mem::zeroed() };
@@ -70,9 +72,9 @@ fn ask(to: Ipv4Addr, data: &[u8], ttl: u8) -> Option<u8> {
         }
         let n = IcmpSendEcho(
             h,
-            u32::from_ne_bytes(to.octets()),
+            u32::from_ne_bytes(to),
             data.as_ptr().cast(),
-            data.len() as u16,
+            len,
             &o,
             out.as_mut_ptr().cast(),
             (out.len() * 8) as u32,
@@ -156,7 +158,12 @@ impl Sock {
             let Some(s) = Sock::from_duplicate(&info, 2, 2) else {
                 return;
             };
-            if let Some(ttl) = ask(host, &buf[HEAD..], ttl) {
+            // Windows opens its ICMP device to our users, but not to sandboxed processes
+            let ask = match engine_vfs::sandbox::active() {
+                true => engine_vfs::broker::ping,
+                false => ask,
+            };
+            if let Some(ttl) = ask(host.octets(), ttl, &buf[HEAD..]) {
                 s.deliver(&answer(&buf, ip, ttl));
             }
         });
@@ -164,7 +171,7 @@ impl Sock {
     }
 
     /// Queues an answer; lost if there is no room, as in any network.
-    fn deliver(&self, packet: &[u8]) {
+    pub(crate) fn deliver(&self, packet: &[u8]) {
         // what recvmsg says of the TTL (IP_RECVTTL) is that of this datagram
         let _ = self.win_set(0, 4, &(packet[8] as i32).to_le_bytes());
         // SAFETY: valid socket and buffer.
@@ -223,6 +230,6 @@ mod tests {
 
     #[test]
     fn windows_answers() {
-        assert!(ask(Ipv4Addr::LOCALHOST, b"hello", 64).is_some());
+        assert!(ask([127, 0, 0, 1], 64, b"hello").is_some());
     }
 }

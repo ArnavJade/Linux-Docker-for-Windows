@@ -1,11 +1,13 @@
 //! Synthesized NETLINK_ROUTE (S3-02): AF_NETLINK sockets answer RTM_GETLINK,
-//! RTM_GETADDR and RTM_GETROUTE dumps from the host's adapters (host networking,
+//! RTM_GETADDR and RTM_GETROUTE from the host's adapters (host networking,
 //! D21), so getifaddrs (node `os.networkInterfaces()`, python, `ip addr`,
 //! `ip route`) works. Replies are queued at send time and read back as
 //! datagrams of at most ~4 KiB of whole messages, like the kernel's dump skbs.
 //! The same interface list feeds /proc/net/{dev,route,if_inet6}.
 //! shortcut: no multicast groups / change notifications, no RTM_NEW*/DEL*
-//! (they get EPERM like an unprivileged container), IPv4 routes only.
+//! (they get EPERM like an unprivileged container), IPv4 routes only. There are no neighbours,
+//! filters and such to list, as in a container that has not talked to anybody yet.
+//! NETLINK_GENERIC has the controller, and it knows no family but itself.
 use crate::R;
 use crate::waiter::Waiters;
 use engine_abi::errno::*;
@@ -14,17 +16,38 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
 pub const AF_NETLINK: u64 = 16;
+pub const ROUTE: u32 = 0;
+pub const GENERIC: u32 = 16;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
+const NLM_F_REQUEST: u16 = 1;
 const NLM_F_MULTI: u16 = 2;
 const NLM_F_ACK: u16 = 4;
 const NLM_F_DUMP: u16 = 0x300;
+/// An answer that repeats only the header of the request.
+const NLM_F_CAPPED: u16 = 0x100;
 const RTM_NEWLINK: u16 = 16;
 const RTM_GETLINK: u16 = 18;
 const RTM_NEWADDR: u16 = 20;
 const RTM_GETADDR: u16 = 22;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_GETROUTE: u16 = 26;
+const RTM_GETNEIGH: u16 = 30;
+const RTM_NEWRULE: u16 = 32;
+const RTM_GETRULE: u16 = 34;
+const RTM_NEWQDISC: u16 = 36;
+const RTM_GETQDISC: u16 = 38;
+const RTM_GETTCLASS: u16 = 42;
+const RTM_GETTFILTER: u16 = 46;
+const RTM_GETACTION: u16 = 50;
+const RTM_GETNSID: u16 = 90;
+const RTM_GETSTATS: u16 = 94;
+const RTM_GETCHAIN: u16 = 102;
+const RTM_GETNEXTHOP: u16 = 106;
+/// The controller of generic netlink, and its commands.
+const GENL_ID_CTRL: u16 = 16;
+const CTRL_NEWFAMILY: u8 = 1;
+const CTRL_GETFAMILY: u8 = 3;
 const IFF_UP: u32 = 1;
 const IFF_BROADCAST: u32 = 2;
 const IFF_LOOPBACK: u32 = 8;
@@ -234,6 +257,31 @@ fn host_ifaces() -> Vec<Iface> {
 pub struct Netlink {
     q: Mutex<VecDeque<Vec<u8>>>,
     pub port: u32,
+    /// `ROUTE` or `GENERIC`.
+    pub proto: u32,
+    /// For /proc/self/fd.
+    pub ino: u64,
+}
+
+/// Type and body of a message.
+type Body = (u16, Vec<u8>);
+
+/// The data of attribute `ty` among `b`.
+fn find(mut b: &[u8], ty: u16) -> Option<&[u8]> {
+    while let Some(h) = b.first_chunk::<4>() {
+        let len = u16::from_le_bytes([h[0], h[1]]) as usize;
+        let data = b.get(4..len)?;
+        // the two highest bits are flags
+        if u16::from_le_bytes([h[2], h[3]]) & 0x3fff == ty {
+            return Some(data);
+        }
+        b = b.get(len.next_multiple_of(4)..)?;
+    }
+    None
+}
+
+fn int(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().unwrap()))
 }
 
 fn attr(out: &mut Vec<u8>, ty: u16, data: &[u8]) {
@@ -284,7 +332,11 @@ fn link(i: &Iface) -> Vec<u8> {
     ); // IFLA_BROADCAST
     attr(&mut b, 4, &i.mtu.to_le_bytes()); // IFLA_MTU
     attr(&mut b, 13, &1000u32.to_le_bytes()); // IFLA_TXQLEN
-    attr(&mut b, 16, &[6]); // IFLA_OPERSTATE = UP
+    attr(&mut b, 16, &[if i.loopback { 0 } else { 6 }]); // IFLA_OPERSTATE: unknown, up
+    attr(&mut b, 17, &[0]); // IFLA_LINKMODE
+    attr(&mut b, 27, &0u32.to_le_bytes()); // IFLA_GROUP
+    attr(&mut b, 33, &[1]); // IFLA_CARRIER
+    attr(&mut b, 6, b"noqueue\0"); // IFLA_QDISC
     attr(&mut b, 7, &[0; 96]); // IFLA_STATS: struct rtnl_link_stats, zeroed
     b
 }
@@ -359,11 +411,207 @@ fn routes(ifs: &[Iface]) -> Vec<Vec<u8>> {
     out
 }
 
+/// The one interface that a RTM_GETLINK without NLM_F_DUMP names, by index or name.
+fn one_link(body: &[u8]) -> R<Vec<Body>> {
+    let index = int(body, 4).ok_or(EINVAL)?;
+    let attrs = body.get(16..).unwrap_or_default();
+    // IFLA_IFNAME, IFLA_ALT_IFNAME
+    let name = find(attrs, 3).or_else(|| find(attrs, 53));
+    let name = name.map(|n| n.split(|&c| c == 0).next().unwrap_or_default());
+    let all = ifaces();
+    let i = match (index, name) {
+        (0, None) => return Err(EINVAL),
+        (0, Some(n)) => all.iter().find(|i| i.name.as_bytes() == n),
+        (n, _) => all.iter().find(|i| i.index == n),
+    };
+    Ok(vec![(RTM_NEWLINK, link(i.ok_or(ENODEV)?))])
+}
+
+/// The first interface with a network that `to` is in, and the address there.
+fn near(ifs: &[Iface], to: Ipv4Addr) -> Option<(&Iface, Ipv4Addr)> {
+    ifs.iter().find_map(|i| {
+        let of = |&(a, p): &(IpAddr, u8)| match a {
+            IpAddr::V4(a) if bcast(a, p) == bcast(to, p) => Some((i, a)),
+            _ => None,
+        };
+        i.addrs.iter().find_map(of)
+    })
+}
+
+/// `ip route get`: how a datagram to the address in `body` leaves.
+fn one_route(body: &[u8], ifs: &[Iface]) -> R<Vec<Body>> {
+    const CLONED: u32 = 0x200;
+    match body.first().ok_or(EINVAL)? {
+        2 if body.len() >= 12 => {}
+        2 => return Err(EINVAL),
+        10 => return Err(ENETUNREACH),
+        _ => return Err(EOPNOTSUPP),
+    }
+    let to = match find(&body[12..], 1) {
+        Some(b) => Ipv4Addr::from(<[u8; 4]>::try_from(b).map_err(|_| EINVAL)?),
+        None => Ipv4Addr::UNSPECIFIED,
+    };
+    let lo = ifs.iter().find(|i| i.loopback);
+    let gate = || ifs.iter().find(|i| i.gw4.is_some());
+    let own = |i: &Iface| near(std::slice::from_ref(i), i.gw4?).map(|n| n.1);
+    let mine = |i: &Iface| i.addrs.iter().any(|a| a.0 == to);
+    // RTN_LOCAL, _BROADCAST, _MULTICAST or _UNICAST, the interface, our address, a gateway
+    let (kind, flags, i, src, gw) = if to.is_loopback() || to.is_unspecified() {
+        (2, 1 << 31, lo, Some(Ipv4Addr::LOCALHOST), None)
+    } else if ifs.iter().any(mine) {
+        (2, 1 << 31, lo, Some(to), None)
+    } else if to.is_broadcast() || to.is_multicast() {
+        let i = gate().or(ifs.iter().find(|i| !i.loopback));
+        let (kind, flag) = if to.is_multicast() {
+            (5, 0x2000_0000)
+        } else {
+            (3, 0x9000_0000)
+        };
+        (kind, flag, i, i.and_then(own), None)
+    } else if let Some((i, a)) = near(ifs, to) {
+        (1, 0, Some(i), Some(a), None)
+    } else {
+        let i = gate();
+        (1, 0, i, i.and_then(own), i.and_then(|i| i.gw4))
+    };
+    let i = i.ok_or(ENETUNREACH)?;
+    let mut b = vec![2, 32, 0, 0, 254, 0, 0, kind];
+    b.extend_from_slice(&(flags | CLONED).to_le_bytes());
+    attr(&mut b, 15, &254u32.to_le_bytes()); // RTA_TABLE
+    attr(&mut b, 1, &to.octets()); // RTA_DST
+    attr(&mut b, 4, &i.index.to_le_bytes()); // RTA_OIF
+    if let Some(s) = src {
+        attr(&mut b, 7, &s.octets()); // RTA_PREFSRC
+    }
+    if let Some(g) = gw {
+        attr(&mut b, 5, &g.octets()); // RTA_GATEWAY
+    }
+    attr(&mut b, 25, &0u32.to_le_bytes()); // RTA_UID
+    attr(&mut b, 12, &[0; 32]); // RTA_CACHEINFO
+    Ok(vec![(RTM_NEWROUTE, b)])
+}
+
+/// The three rules that every network namespace begins with.
+fn rules() -> Vec<Body> {
+    [(0u32, 255u32), (32766, 254), (32767, 253)]
+        .map(|(priority, table)| {
+            // FR_ACT_TO_TBL
+            let mut b = vec![2, 0, 0, 0, table as u8, 0, 0, 1, 0, 0, 0, 0];
+            attr(&mut b, 15, &table.to_le_bytes()); // FRA_TABLE
+            attr(&mut b, 14, &u32::MAX.to_le_bytes()); // FRA_SUPPRESS_PREFIXLEN
+            if priority != 0 {
+                attr(&mut b, 6, &priority.to_le_bytes()); // FRA_PRIORITY
+            }
+            (RTM_NEWRULE, b)
+        })
+        .to_vec()
+}
+
+fn qdisc(i: &Iface) -> Body {
+    // struct tcmsg: family, interface, handle, parent = TC_H_ROOT, users
+    let mut b = [0, i.index, 0, u32::MAX, 2]
+        .map(u32::to_le_bytes)
+        .as_flattened()
+        .to_vec();
+    attr(&mut b, 1, b"noqueue\0"); // TCA_KIND
+    (RTM_NEWQDISC, b)
+}
+
+/// Every IPv4 address, then every IPv6 one, as the kernel dumps them.
+fn addresses(fam: u8) -> Vec<Body> {
+    let ifs = ifaces();
+    let mut v = Vec::new();
+    for want_v4 in [true, false] {
+        if (fam == 2 && !want_v4) || (fam == 10 && want_v4) {
+            continue;
+        }
+        for i in &ifs {
+            for (a, p) in i.addrs.iter().filter(|(a, _)| a.is_ipv4() == want_v4) {
+                v.push((RTM_NEWADDR, addr(i, *a, *p)));
+            }
+        }
+    }
+    v
+}
+
+/// What rtnetlink answers to a message of type `ty`.
+fn route_answer(ty: u16, dump: bool, body: &[u8]) -> R<Vec<Body>> {
+    let fam = *body.first().ok_or(EINVAL)?;
+    Ok(match (ty, dump) {
+        // RTM_NEW*, DEL* and SET*: EPERM, like an unprivileged container
+        _ if ty % 4 != 2 => return Err(EPERM),
+        (RTM_GETLINK, true) => ifaces().iter().map(|i| (RTM_NEWLINK, link(i))).collect(),
+        (RTM_GETLINK, false) => one_link(body)?,
+        (RTM_GETADDR, true) => addresses(fam),
+        (RTM_GETROUTE, true) if fam == 10 => Vec::new(),
+        (RTM_GETROUTE, true) => {
+            let all = routes(&ifaces()).into_iter();
+            all.map(|b| (RTM_NEWROUTE, b)).collect()
+        }
+        (RTM_GETROUTE, false) => one_route(body, &ifaces())?,
+        (RTM_GETRULE, true) if fam == 10 => Vec::new(),
+        (RTM_GETRULE, true) => rules(),
+        (RTM_GETQDISC, true) => ifaces().iter().map(qdisc).collect(),
+        (
+            RTM_GETNEIGH | RTM_GETTCLASS | RTM_GETTFILTER | RTM_GETACTION | RTM_GETNSID
+            | RTM_GETSTATS | RTM_GETCHAIN | RTM_GETNEXTHOP,
+            true,
+        ) => Vec::new(),
+        // NDA_DST: nobody there
+        (RTM_GETNEIGH, false) if find(body.get(12..).unwrap_or_default(), 1).is_some() => {
+            return Err(ENOENT);
+        }
+        (RTM_GETNEIGH, false) => return Err(EINVAL),
+        _ => return Err(EOPNOTSUPP),
+    })
+}
+
+/// What generic netlink answers to a message for family `ty`.
+fn generic_answer(ty: u16, dump: bool, body: &[u8]) -> R<Vec<Body>> {
+    if ty != GENL_ID_CTRL {
+        return Err(ENOENT);
+    }
+    // struct genlmsghdr: command, version, reserved
+    if body.len() < 4 {
+        return Err(EINVAL);
+    }
+    if body[0] != CTRL_GETFAMILY {
+        return Err(EOPNOTSUPP);
+    }
+    let (id, name) = (find(&body[4..], 1), find(&body[4..], 2));
+    let known = match (id, name) {
+        _ if dump => true,
+        (None, None) => return Err(EINVAL),
+        (id, name) => {
+            id.is_none_or(|i| *i == GENL_ID_CTRL.to_le_bytes())
+                && name.is_none_or(|n| n == b"nlctrl\0")
+        }
+    };
+    if !known {
+        return Err(ENOENT);
+    }
+    let mut b = vec![CTRL_NEWFAMILY, 2, 0, 0];
+    attr(&mut b, 2, b"nlctrl\0"); // CTRL_ATTR_FAMILY_NAME
+    attr(&mut b, 1, &GENL_ID_CTRL.to_le_bytes()); // _FAMILY_ID
+    for (ty, v) in [(3, 2u32), (4, 0), (5, 0)] {
+        attr(&mut b, ty, &v.to_le_bytes()); // _VERSION, _HDRSIZE, _MAXATTR
+    }
+    let mut op = Vec::new();
+    attr(&mut op, 1, &(CTRL_GETFAMILY as u32).to_le_bytes()); // CTRL_ATTR_OP_ID
+    attr(&mut op, 2, &0xeu32.to_le_bytes()); // _OP_FLAGS: do, dump, has a policy
+    let mut ops = Vec::new();
+    attr(&mut ops, 1, &op);
+    attr(&mut b, 6, &ops); // CTRL_ATTR_OPS
+    Ok(vec![(GENL_ID_CTRL, b)])
+}
+
 impl Netlink {
-    pub fn new(pid: u32) -> Netlink {
+    pub fn new(pid: u32, proto: u32) -> Netlink {
         Netlink {
             q: Mutex::new(VecDeque::new()),
             port: pid,
+            proto,
+            ino: crate::sockopt::new_ino(),
         }
     }
 
@@ -378,70 +626,38 @@ impl Netlink {
             let ty = u16::from_le_bytes([data[off + 4], data[off + 5]]);
             let flags = u16::from_le_bytes([data[off + 6], data[off + 7]]);
             let seq = u32::from_le_bytes(data[off + 8..off + 12].try_into().unwrap());
-            let fam = data.get(off + 16).copied().unwrap_or(0);
-            self.request(&data[off..off + len], ty, flags, seq, fam);
+            self.request(&data[off..off + len], ty, flags, seq);
             off += len.next_multiple_of(4);
         }
         Ok(data.len())
     }
 
-    fn request(&self, req: &[u8], ty: u16, flags: u16, seq: u32, fam: u8) {
+    fn request(&self, req: &[u8], ty: u16, flags: u16, seq: u32) {
         let port = self.port;
-        let bodies: Vec<(u16, Vec<u8>)> = match ty {
-            RTM_GETLINK => ifaces().iter().map(|i| (RTM_NEWLINK, link(i))).collect(),
-            RTM_GETADDR => {
-                // the kernel dumps every IPv4 address, then every IPv6 one
-                let ifs = ifaces();
-                let mut v = Vec::new();
-                for want_v4 in [true, false] {
-                    if (fam == 2 && !want_v4) || (fam == 10 && want_v4) {
-                        continue;
-                    }
-                    for i in &ifs {
-                        for (a, p) in i.addrs.iter().filter(|(a, _)| a.is_ipv4() == want_v4) {
-                            v.push((RTM_NEWADDR, addr(i, *a, *p)));
-                        }
-                    }
-                }
-                v
-            }
-            RTM_GETROUTE if fam != 10 => routes(&ifaces())
-                .into_iter()
-                .map(|b| (RTM_NEWROUTE, b))
-                .collect(),
-            RTM_GETROUTE => Vec::new(),
-            _ => {
-                // Anything else (RTM_NEW*/DEL*): EPERM, like an unprivileged container.
-                let err = if ty >= 16 && ty % 4 <= 1 {
-                    -EPERM
-                } else {
-                    -EOPNOTSUPP
-                };
-                let mut b = err.to_le_bytes().to_vec();
-                b.extend_from_slice(&req[..16]);
-                self.q
-                    .lock()
-                    .unwrap()
-                    .push_back(msg(NLMSG_ERROR, 0, seq, port, &b));
-                return;
-            }
+        // types below 16 are netlink's own and ask for nothing
+        let asks = ty >= 16 && flags & NLM_F_REQUEST != 0;
+        let dump = asks && flags & NLM_F_DUMP != 0;
+        let bodies = match (asks, self.proto) {
+            (false, _) => Ok(Vec::new()),
+            (_, GENERIC) => generic_answer(ty, dump, &req[16..]),
+            _ => route_answer(ty, dump, &req[16..]),
         };
         let mut q = self.q.lock().unwrap();
-        if flags & NLM_F_DUMP == 0 {
-            // a single GET: first match (or ENODEV), then the ack if asked
-            match bodies.first() {
-                Some((t, b)) => q.push_back(msg(*t, 0, seq, port, b)),
-                None => {
-                    let mut b = (-ENODEV).to_le_bytes().to_vec();
-                    b.extend_from_slice(&req[..16]);
-                    q.push_back(msg(NLMSG_ERROR, 0, seq, port, &b));
-                    return;
-                }
+        // struct nlmsgerr: -errno and the request, of which 0 has the header only
+        let verdict = |e: i32, flags, req: &[u8]| {
+            let b = [&(-e).to_le_bytes(), req].concat();
+            msg(NLMSG_ERROR, flags, seq, port, &b)
+        };
+        let bodies = match bodies {
+            Err(e) => return q.push_back(verdict(e, 0, req)),
+            Ok(b) => b,
+        };
+        if !dump {
+            for (t, b) in bodies {
+                q.push_back(msg(t, 0, seq, port, &b));
             }
             if flags & NLM_F_ACK != 0 {
-                let mut b = 0i32.to_le_bytes().to_vec();
-                b.extend_from_slice(&req[..16]);
-                q.push_back(msg(NLMSG_ERROR, 0, seq, port, &b));
+                q.push_back(verdict(0, NLM_F_CAPPED, &req[..16]));
             }
             return;
         }
@@ -754,7 +970,7 @@ mod tests {
 
     #[test]
     fn getlink_dump_ends_with_done_and_has_lo() {
-        let n = Netlink::new(42);
+        let n = Netlink::new(42, ROUTE);
         let mut req = msg(RTM_GETLINK, 1 | NLM_F_DUMP, 7, 0, &[0; 16]);
         req[0] = req.len() as u8;
         n.send(&req).unwrap();
@@ -773,11 +989,68 @@ mod tests {
 
     #[test]
     fn unknown_request_gets_error() {
-        let n = Netlink::new(1);
+        let n = Netlink::new(1, ROUTE);
         n.send(&msg(RTM_NEWADDR, 5, 9, 0, &[0; 8])).unwrap();
         let mut buf = [0u8; 256];
         let (k, _) = n.recv(&mut buf, false).unwrap();
         assert_eq!(walk(&buf[..k]), vec![NLMSG_ERROR]);
         assert_eq!(i32::from_le_bytes(buf[16..20].try_into().unwrap()), -EPERM);
+    }
+
+    fn ask(proto: u32, ty: u16, flags: u16, body: &[u8]) -> (Vec<u16>, Vec<u8>) {
+        let n = Netlink::new(1, proto);
+        n.send(&msg(ty, NLM_F_REQUEST | flags, 9, 0, body)).unwrap();
+        let (mut types, mut all, mut buf) = (Vec::new(), Vec::new(), [0; 8192]);
+        while let Ok((k, _)) = n.recv(&mut buf, false) {
+            types.extend(walk(&buf[..k]));
+            all.extend_from_slice(&buf[..k]);
+        }
+        (types, all)
+    }
+
+    #[test]
+    fn a_get_finds_the_one_that_it_names() {
+        let mut lo = vec![0; 16];
+        attr(&mut lo, 3, b"lo\0");
+        let (types, b) = ask(ROUTE, RTM_GETLINK, NLM_F_ACK, &lo);
+        assert_eq!((types, b[20]), (vec![RTM_NEWLINK, NLMSG_ERROR], 1));
+        lo[4] = 99; // an index goes before the name
+        let e = |b: &[u8]| -i32::from_le_bytes(b[16..20].try_into().unwrap());
+        assert_eq!(e(&ask(ROUTE, RTM_GETLINK, 0, &lo).1), ENODEV);
+        assert_eq!(e(&ask(ROUTE, RTM_GETLINK, 0, &[0; 16]).1), EINVAL);
+        // `ip neigh`: nobody
+        let (types, _) = ask(ROUTE, RTM_GETNEIGH, NLM_F_DUMP, &[0; 12]);
+        assert_eq!(types, [NLMSG_DONE]);
+
+        let mut name = vec![CTRL_GETFAMILY, 1, 0, 0];
+        attr(&mut name, 2, b"nl80211\0");
+        assert_eq!(e(&ask(GENERIC, GENL_ID_CTRL, 0, &name).1), ENOENT);
+        name.truncate(4);
+        attr(&mut name, 2, b"nlctrl\0");
+        assert_eq!(ask(GENERIC, GENL_ID_CTRL, 0, &name).0, [GENL_ID_CTRL]);
+    }
+
+    #[test]
+    fn routes_lead_to_the_right_interface() {
+        let a = vec![("10.1.2.3".parse().unwrap(), 24)];
+        let gw = Some(Ipv4Addr::new(10, 1, 2, 1));
+        let ifs = [ifaces().remove(0), adapter(0, 1500, vec![0; 6], a, gw)];
+        let to = |ip: [u8; 4]| {
+            let mut b = vec![2, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            attr(&mut b, 1, &ip);
+            let b = one_route(&b, &ifs).unwrap().remove(0).1;
+            let ip = |ty| find(&b[12..], ty).map(|b| b.to_vec());
+            (
+                b[7],
+                int(find(&b[12..], 4).unwrap(), 0).unwrap(),
+                ip(7),
+                ip(5),
+            )
+        };
+        let me = Some(vec![10, 1, 2, 3]);
+        assert_eq!(to([127, 0, 0, 1]), (2, 1, Some(vec![127, 0, 0, 1]), None));
+        assert_eq!(to([10, 1, 2, 3]), (2, 1, me.clone(), None));
+        assert_eq!(to([10, 1, 2, 9]), (1, 2, me.clone(), None));
+        assert_eq!(to([8, 8, 8, 8]), (1, 2, me, Some(vec![10, 1, 2, 1])));
     }
 }

@@ -334,6 +334,16 @@ pub unsafe fn copy_guest(dst: *mut u8, src: *const u8, n: usize) -> bool {
     n == 0 || unsafe { winlinux_copy_guest(dst, src, n) } == 0
 }
 
+/// The number of the system call that the vsyscall page has at `at`.
+fn vsyscall(at: u64) -> Option<u64> {
+    match at {
+        0xffff_ffff_ff60_0000 => Some(96),  // gettimeofday
+        0xffff_ffff_ff60_0400 => Some(201), // time
+        0xffff_ffff_ff60_0800 => Some(309), // getcpu
+        _ => None,
+    }
+}
+
 struct Globals {
     tls_index: u32,
     /// TEB TLS slots read by rewritten `fs:` instructions: guest FS base, scratch.
@@ -894,6 +904,22 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
             }
         } else {
             c.Rcx = c.Rip + 2;
+            c.R11 = ctxp as u64;
+            c.Rip = winlinux_syscall_entry as *const () as u64;
+            return CONTINUE_EXECUTION;
+        }
+    }
+    // 2b. The three calls at fixed addresses that programs made before there was a vDSO (glibc
+    // up to 2.13): nobody can map anything there, so they are done as system calls.
+    if code == EXCEPTION_ACCESS_VIOLATION
+        && let Some(nr) = vsyscall(c.Rip)
+    {
+        let mut back = 0u64;
+        // SAFETY: `back` has 8 bytes; a bad address is an error.
+        if unsafe { copy_guest(&mut back as *mut u64 as _, c.Rsp as _, 8) } {
+            c.Rax = nr;
+            c.Rsp += 8;
+            c.Rcx = back;
             c.R11 = ctxp as u64;
             c.Rip = winlinux_syscall_entry as *const () as u64;
             return CONTINUE_EXECUTION;

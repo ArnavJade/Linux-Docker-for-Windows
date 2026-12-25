@@ -823,7 +823,7 @@ impl Vfs {
 
     pub fn stat_node(&self, n: &Node) -> Stat {
         let i = &n.inode;
-        let (size, [a, m, c]) = self.ov.size_times(n);
+        let (size, holes, [a, m, c]) = self.ov.measure(n);
         Stat {
             st_dev: Overlay::device(n),
             st_ino: n.st_ino(),
@@ -839,7 +839,7 @@ impl Vfs {
             st_blocks: match i.kind() {
                 S_IFDIR => 8,
                 S_IFLNK => 0, // short links live in the inode
-                _ => blocks(size),
+                _ => blocks(size - holes),
             },
             st_atime: a.0,
             st_atime_nsec: a.1 as i64,
@@ -1061,10 +1061,11 @@ fn check_dir_flags(flags: u32) -> R<()> {
     Ok(())
 }
 
-/// st_blocks: 512-byte units of whole 4 KiB pages, as ext4 and tmpfs allocate.
-/// shortcut: holes count as allocated (upper files are not NTFS sparse files).
-pub fn blocks(size: u64) -> i64 {
-    (size.div_ceil(4096) * 8) as i64
+/// st_blocks: 512-byte units of whole 4 KiB pages, as ext4 and tmpfs allocate, for `data` bytes
+/// that are not in holes.
+/// shortcut: holes smaller than 64 KiB count, and those of files that are not sparse (sparse.rs).
+pub fn blocks(data: u64) -> i64 {
+    (data.div_ceil(4096) * 8) as i64
 }
 
 pub fn now_secs() -> i64 {
@@ -1372,6 +1373,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                         ("partitions", 8),
                         ("swaps", 8),
                         ("vmstat", 8),
+                        ("zoneinfo", 8),
                     ]);
                     if let VNode::Dir(v) = &mut d {
                         let mut pids: Vec<u32> =
@@ -1510,6 +1512,13 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     ("udp", 8),
                     ("udp6", 8),
                     ("unix", 8),
+                    ("arp", 8),
+                    ("netstat", 8),
+                    ("psched", 8),
+                    ("snmp", 8),
+                    ("snmp6", 8),
+                    ("sockstat", 8),
+                    ("sockstat6", 8),
                 ]),
                 [b"self", b"net", b"dev"] => VNode::File(crate::netlink::proc_net_dev()),
                 [b"self", b"net", b"route"] => VNode::File(crate::netlink::proc_net_route()),
@@ -1520,6 +1529,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", tail @ ..] => {
                     crate::procself::node(tail, &pi.me, &pi.hostname).ok_or(ENOENT)?
                 }
+                [b"zoneinfo"] => VNode::File(crate::procnet::zoneinfo().into_bytes()),
                 [name] => VNode::File(crate::procfs::fixed(name).ok_or(ENOENT)?.into()),
                 _ => return Err(ENOENT),
             })

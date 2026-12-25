@@ -78,6 +78,7 @@ pub fn run(store: &Store, r: Run) -> Result<i32, String> {
             mounts,
             settings: settings.to_string(),
             net: engine_syscalls::netlink::wire_ifaces,
+            ping: engine_syscalls::icmp::ask,
             plan: engine_cpu::plan::serve,
             spares: Default::default(),
             kept: Default::default(),
@@ -214,7 +215,10 @@ fn hard_limit(storage: Option<u64>, tmpfs: &[String]) -> Result<Option<u64>, Str
 fn watch_size(dir: &Path, max: u64, job: HANDLE, done: &Mutex<bool>) {
     loop {
         let t = std::time::Instant::now();
-        let size = dir_size(dir);
+        let mut size = dir_size(dir, false);
+        if size > max {
+            size = dir_size(dir, true); // holes take no space
+        }
         let done = done.lock().unwrap();
         if *done {
             return;
@@ -231,10 +235,11 @@ fn watch_size(dir: &Path, max: u64, job: HANDLE, done: &Mutex<bool>) {
     }
 }
 
-/// Bytes of the files below `dir`, without following links out of it.
+/// Bytes of the files below `dir`, without following links out of it; `on_disk`: without the
+/// holes of sparse ones, which takes a call more for each file.
 /// shortcut: files that are deleted but still open are not seen, until a hostile program
 /// uses that; their space comes back when it ends.
-fn dir_size(dir: &Path) -> u64 {
+fn dir_size(dir: &Path, on_disk: bool) -> u64 {
     // the \\?\ form, for paths of any length
     let mut todo = vec![dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())];
     let mut n = 0;
@@ -245,14 +250,14 @@ fn dir_size(dir: &Path) -> u64 {
                 Ok(t) if t.is_dir() => todo.push(e.path()),
                 _ => {}
             }
-            n += stream_sizes(&e.path());
+            n += stream_sizes(&e.path(), on_disk);
         }
     }
     n
 }
 
 /// All data of a file or directory, with its named streams.
-fn stream_sizes(path: &Path) -> u64 {
+fn stream_sizes(path: &Path, on_disk: bool) -> u64 {
     use windows_sys::Win32::Storage::FileSystem::*;
     let mut n = 0;
     // SAFETY: NUL-terminated path; the structure is what the level names; the search
@@ -265,7 +270,18 @@ fn stream_sizes(path: &Path) -> u64 {
             return 0;
         }
         loop {
-            n += d.StreamSize.max(0) as u64;
+            let mut size = d.StreamSize.max(0) as u64;
+            if on_disk {
+                let name = d.cStreamName.split(|&c| c == 0).next().unwrap_or_default();
+                let mut stream = path.as_os_str().to_owned();
+                stream.push(String::from_utf16_lossy(name));
+                let mut high = 0;
+                let low = GetCompressedFileSizeW(sandbox::wide(stream).as_ptr(), &mut high);
+                if (low, high) != (INVALID_FILE_SIZE, 0) {
+                    size = size.min((high as u64) << 32 | low as u64);
+                }
+            }
+            n += size;
             if FindNextStreamW(h, p) == 0 {
                 break;
             }
@@ -365,6 +381,7 @@ mod tests {
             }],
             settings: "7".into(),
             net: Vec::new,
+            ping: |_, _, _| None,
             plan: |_, _, _, _, _| Some(b"plan".to_vec()),
             spares: Default::default(),
             kept: Default::default(),
@@ -492,7 +509,12 @@ mod tests {
         std::fs::write(dir.join("g"), "123").unwrap();
         std::fs::write(dir.join(r".\g:hidden"), "4567").unwrap();
         std::fs::write(dir.join(r".\a:hidden"), "89").unwrap();
-        assert_eq!(dir_size(&dir), 5009);
+        assert_eq!(dir_size(&dir, false), 5009);
+        engine_vfs::sparse::set(&open).unwrap();
+        open.set_len(1 << 30).unwrap();
+        assert_eq!(dir_size(&dir, false), (1 << 30) + 9);
+        let small = dir_size(&dir, true);
+        assert!(small <= 1 << 20, "{small}");
         drop(open);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -312,7 +312,7 @@ impl Pty {
                 }
                 h
             };
-            let t = Pty::from_section(host, n, true, sec)?;
+            let t = Pty::from_section(host, n, true, sec, None)?;
             {
                 let mut s = t.lock();
                 s.termios = crate::tty::default_termios();
@@ -323,7 +323,7 @@ impl Pty {
         Err(ENOSPC)
     }
 
-    /// Opens an existing pty end: `master` for fork/SCM_RIGHTS copies of a master.
+    /// Opens an existing pty end.
     /// A slave open checks the lock (EIO) when `check` is set.
     pub fn attach(host: &[u8], n: u32, master: bool, check: bool) -> R<Pty> {
         let nm = name(host, n, "");
@@ -332,7 +332,7 @@ impl Pty {
         if sec.is_null() {
             return Err(if master { EIO } else { ENOENT });
         }
-        let t = Pty::from_section(host, n, master, sec)?;
+        let t = Pty::from_section(host, n, master, sec, None)?;
         if !master {
             let mut s = t.lock();
             if check && s.locked != 0 {
@@ -343,7 +343,34 @@ impl Pty {
         Ok(t)
     }
 
-    fn from_section(host: &[u8], n: u32, master: bool, sec: HANDLE) -> R<Pty> {
+    /// What another process needs to have this end open from the moment it gets them. By name
+    /// it would open it a little later, and may find that the last one here closed it.
+    pub fn handles(&self) -> [u64; 2] {
+        [self.sec as u64, self.token as u64]
+    }
+
+    /// `handles` of another process, copied to this one.
+    pub fn from_handles(host: &[u8], n: u32, master: bool, h: [u64; 2]) -> R<Pty> {
+        let [sec, token] = h.map(|h| h as HANDLE);
+        if sec.is_null() || token.is_null() {
+            for h in [sec, token] {
+                if !h.is_null() {
+                    // SAFETY: a handle given to us, closed once.
+                    unsafe { CloseHandle(h) };
+                }
+            }
+            return Err(EIO);
+        }
+        Pty::from_section(host, n, master, sec, Some(token))
+    }
+
+    fn from_section(
+        host: &[u8],
+        n: u32,
+        master: bool,
+        sec: HANDLE,
+        token: Option<HANDLE>,
+    ) -> R<Pty> {
         let (mn, tn) = (
             name(host, n, "-m"),
             name(host, n, if master { "-M" } else { "-S" }),
@@ -353,7 +380,8 @@ impl Pty {
         unsafe {
             let v = MapViewOfFile(sec, FILE_MAP_ALL_ACCESS, 0, 0, SIZE);
             let mtx = CreateMutexW(std::ptr::null(), 0, mn.as_ptr());
-            let token = CreateEventW(std::ptr::null(), 1, 0, tn.as_ptr());
+            let token =
+                token.unwrap_or_else(|| CreateEventW(std::ptr::null(), 1, 0, tn.as_ptr()));
             let ev = [0, 1, 2, 3].map(|i| {
                 let en = name(host, n, &format!("-e{i}"));
                 CreateEventW(std::ptr::null(), 1, 0, en.as_ptr())

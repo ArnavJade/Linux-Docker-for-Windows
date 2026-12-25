@@ -1,6 +1,7 @@
 //! System-wide /proc files with the kernel's exact formats: cpuinfo (CPUID), stat and
 //! uptime (per-CPU times), cgroups, sys/** (read-only sysctl table), net/{tcp,tcp6,
-//! udp,udp6,unix} (the container's own sockets from the host TCP/UDP tables).
+//! udp,udp6} (the container's own sockets from the host TCP/UDP tables; the rest of net/ is in
+//! procnet.rs).
 use crate::vfs::{VNode, getrandom, now_secs};
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 
@@ -474,6 +475,9 @@ pub fn sysfs(rest: &[&[u8]]) -> Option<VNode> {
                 false => i.mac.iter().map(|b| format!("{b:02x}")).collect(),
             };
             let up = if i.loopback { "unknown\n" } else { "up\n" };
+            for (k, v) in crate::procnet::attributes(&i) {
+                add(format!("class/net/{}/{k}", i.name), &v);
+            }
             for (k, v) in [
                 ("address", &*format!("{}\n", mac.join(":"))),
                 ("carrier", "1\n"),
@@ -550,6 +554,21 @@ fn host_table(tcp: bool, af: u32) -> Vec<u8> {
     Vec::new()
 }
 
+/// Does a socket of this machine get the datagrams to `a` (Windows side)?
+pub(crate) fn has_datagrams(a: &[u8]) -> bool {
+    let port = [a[2], a[3], 0, 0];
+    let ip = crate::bridge::ip_of(a);
+    // rows: {address, port, pid} and {address, scope, port, pid}
+    let (four, six) = (host_table(false, 2), host_table(false, 23));
+    let (four, six) = (four.get(4..), six.get(4..));
+    let v4 = ip.is_some()
+        && (four.unwrap_or_default().as_chunks::<12>().0.iter()).any(|r| {
+            r[4..8] == port && (r[..4] == [0; 4] || ip.is_some_and(|i| r[..4] == i.octets()))
+        });
+    v4 || (six.unwrap_or_default().as_chunks::<28>().0.iter())
+        .any(|r| r[20..24] == port && (r[..16] == [0; 16] || a.get(8..24) == Some(&r[..16])))
+}
+
 /// Does a socket of this machine listen at `a` (Windows side)?
 pub(crate) fn listens(a: &[u8]) -> bool {
     let port = [a[2], a[3], 0, 0];
@@ -606,23 +625,22 @@ pub(crate) fn clashes(a: &[u8]) -> bool {
     !pids.is_empty() && (crate::proctab::list().iter()).any(|i| pids.contains(&i.winpid))
 }
 
-/// /proc/net/{tcp,tcp6,udp,udp6} rows for sockets owned by this container's processes.
-/// shortcut: inode is 0 (no socket inode numbers), queues/timers are 0.
+/// Files of /proc/net that are not of netlink.rs.
 pub fn net(name: &[u8]) -> Option<Vec<u8>> {
     let (tcp, v6) = match name {
         b"tcp" => (true, false),
         b"tcp6" => (true, true),
         b"udp" => (false, false),
         b"udp6" => (false, true),
-        b"unix" => {
-            return Some(b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec());
-        }
-        _ => return None,
+        _ => return crate::procnet::file(name).map(String::into_bytes),
     };
-    let owners: Vec<(u32, u32)> = crate::proctab::list()
-        .iter()
-        .map(|i| (i.winpid, i.uid))
-        .collect();
+    Some(table(tcp, v6, &mut crate::procnet::Inodes::default()).into_bytes())
+}
+
+/// /proc/net/{tcp,tcp6,udp,udp6} rows for sockets owned by this container's processes.
+/// shortcut: queues/timers are 0.
+pub(crate) fn table(tcp: bool, v6: bool, inodes: &mut crate::procnet::Inodes) -> String {
+    let owners = crate::proctab::list();
     let t = host_table(tcp, if v6 { 23 } else { 2 });
     let u32at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap());
     let port = |dw: u32| (dw as u16).swap_bytes();
@@ -691,6 +709,7 @@ pub fn net(name: &[u8]) -> Option<Vec<u8>> {
         if published {
             continue;
         }
+        let raw = &t[o..o + rowlen];
         let t = &row[..];
         let o = 0;
         let u32at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap());
@@ -727,22 +746,23 @@ pub fn net(name: &[u8]) -> Option<Vec<u8>> {
             ),
             (false, true) => (addr6(o), u32at(o + 20), "0".repeat(32), 0, 7, u32at(o + 24)),
         };
-        let Some(&(_, uid)) = owners.iter().find(|(w, _)| *w == pid && pid != 0) else {
+        let Some(i) = owners.iter().find(|i| i.winpid == pid && pid != 0) else {
             continue;
         };
+        let (uid, ino) = (i.uid, inodes.of(i.pid, tcp, v6, raw));
         let (lp, rp) = (port(lp), port(rp));
         s += &if tcp {
             format!(
-                "{sl:4}: {la}:{lp:04X} {ra}:{rp:04X} {st:02X} 00000000:00000000 00:00000000 00000000 {uid:5}        0 0 1 0000000000000000 100 0 0 10 0\n"
+                "{sl:4}: {la}:{lp:04X} {ra}:{rp:04X} {st:02X} 00000000:00000000 00:00000000 00000000 {uid:5}        0 {ino} 1 0000000000000000 100 0 0 10 0\n"
             )
         } else {
             format!(
-                "{sl:5}: {la}:{lp:04X} {ra}:{rp:04X} {st:02X} 00000000:00000000 00:00000000 00000000 {uid:5}        0 0 2 0000000000000000 0\n"
+                "{sl:5}: {la}:{lp:04X} {ra}:{rp:04X} {st:02X} 00000000:00000000 00:00000000 00000000 {uid:5}        0 {ino} 2 0000000000000000 0\n"
             )
         };
         sl += 1;
     }
-    Some(s.into_bytes())
+    s
 }
 
 fn reg_mhz() -> u32 {
@@ -969,6 +989,7 @@ mod tests {
                 match names[..] {
                     [b"proc", b"sys", ref r @ ..] => sys(r, b"h").is_none(),
                     [b"sys", ref r @ ..] => sysfs(r).is_none(),
+                    [b"proc", b"zoneinfo"] => false,
                     [b"proc", name] => fixed(name).is_none(),
                     _ => true,
                 }
