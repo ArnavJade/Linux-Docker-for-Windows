@@ -59,6 +59,7 @@ const EDOM: i32 = 33;
 const ENXIO: i32 = 6;
 const EFAULT: i32 = 14;
 const EISCONN: i32 = 106;
+const ENOTCONN: i32 = 107;
 const ECONNREFUSED: i32 = 111;
 const PEEK: i32 = 2;
 const TRUNC: i32 = 0x20;
@@ -780,7 +781,20 @@ fn peer_end() {
     assert_eq!(rd(b), Err(EAGAIN), "dgram read, peer closed");
     assert_eq!(revents(b, IN, 0), 0, "nothing to read");
     assert_eq!(wr(b), Err(ECONNREFUSED), "dgram write, peer closed");
+    assert_eq!(wr(b), Err(ENOTCONN), "and then there is no peer");
     close_fd(b);
+    // a socket without a peer, whatever its type
+    for ty in [1, 2, 5] {
+        // SAFETY: valid buffer; no address.
+        let r = unsafe {
+            let s = socket(1, ty, 0);
+            let r = sendto(s, b"abc".as_ptr().cast(), 3, NOSIGNAL, std::ptr::null(), 0);
+            let r = (r, errno());
+            close(s);
+            r
+        };
+        assert_eq!(r, (-1, ENOTCONN), "type {ty}");
+    }
     // unread data at the close resets the peer, also after an end of file
     let [a, b] = pair(1);
     assert_eq!(wr(b), Ok(3));

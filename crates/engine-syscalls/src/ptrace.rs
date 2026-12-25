@@ -13,7 +13,7 @@ use crate::{Flow, Process, R};
 use engine_abi::Iovec;
 use engine_abi::errno::*;
 use engine_cpu::ThreadCtx;
-use engine_cpu::cpu::{Kick, XSAVE_SIZE, interrupt, xsave_size};
+use engine_cpu::cpu::{Kick, XSAVE_SIZE, interrupt, shown_rip, xsave_size};
 use engine_vfs::named::{CreateEventW, CreateFileMappingW, OpenEventW, OpenFileMappingW};
 use engine_vfs::peer;
 use std::cell::{Cell, UnsafeCell};
@@ -423,8 +423,32 @@ pub fn interrupted(p: &Process, tid: u32) {
 fn regs_of(ctx: &ThreadCtx, orig_rax: u64) -> [u64; REGS] {
     let r = &ctx.regs;
     [
-        r.r15, r.r14, r.r13, r.r12, r.rbp, r.rbx, r.r11, r.r10, r.r9, r.r8, r.rax, r.rcx, r.rdx,
-        r.rsi, r.rdi, orig_rax, r.rip, 0x33, r.rflags, r.rsp, 0x2b, r.fs_base, r.gs_base, 0, 0, 0,
+        r.r15,
+        r.r14,
+        r.r13,
+        r.r12,
+        r.rbp,
+        r.rbx,
+        r.r11,
+        r.r10,
+        r.r9,
+        r.r8,
+        r.rax,
+        r.rcx,
+        r.rdx,
+        r.rsi,
+        r.rdi,
+        orig_rax,
+        shown_rip(r.rip),
+        0x33,
+        r.rflags,
+        r.rsp,
+        0x2b,
+        r.fs_base,
+        r.gs_base,
+        0,
+        0,
+        0,
         0,
     ]
 }
@@ -472,6 +496,7 @@ impl Process {
         l.frame(|f| {
             if f.changed & 1 != 0 {
                 set_regs(ctx, &f.regs);
+                ctx.regs.rip = self.real_rip(ctx.regs.rip);
             }
             if f.changed & 4 != 0 {
                 ctx.xsave.copy_from_slice(&f.xsave);
@@ -531,7 +556,7 @@ impl Process {
             // a step over a system call ends behind it
             let info = SigInfo {
                 code: 1, // TRAP_BRKPT, unlike the other steps
-                addr: ctx.regs.rip,
+                addr: shown_rip(ctx.regs.rip),
                 ..SigInfo::user(SIGTRAP, 0)
             };
             _ = self.raise_tid_info(crate::current_tid(), SIGTRAP, Some(info));

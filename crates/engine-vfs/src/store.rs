@@ -13,6 +13,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -33,6 +34,9 @@ pub fn parse_hex32(s: &str) -> Option<Sha256> {
     }
     Some(out)
 }
+
+/// How long `claim_container` waits for ERROR_SHARING_VIOLATION to end.
+const CLAIM_WAIT: Duration = Duration::from_secs(2);
 
 /// A container in use, until dropped (see `Store::claim_container`).
 pub struct Claimed(#[allow(dead_code)] File, #[allow(dead_code)] File);
@@ -111,12 +115,29 @@ impl Store {
                 _ => {}
             }
         }
-        let owner = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .share_mode(0)
-            .open(dir.join("owner.lock"))?;
+        // Another program (a virus scanner, say) may look at a new file for a moment; a container
+        // that runs keeps it.
+        let begin = Instant::now();
+        let owner = loop {
+            let r = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(dir.join("owner.lock"));
+            match r {
+                Err(e) if e.raw_os_error() == Some(32) && begin.elapsed() < CLAIM_WAIT => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                r => break r?,
+            }
+        };
+        if begin.elapsed() > Duration::from_millis(10)
+            && std::env::var_os("WINLINUX_WARN").is_some()
+        {
+            let ms = begin.elapsed().as_millis();
+            eprintln!("winlinux: owner.lock of {id} could be had after {ms} ms");
+        }
         Ok(Claimed(owner, blobs))
     }
 
@@ -151,7 +172,7 @@ impl Store {
     /// Deletes container directories left behind by runs that died before their
     /// cleanup (killed, crashed): not kept, not `_`-named, not locked by a live run,
     /// and older than `min_age` (a run between create_dir and lock). Returns the count.
-    pub fn sweep_containers(&self, min_age: std::time::Duration) -> usize {
+    pub fn sweep_containers(&self, min_age: Duration) -> usize {
         let Ok(rd) = fs::read_dir(self.root.join("containers")) else {
             return 0;
         };

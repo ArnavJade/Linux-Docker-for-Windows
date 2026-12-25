@@ -48,29 +48,36 @@ pub(super) fn host_prot(page: u64) -> u32 {
 /// The `syscall` instructions that start in the first page of `code`, for a program that has
 /// come to `code[at]`: those it can reach from there without leaving the page, and those
 /// right behind a load of a number into eax. Not all the bytes that look like one: HotSpot has
-/// tables beside its code.
+/// tables beside its code, and Mono puts a pointer right behind a `call` that never returns: what
+/// follows a call must load the number again (F164).
 /// shortcut: one that is entered from another page later and has its number from elsewhere is
 /// missed, until the page is written again.
 fn sites(code: &[u8], at: usize) -> Vec<usize> {
-    let (mut todo, mut seen, mut out) = (vec![at], HashSet::new(), Vec::new());
+    // places to go on at, and whether rax may hold a number there
+    let (mut todo, mut seen) = (vec![(at, true)], HashSet::new());
+    let mut out = Vec::new();
     let decoder =
         |from: usize| Decoder::with_ip(64, &code[from..], from as u64, DecoderOptions::NONE);
-    while let Some(from) = todo.pop() {
+    while let Some((from, mut number)) = todo.pop() {
         let mut d = decoder(from);
-        while d.can_decode() && d.ip() < PAGE && seen.insert(d.ip()) {
+        while d.can_decode() && d.ip() < PAGE && seen.insert((d.ip(), number)) {
             let ins = d.decode();
-            if ins.code() == Code::Syscall {
-                out.push(ins.ip() as usize);
+            let ip = ins.ip() as usize;
+            if ins.code() == Code::Syscall && number && !out.contains(&ip) {
+                out.push(ip);
             }
             if ins.op0_kind() == OpKind::NearBranch64
                 && ins.near_branch_target() < PAGE.min(code.len() as u64)
             {
-                todo.push(ins.near_branch_target() as usize);
+                todo.push((ins.near_branch_target() as usize, number));
             }
             use FlowControl::*;
             match ins.flow_control() {
                 UnconditionalBranch | IndirectBranch | Return | Interrupt | Exception => break,
-                _ => {}
+                Call | IndirectCall => number = false,
+                _ => {
+                    number |= crate::judge::loads_number(&ins) || ins.code() == Code::Pop_r64;
+                }
             }
         }
     }
@@ -256,5 +263,19 @@ mod tests {
         code.extend([0x48, 0xB8, 3, 0, 0, 0, 0, 0, 0, 0, 0x0F, 5]);
         code.extend([0x8B, 0x48, 0xB8, 39, 0, 0, 0, 0x0F, 5, 0xC3, 0xCC]);
         assert_eq!(sites(&code, 6), [13, 26, 49, 58]);
+    }
+
+    #[test]
+    fn what_mono_puts_behind_a_call() {
+        // call +0x100; 08 and the pointer 0x5600_0105_0FE0, which decode as `or al, ah; syscall`
+        let mut code = vec![0xE8, 0, 1, 0, 0, 8, 0xE0, 0x0F, 5, 1, 0, 0x56, 0, 0];
+        code.extend([0xCC; 8]);
+        assert_eq!(sites(&code, 0), []);
+        // call +0x100; mov rax, rdi; syscall: a number that comes from elsewhere
+        let code = [0xE8, 0, 1, 0, 0, 0x48, 0x89, 0xF8, 0x0F, 5, 0xC3];
+        assert_eq!(sites(&code, 0), [8]);
+        // a jump behind the call to a syscall that is also reached without it
+        let code = [0x74, 5, 0xE8, 0, 1, 0, 0, 0x0F, 5, 0xC3];
+        assert_eq!(sites(&code, 0), [7]);
     }
 }

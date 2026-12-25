@@ -781,6 +781,23 @@ fn sweep_removes_only_dead_containers() {
     assert!(!s.container_dir("live").exists());
 }
 
+/// Somebody looks at a container's lock file for a moment: the container starts all the same,
+/// but not one that is in use.
+#[test]
+fn a_claim_waits_for_a_moment() {
+    let s = tmp_store();
+    let other = s.claim_container("c", false).unwrap();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(other);
+    });
+    let mine = s.claim_container("c", false).unwrap();
+    t.join().unwrap();
+    let e = s.claim_container("c", false).err().unwrap();
+    assert_eq!(e.raw_os_error(), Some(32));
+    drop(mine);
+}
+
 #[test]
 fn volumes_are_linux_filesystems() {
     let store = tmp_store();

@@ -42,6 +42,8 @@ pub struct Inode {
     /// Of a new one only, not stored: bits that `mode` loses unless the directory has an ACL
     /// for what is made in it (acl.rs).
     pub umask: u32,
+    /// Of a host file only, not stored: bytes of `size` that take no space (sparse.rs).
+    pub holes: u64,
 }
 
 impl Inode {
@@ -190,6 +192,7 @@ mod tests {
                 ctime_nsec: 10,
                 origin: (3 << 48) ^ 77,
                 umask: 0,
+                holes: 0,
             },
             Inode {
                 mode: S_IFLNK | 0o777,

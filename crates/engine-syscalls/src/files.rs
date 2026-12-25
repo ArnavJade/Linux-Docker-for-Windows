@@ -558,8 +558,9 @@ const FALLOC_PUNCH_HOLE: u64 = 2;
 const FALLOC_ZERO_RANGE: u64 = 0x10;
 
 /// fallocate(fd, mode, offset, len). Modes 0, KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE, as
-/// tmpfs and ext4 have them. shortcut: holes are written as zeros (no space comes back),
-/// and COLLAPSE/INSERT_RANGE are EOPNOTSUPP.
+/// tmpfs and ext4 have them. shortcuts: only whole 64 KiB give their space back; a sparse
+/// file that is not empty gets none before it is written (ZERO_RANGE even makes a hole), only
+/// ENOSPC comes at once; COLLAPSE/INSERT_RANGE are EOPNOTSUPP.
 pub fn fallocate(p: &Process, a: [u64; 6]) -> R<Flow> {
     let f = real_fd(p, a[0])?;
     let (mode, off, len) = (a[1], a[2] as i64, a[3] as i64);
@@ -579,10 +580,13 @@ pub fn fallocate(p: &Process, a: [u64; 6]) -> R<Flow> {
     if !f.writable() {
         return Err(EBADF);
     }
-    let (file, comps, node) = match &f.kind {
+    let (file, comps, node, quota) = match &f.kind {
         FileKind::Host {
-            file, comps, node, ..
-        } => (file, comps, node),
+            file,
+            comps,
+            node,
+            quota,
+        } => (file, comps, node, quota),
         FileKind::Pipe(_) => return Err(ESPIPE),
         _ => return Err(ENODEV),
     };
@@ -602,7 +606,15 @@ pub fn fallocate(p: &Process, a: [u64; 6]) -> R<Flow> {
     drop_privs(p, comps, node)?;
     // even where nothing changes (KEEP_SIZE), the file counts as written
     file.touch()?;
-    if punch || zero {
+    // Windows refuses what a file that is not sparse has no space for; a limit counts holes
+    let limited = quota.as_ref().is_some_and(|q| q.space().is_some());
+    if !punch && !limited && node.layer != engine_vfs::hostfs::HOST {
+        let missing = file.missing(off as u64, end);
+        if missing > 0 && missing > p.vfs.ov.space(node).2 {
+            return Err(ENOSPC);
+        }
+    }
+    if (punch || zero) && !zeroed(p, file, off as u64, end.min(size), punch)? {
         let zeros = [0u8; 1 << 16];
         let mut at = off as u64;
         while at < end.min(size) {
@@ -612,9 +624,31 @@ pub fn fallocate(p: &Process, a: [u64; 6]) -> R<Flow> {
         }
     }
     if mode & FALLOC_KEEP_SIZE == 0 && end > size {
-        crate::sys::truncate(p, &f, end)?;
+        crate::sys::resize(p, &f, end, false)?;
     }
     ret(0)
+}
+
+/// Has Windows made [from, to) of the file zeros? With `punch` they shall take no space.
+fn zeroed(p: &Process, b: &engine_vfs::body::Body, from: u64, to: u64, punch: bool) -> R<bool> {
+    use engine_vfs::sparse;
+    if from >= to {
+        return Ok(true);
+    }
+    if b.small(|_| ())?.is_some() {
+        return Ok(false);
+    }
+    let file = b.file()?;
+    let unit = from.next_multiple_of(sparse::UNIT) + sparse::UNIT;
+    if punch && unit <= to && crate::memory::change_mapped(p, file, || sparse::set(file)).is_ok() {
+        use engine_cpu::section::{file_id, tell_mapped};
+        // a mapping from before it was sparse can write into the hole
+        // shortcut: not seen if only another process has one
+        if p.mem.writable_view_of(file_id(file)) {
+            tell_mapped(file);
+        }
+    }
+    Ok(crate::memory::change_mapped(p, file, || sparse::zero(file, from, to)).is_ok())
 }
 
 /// cachestat(fd, *range{off, len}, *stat{5 x u64}, flags): everything counts as cached.

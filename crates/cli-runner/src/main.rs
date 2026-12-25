@@ -672,9 +672,11 @@ fn valid_id(cid: &str) -> bool {
     !cid.is_empty() && cid.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// Random: by the clock, two containers that start together could get the same one.
 fn new_id() -> String {
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    format!("{:012x}", t.unwrap().as_nanos() & 0xffff_ffff_ffff)
+    use std::hash::{BuildHasher, Hasher};
+    let r = std::hash::RandomState::new().build_hasher().finish();
+    format!("{:012x}", r & 0xffff_ffff_ffff)
 }
 
 /// `docker exec`: runs a command in the running container `cid`.
