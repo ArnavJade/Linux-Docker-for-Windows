@@ -78,7 +78,7 @@ fn is_reg(i: &Instruction, k: u32, r: Register) -> bool {
 }
 
 /// Puts what may be the number of a system call into rax.
-fn loads_number(i: &Instruction) -> bool {
+pub(crate) fn loads_number(i: &Instruction) -> bool {
     use Code::*;
     i.op_count() > 1
         && is_reg(i, 0, Register::RAX)

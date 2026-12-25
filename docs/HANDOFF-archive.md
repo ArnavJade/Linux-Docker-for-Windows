@@ -2664,3 +2664,8 @@ Three wrong ideas before it (exceptions of Windows on the guest's stack, `iretq`
   the processor (fixture `sigerrs`).
 * **F163** Aerospike wants 15000 file descriptors; Docker gives 1024 by default since version 29, and so do we:
   the test sets `ulimit -n`, as its users do. It also reads `/sys/.../cpuN/node0/cpuN`: links added.
+* **F164** F147 explained: Mono's trampolines are `call`, then a byte and the address of a method, and never come
+  back. For the heap address 0x5600_0105_0FE0 those bytes decode as `or al, ah; syscall`; `mem/jit.rs`
+  followed the code behind the call and wrote `ud2` into the address. Whether that happened depended on where
+  the heap was, hence the hang that came and went; now it was a crash whose report had the address with 0F 0B
+  in it. Behind a `call` a `syscall` counts only if something loads its number again.
