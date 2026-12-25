@@ -2,9 +2,13 @@
 //! need to start, do file I/O, fork/exec/wait and use pipes. Threads (CLONE_THREAD),
 //! sockets, epoll and signal delivery are later tickets and return ENOSYS for now.
 use crate::clock::{SETTABLE, interruptible_sleep, now, read_ts, ts, wake_alarm};
+use crate::clone::{clone_thread, clone3};
 use crate::futex_call::{futex, futex_waitv};
-use crate::guest::{cstr, fill, path as gpath, read_val, slice, slice_mut, write, write_val};
+use crate::guest::{cstr, fill, path as gpath, read_val, slice_mut, write, write_val};
 use crate::perm::{MAY_EXEC, MAY_WRITE};
+use crate::procctl::watch_parent_death;
+use crate::rlimit::prlimit;
+use crate::seccomp::{seccomp_filter, seccomp_strict};
 use crate::timer::{read_itimerspec, write_itimerspec, write_itimerval};
 use crate::vfs::{
     Dev, FdEntry, FileKind, OpenFile, Target, VNode, getrandom, join, stat_to_statx, virt_stat,
@@ -28,6 +32,7 @@ use std::time::Duration;
 // what other files call as crate::sys::NAME
 pub(crate) use crate::clock::clock_time;
 pub(crate) use crate::futex_call::{futex_wake, robust_exit};
+pub(crate) use crate::rlimit::set_limit;
 pub(crate) use crate::sigcalls::{restore_mask, swap_mask};
 
 const UTIME_NOW: i64 = 0x3fff_ffff;
@@ -1248,56 +1253,6 @@ pub(crate) fn console_size() -> (u16, u16) {
     }
     let w = &info.srWindow;
     ((w.Bottom - w.Top + 1) as u16, (w.Right - w.Left + 1) as u16)
-}
-
-/// Sets one of this process's limits, for itself or for another that may.
-pub(crate) fn set_limit(
-    p: &Arc<Process>,
-    res: u64,
-    new: engine_abi::Rlimit,
-    caps: u64,
-) -> R<engine_abi::Rlimit> {
-    let was = crate::rlimit::set(res, new, caps)?;
-    crate::proctab::update(p);
-    crate::rlimit::start(p);
-    Ok(was)
-}
-
-fn prlimit(p: &Arc<Process>, pid: u32, res: u64, new: u64, old: u64) -> R<Flow> {
-    let new = match new {
-        0 => None,
-        a => Some(read_val(&p.mem, a)?),
-    };
-    let mine = pid == 0 || pid == p.pid || p.gthreads.lock().unwrap().contains_key(&pid);
-    let cur = if mine {
-        let cur = crate::rlimit::get(res)?;
-        if let Some(new) = new {
-            let caps = p.cred.lock().unwrap().caps.eff;
-            set_limit(p, res, new, caps)?;
-        }
-        cur
-    } else {
-        let i = crate::proctab::get(pid).ok_or(ESRCH)?;
-        let caps = {
-            let c = p.cred.lock().unwrap();
-            let same = [i.uid, i.ruid, i.suid] == [c.uid[0]; 3] && i.gid == c.gid[0];
-            if !same && !c.cap(24) {
-                return Err(EPERM); // no CAP_SYS_RESOURCE over someone else's process
-            }
-            c.caps.eff
-        };
-        match new {
-            Some(new) => crate::procask::set_limit(&p.hostname, pid, res, new, caps)?,
-            None => {
-                let saved = crate::proctab::files(pid).ok_or(ESRCH)?.limits;
-                crate::rlimit::of(&saved, res)?
-            }
-        }
-    };
-    if old != 0 {
-        write_val(&p.mem, old, &cur)?;
-    }
-    ok(0)
 }
 
 fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
@@ -3371,104 +3326,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
     }
 }
 
-/// clone(CLONE_THREAD|CLONE_VM|...): new guest thread sharing everything.
-fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
-    use crate::fork::*;
-    const CLONE_CHILD_CLEARTID: u64 = 0x200000;
-    let (flags, newsp, ptid, ctid, tls) = (a[0], a[1], a[2], a[3], a[4]);
-    check_flags(p, flags, tls)?;
-    crate::rlimit::check_nproc(p)?;
-    let tid = crate::proctab::new_tid();
-    let mut c = ThreadCtx::new();
-    c.regs = ctx.regs.clone();
-    c.regs.rax = 0;
-    c.regs.r11 = c.regs.rflags; // what `syscall` returns in r11 (and enables the fast resume)
-    if newsp != 0 {
-        c.regs.rsp = newsp;
-    }
-    if flags & CLONE_SETTLS != 0 {
-        c.regs.fs_base = tls;
-    }
-    c.xsave.copy_from_slice(&ctx.xsave);
-    c.a64 = ctx.a64.as_ref().map(|a| {
-        let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
-        engine_cpu::a64::State::new(a.regs.for_child(newsp, tls))
-    });
-    if flags & CLONE_PARENT_SETTID != 0 {
-        write_val(&p.mem, ptid, &tid)?;
-    }
-    if flags & CLONE_CHILD_SETTID != 0 {
-        write_val(&p.mem, ctid, &tid)?;
-    }
-    let clear = if flags & CLONE_CHILD_CLEARTID != 0 {
-        ctid
-    } else {
-        0
-    };
-    p.spawn_thread(c, tid, clear, crate::ptrace::child_of(flags))?;
-    // shortcut: looks every millisecond, as fork's CLONE_VFORK
-    while flags & CLONE_VFORK != 0 && p.gthreads.lock().unwrap().contains_key(&tid) && !p.zapped() {
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    Ok(tid)
-}
-
-/// clone3(uargs, size): decode `struct clone_args` and map it onto clone.
-fn clone3(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<Flow> {
-    use crate::fork::CLONE_PIDFD;
-    const VER0: usize = 64; // CLONE_ARGS_SIZE_VER0
-    const KNOWN: usize = 88; // VER2: + set_tid, set_tid_size, cgroup
-    let size = a[1] as usize;
-    if size < VER0 {
-        return Err(EINVAL);
-    }
-    if size > 4096 {
-        return Err(E2BIG);
-    }
-    let mut raw = vec![0u8; size];
-    raw.copy_from_slice(slice(&p.mem, a[0], size)?);
-    if raw[KNOWN.min(size)..].iter().any(|&b| b != 0) {
-        return Err(E2BIG); // unknown newer fields must be zero
-    }
-    raw.resize(KNOWN, 0);
-    let f = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
-    let (flags, pidfd, ctid, ptid, exit_sig, stack, stack_size, tls) =
-        (f(0), f(1), f(2), f(3), f(4), f(5), f(6), f(7));
-    // shortcut: set_tid and CLONE_INTO_CGROUP (1<<33) are EINVAL, until a workload needs
-    // them (glibc and musl use none).
-    if flags >> 33 != 0 || f(8) != 0 || f(9) != 0 || f(10) != 0 {
-        return Err(EINVAL);
-    }
-    // exit_signal is a separate field here; it must be a signal and absent for threads.
-    if flags & 0xff != 0 || exit_sig > 64 {
-        return Err(EINVAL);
-    }
-    if (stack == 0) != (stack_size == 0)
-        || exit_sig != 0 && flags & (crate::fork::CLONE_THREAD | crate::fork::CLONE_PARENT) != 0
-        || flags & crate::fork::CLONE_CLEAR_SIGHAND != 0 && flags & crate::fork::CLONE_SIGHAND != 0
-    {
-        return Err(EINVAL);
-    }
-    crate::fork::check_flags(p, flags, tls)?;
-    let newsp = stack.wrapping_add(stack_size);
-    if flags & crate::fork::CLONE_THREAD != 0 {
-        if flags & CLONE_PIDFD != 0 {
-            return Err(EINVAL);
-        }
-        return ok(clone_thread(p, ctx, [flags, newsp, ptid, ctid, tls, 0])?);
-    }
-    ok(crate::fork::fork(
-        p,
-        ctx,
-        flags | exit_sig,
-        newsp,
-        ptid,
-        ctid,
-        tls,
-        pidfd,
-    )?)
-}
-
 /// Not a Linux errno: the file was replaced while it was opened (`openat`).
 const REPLACED: i32 = -1225;
 
@@ -3552,66 +3409,9 @@ pub(crate) fn xattr_node(
     }
 }
 
-/// PR_SET_PDEATHSIG: a thread waits for the parent process to exit, then sends
-/// the signal to ourselves through our own mailbox (same path as kill()).
-/// shortcut: Linux fires when the parent *thread* that forked us exits; we
-/// watch the whole parent process (they differ only for multi-threaded parents).
-fn watch_parent_death(p: &Arc<Process>) {
-    use engine_vfs::peer;
-    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
-    let Some(parent) = crate::proctab::get(crate::proctab::ppid(p)) else {
-        return;
-    };
-    let Some(h) = peer::open(parent.winpid, peer::WAIT) else {
-        return; // already gone: Linux does not signal retroactively
-    };
-    let weak = Arc::downgrade(p);
-    std::thread::spawn(move || {
-        let h = h; // all of it, not the bare handle
-        // SAFETY: a live handle.
-        unsafe { WaitForSingleObject(h.0, INFINITE) };
-        if let Some(p) = weak.upgrade() {
-            let sig = p.pdeathsig.load(Ordering::SeqCst);
-            if sig != 0 {
-                let _ = crate::sigbox::send(&p, p.pid, sig);
-            }
-        }
-    });
-}
-
 /// Files of the kernel that keep no owner and no mode here.
 fn no_owner(f: &OpenFile) -> bool {
     use FileKind::*;
     // an open FIFO has those of its name
     f.fifo.get().is_none() && matches!(f.kind, Pipe(_) | Stdio(_) | Dev(_) | Pty(_))
-}
-
-/// SECCOMP_SET_MODE_FILTER (seccomp(2) and PR_SET_SECCOMP): needs no_new_privs or
-/// CAP_SYS_ADMIN; `uprog` is a struct sock_fprog.
-fn seccomp_filter(p: &Process, flags: u64, uprog: u64) -> R<Flow> {
-    // TSYNC, LOG, SPEC_ALLOW, TSYNC_ESRCH; NEW_LISTENER (8) is not supported
-    if flags & !(1 | 2 | 4 | 16) != 0 {
-        return Err(EINVAL);
-    }
-    let m = &p.mem;
-    let len = read_val::<u16>(m, uprog)? as usize;
-    let ptr = read_val::<u64>(m, uprog + 8)?;
-    if len == 0 || len > 4096 {
-        return Err(EINVAL);
-    }
-    let caps = p.cred.lock().unwrap().caps;
-    if !caps.nnp && caps.eff & (1 << 21) == 0 {
-        return Err(EACCES);
-    }
-    let prog = crate::guest::copy(m, ptr, len * 8)?;
-    crate::seccomp::install(&prog)?;
-    crate::proctab::update(p);
-    ok(0)
-}
-
-/// Strict mode allows no call that would read `Seccomp:` back, but others may.
-fn seccomp_strict(p: &Process) -> R<Flow> {
-    crate::seccomp::strict()?;
-    crate::proctab::update(p);
-    ok(0)
 }

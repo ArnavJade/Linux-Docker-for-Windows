@@ -9,6 +9,8 @@ pub mod bridge;
 pub mod cgroup;
 #[path = "time/clock.rs"]
 mod clock;
+#[path = "process/clone.rs"]
+mod clone;
 #[path = "process/cred.rs"]
 mod cred;
 #[path = "net/dest.rs"]

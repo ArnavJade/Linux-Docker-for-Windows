@@ -1,5 +1,7 @@
 //! Per-process settings (prctl, personality, arch_prctl).
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+use crate::Process;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Settings a process keeps (and, unless said otherwise, hands to its fork children
 /// in the fork snapshot).
@@ -26,4 +28,31 @@ impl Default for Attrs {
             auxv: 0.into(),
         }
     }
+}
+
+/// PR_SET_PDEATHSIG: a thread waits for the parent process to exit, then sends
+/// the signal to ourselves through our own mailbox (same path as kill()).
+/// shortcut: Linux fires when the parent *thread* that forked us exits; we
+/// watch the whole parent process (they differ only for multi-threaded parents).
+pub(crate) fn watch_parent_death(p: &Arc<Process>) {
+    use engine_vfs::peer;
+    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+    let Some(parent) = crate::proctab::get(crate::proctab::ppid(p)) else {
+        return;
+    };
+    let Some(h) = peer::open(parent.winpid, peer::WAIT) else {
+        return; // already gone: Linux does not signal retroactively
+    };
+    let weak = Arc::downgrade(p);
+    std::thread::spawn(move || {
+        let h = h; // all of it, not the bare handle
+        // SAFETY: a live handle.
+        unsafe { WaitForSingleObject(h.0, INFINITE) };
+        if let Some(p) = weak.upgrade() {
+            let sig = p.pdeathsig.load(Ordering::SeqCst);
+            if sig != 0 {
+                let _ = crate::sigbox::send(&p, p.pid, sig);
+            }
+        }
+    });
 }
