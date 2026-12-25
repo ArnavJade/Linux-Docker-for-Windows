@@ -231,6 +231,49 @@ fn clocks_and_sigio() {
     }
 }
 
+/// clock_nanosleep: an absolute time is one of the clock named, and a CPU clock moves only by work.
+fn sleeps_by_clock() {
+    // SAFETY: plain calls on valid local buffers.
+    unsafe {
+        let err = || *__errno_location();
+        let after = |c: i64, ms: i64| {
+            let mut t = Ts::default();
+            assert_eq!(syscall(228, c, &mut t), 0, "gettime {c}");
+            let ns = t.ns + ms * 1_000_000;
+            Ts { s: t.s + ns / 1_000_000_000, ns: ns % 1_000_000_000 }
+        };
+        handle(14, on_alrm as extern "C" fn(i32) as usize, 0);
+        for c in [0i64, 1, 7, 11] {
+            alarm(5);
+            let (end, t0) = (after(c, 50), mono());
+            assert_eq!(syscall(230, c, 1, &end, 0usize), 0, "clock {c} until");
+            assert!((49..2000).contains(&(ms(mono()) - ms(t0))), "clock {c}");
+        }
+        alarm(0);
+        let short = Ts { s: 0, ns: 50_000_000 };
+        assert_eq!((syscall(230, -2i64, 0, &short, 0usize), err()), (-1, 22), "its own time");
+        // nobody works: only the signal ends it
+        let mine = !(getpid() as i64) << 3 | 2;
+        for c in [2, mine] {
+            let mut rest = Ts { s: -7, ns: 0 };
+            let t0 = mono();
+            alarm(1);
+            assert_eq!((syscall(230, c, 0, &short, &mut rest), err()), (-1, 4), "clock {c}");
+            assert!(ms(mono()) - ms(t0) >= 900, "clock {c}");
+            assert!(rest.s == 0 && (1..=50_000_000).contains(&rest.ns), "{} {}", rest.s, rest.ns);
+        }
+        let h = spinner();
+        alarm(10);
+        assert_eq!(syscall(230, 2i64, 0, &short, 0usize), 0, "a thread works");
+        assert_eq!(syscall(230, 2i64, 1, &after(2, 50), 0usize), 0, "a thread works, until");
+        alarm(0);
+        STOP.store(1, SeqCst);
+        h.join().unwrap();
+        ALRM.store(0, SeqCst);
+        STOP.store(0, SeqCst);
+    }
+}
+
 /// An absolute start that has passed: the expirations since then count as missed.
 fn started_long_ago() {
     // SAFETY: plain libc calls with live structures.
@@ -352,6 +395,7 @@ fn thread_cpu_timers() {
 fn main() {
     thread_cpu_timers();
     clocks_and_sigio();
+    sleeps_by_clock();
     sigio_each_write();
     started_long_ago();
     // SAFETY: plain libc calls on valid local buffers throughout.

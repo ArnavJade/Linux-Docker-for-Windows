@@ -181,7 +181,7 @@ impl Process {
             }
             FIOCLEX | 0x5450 => {
                 let mut t = self.fds.lock().unwrap();
-                if let Some(Some(e)) = t.fds.get_mut(fd as usize) {
+                if let Some(Some(e)) = t.fds.get_mut(fd as u32 as usize) {
                     e.cloexec = req == FIOCLEX;
                 }
                 ok(0)
