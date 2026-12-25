@@ -625,6 +625,50 @@ fn map_files() {
     assert!(std::fs::read_link("/proc/self/map_files/1000-2000").is_err());
 }
 
+/// A program that writes over its arguments (setproctitle): /proc shows them as they are in memory, and what follows
+/// them up to a NUL once their last byte is not one.
+fn titles() {
+    unsafe extern "C" {
+        static environ: *const *mut u8;
+        fn getpid() -> i32;
+    }
+    let at = |pid: i32, f: &str| std::fs::read(format!("/proc/{pid}/{f}")).unwrap();
+    // SAFETY: plain call.
+    let me = unsafe { getpid() };
+    let (args, env) = (at(me, "cmdline"), at(me, "environ"));
+    // SAFETY: the first string of the environment, which nobody has changed; the arguments lie before it.
+    let start = unsafe { (*environ).sub(args.len()) };
+    let st = child(|| {
+        // SAFETY: plain call.
+        let me = unsafe { getpid() };
+        // SAFETY: arguments and environment, which this child does not use any more.
+        let put = |b: &[u8]| unsafe { start.copy_from_nonoverlapping(b.as_ptr(), b.len()) };
+        // what we see of ourselves, and what a child sees of us
+        let see = |f: &'static str, want: &[u8]| {
+            assert_eq!(at(me, f), want, "own {f}");
+            assert_eq!(child(|| (at(me, f) != want) as i32), 0, "{f} of another process");
+        };
+        see("cmdline", &args);
+        put(b"T");
+        see("cmdline", &[b"T", &args[1..]].concat());
+        let long = [&vec![b't'; args.len()][..], b"ail\0"].concat();
+        put(&long);
+        see("cmdline", &long);
+        see("environ", &[b"ail\0", &env[4..]].concat());
+        0
+    });
+    assert_eq!(st, 0);
+    // a long command line of another process is all there, once it runs
+    let (long, pipe) = ("x".repeat(5000), std::process::Stdio::piped);
+    let mut sh = std::process::Command::new("/bin/sh");
+    let mut c = sh.args(["-c", "echo; read x", &long]).stdin(pipe()).stdout(pipe()).spawn().unwrap();
+    std::io::Read::read_exact(c.stdout.as_mut().unwrap(), &mut [0]).unwrap();
+    let got = at(c.id() as i32, "cmdline");
+    assert!(got == format!("/bin/sh\0-c\0echo; read x\0{long}\0").as_bytes(), "{} bytes", got.len());
+    drop(c.stdin.take());
+    c.wait().unwrap();
+}
+
 fn small() {
     let bad = usize::MAX;
     let mut b = [0u64; 32];
@@ -1142,6 +1186,7 @@ fn main() {
         ("maps", maps),
         ("faults", faults),
         ("procfs", procfs),
+        ("titles", titles),
         ("small", small),
         ("rare", rare),
         ("signals", signals),

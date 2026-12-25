@@ -62,8 +62,6 @@ impl Process {
             me,
             vsize,
             exe: self.exe.lock().unwrap().clone(),
-            cmdline: self.cmdline.lock().unwrap().clone(),
-            environ: self.environ.lock().unwrap().clone(),
             hostname: self.hostname.clone(),
             fd_paths,
             tids,

@@ -663,8 +663,6 @@ pub struct Thread {
 
 pub struct ProcInfo {
     pub exe: Vec<u8>,
-    pub cmdline: Vec<u8>,
-    pub environ: Vec<u8>,
     pub hostname: Vec<u8>,
     pub fd_paths: Vec<(i32, Vec<u8>)>,
     pub tids: std::collections::BTreeMap<u32, Thread>,
@@ -1453,8 +1451,10 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"exe"] => VNode::Symlink(pi.exe.clone()),
                 [b"self", b"cwd"] => VNode::Symlink(pi.cwd.clone()),
                 [b"self", b"root"] => VNode::Symlink(b"/".to_vec()),
-                [b"self", b"cmdline"] => VNode::File(pi.cmdline.clone()),
-                [b"self", b"environ"] => VNode::File(pi.environ.clone()),
+                [b"self", f @ (b"cmdline" | b"environ")] => {
+                    let p = crate::inotify::process().ok_or(ENOENT)?;
+                    VNode::File(crate::procself::strings(&p, *f == b"environ"))
+                }
                 [b"self", b"limits"] => VNode::File(crate::rlimit::proc_limits().into_bytes()),
                 [b"self", b"maps"] => VNode::File(crate::memory::maps(&pi.mem, false).into_bytes()),
                 [b"self", b"smaps"] => VNode::File(crate::memory::maps(&pi.mem, true).into_bytes()),
@@ -1683,6 +1683,13 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
         }
         Ok(VNode::Symlink(to))
     };
+    // it may have changed them (setproctitle); the kept ones, cut, if it does not answer
+    let strings = |kept: Vec<u8>| {
+        if i.zombie() {
+            return VNode::File(Vec::new());
+        }
+        crate::procask::ask(&pi.hostname, pid, tail).unwrap_or(VNode::File(kept))
+    };
     Ok(match tail {
         [] => dir(&[
             &[
@@ -1722,8 +1729,8 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
         [b"root"] => link(|f| f.root)?,
 
         [b"environ"] => {
-            let env = files()?.environ;
-            VNode::File(if i.zombie() { Vec::new() } else { env })
+            let kept = files()?.environ;
+            strings(kept)
         }
         [b"limits"] => {
             let saved = crate::proctab::files(pid).ok_or(ENOENT)?.limits;
@@ -1752,7 +1759,7 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
             VNode::File(crate::proctab::status(&i, 0, 0).into_bytes())
         }
         [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
-        [b"cmdline"] => VNode::File(i.cmdline),
+        [b"cmdline"] => strings(i.cmdline.clone()),
         [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
         _ => return Err(ENOENT),
     })
