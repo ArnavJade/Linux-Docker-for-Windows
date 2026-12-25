@@ -1,22 +1,17 @@
 //! Syscall dispatcher (x86-64 numbers): one `match` for all calls. What takes more than a few
 //! lines is a function `sys_NAME` in the file of its area.
 use crate::attr::no_owner;
-use crate::clock::read_ts;
 use crate::clone::clone3;
 use crate::futex_call::{futex, futex_waitv};
-use crate::guest::{read_val, write_val};
-use crate::poll::{leave_rest, wait_ready};
+use crate::guest::read_val;
 use crate::rlimit::prlimit;
-use crate::vfs::{FileKind, OpenFile, Target};
 use crate::{Flow, Process, R, memory};
-use engine_abi::Timeval;
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_cpu::ThreadCtx;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::SeqCst;
-use std::time::Duration;
 
 // what other files call as crate::sys::NAME
 pub(crate) use crate::clock::clock_time;
@@ -131,7 +126,6 @@ fn edges(p: &Process, nr: u64, a: &[u64; 6], r: &R<Flow>) {
 }
 
 fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
-    let m = &p.mem;
     match nr {
         0 | 1 | 17 | 18 => crate::files::rw(p, nr, a),
         2 => p.openat(AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32, 0),
@@ -139,53 +133,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         3 => ok(p.fds.lock().unwrap().close(a[0] as i32).map(|_| 0)?),
         4 | 6 => crate::stat::sys_stat(p, nr, a),
         5 => crate::stat::sys_fstat(p, a),
-        7 | 271 => {
-            let since = std::time::Instant::now();
-            let old = if nr == 271 {
-                swap_mask(p, a[3], a[4])?
-            } else {
-                None
-            };
-            let r = (|| -> R<Flow> {
-                let timeout = if nr == 7 {
-                    (a[2] as i32 >= 0).then(|| Duration::from_millis(a[2] as i32 as u64))
-                } else if a[2] != 0 {
-                    Some(read_ts(p, a[2])?)
-                } else {
-                    None
-                };
-                if a[1] as u32 as u64 > crate::rlimit::get(7)?.rlim_cur {
-                    return Err(EINVAL);
-                }
-                let nfds = a[1] as u32 as u64;
-                let (mut fds, mut asked) = (Vec::new(), Vec::new());
-                for i in 0..nfds {
-                    let pfd: [i16; 4] = read_val(m, a[0] + i * 8)?;
-                    // POLLRDNORM and POLLWRNORM mean the same as POLLIN and POLLOUT
-                    let ev = pfd[2] as u16 as u32;
-                    asked.push(ev | 0x38);
-                    fds.push((
-                        (pfd[0] as u16 as u32 | (pfd[1] as u16 as u32) << 16) as i32,
-                        ev | (ev >> 6 & 5),
-                    ));
-                }
-                let n = wait_ready(p, timeout, |set| {
-                    let mut n = 0;
-                    for (i, r) in p.poll_fds(&fds, set).into_iter().enumerate() {
-                        let rev = ((r | (r & 5) << 6) & asked[i]) as i16;
-                        write_val(m, a[0] + i as u64 * 8 + 6, &rev)?;
-                        n += (rev != 0) as u64;
-                    }
-                    Ok(n)
-                })?;
-                ok(n)
-            })();
-            if nr == 271 && !matches!(r, Err(EINVAL)) {
-                leave_rest(p, since, a[2], false);
-            }
-            restore_mask(old, &r);
-            r
-        }
+        7 | 271 => crate::poll::sys_poll(p, nr, a),
         8 => p.lseek(a[0], a[1] as i64, a[2] as u32),
         9 => memory::mmap(p, a),
         10 => memory::mprotect(p, a[0], a[1], a[2] as u32),
@@ -220,105 +168,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         16 => crate::ioctl::sys_ioctl(p, a),
         19 | 20 | 295 | 296 | 327 | 328 => crate::files::vectored(p, nr, a),
         21 | 269 | 439 => crate::stat::sys_access(p, nr, a),
-        23 | 270 => {
-            let since = std::time::Instant::now();
-            let [set, size] = if nr == 270 && a[5] != 0 {
-                read_val(m, a[5])?
-            } else {
-                [0; 2]
-            };
-            let old = swap_mask(p, set, size)?;
-            let r = (|| -> R<Flow> {
-                if (a[0] as i32) < 0 {
-                    return Err(EINVAL);
-                }
-                let nfds = (a[0] as u32 as usize).min(1024);
-                let words = nfds.div_ceil(64);
-                let timeout = match (a[4], nr) {
-                    (0, _) => None,
-                    (t, 23) => {
-                        let tv: Timeval = read_val(m, t)?;
-                        Some(Duration::from_micros(
-                            (tv.tv_sec.max(0) as u64) * 1_000_000 + tv.tv_usec.max(0) as u64,
-                        ))
-                    }
-                    (t, _) => Some(read_ts(p, t)?),
-                };
-                let load = |set: u64| -> R<Vec<u64>> {
-                    if set == 0 {
-                        Ok(vec![])
-                    } else {
-                        (0..words)
-                            .map(|w| read_val::<u64>(m, set + w as u64 * 8))
-                            .collect()
-                    }
-                };
-                let (rin, win, ein) = (load(a[1])?, load(a[2])?, load(a[3])?);
-                for fd in 0..nfds {
-                    for set in [&rin, &win, &ein] {
-                        if set.get(fd / 64).is_some_and(|w| w >> (fd % 64) & 1 != 0) {
-                            p.fd(fd as u64)?;
-                        }
-                    }
-                }
-                let has = |set: &[u64], fd: usize| {
-                    set.get(fd / 64).is_some_and(|w| w >> (fd % 64) & 1 != 0)
-                };
-                let fds: Vec<_> = (0..nfds)
-                    .map(|fd| {
-                        let ev = has(&rin, fd) as u32
-                            | (has(&ein, fd) as u32) << 1
-                            | (has(&win, fd) as u32) << 2;
-                        (fd as i32, ev)
-                    })
-                    .filter(|(_, ev)| *ev != 0)
-                    .collect();
-                let n = wait_ready(p, timeout, |set| {
-                    let mut n = 0;
-                    let mut outs = Vec::new();
-                    let ready = p.poll_fds(&fds, set);
-                    // HUP makes a file readable, ERR both
-                    for (set, ev, bits) in [(a[1], 1, 0x19), (a[2], 4, 0xc), (a[3], 2, 2)] {
-                        if set == 0 {
-                            continue;
-                        }
-                        let mut out = vec![0u64; words];
-                        for ((fd, want), r) in fds.iter().zip(&ready) {
-                            if want & ev != 0 && r & bits != 0 {
-                                out[*fd as usize / 64] |= 1 << (fd % 64);
-                                n += 1;
-                            }
-                        }
-                        outs.push((set, out));
-                    }
-                    // every set is rewritten once anything is ready (an empty read
-                    // set must come back empty, not as the caller passed it)
-                    if n > 0 {
-                        for (set, out) in outs {
-                            for (w, v) in out.iter().enumerate() {
-                                write_val(m, set + w as u64 * 8, v)?;
-                            }
-                        }
-                    }
-                    Ok(n)
-                })?;
-                if n == 0 {
-                    for set in [a[1], a[2], a[3]] {
-                        if set != 0 {
-                            for w in 0..words {
-                                write_val(m, set + w as u64 * 8, &0u64)?;
-                            }
-                        }
-                    }
-                }
-                ok(n)
-            })();
-            if !matches!(r, Err(EINVAL)) {
-                leave_rest(p, since, a[4], nr == 23);
-            }
-            restore_mask(old, &r);
-            r
-        }
+        23 | 270 => crate::poll::sys_select(p, nr, a),
         24 => crate::sched::sys_sched_yield(),
         25 => memory::mremap(p, a),
         216 => memory::remap_file_pages(p, a),
@@ -464,116 +314,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         273 if a[1] != 24 => Err(EINVAL),
         273 => crate::futex_call::sys_set_robust_list(a),
         274 => crate::futex_call::sys_get_robust_list(p, a),
-        213 | 291 => {
-            if nr == 291 && a[0] as u32 & !O_CLOEXEC != 0 || nr == 213 && a[0] as i32 <= 0 {
-                return Err(EINVAL);
-            }
-            let f = OpenFile::new(FileKind::Epoll(Default::default()), O_RDWR);
-            ok(p.fds
-                .lock()
-                .unwrap()
-                .insert(f, nr == 291 && a[0] as u32 & O_CLOEXEC != 0)?)
-        }
+        213 | 291 => crate::events::sys_epoll_create(p, nr, a),
         233 => crate::events::ctl(p, a),
-        232 | 281 | 441 => {
-            let old = if nr == 232 {
-                None
-            } else {
-                swap_mask(p, a[4], a[5])?
-            };
-            let r = (|| -> R<Flow> {
-                let (evs, max) = (a[1], a[2] as i32);
-                // the timeout and the count are checked before the fd, as Linux
-                let timeout = if nr == 441 {
-                    if a[3] == 0 {
-                        None
-                    } else {
-                        Some(read_ts(p, a[3])?)
-                    }
-                } else {
-                    (a[3] as i32 >= 0).then(|| Duration::from_millis(a[3] as i32 as u64))
-                };
-                if max <= 0 || max > i32::MAX / crate::events::event_size() as i32 {
-                    return Err(EINVAL);
-                }
-                let ep = p.fd(a[0])?;
-                let FileKind::Epoll(e) = &ep.kind else {
-                    return Err(EINVAL);
-                };
-                let mut ready = Vec::new();
-                wait_ready(p, timeout, |set| {
-                    ready = e.collect(max as usize, set);
-                    Ok(ready.len() as u64)
-                })?;
-                if !ready.is_empty() {
-                    e.wake.set(); // the other threads that wait in it look for themselves
-                }
-                for (i, (ev, data)) in ready.iter().enumerate() {
-                    let (lo, hi) = (*data as u32, (*data >> 32) as u32);
-                    let at = evs + i as u64 * crate::events::event_size();
-                    if engine_cpu::a64::active() {
-                        write_val(m, at, &[*ev, 0, lo, hi])?;
-                    } else {
-                        write_val(m, at, &[*ev, lo, hi])?;
-                    }
-                }
-                ok(ready.len())
-            })();
-            restore_mask(old, &r);
-            r
-        }
-        284 | 290 => {
-            let fl = if nr == 290 { a[1] as u32 } else { 0 };
-            const EFD_SEMAPHORE: u32 = 1;
-            if fl & !(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC) != 0 {
-                return Err(EINVAL);
-            }
-            let e = crate::eventfd::EventFd::new(a[0] as u32 as u64, fl & EFD_SEMAPHORE != 0)?;
-            let f = OpenFile::new(FileKind::EventFd(e), O_RDWR | (fl & O_NONBLOCK));
-            ok(p.fds.lock().unwrap().insert(f, fl & O_CLOEXEC != 0)?)
-        }
-        253 | 294 => {
-            let fl = if nr == 294 { a[0] as u32 } else { 0 };
-            if fl & !(O_NONBLOCK | O_CLOEXEC) != 0 {
-                return Err(EINVAL);
-            }
-            let k = FileKind::Inotify(crate::inotify::Inotify::new());
-            let f = OpenFile::new(k, O_RDONLY | (fl & O_NONBLOCK));
-            ok(p.fds.lock().unwrap().insert(f, fl & O_CLOEXEC != 0)?)
-        }
-        254 => {
-            use crate::inotify::*;
-            let f = p.fd(a[0])?;
-            let FileKind::Inotify(i) = &f.kind else {
-                return Err(EINVAL);
-            };
-            let mask = a[2] as u32;
-            let path = p.path_arg(a[1])?;
-            if mask & 0xfff == 0 || mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0 {
-                return Err(EINVAL);
-            }
-            let key = match p.lookup(AT_FDCWD, &path, mask & IN_DONT_FOLLOW == 0)? {
-                Target::Ov { node, .. } => {
-                    if mask & IN_ONLYDIR != 0 && !node.inode.is_dir() {
-                        return Err(ENOTDIR);
-                    }
-                    p.may(&node.inode, crate::perm::MAY_READ)?;
-                    node.st_ino()
-                }
-                Target::OvMissing { .. } => return Err(ENOENT),
-                // shortcut: /proc and /sys accept watches that never fire
-                Target::Virt { .. } => u64::MAX,
-            };
-            ok(i.add(key, mask)? as usize)
-        }
-        255 => {
-            let f = p.fd(a[0])?;
-            let FileKind::Inotify(i) = &f.kind else {
-                return Err(EINVAL);
-            };
-            i.rm(a[1] as i32)?;
-            ok(0)
-        }
+        232 | 281 | 441 => crate::events::sys_epoll_wait(p, nr, a),
+        284 | 290 => crate::eventfd::sys_eventfd(p, nr, a),
+        253 | 294 => crate::inotify::sys_inotify_init(p, nr, a),
+        254 => crate::inotify::sys_inotify_add_watch(p, a),
+        255 => crate::inotify::sys_inotify_rm_watch(p, a),
         125 | 126 => crate::cred::sys_capget(p, nr, a),
         285 => crate::files::fallocate(p, a),
         451 => crate::files::cachestat(p, a),

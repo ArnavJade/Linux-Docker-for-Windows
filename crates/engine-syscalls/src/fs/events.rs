@@ -1,10 +1,15 @@
 //! poll/epoll readiness and eventfd. Readiness is computed on demand from the level-triggered
 //! truth; `WaitSet` (waiter.rs) says when to look again. EPOLLET is emulated (`Epoll::collect`).
-use crate::guest::read_val;
+use crate::clock::read_ts;
+use crate::guest::{read_val, write_val};
+use crate::poll::wait_ready;
+use crate::sigcalls::{restore_mask, swap_mask};
+use crate::sys::ok;
 use crate::vfs::{Dev, FileKind, OpenFile, Stdio, std_handle};
 use crate::waiter::{Reg, SockPoll, WaitSet, Wake};
 use crate::{Flow, Process, R};
 use engine_abi::errno::*;
+use engine_abi::flags::{O_CLOEXEC, O_RDWR};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, Weak};
@@ -424,4 +429,66 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
         }
         _ => events & (EPOLLIN | EPOLLOUT),
     }
+}
+
+/// epoll_create (213), epoll_create1 (291)
+pub(crate) fn sys_epoll_create(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    if nr == 291 && a[0] as u32 & !O_CLOEXEC != 0 || nr == 213 && a[0] as i32 <= 0 {
+        return Err(EINVAL);
+    }
+    let f = OpenFile::new(FileKind::Epoll(Default::default()), O_RDWR);
+    ok(p.fds
+        .lock()
+        .unwrap()
+        .insert(f, nr == 291 && a[0] as u32 & O_CLOEXEC != 0)?)
+}
+
+/// epoll_wait (232), epoll_pwait (281), epoll_pwait2 (441)
+pub(crate) fn sys_epoll_wait(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let old = if nr == 232 {
+        None
+    } else {
+        swap_mask(p, a[4], a[5])?
+    };
+    let r = (|| -> R<Flow> {
+        let (evs, max) = (a[1], a[2] as i32);
+        // the timeout and the count are checked before the fd, as Linux
+        let timeout = if nr == 441 {
+            if a[3] == 0 {
+                None
+            } else {
+                Some(read_ts(p, a[3])?)
+            }
+        } else {
+            (a[3] as i32 >= 0).then(|| Duration::from_millis(a[3] as i32 as u64))
+        };
+        if max <= 0 || max > i32::MAX / crate::events::event_size() as i32 {
+            return Err(EINVAL);
+        }
+        let ep = p.fd(a[0])?;
+        let FileKind::Epoll(e) = &ep.kind else {
+            return Err(EINVAL);
+        };
+        let mut ready = Vec::new();
+        wait_ready(p, timeout, |set| {
+            ready = e.collect(max as usize, set);
+            Ok(ready.len() as u64)
+        })?;
+        if !ready.is_empty() {
+            e.wake.set(); // the other threads that wait in it look for themselves
+        }
+        for (i, (ev, data)) in ready.iter().enumerate() {
+            let (lo, hi) = (*data as u32, (*data >> 32) as u32);
+            let at = evs + i as u64 * crate::events::event_size();
+            if engine_cpu::a64::active() {
+                write_val(m, at, &[*ev, 0, lo, hi])?;
+            } else {
+                write_val(m, at, &[*ev, lo, hi])?;
+            }
+        }
+        ok(ready.len())
+    })();
+    restore_mask(old, &r);
+    r
 }

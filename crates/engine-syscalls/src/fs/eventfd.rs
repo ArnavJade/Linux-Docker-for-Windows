@@ -4,9 +4,12 @@
 //! finds something, he sets the event again, for the others it was meant for. A third event
 //! says "written again" to those who wait for an edge (EPOLLET).
 use crate::pipe::Handle;
-use crate::vfs::OpenFile;
+use crate::sys::ok;
+use crate::vfs::{FileKind, OpenFile};
 use crate::waiter::{LOOK, WaitSet};
+use crate::{Flow, Process, R};
 use engine_abi::errno::*;
+use engine_abi::flags::{O_CLOEXEC, O_NONBLOCK, O_RDWR};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
@@ -206,4 +209,16 @@ impl EventFd {
         wait.object(owner.clone(), self.ev[2].0);
         wait.within(LOOK);
     }
+}
+
+/// eventfd (284), eventfd2 (290)
+pub(crate) fn sys_eventfd(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let fl = if nr == 290 { a[1] as u32 } else { 0 };
+    const EFD_SEMAPHORE: u32 = 1;
+    if fl & !(EFD_SEMAPHORE | O_NONBLOCK | O_CLOEXEC) != 0 {
+        return Err(EINVAL);
+    }
+    let e = crate::eventfd::EventFd::new(a[0] as u32 as u64, fl & EFD_SEMAPHORE != 0)?;
+    let f = OpenFile::new(FileKind::EventFd(e), O_RDWR | (fl & O_NONBLOCK));
+    ok(p.fds.lock().unwrap().insert(f, fl & O_CLOEXEC != 0)?)
 }
