@@ -26,6 +26,9 @@ use std::sync::atomic::Ordering;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Console::*;
 
+/// `Vma::flags` of memory whose contents a child does not get.
+const KEPT: u32 = mem::GUARD | mem::WIPEONFORK | mem::DONTFORK | mem::THEIRS;
+
 const STD: [u32; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
 const MAGIC: &[u8; 8] = b"WLFORK02";
 /// clone flag: the parent waits for the exec or the exit.
@@ -891,7 +894,7 @@ fn snapshot_memory<T: Write>(
         if v.shared {
             continue; // the child maps the view itself
         }
-        if v.prot == PROT_NONE || v.flags & (mem::GUARD | mem::WIPEONFORK | mem::DONTFORK) != 0 {
+        if v.prot == PROT_NONE || v.flags & KEPT != 0 {
             o.u64(0)?;
             continue;
         }
@@ -1013,8 +1016,7 @@ impl Loan {
         let untouched = p.mem.frozen(|m| m.untouched);
         let mut own = vec![0u8; procask::MOST];
         for (start, v) in p.mem.vmas() {
-            let gone = mem::GUARD | mem::WIPEONFORK | mem::DONTFORK;
-            if v.shared || v.prot & PROT_WRITE == 0 || v.flags & gone != 0 {
+            if v.shared || v.prot & PROT_WRITE == 0 || v.flags & KEPT != 0 {
                 continue;
             }
             for part in without(start..v.end, &untouched) {

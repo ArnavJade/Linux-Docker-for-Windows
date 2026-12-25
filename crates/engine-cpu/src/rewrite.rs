@@ -20,6 +20,9 @@
 //!   neighbouring goroutine stacks in Go programs (F27). Unpatched fs: sites
 //!   still fall back to the VEH repair.
 //!
+//! * gs: sites: the same with the guest's GS base. Here an unpatched one is not repaired: it
+//!   reads the TEB of Windows. Only programs with a Windows userland of their own have any.
+//!
 //! Data in .text can decode as `syscall` or `fs:`, and a patch would corrupt it. Certain
 //! is what lies in a function that the file's unwind table tells of (functions.rs);
 //! elsewhere the instructions around it decide (judge.rs, F134).
@@ -109,10 +112,10 @@ fn jmp_abs(out: &mut Vec<u8>, target: u64) {
     out.extend_from_slice(&target.to_le_bytes());
 }
 
-/// Guest instruction with an explicit `fs:` memory operand we can expand.
+/// Guest instruction with an explicit `fs:` or `gs:` memory operand we can expand.
 pub fn is_fs_site(i: &Instruction) -> bool {
     let reg_ok = |r: Register| r == Register::None || r.is_gpr64();
-    i.memory_segment() == Register::FS
+    matches!(i.memory_segment(), Register::FS | Register::GS)
         // the scratch register is restored behind the instruction: no call or jmp fs:[..]
         && i.flow_control() == FlowControl::Next
         && (0..i.op_count()).any(|k| i.op_kind(k) == OpKind::Memory)
@@ -149,7 +152,11 @@ pub fn expand_fs(i: &Instruction) -> Option<Vec<u8>> {
     .find(|r| !used.contains(r))?;
     let mut out = Vec::new();
     gs_mov(&mut out, t, cpu::scratch_slot_disp(), false);
-    gs_mov(&mut out, t, cpu::fs_slot_disp(), true);
+    let base = match i.memory_segment() {
+        GS => cpu::gs_slot_disp(),
+        _ => cpu::fs_slot_disp(),
+    };
+    gs_mov(&mut out, t, base, true);
     let mut enc = Encoder::new(64);
     if i.memory_base() != None {
         let lea = Instruction::with2(
@@ -322,7 +329,8 @@ pub fn prepare(
 ) -> Result<Patches, String> {
     let len = code.len() as u64;
     let mut st = RewriteStats::default();
-    if from.is_none() && !code.windows(2).any(|w| w == [0x0F, 0x05]) && !code.contains(&0x64) {
+    let some = |w: &[u8]| matches!(w, [0x0F, 0x05] | [0x64 | 0x65, _]);
+    if from.is_none() && !code.windows(2).any(some) {
         return Ok(Patches::default());
     }
     if len > u32::MAX as u64 {

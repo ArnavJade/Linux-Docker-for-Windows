@@ -2959,12 +2959,6 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 ok(0)
             }
             ARCH_SET_GS => {
-                // shortcut: `gs:` in the guest's code still means the TEB of Windows, as only
-                // `fs:` is rewritten. SQL Server's Windows programs are the only known users.
-                static SAID: std::sync::Once = std::sync::Once::new();
-                if a[1] != 0 && std::env::var_os("WINLINUX_WARN").is_some() {
-                    SAID.call_once(|| eprintln!("winlinux: gs of a program is not implemented"));
-                }
                 ctx.regs.gs_base = a[1];
                 ok(0)
             }

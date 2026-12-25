@@ -1467,6 +1467,12 @@ impl Process {
                         8 => PROT_EXEC,
                         _ => PROT_READ | PROT_WRITE | PROT_EXEC,
                     };
+                    if code == 0xC000_0005
+                        && access == 1
+                        && engine_cpu::theirs::skip_write(&self.mem, addr, &mut ctx.regs)
+                    {
+                        continue;
+                    }
                     let past_eof = match code {
                         0xC000_0005 => self.mem.fault_in(addr, need, rip),
                         _ => None,

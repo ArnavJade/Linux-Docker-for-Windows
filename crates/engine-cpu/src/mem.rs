@@ -63,6 +63,12 @@ pub const GUARD: u32 = 16;
 /// With GUARD: pages of a private file mapping behind the last one of its file, SIGBUS.
 /// shortcut: /proc/PID/maps shows them as a mapping of their own.
 pub const BEYOND: u32 = 64;
+/// The page is not ours but Windows' (`WINDOWS_PAGE`), and cannot be written.
+pub const THEIRS: u32 = 128;
+/// Every process of Windows has its KUSER_SHARED_DATA here and nothing removes it: the time, the
+/// version, what the processor can do. SQL Server and Wine give the programs that they run a page
+/// like it at the same place: here these see the real one.
+pub const WINDOWS_PAGE: u64 = 0x7ffe_0000;
 /// MAP_GROWSDOWN
 pub const GROWSDOWN: u32 = 32;
 /// Linux's stack_guard_gap, kept free below a mapping that grows down.
@@ -504,7 +510,7 @@ impl Inner {
             if v.name == crate::cpu::STUB_VMA {
                 crate::cpu::unregister_stub_range(k, v.end);
             }
-            if !v.shared {
+            if !v.shared && v.flags & THEIRS == 0 {
                 self.decommit(k, v.end)?;
             }
         }
@@ -706,6 +712,19 @@ impl Inner {
         let len = page_up(len);
         if len == 0 || len > (1 << 46) {
             return Err(if len == 0 { EINVAL } else { ENOMEM });
+        }
+        if at == At::Fixed(WINDOWS_PAGE) && len == PAGE {
+            self.sealed(WINDOWS_PAGE, WINDOWS_PAGE + PAGE)?;
+            self.unmap(WINDOWS_PAGE, WINDOWS_PAGE + PAGE)?;
+            let v = Vma {
+                end: WINDOWS_PAGE + PAGE,
+                prot,
+                name: name.to_string(),
+                flags: THEIRS,
+                ..Default::default()
+            };
+            self.insert(WINDOWS_PAGE, v);
+            return Ok(WINDOWS_PAGE);
         }
         // shortcut: a MAP_FIXED replace is not counted (it only shrinks or keeps the total).
         if !matches!(at, At::Fixed(a) if self.overlaps(a, a.saturating_add(len)))
@@ -1131,8 +1150,8 @@ impl GuestMemory {
             if v.shared {
                 m.allow(cur, end, prot)?;
                 m.protect_views(cur, end, prot)?;
-            } else if v.flags & GUARD != 0 {
-                // stays out of reach until MADV_GUARD_REMOVE
+            } else if v.flags & (GUARD | THEIRS) != 0 {
+                // stays out of reach until MADV_GUARD_REMOVE, or as it is
             } else if prot == PROT_NONE {
                 m.noaccess(cur, end)?;
             } else {

@@ -99,6 +99,7 @@ spares::tests::keys_share_the_places
 supervise::tests::program_name_is_cut_off
 sweep_removes_only_dead_containers
 sysno::tests::table_is_aligned
+theirs::tests::only_the_memory_is_left_out
 timer::tests::expire_counts_missed_intervals
 timer::tests::timerfd_interval_and_disarm
 vdso::tests::clocks_run

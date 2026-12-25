@@ -132,6 +132,8 @@ global_asm!(
     "xrstor64 [r11 + {xsave}]",
     "mov rax, [r11 + {fs}]",
     "wrfsbase rax",
+    "mov rax, [r11 + {gs}]",
+    "mov gs:[{gs_slot}], rax",
     // Touches no guest memory: the stack may be gone (musl __unmapself: munmap(own stack);
     // exit), or end just below, with another goroutine's behind it.
     "mov rax, [r11 + {rip}]",
@@ -257,6 +259,8 @@ global_asm!(
     in_guest = const offset_of!(ThreadCtx, in_guest),
     stop = const offset_of!(ThreadCtx, stop),
     xsave = const offset_of!(ThreadCtx, xsave),
+    gs_slot = const 0x1480 + GS_SLOT * 8,
+    gs = const r!(gs_base),
     fs = const r!(fs_base),
     rsp = const r!(rsp), rip = const r!(rip), rflags = const r!(rflags),
     rax = const r!(rax), rbx = const r!(rbx), rcx = const r!(rcx), rdx = const r!(rdx),
@@ -403,6 +407,7 @@ fn g() -> &'static Globals {
             std::env::var_os("WINLINUX_VEH_TRACE").is_some(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        reserve_slot(GS_SLOT);
         reserve_slot(RESUME_SLOT);
         Globals {
             tls_index: idx,
@@ -417,6 +422,9 @@ fn g() -> &'static Globals {
 /// Fixed TEB TLS slots for rewritten `fs:` instructions. Fixed, not TlsAlloc'd:
 /// the rewritten code is copied into fork children, which must agree on them.
 const FS_SLOT: u32 = 62;
+/// The same for `gs:`, which is Windows' own TEB for the processor. Nobody but programs that bring
+/// a Windows userland along use it on Linux: SQL Server, Wine.
+const GS_SLOT: u32 = 60;
 /// Where `winlinux_enter_guest` jumps to: no register is free for it.
 const RESUME_SLOT: u32 = 61;
 const SCRATCH_SLOT: u32 = 63;
@@ -448,6 +456,11 @@ fn reserve_slot(want: u32) -> u32 {
 /// gs: displacement of the TEB slot holding the running guest thread's FS base.
 pub fn fs_slot_disp() -> u32 {
     0x1480 + g().fs_index * 8
+}
+
+/// The same for its GS base.
+pub fn gs_slot_disp() -> u32 {
+    0x1480 + GS_SLOT * 8
 }
 
 /// gs: displacement of a per-thread scratch slot for rewritten `fs:` instructions.

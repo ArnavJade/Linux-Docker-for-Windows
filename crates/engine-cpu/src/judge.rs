@@ -52,10 +52,16 @@ fn odd(i: &Instruction) -> bool {
         || regs.any(|k| i.op_register(k).is_segment_register())
         || i.cpuid_features().contains(&CpuidFeature::FPU)
         || i.mnemonic() != M::Nop
-            && matches!(
-                i.segment_prefix(),
-                Register::CS | Register::ES | Register::GS
-            )
+            && (matches!(i.segment_prefix(), Register::CS | Register::ES)
+                || i.segment_prefix() == Register::GS && !in_teb(i))
+}
+
+/// `gs:[number]` as Windows programs have it.
+fn in_teb(i: &Instruction) -> bool {
+    i.memory_segment() == Register::GS
+        && i.memory_base() == Register::None
+        && i.memory_index() == Register::None
+        && i.memory_displacement64() < 0x2000
 }
 
 /// Code does not simply go on behind it.
@@ -150,6 +156,10 @@ impl Judge {
                     self.open.push((name, AFTER, number));
                 }
             } else if i.memory_index() != Register::None {
+            } else if i.memory_segment() == Register::GS && i.memory_base() == Register::None {
+                if in_teb(i) {
+                    found(name);
+                }
             } else if i.memory_base() == Register::None {
                 if (-TLS..TLS).contains(&(i.memory_displacement64() as i64)) {
                     found(name); // 7 bytes say so
