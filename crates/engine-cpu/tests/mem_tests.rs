@@ -396,14 +396,36 @@ fn copy_guest_survives_concurrent_unmap() {
 #[test]
 fn reserve_early_reports_a_taken_range() {
     let m = mem();
-    let at = 0x7_1400_0000;
-    m.map(at, 0xebe0_0000, PROT_NONE, true, false, "").unwrap();
+    // Windows may have something of its own in any one of these
+    let mut places = (7..40u64).map(|i| i << 32 | 0x1400_0000);
+    let at = places
+        .find(|&at| (m.map(at, 0xebe0_0000, PROT_NONE, true, false, "")).is_ok())
+        .unwrap();
     assert!(m.outside().contains(&(at, at + 0xebe0_0000)));
     assert!(!reserve_early(&[(at + 0x1_0000, at + 0x2_0000)]));
     // part of a reserved range commits like any other memory
     m.map(at + 0x5000, 0x2000, PROT_READ | PROT_WRITE, true, false, "")
         .unwrap();
     bytes(at + 0x5000, 0x2000).fill(1);
+}
+
+#[test]
+fn stubs_keep_out_of_memory_that_the_program_divides_up() {
+    let m = mem();
+    let rw = PROT_READ | PROT_WRITE;
+    let at = (3..60u64).map(|i| (i << 32) + 0x4_0000);
+    let at = (at.into_iter())
+        .find(|&at| m.map(at, 0x3000, rw, false, true, "").is_ok())
+        .unwrap();
+    let near = |len| m.map_near(at, at + 0x3000, len, rw, "[syscall stubs]");
+    assert!(near(0x2000).unwrap() < at + (1 << 24));
+    m.keep_out();
+    let (a, b) = (near(0x2000).unwrap(), near(0x2_0000).unwrap());
+    let top = (at & !0x7fff_ffff) + 0x8000_0000;
+    assert!(
+        b < a && b > top - (64 << 20) && a < top,
+        "{at:x} {a:x} {b:x}"
+    );
 }
 
 #[test]

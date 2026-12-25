@@ -1557,6 +1557,10 @@ impl Process {
     /// `FILE +OFFSET`, with the offset in the file (not the address that objdump shows).
     fn place_of(&self, a: u64) -> Option<String> {
         let (s, v) = self.mem.vma_at(a)?;
+        if let Some(base) = self.mem.windows_program(a) {
+            let name = engine_cpu::userland::name(|at| guest::read_val(&self.mem, base + at).ok());
+            return Some(format!("{} RVA {:#x}", name.unwrap_or_default(), a - base));
+        }
         let off = v.backing.as_ref().map_or(0, |b| b.offset);
         Some(format!("{} +{:#x}", v.name, a - s + off))
     }
@@ -1599,6 +1603,13 @@ impl Process {
             r.r15
         );
         let word = |a: u64| guest::read_val::<u64>(&self.mem, a).ok();
+        // what is below belonged to those that have returned: after a wrong return, who it was
+        for (what, from) in [("stack", 0), ("below the stack", -48i64), ("below", -24)] {
+            let all = (from..from + if from == 0 { 12 } else { 24 }).map(|i| i * 8);
+            let all = all.map_while(|o| word(r.rsp.wrapping_add_signed(o)));
+            let all: Vec<String> = all.map(|w| format!("{w:x}")).collect();
+            _ = writeln!(s, "winlinux:   {what}: {}", all.join(" "));
+        }
         let mut by_frame = Vec::new();
         let mut fp = r.rbp;
         while by_frame.len() < 32

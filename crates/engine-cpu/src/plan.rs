@@ -271,7 +271,9 @@ fn analyse(
         if i.ip() < covered_until {
             continue; // inside the previous window: its stub handles this site too
         }
-        let window = plan_window(&ins, idx, |ip| targets.contains(ip))
+        // what the window before has is not to be had: then what comes behind the site
+        let edge = |ip| ip == covered_until || targets.contains(ip);
+        let window = plan_window(&ins, idx, edge)
             .filter(|&(lo, _)| ins[lo].ip() >= covered_until)
             // can it be relocated at all? (any place near the code will do)
             .filter(|&(lo, hi)| build_stub(&ins, lo, hi, start + code.len() as u64, 0).is_some());
@@ -361,6 +363,17 @@ fn decode(b: &[u8], code: &[u8]) -> Option<Plan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_site_behind_a_window() {
+        let mut code = vec![0x65, 0x48, 0x8B, 0x0C, 0x25, 0x30, 0, 0, 0]; // mov rcx, gs:[0x30]
+        code.extend([0x65, 0x48, 0x8B, 0x30]); // mov rsi, gs:[rax]
+        code.extend([0x48, 0x89, 0x0C, 0x24]); // mov [rsp], rcx
+        code.extend([0x90; 8]);
+        let all = [(0, code.len() as u32)];
+        let p = super::analyse(&code, 1 << 32, &[], &all, usize::MAX).unwrap();
+        assert_eq!(p.patches, [(0, 9), (9, 8)]);
+    }
 
     #[test]
     fn cached_plans_are_exact_or_missing() {

@@ -52,10 +52,15 @@ fn odd(i: &Instruction) -> bool {
         || regs.any(|k| i.op_register(k).is_segment_register())
         || i.cpuid_features().contains(&CpuidFeature::FPU)
         || i.mnemonic() != M::Nop
-            && matches!(
-                i.segment_prefix(),
-                Register::CS | Register::ES | Register::GS
-            )
+            && (matches!(i.segment_prefix(), Register::CS | Register::ES)
+                || i.segment_prefix() == Register::GS && !in_teb(i))
+}
+
+/// `gs:[number]` as Windows programs have it, or `gs:[index*8 + number]` (TlsGetValue).
+fn in_teb(i: &Instruction) -> bool {
+    i.memory_segment() == Register::GS
+        && i.memory_base() == Register::None
+        && i.memory_displacement64() < 0x2000
 }
 
 /// Code does not simply go on behind it.
@@ -149,7 +154,12 @@ impl Judge {
                     let number = near(self.number, FAR) || near(self.popped, BEFORE);
                     self.open.push((name, AFTER, number));
                 }
-            } else if i.memory_index() != Register::None {
+            } else if in_teb(i) {
+                found(name);
+            } else if i.memory_index() != Register::None
+                || i.memory_segment() == Register::GS && i.memory_base() == Register::None
+            {
+                // no compiler writes it
             } else if i.memory_base() == Register::None {
                 if (-TLS..TLS).contains(&(i.memory_displacement64() as i64)) {
                     found(name); // 7 bytes say so
@@ -227,6 +237,11 @@ mod tests {
         assert_eq!(taken(&direct(0x28)), [0]);
         assert_eq!(taken(&direct(-8i32 as u32)), [0]);
         assert_eq!(taken(&direct(0x1234_5678)), []);
+        // mov rax, gs:[0x30]; mov rax, gs:[rcx*8+0x1480] (TlsGetValue) | far out of a TEB
+        let teb = |sib: u8, d: u32| [&[0x65, 0x48, 0x8B, 4, sib][..], &d.to_le_bytes()].concat();
+        assert_eq!(taken(&teb(0x25, 0x30)), [0]);
+        assert_eq!(taken(&teb(0xCD, 0x1480)), [0]);
+        assert_eq!(taken(&teb(0x25, 0x1234_5678)), []);
         // mov rax, [rip+1]; nop; mov ecx, fs:[rax] | mov r14, -8; mov r14, fs:[r14]
         let ie = [0x48, 0x8B, 5, 1, 0, 0, 0, 0x90, 0x64, 0x8B, 8, 0xC3];
         assert_eq!(taken(&ie), [8]);

@@ -9,6 +9,29 @@ unsafe extern "C" {
     fn fork() -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn _exit(c: i32) -> !;
+    fn socket(family: i32, ty: i32, proto: i32) -> i32;
+    fn setsockopt(fd: i32, level: i32, name: i32, val: *const i32, len: u32) -> i32;
+    fn bind(fd: i32, addr: *const u8, len: u32) -> i32;
+    fn listen(fd: i32, queue: i32) -> i32;
+}
+
+/// Listens on all addresses of the family, with SO_REUSEPORT.
+fn listen_shared(family: i32, port: u16) -> std::io::Result<TcpListener> {
+    let mut a = [0u8; 28];
+    a[0] = family as u8;
+    a[2..4].copy_from_slice(&port.to_be_bytes());
+    // SAFETY: plain calls with buffers of the lengths given; the socket is ours.
+    unsafe {
+        let fd = socket(family, 1, 0);
+        if fd < 0
+            || setsockopt(fd, 1, 15, &1, 4) != 0
+            || bind(fd, a.as_ptr(), if family == 2 { 16 } else { 28 }) != 0
+            || listen(fd, 8) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(std::os::fd::FromRawFd::from_raw_fd(fd))
+    }
 }
 
 fn main() {
@@ -85,6 +108,32 @@ fn main() {
         let (_s, peer) = l6.accept().unwrap();
         assert!(peer.is_ipv6(), "v4-mapped peer {peer}");
         drop(c4);
+    }
+
+    // two listeners with SO_REUSEPORT share a port, also one for IPv4 and one for both (SQL Server)
+    let share = |l: std::io::Result<TcpListener>| l.unwrap();
+    // 135: on a bridge ours, though Windows itself has it on the host (where this is refused)
+    for port in [0, 135] {
+        let four = match listen_shared(2, port) {
+            Err(e) if port != 0 => {
+                eprintln!("port {port}: {e}");
+                continue;
+            }
+            l => l.unwrap(),
+        };
+        let port = four.local_addr().unwrap().port();
+        let six = match listen_shared(10, port) {
+            Err(e) if e.raw_os_error() == Some(97) => continue, // there is no IPv6
+            l => l.unwrap(),
+        };
+        let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let t = std::time::Instant::now();
+        four.set_nonblocking(true).unwrap();
+        six.set_nonblocking(true).unwrap();
+        while four.accept().is_err() && six.accept().is_err() {
+            assert!(t.elapsed().as_secs() < 5, "nobody was called");
+        }
+        drop(c);
     }
 
     // each address of a machine has its own ports (CrateDB listens on all three): the listener

@@ -158,6 +158,8 @@ if ($Stage -ge 0) {
     # a used-up stack still reaches the SIGSEGV handler on the alternate stack
     Invoke-Expect 's3-overflow-fixture' '^overflow OK$' { & $wl run --host-elf target/fixtures/overflow alpine:3.20 }
     Invoke-Expect 's3-vdso-fixture' '^vdso OK$' { & $wl run --host-elf target/fixtures/vdso alpine:3.20 }
+    # a GS base of the program's own, and the page that Windows keeps for itself (userland.rs)
+    Invoke-Expect 's3-gs-fixture' '^gs OK$' { & $wl run --host-elf target/fixtures/gs alpine:3.20 }
     # raw syscall instructions in code that the program writes itself (mem/jit.rs)
     Invoke-Expect 's3-jit-fixture' '^jit OK$' { & $wl run --host-elf target/fixtures/jit alpine:3.20 }
     # core-dump bit, SIGSEGV for an unwritable frame, queued signals and argument checks

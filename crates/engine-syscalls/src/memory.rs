@@ -331,7 +331,17 @@ fn rewrite_exec(
     let parts = file
         .and_then(|(f, off)| engine_cpu::elf::code_ranges(&|at, b| read(f, at, b), off, len))
         .unwrap_or_else(|| vec![(0, len)]);
+    let for_windows = match file {
+        Some((f, _)) => {
+            let mut magic = [0; 4];
+            read(f, 0, &mut magic) && magic != *b"\x7fELF"
+        }
+        None => p.mem.windows_program(start).is_some(),
+    };
     for (a, b) in parts {
+        if for_windows {
+            engine_cpu::userland::move_page(&p.mem, start + a, b - a);
+        }
         p.cpu()
             .on_exec_mapping(&p.mem, start + a, b - a, &known(a, b))?;
     }

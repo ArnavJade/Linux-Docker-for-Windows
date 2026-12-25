@@ -210,6 +210,22 @@ fn guest_fault_is_reported() {
 }
 
 #[test]
+fn a_jump_to_nowhere_is_reported() {
+    let (entry, _) = code(|a| {
+        a.xor(eax, eax)?;
+        a.wrfsbase(rax)?; // as Windows does when it switches threads
+        a.mov(rax, 0x20u64)?;
+        a.jmp(rax)
+    });
+    let mut t = thread(entry);
+    t.regs.fs_base = 0x1000;
+    match run(&mut t) {
+        CpuStopReason::Fault { addr, rip, .. } => assert_eq!((addr, rip), (0x20, 0x20)),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[test]
 fn vector_state_preserved_across_host() {
     // Guest loads ymm0..15 with distinct patterns, syscalls; the host clobbers all
     // vector registers and MXCSR; guest then verifies every lane.

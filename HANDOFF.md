@@ -190,11 +190,11 @@ only the section REMAINING.md names, and check the code before you believe an "o
 **What the user wants (2026-12-24):** all images run, whatever it costs in performance; the cause of a failure is shown by tools, not guessed; little GitHub: **never all of the
 nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
 
-**Where it stands (session 15, 2026-12-25).** `scripts/sweep.sh` has 197 tests, 154 of them recorded on Linux. Every image that failed at `40b7b2a` passes now, and so do 47 of the 48 added since
-(18 + 18 + 12). Known to fail or doubtful:
+**Where it stands (session 15, 2026-12-25).** `scripts/sweep.sh` has 197 tests, 154 of them recorded on Linux. Every image that failed at `40b7b2a` has passed since, and so have the 48 added after it
+(each in a sweep of its group, not all with the newest engine). Left or doubtful:
 
-a. **mssql (SQL Server)** needs `gs:` (F146). It brings a whole Windows userland (`/opt/mssql/lib/*.sfp`: PE files) with thread blocks of its own at `gs:0`, set with arch_prctl; on Windows gs is the real TEB. Two steps: rewrite `gs:[...]` in those PE files as
-   `fs:` is in ELF files (in `system.sfp` 2522 of about 2590 are `65 48 8B xx 25 disp32`, 9 bytes, enough for a jump; `.pdata` has the functions), then give it a page at `0x7ffe0000`, where Windows has its own shared data and never lets go. Large work for one image.
+a. **mssql (SQL Server) answers a query since `87c125e`** (70 s with its start; D170, D171, F148 to F153): the last image without a pass. It brings a whole Windows userland, which `userland.rs`, `mem/jit.rs` and the `gs:` part of `rewrite.rs` make possible.
+   Not tried: SQL CLR, Agent, full text search, a database under load, Wine-based images (the constant 0x7ffe0000 in Wine's ELF half is not handled).
 b. **mono** hung in 2 of 4 sweeps with the same code, in the normal run and in the traced one (F147). The report has the processor since; if it comes back, the lines `winlinux: busy` of its trace say where.
 c. The 43 tests without a recording, on a machine with Docker and internet; and new images in groups of 10 to 15 with the tools of `docs/FASTER.md`, §4.
 d. gVisor's group of POSIX ACLs (30 cases, D163) has not run since it was built.
@@ -265,6 +265,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `6de103a` (gVisor only) | | **11,090 pass**, 859 fail, 33 hang, 1 crash, 784 skip, 644 not run |
 | `078bf66` (end of session 15) | **916**, 2 more when run again, 12 fail, 3 hang, 34 skip; nothing pinned lost | **everything green, the gate too**; containerd and all fixtures on real Linux pass; sweeps of named images before it: 19 of 19 pass |
 | `373b72f` (48 more images) | **917**, 2 of them when run again, 14 fail, 2 hang, 34 skip; nothing pinned lost | **everything green, the gate too**; containerd passes; of the 48 new images only mssql fails |
+| `3659f6e` (SQL Server runs) | **918**, 1 of them when run again, 13 fail, 2 hang, 34 skip | **everything green, the gate too**; containerd passes; sweep of 15 images that use what changed: all pass, mssql for the second time |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -308,7 +309,7 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 
 | Branch | State |
 |---|---|
-| `main` | everything up to the end of session 15. The user merged `9519b1c` with pull request 1; the rest was merged after the full runs of `078bf66` and `373b72f` were green |
+| `main` | everything up to the end of session 15. The user merged `9519b1c` with pull request 1; the rest was merged after the full runs of `078bf66`, `373b72f` and `3659f6e` were green |
 | `s12` | sessions 12 and 13, is in `main` |
 | `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
 | `claude/cool-ritchie-6u3351` | session 15; merged into `main` after each full green run |

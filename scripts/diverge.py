@@ -35,7 +35,7 @@ OPTION = {"ioctl": [1], "fcntl": [1], "prctl": [0], "arch_prctl": [0], "setsocko
 
 class Thread:
     def __init__(self, tid):
-        self.tid, self.calls, self.kids, self.prog, self.end, self.open, self.execs = tid, [], [], "", "", None, 0
+        self.tid, self.calls, self.kids, self.prog, self.end, self.open, self.execs, self.fault = tid, [], [], "", "", None, 0, None
 
 
 def errname(n):
@@ -92,6 +92,8 @@ def load(path):
                 th.end = t.strip("+ ").replace("exited with ", "exit ").replace("killed by SIG", "killed by ")
                 continue
             if t.startswith("---"):
+                if th.fault is None and re.match("--- signal (4|7|8|11) ", t):
+                    th.fault = len(th.calls), t
                 continue
             if t.endswith(" ..."):
                 th.open = t[:-4]
@@ -234,6 +236,16 @@ def still(threads, th, n=5):
     return text + (f"\n    and {len(alive) - 8} more threads" if len(alive) > 8 else "")
 
 
+def first_fault(threads, n=30):
+    """What the thread that first had a fault did before it."""
+    for t in threads:
+        if t.fault:
+            at, what = t.fault
+            print(f"first fault: {' < '.join(chain(t))}")
+            print("\n".join(f"    {t.tid} did: {cut(c.line)}" for c in t.calls[max(0, at - n):at]) + f"\n    {t.tid} {what}")
+            return
+
+
 def files(paths):
     seen = set()
     for path in paths:
@@ -291,6 +303,8 @@ def main():
     print(f"{len(A)} threads on linux, {len(B)} here; {len(calls)} calls, {len(ends)} ends, {len(alone)} programs differ")
     for i, f in enumerate(found[: o.n]):
         print(f"{i + 1}. {f}")
+    if found:
+        first_fault(B)
     sys.exit(bool(found))
 
 

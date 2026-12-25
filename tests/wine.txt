@@ -99,6 +99,7 @@ spares::tests::keys_share_the_places
 supervise::tests::program_name_is_cut_off
 sweep_removes_only_dead_containers
 sysno::tests::table_is_aligned
+userland::tests::addresses_are_told_from_numbers
 timer::tests::expire_counts_missed_intervals
 timer::tests::timerfd_interval_and_disarm
 vdso::tests::clocks_run
@@ -108,3 +109,4 @@ waiter::tests::sockets_wake_when_ready
 waiter::tests::timers_and_wakes_are_exact
 window::tests::memory_arrives
 window::tests::rounds_fit_and_cover
+plan::tests::a_short_site_behind_a_window

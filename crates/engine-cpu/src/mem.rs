@@ -196,6 +196,8 @@ struct Inner {
     cuts: BTreeSet<u64>,
     /// mlockall(MCL_FUTURE)
     lock_new: bool,
+    /// `map_near` keeps away from what is near, see `keep_out`.
+    keep_out: bool,
     /// Pages of code that the program writes itself: how often they changed (`jit.rs`).
     flips: BTreeMap<u64, u16>,
     /// Parts of large accessible private mappings that nobody has touched yet: start -> end.
@@ -208,6 +210,8 @@ struct Inner {
 /// be such memory, nor Go's 64 MiB arenas, in which its small stacks are.
 const LAZY: u64 = 128 << 20;
 const TOUCH: u64 = 4 << 20;
+/// What a jump with 32 bits reaches from anywhere in it.
+const WINDOW: u64 = 1 << 31;
 /// There was no memory for a page that was touched: the container is at its limit, or
 /// Windows has no more. Linux's OOM killer would end the process, and so does `Process`.
 pub static STARVED: AtomicBool = AtomicBool::new(false);
@@ -805,6 +809,7 @@ impl GuestMemory {
                 views: BTreeMap::new(),
                 cuts: BTreeSet::new(),
                 lock_new: false,
+                keep_out: false,
                 flips: BTreeMap::new(),
                 untouched: BTreeMap::new(),
             }),
@@ -1071,6 +1076,8 @@ impl GuestMemory {
 
     /// Maps `len` bytes as close as possible to [lo, hi) (within ~1 GiB), e.g. for
     /// syscall stubs that must be reachable with a rel32 jump.
+    ///
+    /// After `keep_out` at the top of the 2 GiB window that `lo` is in, if there is room.
     pub fn map_near(&self, lo: u64, hi: u64, len: u64, prot: u32, name: &str) -> Result<u64, i32> {
         let len = page_up(len);
         let up = (hi + GRAN - 1) & !(GRAN - 1);
@@ -1079,6 +1086,16 @@ impl GuestMemory {
         // right above the break made brk growth fail (F48).
         let heap = self.brk_state().0;
         let in_heap = |c: u64| heap != 0 && c < heap + BRK_MAX && c + len > heap;
+        if self.inner.lock().unwrap().keep_out {
+            let top = (lo | (WINDOW - 1)) + 1;
+            let mut at = top.saturating_sub(len) & !(GRAN - 1);
+            while at >= up {
+                if let Ok(a) = self.map(at, len, prot, false, true, name) {
+                    return Ok(a);
+                }
+                at -= GRAN;
+            }
+        }
         for i in 0..(1u64 << 14) {
             for cand in [up.wrapping_add(i * GRAN), down.wrapping_sub(i * GRAN)] {
                 if cand == 0 || cand.saturating_add(len) >= (1 << 47) || in_heap(cand) {
@@ -1106,7 +1123,7 @@ impl GuestMemory {
     /// exec: unmaps everything, sealed or not.
     pub fn clear(&self) {
         let mut m = self.inner.lock().unwrap();
-        m.lock_new = false;
+        (m.lock_new, m.keep_out) = (false, false);
         (m.brk_base, m.brk_cur) = (0, 0); // `map_near` keeps away from the heap
         let _ = m.unmap(0, 1 << 47);
     }
@@ -1157,10 +1174,42 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Where the program for Windows starts that was copied into the anonymous memory of `addr`.
+    pub fn windows_program(&self, addr: u64) -> Option<u64> {
+        let m = self.inner.lock().unwrap();
+        let (&s, v) = m.vmas.range(..=addr).next_back()?;
+        let anon = addr < v.end && !v.shared && v.name.is_empty();
+        anon.then(|| m.anon_program(s, is_windows_program))?
+    }
+
+    /// The program divides up its memory by itself (a kernel of Windows as a library, in SQL
+    /// Server): it maps with MAP_FIXED where it knows of nothing, also over our stubs behind a
+    /// DLL. It gives each of its processes 2 GiB, which it fills from the bottom.
+    pub fn keep_out(&self) {
+        self.inner.lock().unwrap().keep_out = true;
+    }
+
+    /// The highest 64 KiB in `r` that Windows does not use: those taken before if there are any,
+    /// so that the answer stays the same, also in a child.
+    pub fn granule_in(&self, r: std::ops::Range<u64>) -> Option<u64> {
+        let mut m = self.inner.lock().unwrap();
+        if let Some((_, &end)) = m.extra.range(r.clone()).next_back() {
+            return Some(end.min(r.end) - GRAN);
+        }
+        let mut at = r.end;
+        while at > r.start {
+            at -= GRAN;
+            if m.ensure_reserved(at, at + GRAN).is_ok() {
+                return Some(at);
+            }
+        }
+        None
+    }
+
     /// Parts of [addr, addr+len) that mprotect(PROT_EXEC) must scan for syscalls
     /// (D-G4): private pieces that are not executable yet and hold loaded code, i.e.
     /// file or ELF-image mappings, or anonymous memory whose region starts with an ELF
-    /// header (UPX-style unpackers, read()-into-memory loaders). JIT memory, stacks,
+    /// or Windows header (UPX-style unpackers, read()-into-memory loaders, SQL Server's DLLs). JIT memory, stacks,
     /// the heap and shared views are never scanned, and executable pieces are left
     /// alone so no thread loses X under its feet (D-G5).
     pub fn exec_sweep_ranges(&self, addr: u64, len: u64) -> Vec<(u64, u64)> {
@@ -1171,7 +1220,7 @@ impl GuestMemory {
                 continue;
             }
             let file = v.backing.is_some() || v.name.starts_with('/');
-            if !file && !(v.name.is_empty() && m.anon_region_is_elf(s)) {
+            if !file && !(v.name.is_empty() && m.anon_program(s, is_program).is_some()) {
                 continue;
             }
             match out.last_mut() {
@@ -1353,6 +1402,19 @@ fn allows(addr: u64, need: u32) -> bool {
         || need & PROT_EXEC != 0 && has & 0xf0 != 0
 }
 
+/// Does this page start a program for Windows?
+fn is_windows_program(page: &[u8]) -> bool {
+    let pe = || {
+        let at = u32::from_le_bytes(page[0x3C..0x40].try_into().unwrap()) as usize;
+        page.get(at..).is_some_and(|b| b.starts_with(b"PE\0\0"))
+    };
+    page.starts_with(b"MZ") && pe()
+}
+
+fn is_program(page: &[u8]) -> bool {
+    page.starts_with(b"\x7fELF") || is_windows_program(page)
+}
+
 /// Can the host read this page?
 fn readable(page: u64) -> bool {
     let mut byte = 0u8;
@@ -1394,27 +1456,27 @@ impl Inner {
         })
     }
 
-    /// True if a VMA in the run of adjacent anonymous private VMAs ending with the one
-    /// at `s` starts with an ELF header (walks back at most 256 VMAs). Any VMA, not just
-    /// the lowest: unrelated later mmaps land right below (top-down allocation).
-    fn anon_region_is_elf(&self, s: u64) -> bool {
+    /// Where the header of a program is in the run of adjacent anonymous private VMAs that ends
+    /// with the one at `s`: at the start of any of them (the last 256), not just of the lowest,
+    /// as unrelated later mmaps land right below (top-down allocation).
+    fn anon_program(&self, s: u64, program: fn(&[u8]) -> bool) -> Option<u64> {
         let mut start = s;
         for _ in 0..256 {
             let v = &self.vmas[&start];
             // SAFETY: a private VMA that is not PROT_NONE nor untouched is committed and
-            // host-readable.
+            // host-readable, a whole page at least.
             if v.page_prot() != PROT_NONE
-                && self.untouched_in(start, start + 1).is_empty()
-                && unsafe { (start as *const [u8; 4]).read() } == *b"\x7fELF"
+                && self.untouched_in(start, start + PAGE).is_empty()
+                && program(unsafe { std::slice::from_raw_parts(start as *const u8, PAGE as usize) })
             {
-                return true;
+                return Some(start);
             }
             match self.vmas.range(..start).next_back() {
                 Some((&p, v)) if v.end == start && !v.shared && v.name.is_empty() => start = p,
                 _ => break,
             }
         }
-        false
+        None
     }
 
     /// VMAs overlapping [lo, hi) as (vma start, piece lo, piece hi, vma), clipped.

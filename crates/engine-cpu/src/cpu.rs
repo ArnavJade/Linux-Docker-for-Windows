@@ -132,6 +132,8 @@ global_asm!(
     "xrstor64 [r11 + {xsave}]",
     "mov rax, [r11 + {fs}]",
     "wrfsbase rax",
+    "mov rax, [r11 + {gs}]",
+    "mov gs:[{gs_slot}], rax",
     // Touches no guest memory: the stack may be gone (musl __unmapself: munmap(own stack);
     // exit), or end just below, with another goroutine's behind it.
     "mov rax, [r11 + {rip}]",
@@ -257,6 +259,8 @@ global_asm!(
     in_guest = const offset_of!(ThreadCtx, in_guest),
     stop = const offset_of!(ThreadCtx, stop),
     xsave = const offset_of!(ThreadCtx, xsave),
+    gs_slot = const 0x1480 + GS_SLOT * 8,
+    gs = const r!(gs_base),
     fs = const r!(fs_base),
     rsp = const r!(rsp), rip = const r!(rip), rflags = const r!(rflags),
     rax = const r!(rax), rbx = const r!(rbx), rcx = const r!(rcx), rdx = const r!(rdx),
@@ -403,6 +407,7 @@ fn g() -> &'static Globals {
             std::env::var_os("WINLINUX_VEH_TRACE").is_some(),
             std::sync::atomic::Ordering::Relaxed,
         );
+        reserve_slot(GS_SLOT);
         reserve_slot(RESUME_SLOT);
         Globals {
             tls_index: idx,
@@ -417,6 +422,9 @@ fn g() -> &'static Globals {
 /// Fixed TEB TLS slots for rewritten `fs:` instructions. Fixed, not TlsAlloc'd:
 /// the rewritten code is copied into fork children, which must agree on them.
 const FS_SLOT: u32 = 62;
+/// The same for `gs:`, which is Windows' own TEB for the processor. Nobody but programs that bring
+/// a Windows userland along use it on Linux: SQL Server, Wine.
+const GS_SLOT: u32 = 60;
 /// Where `winlinux_enter_guest` jumps to: no register is free for it.
 const RESUME_SLOT: u32 = 61;
 const SCRATCH_SLOT: u32 = 63;
@@ -448,6 +456,11 @@ fn reserve_slot(want: u32) -> u32 {
 /// gs: displacement of the TEB slot holding the running guest thread's FS base.
 pub fn fs_slot_disp() -> u32 {
     0x1480 + g().fs_index * 8
+}
+
+/// The same for its GS base.
+pub fn gs_slot_disp() -> u32 {
+    0x1480 + GS_SLOT * 8
 }
 
 /// gs: displacement of a per-thread scratch slot for rewritten `fs:` instructions.
@@ -491,6 +504,11 @@ pub fn current_thread_handle() -> HANDLE {
 pub fn syscall_entry_stub() -> u64 {
     g().entry_stub
 }
+
+/// `65 48` and `65 4C` of a `mov reg, gs:[disp32]` become 0F with one of these: two more
+/// instructions that a processor refuses. The rest stays and says what to do.
+pub const GS_MOV: u8 = 0xB9;
+pub const GS_MOV_HIGH: u8 = 0xFF;
 
 pub fn register_ud2_site(rip: u64) {
     g().ud2_sites.write().unwrap().insert(rip);
@@ -845,18 +863,41 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     if code == EXCEPTION_ACCESS_VIOLATION
         && ctx.regs.fs_base != 0
         && rdfsbase() != ctx.regs.fs_base
+        // not after a jump to nowhere: there are no instructions to look at
+        && rec.ExceptionInformation[1] as u64 != c.Rip
         && uses_fs_segment(c.Rip)
     {
         wrfsbase(ctx.regs.fs_base);
         FS_REPAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return CONTINUE_EXECUTION;
     }
-    // 2. ud2 placed over a `syscall` that had no room for a jmp patch.
+    // 2. ud2 placed over a `syscall` that had no room for a jmp patch, or over the start of a
+    // `mov reg, gs:[n]` that the program has written itself.
     if code == EXCEPTION_ILLEGAL_INSTRUCTION && gl.ud2_sites.read().unwrap().contains(&c.Rip) {
-        c.Rcx = c.Rip + 2;
-        c.R11 = ctxp as u64;
-        c.Rip = winlinux_syscall_entry as *const () as u64;
-        return CONTINUE_EXECUTION;
+        // SAFETY: `mem/jit.rs` has patched this instruction, which the thread has just fetched.
+        let ins = unsafe { (c.Rip as *const [u8; 9]).read_unaligned() };
+        if ins[1] != 0x0B {
+            // mov reg, gs:[disp32]
+            let at = ctx.regs.gs_base + u32::from_le_bytes(ins[5..].try_into().unwrap()) as u64;
+            let mut v = 0u64;
+            // SAFETY: `v` has 8 bytes; a bad address is an error.
+            if unsafe { copy_guest(&mut v as *mut u64 as _, at as _, 8) } {
+                let high = (ins[1] == GS_MOV_HIGH) as usize;
+                let n = (high << 3) | (ins[3] >> 3 & 7) as usize;
+                *[
+                    &mut c.Rax, &mut c.Rcx, &mut c.Rdx, &mut c.Rbx, &mut c.Rsp, &mut c.Rbp,
+                    &mut c.Rsi, &mut c.Rdi, &mut c.R8, &mut c.R9, &mut c.R10, &mut c.R11,
+                    &mut c.R12, &mut c.R13, &mut c.R14, &mut c.R15,
+                ][n] = v;
+                c.Rip += 9;
+                return CONTINUE_EXECUTION;
+            }
+        } else {
+            c.Rcx = c.Rip + 2;
+            c.R11 = ctxp as u64;
+            c.Rip = winlinux_syscall_entry as *const () as u64;
+            return CONTINUE_EXECUTION;
+        }
     }
     // 3. Single step: one instruction of the guest may be many here.
     if code == EXCEPTION_SINGLE_STEP && ctx.step != 0 {
