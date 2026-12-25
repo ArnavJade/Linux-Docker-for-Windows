@@ -6,6 +6,8 @@ say() { # LEVEL TITLE, text on stdin
   echo "::$1 title=$2::$(sed 's/%/%25/g; s/\r/%0D/g' | awk '{printf "%s%%0A", $0}')"
 }
 clean() { tr -d '\r\000' | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | cut -c1-300; }
+# a hang of mono came and went with the runner
+grep -m1 'model name' /proc/cpuinfo 2>/dev/null | say notice cpu
 grep -h '^PASS' sweep-summary.txt | cut -c1-60 | paste -sd, | head -c 3800 | say notice pass
 mkdir -p why && rm -f why/*
 grep -v '^PASS' sweep-summary.txt | while read -r r n rest; do
