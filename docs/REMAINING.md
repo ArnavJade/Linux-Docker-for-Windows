@@ -4,7 +4,7 @@ For agents. Read only the section of your task; numbers match the `[n]` in `HAND
 
 Cropped from `docs/archive/original-design.md` ("the original", unchanged, still the full
 source) to what is not built yet, with the corrections we learned while building. Longer designs are
-in the notes per area next to this file; each section names the part to read. Those notes were
+in the notes per area in `docs/archive/research/`; each section names the part to read. Those notes were
 written before much of the work was done: check the code before you believe an "open" there.
 
 Marks: **(orig)** claim of the original, not tried here. **(ours)** measured or built here.
@@ -118,8 +118,8 @@ Baseline for progress: 10 `dpkg` calls in bash 0.67 s, 15 commands in sh 0.58 s.
 
 ## 5. Conformance runs (S6-03)
 
-**State:** LTP and gVisor run in CI, numbers per round in `HANDOFF.md` §10. Third gVisor round: 11,090 cases pass, 7184 are
-pinned, groups of failures in `HANDOFF.md` §11. LTP: 888 tests pinned. How to read CI results: `HANDOFF.md` §10.
+**State:** LTP and gVisor run in CI, numbers per round in `HANDOFF.md` §8. Third gVisor round: 11,090 cases pass, 7184 are
+pinned, groups of failures at the end of `docs/archive/HANDOFF-archive.md`. LTP: 888 tests pinned. How to read CI results: `HANDOFF.md` §8.
 
 Purpose: find wrong behaviour that images do not show. The CI already compares our fixtures with real
 Linux; the `linux-reference` artifact holds their strace logs.
@@ -140,7 +140,7 @@ Exit: pinned lists for both, no regression, a step in `init.ps1 -Stage 6`.
 
 ## 6. containerd shim and snapshotter (S5-04)
 
-**Written in session 12** (branch `s12-containerd`), not proven with a real containerd: `HANDOFF.md` §11. Below: the old plan.
+**Written in session 12** (branch `s12-containerd`), not proven with a real containerd: end of `docs/archive/HANDOFF-archive.md`. Below: the old plan.
 
 - `containerd-shim-winlinux-v1.exe`: crate `containerd-shim` 0.12 (Task v3 over TTRPC on named pipes),
   with `containerd-shim-protos` 0.12, `ttrpc` 0.10.1, `oci-spec` 0.10.0. Needs containerd 2.0 or newer,

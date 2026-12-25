@@ -1,6 +1,6 @@
 # A few real images of scripts/ci/sweep.sh on Windows, on one runner. Runs only when it is asked for by
 # name: "[sweep: nginx mysql etcd]" in the message of the last commit, or by hand; at most 20, so
-# never all of them (the user's rule, docs/archive/FASTER.md). Whether a test passes on real Linux is in
+# never all of them (the user's rule, docs/PIPELINE.md §8). Whether a test passes on real Linux is in
 # tests/truth/images/linux.tsv and is not run again. Results: annotations.
 name: sweep
 on:

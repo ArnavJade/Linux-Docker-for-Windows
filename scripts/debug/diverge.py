@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Where did a program first go another way than on Linux? (E3 in docs/archive/FASTER.md)
+"""Where did a program first go another way than on Linux? (docs/PIPELINE.md §8)
 
     scripts/debug/diverge.py LINUX OURS [-n N] [-v]
     scripts/debug/diverge.py --condense LINUX > FILE      what a comparison needs of it, some KB

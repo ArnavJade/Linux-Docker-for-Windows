@@ -3,7 +3,7 @@
 Run unmodified Linux x86-64 containers natively on Windows (no VM).
 **Read `HANDOFF.md` first** (state, traps, what remains), then `docs/PIPELINE.md`: how we work and
 in which order (its §5 names the next step). Where an older document disagrees with it, the pipeline wins. For the task you
-pick, read its section in `docs/REMAINING.md`. Look up only, never read whole:
+pick, read its section in `docs/REMAINING.md`; the code's map is `docs/ARCHITECTURE.md`. Look up only, never read whole:
 `docs/archive/HANDOFF-archive.md` (every D##/F## number, history) and the original design
 `docs/archive/original-design.md` (881 KB).
 

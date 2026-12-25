@@ -1,6 +1,6 @@
 #!/bin/bash
 # Records tests of sweep.sh in Docker on Linux: output, exit code, image digest and all system calls
-# (E3 in docs/archive/FASTER.md), for diverge.py to compare a `winlinux run --strace` with.
+# (docs/PIPELINE.md §8), for diverge.py to compare a `winlinux run --strace` with.
 # Usage: scripts/dev/record.sh [-o DIR] NAME...     DIR/NAME.{out,trace.gz,meta}, default target/record;
 # without -o, what passed is condensed into tests/truth/images/NAME.gz and its line in tests/truth/images/list.tsv.
 # RMI=1 deletes images that were not there before. Containers of a cloud session have no internet:

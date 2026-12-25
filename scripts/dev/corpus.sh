@@ -1,6 +1,6 @@
 #!/bin/bash
 # Checks the rewriter against the programs of real images, on Linux and without running them (E1 in
-# docs/archive/FASTER.md): is a system call missed, does a patch begin inside an instruction? Run it before a
+# docs/PIPELINE.md §8): is a system call missed, does a patch begin inside an instruction? Run it before a
 # push that touches crates/engine-cpu. Usage: scripts/dev/corpus.sh [IMAGE...]; needs what cross.sh needs.
 # The images are unpacked once, into target/corpus (some GB for the default list).
 set -uo pipefail

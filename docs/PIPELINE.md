@@ -3,11 +3,11 @@
 Written 2026-12-25. Status: **adopted by the user on 2026-12-25**. The rules (cause card, agents, order of work, limits on GitHub) hold now.
 The tools it names (`scripts/affected.py`, `tests/status.tsv`, level 1 as one workflow) do not exist until their step in §5 is done; until then:
 
-- Who else uses a call: `for f in tests/record/*.gz; do zcat "$f" | grep -q CALL && basename "$f" .gz; done`, and grep `tests/fixtures`.
-- Level 1: one push with `[gate: REGEX]` and `[sweep: NAMES]` in the message (`HANDOFF.md` §10).
+- Who else uses a call: `for f in tests/truth/images/*.gz; do zcat "$f" | grep -q CALL && basename "$f" .gz; done`, and grep `tests/fixtures`.
+- Level 1: one push with `[gate: REGEX]` and `[sweep: NAMES]` in the message (`HANDOFF.md` §8).
 - Level 2: a push that touches `crates/`, with neither of them in the message of its last commit. Its images separately: `gh api -X POST repos/OWNER/REPO/actions/workflows/sweep.yml/dispatches -f ref=BRANCH -f 'inputs[names]=NAMES'`.
-- Which images pass: `tests/sweep-windows.tsv`, with the commit of each result.
-- `.harness/notes/agent-brief.md` is older than this page: its rules for code and commits hold, its start (`s14`, the Windows machine) does not.
+- Which images pass: `tests/status.tsv` (images only until step 3), with the commit of each result.
+- Rules for agents: `docs/agent-brief.md`.
 
 Evidence: all 332 workflow runs on GitHub (2026-12-21 to 25), the logs of 42 gate runs, the 243 Linux recordings, and the git
 history that a shallow clone holds (326 commits). "Tip" is `claude/cool-ritchie-6u3351` at `d702c5e`, which is 11 commits ahead of `main`.
@@ -15,7 +15,7 @@ Not measured: time spent on the Windows machine before 2026-12-24, and the time 
 
 ## 1. Findings
 
-1. **We do not know how many images run today.** Of the 282 tests in `tests/sweep-windows.tsv` (updated by hand with the sweep of `d702c5e`):
+1. **We do not know how many images run today.** Of the 282 tests in `tests/status.tsv` (then `tests/sweep-windows.tsv`) (updated by hand with the sweep of `d702c5e`):
 
    | Last result on Windows | Images |
    |---|---|
@@ -76,7 +76,7 @@ One more cause, found on the way: `rust-toolchain.toml` says `stable`, without a
 | **1** | each batch of merged changes | one build; all fixtures and short gate steps; 12 guard images; images that use what changed, at most 20 in all | one Windows runner | aim: 10 min |
 | **2** | before `main`, at most once a day | full gate, dockerd, containerd, LTP, 20 images: the stalest of the core set first | GitHub | about 40 min |
 
-- **Core set: 40 images** chosen by coverage, not by popularity: `tests/core-set.txt`, made by `scripts/core-set.py`. The other recordings stay in the repository; their images run only if a change concerns them.
+- **Core set: 40 images** chosen by coverage, not by popularity: `tests/core-set.txt`, made by `scripts/dev/core-set.py`. The other recordings stay in the repository; their images run only if a change concerns them.
 - gVisor runs by hand, when a whole area changed.
 - A new image is added only if its Linux recording shows behaviour that no recorded image has. Otherwise it costs time and proves nothing.
 - Never more than 20 images in one run, as agreed.
@@ -142,18 +142,21 @@ high risk: it goes alone into a batch, never together with others.
       PIPELINE.md  ARCHITECTURE.md  REMAINING.md  docker-api.md  containerd.md
       archive/                              not needed for the present goal
 
-| Now | Then |
+Moved on 2026-12-25 (step 1). Older texts name the old places:
+
+| Until then | Now |
 |---|---|
 | `Native Linux Containers on Windows.md` | `docs/archive/original-design.md` |
-| `docs/HANDOFF-archive.md`, `docs/research/A-…` to `E-F-…`, `session-12-reports.md`, `LTP-failures.txt` | `docs/archive/` |
-| `docs/FASTER.md` | what still holds moves here, the rest to `docs/archive/` |
-| `docs/research/REMAINING.md` | `docs/REMAINING.md` |
-| `.harness/notes/agent-brief.md` | `docs/agent-brief.md`, rewritten after §3.4 |
-| `.archify/`, `.harness/{sweep,ci-mem,ctr2}`, other notes | `docs/archive/` |
-| `scripts/__pycache__/` | out of git |
-| `tests/record`, `tests/sweep-*.tsv` | `tests/truth/images`, `tests/status.tsv` |
+| `docs/HANDOFF-archive.md`, `docs/FASTER.md` | `docs/archive/`; what still holds of FASTER is §8 here |
+| `docs/research/REMAINING.md`, the rest of `docs/research/` | `docs/REMAINING.md`, `docs/archive/research/` |
+| `docs/S5-docker-api.md`, `docs/S5-containerd.md` | `docs/docker-api.md`, `docs/containerd.md` |
+| `.harness/notes/agent-brief.md`, other notes | `docs/agent-brief.md`, `docs/archive/notes/` |
+| `.archify/`, `.harness/{sweep,ci-mem,ctr2}` | `docs/archive/` |
+| `scripts/NAME` | `scripts/ci/` (what a runner runs), `scripts/dev/` (build, check, record), `scripts/debug/` (find a cause) |
+| `tests/record`, `tests/sweep-linux.tsv` | `tests/truth/images`, `tests/truth/images/linux.tsv` |
+| `tests/sweep-windows.tsv` | `tests/status.tsv` |
 
-About 20 source files, scripts and workflows mention these paths and change in the same commit. Moves and changes of content never share a commit, so that history stays readable.
+`engine-syscalls/src/` follows in step 4. Moves and changes of content never share a commit, so that history stays readable.
 
 ## 5. Order of work
 
@@ -162,10 +165,10 @@ No new images and no features until step 5 is done.
 | Step | What | Done when | State |
 |---|---|---|---|
 | 0 | Merge the 11 commits of `claude/cool-ritchie-6u3351`. Everything below would conflict with them otherwise | one full level 2 run is green at that commit | done 2026-12-25: `main` at `2a3129f`, gate, LTP (918) and containerd green; the red step `s3-postgres` was a fault of the test (F168) |
-| 1 | Move files (§4, without `engine-syscalls`), pin the Rust version, take generated files out of git | level 0 green, no old path left | **next** |
-| 2 | Truth store and its check; fixtures first, then LTP | a push without a new key starts no Linux job | open |
-| 3 | One workflow with one build; `affected.py`; status table; core set | each commit is built once; level 1 takes 10 min or less | open |
-| 4 | Split `sys.rs` and `lib.rs` by area, without a change in behaviour | LTP, fixtures and guard images give the same results as before | open |
+| 1 | Move files (§4, without `engine-syscalls`), pin the Rust version, take generated files out of git | level 0 green, no old path left | done 2026-12-25: level 0 green; the exes are the ones of `2a3129f` but for their time stamps, so its full run counts for them |
+| 2 | Truth store and its check; fixtures first, then LTP | a push without a new key starts no Linux job | **next**; design: `docs/archive/notes/step-2-card.md` |
+| 3 | One workflow with one build; `affected.py`; status table; core set | each commit is built once; level 1 takes 10 min or less | open; design: `docs/archive/notes/step-3-card.md` |
+| 4 | Split `sys.rs` and `lib.rs` by area, without a change in behaviour | LTP, fixtures and guard images give the same results as before | open; plan: `docs/archive/notes/step-4-card.md` |
 | 5 | Run the 22 images of the core set without a result from the present engine, at most 20 per run; look at the 3 that fail (`crac`, `stressipc`, `stressproc`) | each has a result from the present engine, each failure a cause card | open |
 | 6 | Development goes on with 3 to 5 agents | | open |
 
@@ -185,3 +188,22 @@ directly would shorten that wait more than anything else on this page.
 - gVisor, rules for agents (behaviour of Linux is what tests show, own worktrees): <https://raw.githubusercontent.com/google/gvisor/HEAD/AGENTS.md>
 - Facebook, *Predictive test selection*, on running a third of the tests (from the published summary): <https://engineering.fb.com/2018/11/21/developer-tools/predictive-test-selection/>
 - matklad, *Large Rust Workspaces*, flat `crates/` folder (from a search summary, the page could not be opened here): <https://matklad.github.io/2021/08/22/large-rust-workspaces.html>
+
+## 8. Tools that find a cause
+
+What still holds of `docs/archive/FASTER.md` (experiments E1 to E6, with what each was tried on).
+
+| Tool | What it does |
+|---|---|
+| `scripts/dev/corpus.sh [IMAGE...]` | Checks the instruction rewriter against real programs, without Windows: `torn` (a patch begins inside an instruction) is always a mistake; look at each `missed` with `objdump`, so far all were data or offsets of jumps. **Before every push that touches `crates/engine-cpu`** |
+| `scripts/dev/record.sh NAME...` | Runs tests of `sweep.sh` in Docker under `strace` and keeps what passed as `tests/truth/images/NAME.gz`; `list.tsv` there has digest and date. Needed again only if the test's line changes. `RMI=1` removes images, `-o DIR` keeps the whole trace |
+| `winlinux run --strace` | Each call with paths, files, arguments, result, process and thread. `winlinux: busy PID TID`: a thread that makes no call for 15 s and does not sleep says where it is; so do the first two faults that a program handles itself, and the last one if it ends with an error |
+| `scripts/debug/diverge.py LINUX OURS` | 1. calls with an outcome they never had on Linux, 2. programs that end in another way or hang, 3. programs that ran on one side only. `sweep.sh` does this by itself for a test that fails |
+| `scripts/debug/diverge.py --files tests/truth/images/*.gz` | The files of `/proc` and `/sys` that images look for; `tests/kernel-files.txt` keeps those, a unit test looks for each here |
+| `[gate: ...]`, `[sweep: ...]`, `probe` | One question to Windows (`HANDOFF.md` §8) |
+
+- The report says too little? **Make the report better before the next guess**: for SQL Server that ended three rounds of guessing.
+- Group before fixing: failures with the same first difference are one bug.
+- Limits: `diverge.py` compares outcomes, not data; its first item is not always the cause; a tag such as `nginx:latest` moves on (compare the digest); a trace changes timing, so races can hide (F95).
+- The images use 194 different system calls, and all exist here. A new image that fails is rarely a missing call; expect wrong behaviour of one that is there.
+- A cloud container has no internet inside containers, and quay.io, Red Hat's registry and the layers of ghcr.io are blocked: such tests cannot be recorded there.

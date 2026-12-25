@@ -6,7 +6,7 @@
 # SHARD=I/N runs every N-th test from the I-th. CLEAN=1 gives each test an own store and deletes
 # it. W=docker runs them in Docker on Linux, to see whether a test is right.
 # A test that fails runs once more with --strace, and diverge.py compares that with tests/truth/images
-# (docs/archive/FASTER.md): sweep-NAME.why. TRACE=1 does so for all tests, to see what differs anyway.
+# (docs/PIPELINE.md §8): sweep-NAME.why. TRACE=1 does so for all tests, to see what differs anyway.
 export MSYS_NO_PATHCONV=1
 cd "$(dirname "$0")/../.." || exit 1
 W=${W:-target/release/winlinux.exe} L=.harness/logs J=3 # W=docker: the reference

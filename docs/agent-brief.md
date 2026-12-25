@@ -1,57 +1,33 @@
-# Common rules for worker agents (session 14)
+# Rules for worker agents
 
-You are one of several agents working at the same time on winlinux: unmodified Linux x86-64 containers on
-Windows without a VM. You are in your own git worktree. The lead merges your branch.
+You are one of several agents working at the same time on winlinux: unmodified Linux x86-64 containers on Windows without a VM.
+You are in a git worktree of your own. The lead merges. How we work as a whole: `docs/PIPELINE.md`, §3.3 and §3.4.
 
 **Start**
-1. `git merge --ff-only s14` (if that fails: `git reset --hard s14`; your worktree is new and holds nothing).
-2. Read `HANDOFF.md` §3 to §6 (environment, rules, map, debugging). Read the section of
-   `docs/REMAINING.md` and of the notes that your task names. Check the code before you believe a note.
-3. Build in your worktree: `cargo build --release -p cli-runner`. Your exe is `target/release/winlinux.exe` in the
-   worktree. Fixtures: `powershell -NoProfile -File scripts/dev/build-fixtures.ps1`.
+1. `git merge --ff-only BASE`, the commit the lead names.
+2. Read `HANDOFF.md` §3, §4 and §6, and the section of `docs/REMAINING.md` that your task names. Check the code before you believe a note.
 
-**Work**
-- Smallest complete change, in the style of the code around it. Reuse what is there (`waiter.rs`, `guest.rs`,
-  `sysvipc.rs`, `locks.rs` ...). No options nobody asked for, no new dependency unless your task says so.
-  Comments only for the why, one line. Known limits: `// shortcut: <limit>, <when to upgrade>`.
-- Put your code in your own module or function; keep edits to shared dispatch code (`sys.rs`) short, others edit
-  it too. Do not reformat or move code that is not yours.
-- Unsafe only in small modules, with `// SAFETY:` on each block.
-- Linux is the reference. Man pages and the LTP/gVisor test sources tell you what a test expects: use the web-fetch agent
-  or WebFetch if you have it for `https://raw.githubusercontent.com/linux-test-project/ltp/master/testcases/kernel/syscalls/NAME/NAMEnn.c`.
-  Never copy GPL code into this repository: write your own test.
-- Every behaviour you add or fix gets a check in a Linux fixture (`tests/fixtures/*.rs`: extend one or add one, then
-  also list it in `crates/engine-syscalls/tests/run_fixtures.rs`). Fixtures also run on real Linux in CI (Docker, root, no
-  extra capabilities, seccomp unconfined), so assert only what real Linux does.
-- Do not weaken a test or a limit of the sandbox to make something pass.
+**Research (no change yet)**
+- Return a cause card (`docs/PIPELINE.md` §3.3): cause, proof, change, who else uses it, check. Name your sources: code with file:line, stored Linux results, man pages, kernel or Microsoft documentation, gVisor, Wine.
+- Reading ranks causes, it does not decide between them. What is not proved, call inferred, and say what would measure it.
 
-**Machine**: 8 cores and 25 GB of commit are shared by all agents.
-- Build with `cargo build -j 3`. Do not run `scripts/ci/init.ps1 -Stage N`, `scripts/ci/sweep.sh`, `winlinux prune` or `rmi`,
-  and do not delete anything in `%LOCALAPPDATA%\winlinux`: the lead runs the full gate. `alpine:3.20`,
-  `debian:bookworm-slim` and the images of the gate are already pulled. Do not download other things to this machine.
-- Stop only processes you started, by id (`Stop-Process -Id`). Never kill by name: other agents run winlinux.exe too.
-- Bash calls end after 2 minutes: give long ones a `timeout` parameter, or run them in the background with a log.
-- Tests that measure time can fail under load: run again alone before you hunt them.
-- Long logs into files (`.harness/logs/` or `.harness/tmp/` of your worktree), never into your answer.
-- Do not push, except when your task says so.
+**Change**
+- Only with a card that the lead has accepted. The smallest complete change, in the style of the code around it. Reuse what is there (`waiter.rs`, `guest.rs`, `sysvipc.rs`, `locks.rs` ...).
+  No options nobody asked for, no new dependency unless your task says so. Comments only for the why, one line. Known limits: `// shortcut: <limit>, <when to upgrade>`.
+- Stay in the files of your task. Do not reformat or move code that is not yours. Unsafe only in small modules, with `// SAFETY:` on each block.
+- Linux decides what is right. Every behaviour you add or fix gets a check in a Linux fixture (`tests/fixtures/*.rs`; list a new one in `scripts/ci/init.ps1` and, if it does not fork, in
+  `crates/engine-syscalls/tests/run_fixtures.rs`). It fails before your change and passes after it, and asserts only what Linux does.
+- Never skip or weaken a test, or a limit of the sandbox, to make something pass. Never copy GPL code (LTP, Wine, momo5502/sogen, flinux): read it, then write your own.
+- Open other processes only through `engine_vfs::peer`, with the least rights that work.
+- The engine does not run in a cloud container. Read the code twice, trace the failing test's calls through it by hand, and say what is not verified.
 
-**Finish**
-- Must pass: `cargo fmt --all`, `cargo clippy --workspace --all-targets -j 3 -- -D warnings`, and
-  `cargo test -p <crates you changed>` (for engine-syscalls that runs only the five fixtures that do not fork; run the others with winlinux.exe). For fixes of races:
-  `scripts/debug/stress.sh 40 NAME`.
-- Commit on your branch (small commits, conventional titles), last line of the message:
-  `Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>`
-- Do NOT edit `HANDOFF.md`, `docs/archive/HANDOFF-archive.md` or `feature_list.json`. Put into your final answer, short:
-  branch and commits; what works now; design decisions and findings the next developer must know (with numbers you measured);
-  what is left or not checked; which LTP tests should pass now. Say plainly what failed.
-- If you find a bug outside your task, report it, do not fix it.
+**Machine**
+- 4 cores for all: `cargo build -j 2`. Other agents share the scratchpad folder: use a folder of your own in it.
+- Stop only processes you started, by id. Long logs into files, never into your answer. Bash calls end after 2 minutes: give long ones a `timeout`, or run them in the background with a log.
 
-# Without a Windows machine (session 15 on)
-
-The user's Windows machine is not available: its virus scanner removed the checkout. Work on Linux instead:
-`scripts/dev/cross.sh build | clippy | test | fixtures [NAME]`. What that cannot show (running the engine) is checked in batches by GitHub
-Actions, which the lead starts: **agents never push**. Rules on top of those above:
-- `scripts/dev/cross.sh clippy` and `scripts/dev/cross.sh test` must pass; run every fixture you touch with `scripts/dev/cross.sh fixtures NAME`.
-  `procs`, `rlimits`, `sockets`, `unix` fail in the cloud container for reasons of its kernel and pass in CI.
-- You cannot run the engine: read the code twice, trace the failing test's calls through it by hand, and say in your answer what is not verified.
-- Open other processes only through `engine_vfs::peer` with the least rights that work.
+**Hand-in: level 0 is green**
+- `cargo fmt --all`, `scripts/dev/cross.sh clippy`, `scripts/dev/cross.sh test`, `scripts/dev/cross.sh fixtures NAME` for each fixture you touched, `scripts/dev/corpus.sh` if you touched `crates/engine-cpu`.
+  `mapping`, `procs`, `rlimits`, `sockets` and `unix` fail in the cloud container because of its kernel or processor, not because of you.
+- Commit on your branch: small commits, conventional titles, the card in the message, and the trailer lines the lead gives you. **Never push**, never start a GitHub run.
+- Do NOT edit `HANDOFF.md`, `docs/archive/HANDOFF-archive.md` or `feature_list.json`. Put into your answer, short: commits; what works now; decisions and findings with numbers you measured;
+  what is left or not checked; what failed. A bug outside your task: report it, do not fix it.
