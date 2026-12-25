@@ -2669,3 +2669,22 @@ Three wrong ideas before it (exceptions of Windows on the guest's stack, `iretq`
   followed the code behind the call and wrote `ud2` into the address. Whether that happened depended on where
   the heap was, hence the hang that came and went; now it was a crash whose report had the address with 0F 0B
   in it. Behind a `call` a `syscall` counts only if something loads its number again.
+* **F165** A forked child knew the port of an inherited socket but not the address that `bind` had asked for, so on a
+  bridge network `getsockname` said the container's own address instead of 0.0.0.0. nginx (USR2, binary upgrade)
+  finds its inherited sockets by that name, did not, and bound them anew: EADDRINUSE. `Sock.bound` is in the
+  snapshot now (`fork.rs`), fixture `net`.
+* **D182** Wine's ELF half gets the moved page of KUSER_SHARED_DATA too (`userland.rs` `move_page_of_wine`, D170): in
+  files `.../wine/...so` the address 0x7ffe0000 is changed in code (`mov [rsp+n], imm32`, `movzx r32, [r64+0x7ffe0274]`)
+  and in variables that hold it (newer Wine has a static pointer; that part has only a unit test). Such code is
+  copied and patched for each process, not shown from the image. Wine 1.8.7 (`tianon/wine:64`) sets up its prefix,
+  runs `cmd`, child processes and the registry.
+* **D183** `PAGEMAP_SCAN` (ioctl of /proc/PID/pagemap, Linux 6.7; `procself.rs`), fixture `conform`. Only code of a file
+  counts as "as in the file" (PAGE_IS_FILE); other private pages of files count as changed, since we do not know
+  who wrote to them. smaps says nothing of our stubs and calls patched code Private_Clean.
+* **F166** CRaC (`crac` in sweep.sh) does not restore. Checkpointing works. What stands in the way, from the Linux recording:
+  (a) the restorer copies the text of libwarp.so out of memory to 0x8_01f7_1000 and runs it there: the copy has our
+  `jmp` to stubs that are not in reach any more. Way out: recognise the copy (same length and bytes as a mapped file's
+  code) and read the file's bytes into it; (b) stubs for that copy have no place: Java's heap ends at 0x8_0000_0000 and the
+  restorer maps the 4 GiB behind itself with MAP_FIXED. Way out: only `ud2` there, if the code needs no `fs:`;
+  (c) it maps the libraries in ascending order with MAP_FIXED, so stubs right behind one are overwritten by the next.
+  Way out: put them above the arena (0x7d00_0000_0000). Not begun: one image, several rounds on Windows.

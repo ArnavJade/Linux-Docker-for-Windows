@@ -210,6 +210,12 @@ fn map_file(
     let later = prot & PROT_EXEC != 0 && p.mem.patches_late();
     let code = prot & PROT_EXEC != 0 && !later;
     let wine = engine_cpu::userland::is_wine(&name);
+    if let At::Fixed(a) = at
+        && code
+        && p.mem.covered(a, len) == 0
+    {
+        p.mem.stubs_away();
+    }
     let shown = match &f.kind {
         FileKind::Host { .. } if wine && code => None, // is changed more than others
         FileKind::Host { node, .. } if whole >= SHOWN && prot & PROT_WRITE == 0 => {
@@ -377,6 +383,30 @@ fn rewrite_exec(
     Ok(())
 }
 
+/// Is [lo, hi) a copy that the program made of code which it has mapped from a file (CRaC's
+/// restorer moves out of the way like that)? Then our changes are in it, with jumps that lead
+/// nowhere from here: it gets what is in the file, and changes that need no stubs.
+fn copy_of_code(p: &Process, lo: u64, hi: u64) -> bool {
+    if engine_cpu::a64::active() || p.mem.vma_at(lo).is_none_or(|(_, v)| !v.is_anon()) {
+        return false;
+    }
+    let len = hi - lo;
+    // SAFETY: both ranges are mapped and readable, checked right before.
+    let bytes = |at: u64| unsafe { std::slice::from_raw_parts(at as *const u8, len as usize) };
+    let of = p.mem.vmas().into_iter().find_map(|(s, v)| {
+        let same = v.is_code_of_file()
+            && v.end - s == len
+            && p.mem.check(s, len, PROT_READ)
+            && bytes(s) == bytes(lo);
+        same.then_some(v.backing)?
+    });
+    let Some((f, off)) = of.and_then(|b| Some((b.file.downcast::<OpenFile>().ok()?, b.offset)))
+    else {
+        return false;
+    };
+    load(p, &f, off, lo, len).is_ok() && engine_cpu::rewrite::rewrite_copy(&p.mem, lo, len).is_ok()
+}
+
 /// `rewrite_exec` of what is mapped at [lo, hi) and may be written.
 fn rewrite_mapped(p: &Process, lo: u64, hi: u64) -> R<()> {
     let file = p.mem.vma_at(lo).and_then(|(s, v)| {
@@ -409,7 +439,9 @@ pub fn mprotect(p: &Process, addr: u64, len: u64, prot: u32) -> R<Flow> {
                 continue;
             }
             p.mem.protect(lo, hi - lo, PROT_READ | PROT_WRITE)?;
-            rewrite_mapped(p, lo, hi)?;
+            if !copy_of_code(p, lo, hi) {
+                rewrite_mapped(p, lo, hi)?;
+            }
         }
     }
     p.mem.protect(addr, len, prot)?;
@@ -779,7 +811,7 @@ pub fn maps(mem: &mem::GuestMemory, smaps: bool) -> String {
             let has = |b: bool, n: u64| if b { n / 1024 } else { 0 };
             let locked = v.flags & mem::LOCKED != 0;
             // what our changes to the code did to the pages is not said
-            let clean = !v.shared && !v.is_anon() && v.prot & PROT_WRITE == 0;
+            let clean = !v.shared && v.is_code_of_file();
             for (what, kb) in [
                 ("Size:", (v.end - s) / 1024),
                 ("KernelPageSize:", 4),

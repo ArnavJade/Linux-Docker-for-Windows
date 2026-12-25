@@ -213,6 +213,8 @@ struct Inner {
     lock_new: bool,
     /// `map_near` keeps away from what is near, see `keep_out`.
     keep_out: bool,
+    /// Where `map_near` puts the next stubs, 0 = near the code; see `stubs_away`.
+    away: u64,
     /// See `patch_late`.
     late: bool,
     /// Pages of code that the program writes itself: how often they changed (`jit.rs`).
@@ -864,6 +866,7 @@ impl GuestMemory {
                 cuts: BTreeSet::new(),
                 lock_new: false,
                 keep_out: false,
+                away: 0,
                 late: false,
                 flips: BTreeMap::new(),
                 untouched: BTreeMap::new(),
@@ -1153,6 +1156,15 @@ impl GuestMemory {
                 at -= GRAN;
             }
         }
+        let mut away = self.inner.lock().unwrap().away;
+        while away != 0 && away + len < lo + WINDOW - GRAN {
+            let got = self.map(away, len, prot, false, true, name);
+            away = (away + len).next_multiple_of(GRAN);
+            if let Ok(a) = got {
+                self.inner.lock().unwrap().away = away;
+                return Ok(a);
+            }
+        }
         for i in 0..(1u64 << 14) {
             for cand in [up.wrapping_add(i * GRAN), down.wrapping_sub(i * GRAN)] {
                 if cand == 0 || cand.saturating_add(len) >= (1 << 47) || in_heap(cand) {
@@ -1181,7 +1193,7 @@ impl GuestMemory {
     pub fn clear(&self) {
         let mut m = self.inner.lock().unwrap();
         (m.lock_new, m.keep_out, m.late) = (false, false, false);
-        (m.brk_base, m.brk_cur) = (0, 0); // `map_near` keeps away from the heap
+        (m.brk_base, m.brk_cur, m.away) = (0, 0, 0); // `map_near` keeps away from the heap
         let _ = m.unmap(0, 1 << 47);
     }
 
@@ -1244,6 +1256,15 @@ impl GuestMemory {
     /// DLL. It gives each of its processes 2 GiB, which it fills from the bottom.
     pub fn keep_out(&self) {
         self.inner.lock().unwrap().keep_out = true;
+    }
+
+    /// The program puts files at places that it knows from before, one after the other (CRaC
+    /// restores a process): where nothing is yet something will be. Stubs go behind the arena.
+    pub fn stubs_away(&self) {
+        let mut m = self.inner.lock().unwrap();
+        if m.away == 0 {
+            m.away = m.arena.1;
+        }
     }
 
     /// The program may read code instead of running it: Valgrind maps programs and libraries

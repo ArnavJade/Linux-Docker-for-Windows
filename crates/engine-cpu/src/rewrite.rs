@@ -320,6 +320,53 @@ pub fn rewrite_region(
     Ok(st)
 }
 
+/// As `rewrite_region` for code that a program has copied to a place of its choice: it knows of
+/// no stubs behind it and may soon map something there. So each `syscall` becomes ud2, which needs
+/// none, unless there is something else to change.
+pub fn rewrite_copy(mem: &GuestMemory, start: u64, len: u64) -> Result<RewriteStats, String> {
+    // SAFETY: as in `rewrite_region`.
+    let code = unsafe { std::slice::from_raw_parts(start as *const u8, len as usize) };
+    let plan = crate::plan::plan(code, start, &HashSet::new(), &|| vec![], None);
+    if plan.fs_sites != 0 {
+        return rewrite_region(mem, start, len, &[]);
+    }
+    let ud2 = without_stubs(&plan.patches, code, start);
+    let stats = RewriteStats {
+        syscalls: plan.syscalls as usize,
+        ud2_patched: ud2.len(),
+        ..Default::default()
+    };
+    let all = Patches {
+        stats,
+        ud2,
+        ..Default::default()
+    };
+    let st = all.apply();
+    // SAFETY: as in `rewrite_region`.
+    unsafe { FlushInstructionCache(GetCurrentProcess(), start as _, len as usize) };
+    Ok(st)
+}
+
+/// Where the `syscall`s of `patches` are.
+fn without_stubs(patches: &[(u32, u8)], code: &[u8], start: u64) -> Vec<u64> {
+    let mut out = Vec::new();
+    for &(off, wlen) in patches {
+        let site = start + off as u64;
+        if wlen == 0 {
+            out.push(site);
+            continue;
+        }
+        let window = &code[off as usize..off as usize + wlen as usize];
+        let ins = Decoder::with_ip(64, window, site, DecoderOptions::NONE);
+        out.extend(
+            ins.into_iter()
+                .filter(|i| i.code() == Code::Syscall)
+                .map(|i| i.ip()),
+        );
+    }
+    out
+}
+
 /// Makes the stubs for `code`, which is or will be at `start`.
 /// `extra_targets`: known entry points (e.g. ELF symbols) that must stay patch boundaries.
 /// `known`: tells where functions are for certain.
@@ -353,15 +400,26 @@ pub fn prepare(
     }
     let entry = cpu::syscall_entry_stub();
     let stub_len = (plan.patches.len() * STUB_MAX) as u64;
-    let stub_base = mem
-        .map_near(
-            start,
-            start + len,
-            stub_len,
-            PROT_READ | PROT_WRITE,
-            cpu::STUB_VMA,
-        )
-        .map_err(|e| format!("no stub memory near {start:#x}: errno {e}"))?;
+    let near = mem.map_near(
+        start,
+        start + len,
+        stub_len,
+        PROT_READ | PROT_WRITE,
+        cpu::STUB_VMA,
+    );
+    let stub_base = match near {
+        Ok(at) => at,
+        Err(_) if plan.fs_sites == 0 => {
+            let ud2 = without_stubs(&plan.patches, code, start);
+            st.ud2_patched = ud2.len();
+            return Ok(Patches {
+                stats: st,
+                ud2,
+                ..Default::default()
+            });
+        }
+        Err(e) => return Err(format!("no stub memory near {start:#x}: errno {e}")),
+    };
     let mut stub_ip = stub_base;
     let mut ud2 = Vec::new();
     let mut jumps: Vec<(u64, Vec<u8>)> = Vec::new();

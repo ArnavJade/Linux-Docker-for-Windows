@@ -429,6 +429,41 @@ fn stubs_keep_out_of_memory_that_the_program_divides_up() {
 }
 
 #[test]
+fn stubs_go_behind_the_arena() {
+    let m = mem();
+    let rw = PROT_READ | PROT_WRITE;
+    let code = m.map(0, 0x3000, rw, false, false, "").unwrap();
+    m.stubs_away();
+    let near = || m.map_near(code, code + 0x3000, 0x2000, rw, "[syscall stubs]");
+    let (a, b) = (near().unwrap(), near().unwrap());
+    assert!(
+        a >= code + 0x3000 && b > a && b < code + (1 << 31),
+        "{code:x} {a:x} {b:x}"
+    );
+    // nobody else gets the place between
+    let next = m.map(0, 0x3000, rw, false, false, "").unwrap();
+    assert!(next < a, "{next:x}");
+}
+
+#[test]
+fn copied_code_needs_no_stubs() {
+    let m = mem();
+    let rw = PROT_READ | PROT_WRITE;
+    let at = m.map(0, 0x1000, rw, false, false, "").unwrap();
+    let before = m.vmas().len();
+    // mov eax, 39; syscall; ret
+    let code = [0xB8, 39, 0, 0, 0, 0x0F, 0x05, 0xC3];
+    // SAFETY: just mapped for writing.
+    let there = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, 0x1000) };
+    there.fill(0xCC);
+    there[..8].copy_from_slice(&code);
+    let st = engine_cpu::rewrite::rewrite_copy(&m, at, 0x1000).unwrap();
+    assert_eq!((st.syscalls, st.ud2_patched, st.jmp_patched), (1, 1, 0));
+    assert_eq!(there[..8], [0xB8, 39, 0, 0, 0, 0x0F, 0x0B, 0xC3]);
+    assert_eq!(m.vmas().len(), before);
+}
+
+#[test]
 fn patched_code_is_shared() {
     use engine_cpu::prepared::{Extra, Key, SHELF, Shelf};
     use windows_sys::Win32::Foundation::*;

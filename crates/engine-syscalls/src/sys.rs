@@ -760,6 +760,12 @@ impl Process {
         {
             return crate::netlink::ifreq_ioctl(self, req, arg).map(Flow::Ret);
         }
+        if let FileKind::Mem { path, .. } = &f.kind
+            && req == 0xc060_6610
+            && path.ends_with(b"/pagemap")
+        {
+            return crate::procself::pagemap_scan(self, path, arg).map(Flow::Ret);
+        }
         if matches!(f.kind, FileKind::Dev(Dev::Random)) {
             return match req {
                 0x8004_5200 => {

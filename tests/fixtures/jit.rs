@@ -1,8 +1,11 @@
 // Code that the program writes itself, with raw `syscall` instructions in it: into memory that
 // is writable and executable all the time (also read() from a pipe, over a page end, by code
 // in the same page, in a fork child), and into memory that mprotect makes executable.
+// Code of a library that the program copies to another place, and libraries at places that it
+// knows from before, with other memory right behind them (Java's CRaC does both).
 // Prints "jit OK".
 use std::ffi::c_void;
+use std::os::fd::AsRawFd;
 
 unsafe extern "C" {
     fn mmap(a: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
@@ -51,6 +54,59 @@ fn call(at: *mut u8) -> i64 {
 
 const GETPID: u32 = 39;
 const UMASK: u32 = 95;
+
+fn moved(me: i64) {
+    // SAFETY: a new mapping at `at`, or anywhere; what lies there is ours.
+    let place = |at: *mut u8, n: usize, prot: i32, fd: i32, off: i64| unsafe {
+        let how = if at.is_null() { 2 } else { 0x12 };
+        let p = mmap(at.cast(), n, prot, how | if fd < 0 { 0x20 } else { 0 }, fd, off);
+        assert!(p as isize != -1);
+        p
+    };
+    let mut file = vec![0u8; 2 * PAGE];
+    file[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    file[18] = 62; // x86-64
+    file[PAGE..PAGE + 13].copy_from_slice(&code(GETPID, 0));
+    std::fs::write("/tmp/moved.so", &file).unwrap();
+    let f = std::fs::File::open("/tmp/moved.so").unwrap();
+    let fd = f.as_raw_fd();
+    let lib = place(std::ptr::null_mut(), 2 * PAGE, 1, fd, 0);
+    let text = place(lib.wrapping_add(PAGE), PAGE, RX, fd, PAGE as i64);
+    assert_eq!(call(text), me);
+
+    // the copy; then all memory for 64 MiB behind it is used for something else
+    let room = 64 << 20;
+    let copy = place(std::ptr::null_mut(), room, 0, -1, 0);
+    // SAFETY: inside `copy`; `lib` has two pages.
+    unsafe {
+        assert_eq!(munmap(copy, room), 0);
+        place(copy, 2 * PAGE, RW, -1, 0);
+        std::ptr::copy_nonoverlapping(lib, copy, 2 * PAGE);
+        assert_eq!(mprotect(copy, PAGE, 1), 0);
+        assert_eq!(mprotect(copy.add(PAGE), PAGE, RX), 0);
+        assert_eq!(munmap(lib, 2 * PAGE), 0);
+    }
+    place(copy.wrapping_add(2 * PAGE), room - 2 * PAGE, 0, -1, 0);
+    assert_eq!(call(copy.wrapping_add(PAGE)), me);
+
+    // files at fixed places, one behind the other, then memory between them
+    let step = 1 << 20;
+    // SAFETY: as above.
+    unsafe { assert_eq!(munmap(copy, room), 0) };
+    for i in 0..4 {
+        let at = copy.wrapping_add(i * step);
+        place(at, PAGE, RX, fd, PAGE as i64);
+    }
+    for i in 0..4 {
+        let at = copy.wrapping_add(i * step + PAGE);
+        place(at, step - PAGE, RW, -1, 0);
+    }
+    for i in 0..4 {
+        assert_eq!(call(copy.wrapping_add(i * step)), me, "{i}");
+    }
+    // SAFETY: nobody runs there any more.
+    unsafe { assert_eq!(munmap(copy, 4 * step), 0) };
+}
 
 fn main() {
     // SAFETY: plain call.
@@ -139,5 +195,6 @@ fn main() {
     }
     // SAFETY: nobody runs in it any more.
     unsafe { assert_eq!(munmap(x, 2 * PAGE), 0) };
+    moved(me);
     println!("jit OK");
 }

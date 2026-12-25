@@ -13,7 +13,7 @@
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D182, F165.
+> `docs/HANDOFF-archive.md`. Next free numbers: D184, F167.
 
 ## 1. Goal
 
@@ -195,12 +195,13 @@ nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as f
 (each in a sweep of its group, not all with the newest engine). Left or doubtful:
 
 a. **mssql (SQL Server) answers a query since `87c125e`** (70 s with its start; D170, D171, F148 to F153): the last image without a pass. It brings a whole Windows userland, which `userland.rs`, `mem/jit.rs` and the `gs:` part of `rewrite.rs` make possible.
-   Not tried: SQL CLR, Agent, full text search, a database under load, Wine-based images (the constant 0x7ffe0000 in Wine's ELF half is not handled).
+   Wine itself runs too (1.8.7; D182). Not tried: SQL CLR, Agent, full text search, a database under load.
 b. **The bytes of a `syscall` in data** are what most of the hard failures were (F134, F161, F164): a table that is patched breaks the program, a real call that is
    taken for data runs into Windows' own kernel. mono's hang (F147) was the first kind. An unexplained crash or a call that returns 0xC0000005: look there first (`plan.rs`, `judge.rs`, `mem/jit.rs`), and run `scripts/corpus.sh IMAGE`.
 c. **Where memory lies changed (D172):** programs near 0x5600_0000_0000, all else from 0x7a00_0000_0000 on. gcc's sanitizers and `go build -race` run since. If a program with addresses of its own fails, look at `ARENA_BASE`, `PROGRAMS` and `ensure_most` in `mem.rs` first.
    `winlinux: owner.lock of ... could be had after` in a log means that F157 happened again and the wait helped.
-d. The 43 tests without a recording, on a machine with Docker and internet; and new images in groups of 10 to 15 with the tools of `docs/FASTER.md`, §4.
+d. **Known not to run:** `tcpdump` (needs AF_PACKET) and `crac` (Java's checkpoint: saves, does not restore; three causes and ways out in F166).
+   Still to do: the tests without a recording, on a machine with Docker and internet; and new images in groups of 10 to 15 with the tools of `docs/FASTER.md`, §4.
 e. gVisor's group of POSIX ACLs (30 cases, D163) has not run since it was built.
 
 Further, as before:
@@ -323,7 +324,7 @@ change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fal
 different layouts of the shared sections must not run in one container.
 
 **gVisor's failures** by group (round 3, `6de103a`): ports that are bound twice (SO_REUSEPORT, IPv4 next to IPv6), POSIX ACLs on tmpfs, `/proc`, ptrace and seccomp per thread,
-keys, packet sockets, multicast, IP_RECVERR, tty jobs, aio's ring.
+keys, packet sockets, multicast, tty jobs, aio's ring. ACLs and IP_RECVERR were built after that round (D163, D180).
 
 **Work left by group**: LTP (15 left): setns/clone of namespaces, ptrace08 to 10, epoll01, inotify09 and timerfd_settime02 (hang; the last is a race test, not looked at yet), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02; clocks of other processes; Shared_Dirty in smaps; SIGBUS beyond the end
 of a private file mapping. Sockets: see REMAINING [10].
