@@ -1,5 +1,5 @@
 //! splice(275), tee(276), copy_file_range(326) (A13). vmsplice(278) is writev/readv
-//! (sys.rs). No zero-copy: bytes go through a bounce buffer, the semantics
+//! (files.rs). No zero-copy: bytes go through a bounce buffer, the semantics
 //! (which fds are allowed, offset pointers, short counts) follow Linux.
 use crate::events::{EPOLLERR, EPOLLIN, EPOLLOUT, block_on};
 use crate::guest::{read_val, write_val};

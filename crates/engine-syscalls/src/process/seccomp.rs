@@ -9,8 +9,10 @@
 //!
 //! The container's own profile is Docker's default one (`profile`), or a custom one
 //! (`seccomp_profile.rs`), which counts as one more filter.
-use crate::R;
+use crate::guest::{read_val, write};
 use crate::seccomp_profile::Profile;
+use crate::sys::ok;
+use crate::{Flow, Process, R};
 use engine_abi::errno::*;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -360,6 +362,54 @@ pub fn load(b: &[u8]) {
         rest = &rest[4 + n..];
     }
     MODE.store(m, Ordering::SeqCst);
+}
+
+/// SECCOMP_SET_MODE_FILTER (seccomp(2) and PR_SET_SECCOMP): needs no_new_privs or
+/// CAP_SYS_ADMIN; `uprog` is a struct sock_fprog.
+pub(crate) fn seccomp_filter(p: &Process, flags: u64, uprog: u64) -> R<Flow> {
+    // TSYNC, LOG, SPEC_ALLOW, TSYNC_ESRCH; NEW_LISTENER (8) is not supported
+    if flags & !(1 | 2 | 4 | 16) != 0 {
+        return Err(EINVAL);
+    }
+    let m = &p.mem;
+    let len = read_val::<u16>(m, uprog)? as usize;
+    let ptr = read_val::<u64>(m, uprog + 8)?;
+    if len == 0 || len > 4096 {
+        return Err(EINVAL);
+    }
+    let caps = p.cred.lock().unwrap().caps;
+    if !caps.nnp && caps.eff & (1 << 21) == 0 {
+        return Err(EACCES);
+    }
+    let prog = crate::guest::copy(m, ptr, len * 8)?;
+    crate::seccomp::install(&prog)?;
+    crate::proctab::update(p);
+    ok(0)
+}
+
+/// Strict mode allows no call that would read `Seccomp:` back, but others may.
+pub(crate) fn seccomp_strict(p: &Process) -> R<Flow> {
+    crate::seccomp::strict()?;
+    crate::proctab::update(p);
+    ok(0)
+}
+
+/// seccomp(op, flags, args): strict, filter, GET_ACTION_AVAIL, GET_NOTIF_SIZES
+pub(crate) fn sys_seccomp(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    match a[0] {
+        0 if a[1] != 0 || a[2] != 0 => Err(EINVAL),
+        0 => seccomp_strict(p),
+        1 => seccomp_filter(p, a[1], a[2]),
+        2 if a[1] != 0 => Err(EINVAL),
+        2 => crate::seccomp::action_avail(read_val::<u32>(m, a[2])?).map(|_| Flow::Ret(0)),
+        3 if a[1] != 0 => Err(EINVAL),
+        3 => {
+            write(m, a[2], &[80, 0, 24, 0, 64, 0])?; // seccomp_notif / _resp / data sizes
+            ok(0)
+        }
+        _ => Err(EINVAL),
+    }
 }
 
 #[cfg(test)]

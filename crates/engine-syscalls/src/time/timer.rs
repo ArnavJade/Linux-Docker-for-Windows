@@ -4,9 +4,15 @@
 //! shortcut: ITIMER_VIRTUAL/ITIMER_PROF count wall time, not CPU time, and
 //! SIGEV_THREAD_ID timers raise a process-directed signal; fine for musl/glibc
 //! SIGEV_THREAD helpers (they sigwait), upgrade if a runtime needs the tid.
+use crate::clock::{clock_time, read_ts, ts, wake_alarm};
+use crate::guest::{read_val, write_val};
 use crate::signal::SigInfo;
-use crate::{Process, R};
+use crate::sys::ok;
+use crate::vfs::{FileKind, OpenFile};
+use crate::{Flow, Process, R};
+use engine_abi::Timeval;
 use engine_abi::errno::*;
+use engine_abi::flags::{O_CLOEXEC, O_NONBLOCK, O_RDWR};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -420,6 +426,155 @@ impl TimerFd {
             crate::waiter::sleep(&[], next);
         }
     }
+}
+
+fn read_itimerspec(p: &Process, addr: u64) -> R<(Duration, Duration)> {
+    Ok((read_ts(p, addr + 16)?, read_ts(p, addr)?))
+}
+
+/// struct itimerspec {interval, value}
+fn write_itimerspec(p: &Process, addr: u64, (v, iv): crate::timer::Setting) -> R<Flow> {
+    write_val(&p.mem, addr, &[ts(iv), ts(v)])?;
+    ok(0)
+}
+
+/// struct itimerval {interval, value} (timevals; usecs rounded up like Linux)
+fn write_itimerval(p: &Process, addr: u64, (v, iv): crate::timer::Setting) -> R<Flow> {
+    let tv = |d: Duration| Timeval {
+        tv_sec: d.as_secs() as i64,
+        tv_usec: d.subsec_nanos().div_ceil(1000) as i64,
+    };
+    write_val(&p.mem, addr, &[tv(iv), tv(v)])?;
+    ok(0)
+}
+
+pub(crate) fn sys_getitimer(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let s = p.timers.get(-(a[0] as i32) - 1)?;
+    write_itimerval(p, a[1], s)
+}
+
+pub(crate) fn sys_alarm(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let (left, _) = p.timers.set_itimer(
+        p,
+        0,
+        Duration::from_secs(a[0] as u32 as u64),
+        Duration::ZERO,
+    )?;
+    // Linux rounds the old value to the nearest second, but never to 0 if armed.
+    let secs = (left + Duration::from_millis(500)).as_secs();
+    ok(if secs == 0 && !left.is_zero() {
+        1
+    } else {
+        secs
+    })
+}
+
+pub(crate) fn sys_setitimer(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let tv: [Timeval; 2] = read_val(m, a[1])?;
+    let d = |t: Timeval| -> R<Duration> {
+        if t.tv_sec < 0 || !(0..1_000_000).contains(&t.tv_usec) {
+            return Err(EINVAL);
+        }
+        Ok(Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000))
+    };
+    let old = p.timers.set_itimer(p, a[0] as u32, d(tv[1])?, d(tv[0])?)?;
+    if a[2] != 0 {
+        write_itimerval(p, a[2], old)?;
+    }
+    ok(0)
+}
+
+pub(crate) fn sys_timer_create(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    // timer_create(clock, sigevent*, *id): SIGEV_SIGNAL 0, NONE 1, THREAD 2 (what
+    // is behind it is the C library's), THREAD_ID 4
+    match a[0] as u32 {
+        4..=6 => return Err(EOPNOTSUPP),
+        c => {
+            _ = clock_time(p, c)?;
+            wake_alarm(p, c)?;
+        }
+    }
+    let (sig, value, tid) = if a[1] == 0 {
+        (14, None, None)
+    } else {
+        let ev: [u64; 2] = read_val(m, a[1])?;
+        let (signo, notify) = (ev[1] as u32, (ev[1] >> 32) as u32);
+        let good = (1..=64).contains(&signo);
+        match notify {
+            1 => (0, Some(ev[0]), None),
+            0 | 2 if good => (signo, Some(ev[0]), None),
+            4 if good => {
+                let tid: u32 = read_val(m, a[1] + 16)?;
+                if !p.gthreads.lock().unwrap().contains_key(&tid) {
+                    return Err(EINVAL);
+                }
+                (signo, Some(ev[0]), Some(tid))
+            }
+            _ => return Err(EINVAL),
+        }
+    };
+    let id = p.timers.create(a[0] as u32, sig, value, tid)?;
+    if let Err(e) = write_val(m, a[2], &id) {
+        _ = p.timers.delete(id);
+        return Err(e);
+    }
+    ok(0)
+}
+
+pub(crate) fn sys_timer_settime(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let (v, iv) = read_itimerspec(p, a[2])?;
+    let old = p.timers.settime(p, a[0] as i32, a[1] & 1 != 0, v, iv)?;
+    if a[3] != 0 {
+        write_itimerspec(p, a[3], old)?;
+    }
+    ok(0)
+}
+
+pub(crate) fn sys_timer_gettime(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let s = p.timers.get(a[0] as i32)?;
+    write_itimerspec(p, a[1], s)
+}
+
+pub(crate) fn sys_timer_delete(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    p.timers.delete(a[0] as i32)?;
+    ok(0)
+}
+
+pub(crate) fn sys_timerfd_create(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    // timerfd_create(clock, flags): TFD_NONBLOCK/TFD_CLOEXEC = O_ flags
+    if !matches!(a[0] as u32, 0 | 1 | 7 | 8 | 9) || a[1] as u32 & !(O_CLOEXEC | O_NONBLOCK) != 0 {
+        return Err(EINVAL);
+    }
+    wake_alarm(p, a[0] as u32)?;
+    let t = crate::timer::TimerFd::new(a[0] as u32);
+    let f = OpenFile::new(FileKind::TimerFd(t), O_RDWR | (a[1] as u32 & O_NONBLOCK));
+    ok(p.fds
+        .lock()
+        .unwrap()
+        .insert(f, a[1] as u32 & O_CLOEXEC != 0)?)
+}
+
+/// timerfd_settime (286), timerfd_gettime (287)
+pub(crate) fn sys_timerfd(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let f = p.fd(a[0])?;
+    let FileKind::TimerFd(t) = &f.kind else {
+        return Err(EINVAL);
+    };
+    if nr == 287 {
+        return write_itimerspec(p, a[1], t.get());
+    }
+    if a[1] & !3 != 0 {
+        return Err(EINVAL);
+    }
+    let (v, iv) = read_itimerspec(p, a[2])?;
+    let old = t.set(a[1] & 1 != 0, v, iv);
+    f.edge(0); // threads that wait for it must take the new time
+    if a[3] != 0 {
+        write_itimerspec(p, a[3], old)?;
+    }
+    ok(0)
 }
 
 #[cfg(test)]

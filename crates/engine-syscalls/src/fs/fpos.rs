@@ -6,6 +6,11 @@
 //! pagefile section guarded by an unnamed kernel mutex (abandoned on process
 //! death, so a writer killed mid-call cannot wedge the others). Both handles
 //! travel with the description (fork.rs).
+use crate::sys::ok;
+use crate::vfs::FileKind;
+use crate::{Flow, Process, R};
+use engine_abi::errno::*;
+use engine_abi::flags::{SEEK_CUR, SEEK_END, SEEK_SET};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -170,6 +175,68 @@ impl Deref for PosGuard<'_> {
 impl DerefMut for PosGuard<'_> {
     fn deref_mut(&mut self) -> &mut u64 {
         &mut self.g
+    }
+}
+
+impl Process {
+    pub(crate) fn lseek(&self, fd: u64, off: i64, whence: u32) -> R<Flow> {
+        let f = self.fd(fd)?;
+        if f.is_path() {
+            return Err(EBADF);
+        }
+        if whence > 4 {
+            return Err(EINVAL);
+        }
+        match &f.kind {
+            FileKind::Stdio(_) if !f.is_tty() => return Err(ESPIPE),
+            FileKind::Pipe(_) | FileKind::Socket(_) | FileKind::Unix(_) | FileKind::Netlink(_) => {
+                return Err(ESPIPE);
+            }
+            FileKind::Stdio(_) | FileKind::Dev(_) => return ok(0),
+            FileKind::Dir { snap, .. } => {
+                let off = match whence {
+                    SEEK_SET => off,
+                    SEEK_CUR => *f.pos.lock().unwrap() as i64 + off,
+                    SEEK_END => self.vfs.dir_entries(&f)?.len() as i64 + off,
+                    _ => return Err(EINVAL),
+                };
+                if off < 0 {
+                    return Err(EINVAL);
+                }
+                if off == 0 && whence == SEEK_SET {
+                    *snap.lock().unwrap() = None;
+                }
+                *f.pos.lock().unwrap() = off as u64;
+                return ok(off);
+            }
+            // the memory of a process has no end, a file of /proc no size
+            FileKind::Mem { path, .. } if whence > SEEK_CUR && path.starts_with(b"/proc/") => {
+                return Err(EINVAL);
+            }
+            _ => {}
+        }
+        let mut pos = f.pos.lock().unwrap();
+        let size = f.size() as i64;
+        let new = match whence {
+            SEEK_SET => off,
+            SEEK_CUR => *pos as i64 + off,
+            SEEK_END => size + off,
+            3 | 4 if !(0..size).contains(&off) => return Err(ENXIO),
+            // SEEK_DATA, SEEK_HOLE
+            3 | 4 => match &f.kind {
+                FileKind::Host { file, .. } => {
+                    file.seek(off as u64, whence == 4)?.ok_or(ENXIO)? as i64
+                }
+                _ if whence == 4 => size,
+                _ => off,
+            },
+            _ => return Err(EINVAL),
+        };
+        if new < 0 {
+            return Err(EINVAL);
+        }
+        *pos = new as u64;
+        ok(new)
     }
 }
 

@@ -4,14 +4,16 @@
 //! because a handle to them is given to the container's init (`keep`).
 //! shortcuts: 128 semaphore sets with 8192 semaphores in all, 128 queues of at most 64 KiB
 //! with headers, until a program needs more; msgrcv has no MSG_COPY.
+use crate::clock::read_ts;
 use crate::guest::{copy, read_val, write, write_val};
+use crate::sys::ok;
 use crate::sysvshm::{ROWS, Row, SEGS, Seg};
 use engine_vfs::named::{CreateFileMappingW, CreateMutexW, OpenFileMappingW};
 
-use crate::{Cred, Process, R};
+use crate::{Cred, Flow, Process, R};
 use engine_abi::errno::*;
 use engine_vfs::peer;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Memory::*;
@@ -969,4 +971,38 @@ pub(crate) fn proc(what: &[u8], host: &[u8]) -> Option<String> {
         }
     }
     Some(o)
+}
+
+/// semop (65), semtimedop (220)
+pub(crate) fn sys_semop(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let t = nr == 220 && a[3] != 0;
+    let t = t.then(|| read_ts(p, a[3])).transpose()?;
+    ok(crate::sysvipc::semop(
+        p,
+        a[0] as i32,
+        a[1],
+        a[2] & 0xffff_ffff,
+        t,
+    )?)
+}
+
+pub(crate) fn sys_semctl(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    ok(crate::sysvipc::semctl(
+        p,
+        a[0] as i32,
+        a[1] as i32,
+        a[2],
+        a[3],
+    )?)
+}
+
+pub(crate) fn sys_msgrcv(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    ok(crate::sysvipc::msgrcv(
+        p,
+        a[0] as i32,
+        a[1],
+        a[2],
+        a[3] as i64,
+        a[4],
+    )?)
 }

@@ -10,9 +10,14 @@
 //! - A new pipe is empty until it is used: programs open them by the thousand (LTP pipe06).
 //! - A FIFO is the same under a name that every opener derives from the inode.
 use crate::futex_shared as shared;
+use crate::guest::{slice_mut, write_val};
 use crate::pipe::Handle;
+use crate::sys::ok;
+use crate::vfs::{FileKind, OpenFile};
 use crate::waiter::{LOOK, WaitSet};
+use crate::{Flow, Process};
 use engine_abi::errno::*;
+use engine_abi::flags::{O_CLOEXEC, O_DIRECT, O_NONBLOCK, O_RDONLY, O_WRONLY};
 use engine_cpu::cpu::copy_guest;
 use engine_vfs::named::{CreateEventW, CreateFileMappingW, CreateMutexW, OpenEventW};
 use std::path::Path;
@@ -705,6 +710,29 @@ impl Pipe {
             early,
         })
     }
+}
+
+/// pipe (22), pipe2 (293)
+pub(crate) fn sys_pipe(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let flags = if nr == 293 { a[1] as u32 } else { 0 };
+    if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT) != 0 {
+        return Err(EINVAL);
+    }
+    slice_mut(m, a[0], 8)?; // EFAULT before there are fds
+    let [r, w] = crate::ring::pipe();
+    let fl = flags & O_NONBLOCK;
+    let cloexec = flags & O_CLOEXEC != 0;
+    let (fr, fw) = {
+        let mut t = p.fds.lock().unwrap();
+        let fr = t.insert(OpenFile::new(FileKind::Pipe(r), O_RDONLY | fl), cloexec)?;
+        let fw = t
+            .insert(OpenFile::new(FileKind::Pipe(w), O_WRONLY | fl), cloexec)
+            .inspect_err(|_| _ = t.close(fr))?;
+        (fr, fw)
+    };
+    write_val(m, a[0], &[fr, fw])?;
+    ok(0)
 }
 
 #[cfg(test)]

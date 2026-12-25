@@ -15,10 +15,12 @@
 //! the event ring holds 2048 records (readers that fall behind get IN_Q_OVERFLOW);
 //! readers poll (2 ms) instead of waiting on an event; fork copies the watches and
 //! starts the child's queue empty.
-use crate::Process;
 use crate::signal::SigInfo;
-use crate::vfs::{FileKind, OpenFile};
+use crate::sys::ok;
+use crate::vfs::{FileKind, OpenFile, Target};
+use crate::{Flow, Process, R};
 use engine_abi::errno::*;
+use engine_abi::flags::{AT_FDCWD, O_CLOEXEC, O_NONBLOCK, O_RDONLY};
 use engine_vfs::named::CreateFileMappingW;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::*};
@@ -770,4 +772,50 @@ impl Drop for Inotify {
             s.watches.values().for_each(|w| account(w.key, false));
         }
     }
+}
+
+/// inotify_init (253), inotify_init1 (294)
+pub(crate) fn sys_inotify_init(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let fl = if nr == 294 { a[0] as u32 } else { 0 };
+    if fl & !(O_NONBLOCK | O_CLOEXEC) != 0 {
+        return Err(EINVAL);
+    }
+    let k = FileKind::Inotify(crate::inotify::Inotify::new());
+    let f = OpenFile::new(k, O_RDONLY | (fl & O_NONBLOCK));
+    ok(p.fds.lock().unwrap().insert(f, fl & O_CLOEXEC != 0)?)
+}
+
+pub(crate) fn sys_inotify_add_watch(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    use crate::inotify::*;
+    let f = p.fd(a[0])?;
+    let FileKind::Inotify(i) = &f.kind else {
+        return Err(EINVAL);
+    };
+    let mask = a[2] as u32;
+    let path = p.path_arg(a[1])?;
+    if mask & 0xfff == 0 || mask & IN_MASK_ADD != 0 && mask & IN_MASK_CREATE != 0 {
+        return Err(EINVAL);
+    }
+    let key = match p.lookup(AT_FDCWD, &path, mask & IN_DONT_FOLLOW == 0)? {
+        Target::Ov { node, .. } => {
+            if mask & IN_ONLYDIR != 0 && !node.inode.is_dir() {
+                return Err(ENOTDIR);
+            }
+            p.may(&node.inode, crate::perm::MAY_READ)?;
+            node.st_ino()
+        }
+        Target::OvMissing { .. } => return Err(ENOENT),
+        // shortcut: /proc and /sys accept watches that never fire
+        Target::Virt { .. } => u64::MAX,
+    };
+    ok(i.add(key, mask)? as usize)
+}
+
+pub(crate) fn sys_inotify_rm_watch(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let f = p.fd(a[0])?;
+    let FileKind::Inotify(i) = &f.kind else {
+        return Err(EINVAL);
+    };
+    i.rm(a[1] as i32)?;
+    ok(0)
 }

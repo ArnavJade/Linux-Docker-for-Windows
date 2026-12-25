@@ -3,7 +3,12 @@
 //! child while its process handle is still open; wait4 reads it back via `last_reaped`.
 //! shortcut: a child's own waited-for descendants are not folded into its times
 //! (Windows has no cutime), until the B2 child table carries child rusage back.
+use crate::guest::write_val;
+use crate::sys::ok;
+use crate::{Flow, Process, R};
+use engine_abi::errno::*;
 use engine_vfs::peer;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{FILETIME, HANDLE};
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -222,6 +227,22 @@ pub fn times() -> ([i64; 4], u64) {
         ],
         crate::timer::mono().as_millis() as u64 / 10,
     )
+}
+
+pub(crate) fn sys_getrusage(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let r = crate::rusage::rusage(a[0] as i32).ok_or(EINVAL)?;
+    write_val(m, a[1], &r)?;
+    ok(0)
+}
+
+pub(crate) fn sys_times(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
+    let m = &p.mem;
+    let (tms, ticks) = crate::rusage::times();
+    if a[0] != 0 {
+        write_val(m, a[0], &tms)?;
+    }
+    ok(ticks)
 }
 
 #[cfg(test)]

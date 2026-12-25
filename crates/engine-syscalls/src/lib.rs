@@ -3,16 +3,24 @@
 #[path = "fs/aio.rs"]
 pub mod aio;
 pub mod arm64;
+#[path = "fs/attr.rs"]
+mod attr;
 #[path = "net/bridge.rs"]
 pub mod bridge;
 #[path = "process/caps.rs"]
 mod caps;
 #[path = "proc/cgroup.rs"]
 pub mod cgroup;
+#[path = "time/clock.rs"]
+mod clock;
+#[path = "process/clone.rs"]
+mod clone;
 #[path = "process/cred.rs"]
 mod cred;
 #[path = "net/dest.rs"]
 mod dest;
+#[path = "fs/dirs.rs"]
+mod dirs;
 #[path = "net/errqueue.rs"]
 mod errqueue;
 #[path = "fs/eventfd.rs"]
@@ -23,6 +31,8 @@ pub mod events;
 mod exec;
 #[path = "process/exit.rs"]
 mod exit;
+#[path = "fs/fcntl.rs"]
+mod fcntl;
 #[path = "fs/files.rs"]
 mod files;
 #[path = "process/fork.rs"]
@@ -31,6 +41,8 @@ pub mod fork;
 pub mod fpos;
 #[path = "ipc/futex.rs"]
 pub mod futex;
+#[path = "ipc/futex_call.rs"]
+mod futex_call;
 #[path = "ipc/futex_shared.rs"]
 pub mod futex_shared;
 pub mod guest;
@@ -40,6 +52,8 @@ pub mod icmp;
 mod info;
 #[path = "fs/inotify.rs"]
 pub mod inotify;
+#[path = "fs/ioctl.rs"]
+mod ioctl;
 #[path = "fs/locks.rs"]
 pub mod locks;
 #[path = "fs/lookup.rs"]
@@ -51,15 +65,23 @@ pub mod memory;
 mod moves;
 #[path = "ipc/mqueue.rs"]
 pub mod mqueue;
+#[path = "fs/names.rs"]
+mod names;
 pub mod net;
 #[path = "net/netlink.rs"]
 pub mod netlink;
+#[path = "fs/open.rs"]
+mod open;
+#[path = "fs/paths.rs"]
+mod paths;
 #[path = "fs/perm.rs"]
 pub mod perm;
 #[path = "process/pidfd.rs"]
 pub mod pidfd;
 #[path = "ipc/pipe.rs"]
 pub mod pipe;
+#[path = "fs/poll.rs"]
+mod poll;
 #[path = "net/ports.rs"]
 pub mod ports;
 #[path = "process/postmortem.rs"]
@@ -96,12 +118,18 @@ mod sched;
 pub mod seccomp;
 #[path = "process/seccomp_profile.rs"]
 pub mod seccomp_profile;
+#[path = "process/session.rs"]
+mod session;
 #[path = "fs/setup.rs"]
 mod setup;
 #[path = "memory/shm.rs"]
 pub mod shm;
+#[path = "net/shutdown.rs"]
+mod shutdown;
 #[path = "signal/sigbox.rs"]
 pub mod sigbox;
+#[path = "signal/sigcalls.rs"]
+mod sigcalls;
 pub mod signal;
 #[path = "signal/sigsend.rs"]
 pub mod sigsend;
@@ -109,8 +137,12 @@ pub mod sigsend;
 mod sockopt;
 #[path = "fs/splice.rs"]
 pub mod splice;
+#[path = "fs/stat.rs"]
+mod stat;
 mod strace;
 pub mod sys;
+#[path = "proc/sysinfo.rs"]
+mod sysinfo;
 #[path = "ipc/sysvipc.rs"]
 pub mod sysvipc;
 #[path = "ipc/sysvshm.rs"]
@@ -119,6 +151,8 @@ pub mod sysvshm;
 mod tcp;
 #[path = "time/timer.rs"]
 pub mod timer;
+#[path = "fs/truncate.rs"]
+mod truncate;
 #[path = "fs/tty.rs"]
 pub mod tty;
 #[path = "net/udp.rs"]
@@ -127,6 +161,8 @@ mod udp;
 pub mod unix;
 #[path = "fs/vfs.rs"]
 pub mod vfs;
+#[path = "process/wait.rs"]
+mod wait;
 pub mod waiter;
 #[path = "process/window.rs"]
 mod window;

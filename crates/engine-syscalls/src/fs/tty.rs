@@ -369,3 +369,15 @@ impl Drop for ConsoleGuard {
         }
     }
 }
+
+pub(crate) fn console_size() -> (u16, u16) {
+    use windows_sys::Win32::System::Console::*;
+    let mut info: CONSOLE_SCREEN_BUFFER_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: plain Win32 query into a local struct.
+    let okk = unsafe { GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &mut info) };
+    if okk == 0 {
+        return (24, 80);
+    }
+    let w = &info.srWindow;
+    ((w.Bottom - w.Top + 1) as u16, (w.Right - w.Left + 1) as u16)
+}
