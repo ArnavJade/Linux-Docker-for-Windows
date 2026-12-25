@@ -21,6 +21,10 @@ const GROUP: u32 = u32::MAX;
 const TIMES: u32 = u32::MAX - 1;
 /// The connection's state (tcp.rs) in a fork copy.
 const STATE: u32 = u32::MAX - 2;
+/// The inode number, which stays with the socket in fork and SCM_RIGHTS (Dovecot compares it).
+const INO: u32 = u32::MAX - 3;
+/// An ICMP socket (icmp.rs), and the address that it is connected to.
+pub(crate) const ECHO: u32 = u32::MAX - 4;
 const ANY: (Ipv4Addr, i32) = (Ipv4Addr::UNSPECIFIED, 0);
 const WMEM_MAX: u32 = 212_992;
 
@@ -43,6 +47,10 @@ pub(crate) fn timeout(val: &[u8]) -> R<u64> {
             .min(NOWAIT - 1),
         Err(_) => NOWAIT,
     })
+}
+
+pub(crate) fn new_ino() -> u64 {
+    engine_cpu::section::new_id() >> 24 | 1
 }
 
 pub type Opts = BTreeMap<(u32, u32), Vec<u8>>;
@@ -245,6 +253,11 @@ impl Sock {
                 return Ok(());
             }
             (IP, 41 | 43 | 44 | 48) => return Ok(()), // filters
+            (IP, 4) if val.len() > 40 => return Err(EINVAL),
+            (IP, 4) => {
+                self.keep(level, name, val);
+                return Ok(());
+            }
             // Linux joins no group with TCP
             (IP, 35 | 36) if self.ty == 1 => return Err(EPROTO),
             (IPV6, 20 | 21) if self.ty == 1 => {
@@ -423,6 +436,9 @@ impl Sock {
         let v = match (level, name) {
             (SOL_SOCKET, 3) => self.ty as i32, // SO_TYPE
             (SOL_SOCKET, 4) => self.take_error(),
+            // no options are "none", not four zeros: sshd refuses who has some
+            (IP, 4) => return Ok(stored.unwrap_or_default()),
+            (SOL_SOCKET, 38) if self.is_echo() => 1,
             (SOL_SOCKET, 38) => match self.ty {
                 1 => 6,
                 2 => 17,
@@ -502,7 +518,15 @@ impl Sock {
     }
 
     /// The options for a fork snapshot.
+    pub(crate) fn ino(&self) -> u64 {
+        let mut o = self.opts.lock().unwrap();
+        let v = o.entry((INO, 0));
+        let v = v.or_insert_with(|| new_ino().to_le_bytes().to_vec());
+        u64::from_le_bytes(v[..].try_into().unwrap())
+    }
+
     pub(crate) fn options_to_bytes(&self) -> Vec<u8> {
+        self.ino(); // the copy must have the same
         let mut o = self.opts.lock().unwrap().clone();
         for (i, t) in [&self.rcvtimeo_ms, &self.sndtimeo_ms].iter().enumerate() {
             o.insert((TIMES, i as u32), t.load(Relaxed).to_le_bytes().to_vec());
@@ -539,6 +563,7 @@ impl Sock {
                 .is_some_and(|v| v.first().is_some_and(|&b| b != 0))
         });
         self.corked.store(cork, Relaxed);
+        self.is_echo.store(opts.contains_key(&(ECHO, 0)), Relaxed);
         drop(opts);
         self.ask_control();
     }
@@ -547,7 +572,10 @@ impl Sock {
     pub(crate) fn inherit(&self, from: &Sock) {
         self.set_options(&from.options_to_bytes());
         self.conn.restore(&[crate::tcp::UP, 0, 0]);
-        self.opts.lock().unwrap().retain(|k, _| k.0 != GROUP);
+        self.opts
+            .lock()
+            .unwrap()
+            .retain(|k, _| !matches!(k.0, GROUP | INO));
     }
 
     /// bind() to `addr` (Windows side): two sockets of this machine's containers may share a

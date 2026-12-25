@@ -14,6 +14,7 @@ pub mod fpos;
 pub mod futex;
 pub mod futex_shared;
 pub mod guest;
+mod icmp;
 pub mod inotify;
 pub mod locks;
 mod memfd;
@@ -681,8 +682,8 @@ impl Process {
                 None => format!("pipe:[{}]", h.id().unwrap_or(0)).into_bytes(),
             },
             FileKind::Epoll(_) => b"anon_inode:[eventpoll]".to_vec(),
-            FileKind::Unix(u) => format!("socket:[{:p}]", u as *const _).into_bytes(),
-            FileKind::Socket(s) => format!("socket:[{}]", s.s()).into_bytes(),
+            FileKind::Unix(u) => format!("socket:[{}]", u.ino()).into_bytes(),
+            FileKind::Socket(s) => format!("socket:[{}]", s.ino()).into_bytes(),
             FileKind::Netlink(n) => format!("socket:[{:p}]", n as *const _).into_bytes(),
             FileKind::EventFd(_) => b"anon_inode:[eventfd]".to_vec(),
             FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),

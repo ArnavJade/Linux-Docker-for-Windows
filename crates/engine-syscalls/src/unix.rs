@@ -1940,6 +1940,14 @@ impl Unix {
         }
     }
 
+    /// The inode number, kept among the options, which fork and SCM_RIGHTS copy.
+    pub(crate) fn ino(&self) -> u64 {
+        let mut st = self.st.lock().unwrap();
+        let v = st.opts.entry(u32::MAX);
+        let v = v.or_insert_with(|| crate::sockopt::new_ino().to_le_bytes().to_vec());
+        u64::from_le_bytes(v[..].try_into().unwrap())
+    }
+
     fn option(&self, opt: u64, unset: Vec<u8>) -> Vec<u8> {
         let st = self.st.lock().unwrap();
         st.opts.get(&(opt as u32)).cloned().unwrap_or(unset)
@@ -2043,6 +2051,7 @@ impl Unix {
     /// For fork / SCM_RIGHTS (see `fork::encode_file`). Pending received data and
     /// the pump are per process and do not travel.
     pub fn to_bytes(&self, put_h: &dyn Fn(u64) -> u64) -> Vec<u8> {
+        self.ino(); // the copy must have the same
         let st = self.st.lock().unwrap();
         let mut o = Vec::new();
         let mut put = |b: &[u8]| {

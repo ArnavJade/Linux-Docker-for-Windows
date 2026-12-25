@@ -76,7 +76,10 @@ pub(crate) fn dest(p: &Process, s: &Sock, a: u64, len: u64, what: For) -> R<Vec<
             return Err(EAFNOSUPPORT);
         }
     }
-    if what == For::Send && a[2..4] == [0, 0] {
+    if s.is_echo() {
+        return to_win(a); // icmp.rs does the rest
+    }
+    if what == For::Send && a[2..4] == [0, 0] && s.ty != 3 {
         return Err(EINVAL);
     }
     crate::bridge::dest(here(to_win(a)?), s.ty != 1)

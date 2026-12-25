@@ -118,6 +118,8 @@ pub struct Sock {
     held: std::sync::Mutex<(Vec<u8>, Option<Vec<u8>>)>,
     holds: std::sync::atomic::AtomicBool,
     pub(crate) dgram: crate::udp::Dgram,
+    /// See icmp.rs.
+    pub(crate) is_echo: std::sync::atomic::AtomicBool,
     /// Keeps the port of this socket open to others that share it (SO_REUSEPORT).
     pub(crate) share: std::sync::Mutex<Option<crate::bridge::Claim>>,
     /// Named mutex serializing accept() on this listening address across the
@@ -277,6 +279,9 @@ impl Sock {
             (1..=3, _) => return Err(EPROTONOSUPPORT),
             _ => return Err(ESOCKTNOSUPPORT),
         }
+        if (domain, proto) == (AF_INET, 1) {
+            return Sock::echo(base);
+        }
         // SAFETY: plain Winsock call.
         let s = unsafe {
             ws::WSASocketW(
@@ -355,6 +360,7 @@ impl Sock {
             held: Default::default(),
             holds: Default::default(),
             dgram: Default::default(),
+            is_echo: Default::default(),
             share: Default::default(),
             acc: std::sync::OnceLock::new(),
             bound: Default::default(),
@@ -506,6 +512,9 @@ impl Sock {
         }
         self.flush()?;
         let nb = nonblock || flags & MSG_DONTWAIT != 0 || oob;
+        if self.is_echo() {
+            return self.echo_recv(buf, flags, nb, from, ctl);
+        }
         if flags & MSG_WAITALL != 0 && !nb && self.ty == 1 && flags & 2 == 0 {
             // Winsock rejects MSG_WAITALL on our (host-nonblocking) sockets: loop
             // until the buffer is full, EOF, or an error/signal after partial data.
@@ -668,6 +677,9 @@ impl Sock {
         to: Option<&[u8]>,
         ctl: &[u8],
     ) -> R<usize> {
+        if self.is_echo() {
+            return self.echo_send(buf, to);
+        }
         let wflags = (flags & MSG_OOB) as i32; // MSG_NOSIGNAL is implicit on Windows
         let len = buf.len().min(i32::MAX as usize) as i32;
         let sent = self.block(
@@ -718,7 +730,8 @@ impl Sock {
     /// Bytes ready to read (FIONREAD).
     pub fn available(&self) -> u64 {
         if self.ty == 2 {
-            return self.next_size();
+            let head = if self.is_echo() { 20 } else { 0 };
+            return self.next_size().saturating_sub(head);
         }
         let mut n = 0u32;
         // SAFETY: valid socket.
@@ -728,6 +741,13 @@ impl Sock {
 
     /// getsockname / getpeername in guest terms.
     pub(crate) fn name(&self, peer: bool) -> R<Vec<u8>> {
+        if self.is_echo() {
+            let bound = || self.bound.lock().unwrap().clone();
+            return match peer {
+                true => self.echo_peer().ok_or(ENOTCONN),
+                false => Ok(bound().unwrap_or_else(|| self.zero_name())),
+            };
+        }
         // a connection that is gone has no peer
         if peer && self.ty == 1 && !matches!(self.tcp_state(), 1 | 3..=5 | 8..=11) {
             return Err(ENOTCONN);
@@ -1204,6 +1224,10 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let f = p.fd(a[0])?;
             let s = sock_of(&f)?;
             let addr = dest::dest(p, s, a[1], a[2], For::Connect)?;
+            if s.is_echo() {
+                s.set_echo_peer(addr);
+                return ok(0);
+            }
             if addr.is_empty() && s.ty == 1 {
                 s.hang_up(&f);
                 return ok(0);
@@ -1359,6 +1383,10 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             let f = p.fd(a[0])?;
             let s = sock_of(&f)?;
             let asked = dest::local(p, s, a[1], a[2])?;
+            if s.is_echo() {
+                *s.bound.lock().unwrap() = Some(asked);
+                return ok(0);
+            }
             if s.dgram.unnamed.swap(false, Ordering::SeqCst) {
                 // Windows still has the name that Linux dropped with the peer
                 *s.bound.lock().unwrap() = None;

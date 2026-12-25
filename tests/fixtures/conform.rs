@@ -274,7 +274,16 @@ fn futexes() {
     const PRIV: usize = 128;
     static W: AtomicU32 = AtomicU32::new(0);
     let sleeper = |op: usize, a: &'static [usize]| {
-        let t = std::thread::spawn(move || f(&W, op, a));
+        // on a busy machine a thread alone can take 100 ms to start
+        let up = std::sync::Arc::new(AtomicU32::new(0));
+        let up2 = up.clone();
+        let t = std::thread::spawn(move || {
+            up2.store(1, SeqCst);
+            f(&W, op, a)
+        });
+        while up.load(SeqCst) == 0 {
+            std::thread::yield_now();
+        }
         std::thread::sleep(Duration::from_millis(100));
         t
     };

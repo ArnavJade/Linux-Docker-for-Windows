@@ -112,7 +112,7 @@ engine-syscalls  lib (Process, exec, run loop), sys (dispatch, most syscalls), v
                  sigbox (signals and requests between processes), timer, futex,
                  futex_shared (between processes)
                  waiter (all sleeping, AFD, WaitSet), events (poll/epoll), pipe, splice, inotify, locks, fpos, shm, sysvshm, sysvipc
-                 net, tcp, udp, sockopt, bridge, ports, netlink, unix, pty, tty (console), relay (-t without console)
+                 net, tcp, udp, icmp (ping), sockopt, bridge, ports, netlink, unix, pty, tty (console), relay (-t without console)
 cli-runner       winlinux.exe: main, supervise (process outside the sandbox), runcfg, publish (-p)
 docker-api       winlinux-dockerd.exe: http, api, exec, extra, images, build, dockerfile, netvol, dns,
                  events, state
@@ -196,8 +196,10 @@ nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as f
 a. **mssql (SQL Server) answers a query since `87c125e`** (70 s with its start; D170, D171, F148 to F153): the last image without a pass. It brings a whole Windows userland, which `userland.rs`, `mem/jit.rs` and the `gs:` part of `rewrite.rs` make possible.
    Not tried: SQL CLR, Agent, full text search, a database under load, Wine-based images (the constant 0x7ffe0000 in Wine's ELF half is not handled).
 b. **mono** hung in 2 of 4 sweeps with the same code, in the normal run and in the traced one (F147). The report has the processor since; if it comes back, the lines `winlinux: busy` of its trace say where.
-c. The 43 tests without a recording, on a machine with Docker and internet; and new images in groups of 10 to 15 with the tools of `docs/FASTER.md`, §4.
-d. gVisor's group of POSIX ACLs (30 cases, D163) has not run since it was built.
+c. **Where memory lies changed (D172):** programs near 0x5600_0000_0000, all else from 0x7a00_0000_0000 on. gcc's sanitizers and `go build -race` run since. If a program with addresses of its own fails, look at `ARENA_BASE`, `PROGRAMS` and `ensure_most` in `mem.rs` first.
+   `winlinux: owner.lock of ... could be had after` in a log means that F157 happened again and the wait helped.
+d. The 43 tests without a recording, on a machine with Docker and internet; and new images in groups of 10 to 15 with the tools of `docs/FASTER.md`, §4.
+e. gVisor's group of POSIX ACLs (30 cases, D163) has not run since it was built.
 
 Further, as before:
 

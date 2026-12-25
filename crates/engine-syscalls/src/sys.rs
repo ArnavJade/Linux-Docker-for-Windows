@@ -142,6 +142,11 @@ impl Process {
                         FileKind::Unix(u) => u.mode.load(Ordering::Relaxed),
                         _ => 0o777,
                     };
+                match &f.kind {
+                    FileKind::Unix(u) => s.st_ino = u.ino(),
+                    FileKind::Socket(k) => s.st_ino = k.ino(),
+                    _ => {}
+                }
                 s
             }
             FileKind::Epoll(_)
@@ -630,7 +635,9 @@ impl Process {
         }
         match &f.kind {
             FileKind::Stdio(_) if !f.is_tty() => return Err(ESPIPE),
-            FileKind::Pipe(_) => return Err(ESPIPE),
+            FileKind::Pipe(_) | FileKind::Socket(_) | FileKind::Unix(_) | FileKind::Netlink(_) => {
+                return Err(ESPIPE);
+            }
             FileKind::Stdio(_) | FileKind::Dev(_) => return ok(0),
             FileKind::Dir { snap, .. } => {
                 let off = match whence {
