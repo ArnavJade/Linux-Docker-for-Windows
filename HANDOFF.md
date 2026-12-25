@@ -192,6 +192,13 @@ only the section REMAINING.md names, and check the code before you believe an "o
 **The order of work is `docs/PIPELINE.md` §5** (adopted by the user on 2026-12-25): take the step marked **next**. No new images and no features until its step 5 is done.
 The list below is background and the material for step 6.
 
+**Open now (2026-12-25): the gate step `s3-postgres` failed in the full run of `2c2e232`, so the engine code of `claude/zen-davinci-rcfw8h` is not in `main` yet.** Not researched; what is known:
+- Everything else in that run is green: 157 gate steps, LTP, containerd 2.0.7 and 2.4.3, all fixtures on real Linux.
+- The step (`scripts/init.ps1`) ended with exit 1 and an empty log: its chain of commands stopped before the last `echo`, and nothing says where. It passed in the 14 gates before it that ran it, last at `ae3ae9c`.
+- The image test `postgres` passed at `ed02f65`, `s5-cli-volume-postgres` passed in this same run. After `ed02f65` only `d702c5e` changes what the engine does (`2c2e232` is a change for clippy).
+- The step waits for fixed times (`sleep 6`, `sleep 4`), so a slow runner is possible too. Neither is shown.
+- Cheap next look: let the step print `$a`, `$b` and the end of `/tmp/pg.log` when it fails, then one push with `[gate: s3-postgres]`. Run 51760236435, job 160013494151.
+
 **What the user wants (2026-12-24):** all images run, whatever it costs in performance; the cause of a failure is shown by tools, not guessed; little GitHub: **never all of the
 nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
 
@@ -271,6 +278,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `078bf66` (end of session 15) | **916**, 2 more when run again, 12 fail, 3 hang, 34 skip; nothing pinned lost | **everything green, the gate too**; containerd and all fixtures on real Linux pass; sweeps of named images before it: 19 of 19 pass |
 | `373b72f` (48 more images) | **917**, 2 of them when run again, 14 fail, 2 hang, 34 skip; nothing pinned lost | **everything green, the gate too**; containerd passes; of the 48 new images only mssql fails |
 | `3659f6e` (SQL Server runs) | **918**, 1 of them when run again, 13 fail, 2 hang, 34 skip | **everything green, the gate too**; containerd passes; sweep of 15 images that use what changed: all pass, mssql for the second time |
+| `2c2e232` (the 11 commits after `3659f6e` and a fix for clippy) | **917**, 1 of them when run again, 12 fail, 2 hang, 26 skip | gate: all steps but `s3-postgres` (§9); containerd and all fixtures on real Linux pass |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -317,7 +325,8 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 | `main` | everything up to the end of session 15. The user merged `9519b1c` with pull request 1; the rest was merged after the full runs of `078bf66`, `373b72f` and `3659f6e` were green |
 | `s12` | sessions 12 and 13, is in `main` |
 | `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
-| `claude/cool-ritchie-6u3351` | session 15; merged into `main` after each full green run |
+| `claude/zen-davinci-rcfw8h` | session 16: `main`, the last 11 commits of session 15, the pipeline. Goes into `main` when `s3-postgres` is settled |
+| `claude/cool-ritchie-6u3351` | session 15; all of it is in `claude/zen-davinci-rcfw8h`, all up to `3659f6e` in `main` |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with
