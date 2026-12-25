@@ -121,7 +121,7 @@ pub fn load_elf(
         0
     } else {
         let base = if main {
-            mem.find_free_bottom_up(span)?
+            mem.place_program(span)?
         } else {
             mem.map(0, span, PROT_NONE, false, false, name)?
         };

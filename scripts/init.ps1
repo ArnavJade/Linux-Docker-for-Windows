@@ -160,6 +160,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-vdso-fixture' '^vdso OK$' { & $wl run --host-elf target/fixtures/vdso alpine:3.20 }
     # a GS base of the program's own, and the page that Windows keeps for itself (userland.rs)
     Invoke-Expect 's3-gs-fixture' '^gs OK$' { & $wl run --host-elf target/fixtures/gs alpine:3.20 }
+    # terabytes at fixed places, as programs built with a sanitizer have them (mem.rs, ensure_most)
+    Invoke-Expect 's3-shadow-fixture' '^shadow OK$' { & $wl run --host-elf target/fixtures/shadow alpine:3.20 }
     # raw syscall instructions in code that the program writes itself (mem/jit.rs)
     Invoke-Expect 's3-jit-fixture' '^jit OK$' { & $wl run --host-elf target/fixtures/jit alpine:3.20 }
     # core-dump bit, SIGSEGV for an unwritable frame, queued signals and argument checks
