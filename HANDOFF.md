@@ -8,12 +8,12 @@
 > | How to build what is left (designs, traps, exit gates) | `docs/research/REMAINING.md`, only the section of your task |
 > | Why something was built this way: any `D12` / `F34` number here or in a code comment | `grep -n -A25 "\*\*D12\*\*" docs/HANDOFF-archive.md` (findings: `"\*\*F34"`) |
 > | How to find causes fast, with little GitHub (the plan now) | `docs/FASTER.md` |
-| dockerd endpoints and limits | `docs/S5-docker-api.md` |
+> | dockerd endpoints and limits | `docs/S5-docker-api.md` |
 > | Original design document (881 KB, mostly images) | `Native Linux Containers on Windows.md`: use grep, never read it whole |
 >
 > **Keep this file short.** After a ticket: change §2 and §7 in place, and add the decision (next
 > D number) or finding (next F number) and the session log to the END of
-> `docs/HANDOFF-archive.md`. Next free numbers: D167, F142.
+> `docs/HANDOFF-archive.md`. Next free numbers: D170, F148.
 
 ## 1. Goal
 
@@ -34,7 +34,7 @@ All tickets but S6-03 (conformance, goes on) are done. Status per ticket:
 | linux/arm64 | `--platform linux/arm64` for `winlinux run/pull` and `docker run/pull/build`: an interpreter (`engine-cpu/src/a64`, D146) with AES and SHA, and a JIT for hot blocks that is 4 to 9 times faster (`a64/jit.rs`, D153), also for division, FP, SIMD and exclusives |
 | Processes | fork/exec/wait, clone3, pidfd, threads, futex (incl. PI), signals with async injection and real-time queues, job control, sessions, /proc (also of other processes: `procask.rs`), rlimits, timers (also on CPU time), ptrace (real `strace -f` and `gdb` work, D142) |
 | I/O | pipes, FIFOs, poll/select/epoll (incl. EPOLLET), all event-driven, eventfd, timerfd, signalfd, inotify, splice, locks, ptys, console, SysV shared memory (D133), semaphores and queues, POSIX message queues, Linux AIO; guest pipes are our own rings (`ring.rs`) |
-| Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
+| Network | TCP/UDP/IPv6, host and bridge networks (isolated from each other, `--internal`; 127.0.0.1, ::1 and the own address each with their own ports, D168), `-p`, container DNS, NETLINK_ROUTE dumps, AF_UNIX with SCM_RIGHTS |
 | Containment | restricted token + supervisor + broker, a SID per container and per volume, disk and tmpfs size limits (ENOSPC, real `df`), job limits with real cgroup files, DAC permissions, capability model, `--cap-add/--cap-drop/--privileged`, seccomp filters, Docker's default profile (D154) or your own, no-new-privileges, chroot; no process has a handle to read or write the memory of another (D159, D161) |
 | Docker | `winlinux-dockerd.exe`: the real docker CLI and compose work (run, exec, attach, tty, cp, logs, events, stats, pause (`job.rs`), OOMKilled, log rotation (`logfile.rs`), networks, volumes, healthchecks, restart policies, plain `docker build` and `compose build` over BuildKit's protocol (D140), here-documents, secrets, `RUN --mount`) |
 | containerd | `containerd-shim-winlinux-v1` and snapshotter: `ctr run` works with containerd 2.0.7 and 2.4.3 on GitHub's Windows runner (`docs/S5-containerd.md`) |
@@ -190,13 +190,14 @@ only the section REMAINING.md names, and check the code before you believe an "o
 **What the user wants (2026-12-24):** all images run, whatever it costs in performance; the cause of a failure is shown by tools, not guessed; little GitHub: **never all of the
 nearly 150 images there**. How: `docs/FASTER.md`. gVisor and LTP cases only as far as an image could need them. Out of reach without a Linux kernel: modules, eBPF, KVM, real mounts.
 
-**Where it stands (end of session 15).** The 13 images that failed at `40b7b2a` all have a known cause that is fixed (F134 to F139). Seen to pass on Windows after the mistake of `7b0abb8` (F137): ubuntu nginx
-mysql nodeapp pip javac dotnetsdk kong etcd syncthing envoy pandoc postgres unbound scylla mongo aspnet redisstack. The last full run is in §10. **Not run again since: jellyfin, powershell, haskell and uptimekuma** (same causes as images that pass
-now), and the images that passed at `40b7b2a`.
+**Where it stands (session 15, 2026-12-25).** `scripts/sweep.sh` has 197 tests, 154 of them recorded on Linux. Every image that failed at `40b7b2a` passes now, and so do 47 of the 48 added since
+(18 + 18 + 12). Known to fail or doubtful:
 
-a. `[sweep: jellyfin powershell haskell uptimekuma]` with the next batch; not all images.
-b. New images in small groups, with the tools of `docs/FASTER.md`, §4.
-c. gVisor's group of POSIX ACLs (30 cases, D163) has not run since it was built.
+a. **mssql (SQL Server)** needs `gs:` (F146). It brings a whole Windows userland (`/opt/mssql/lib/*.sfp`: PE files) with thread blocks of its own at `gs:0`, set with arch_prctl; on Windows gs is the real TEB. Two steps: rewrite `gs:[...]` in those PE files as
+   `fs:` is in ELF files (in `system.sfp` 2522 of about 2590 are `65 48 8B xx 25 disp32`, 9 bytes, enough for a jump; `.pdata` has the functions), then give it a page at `0x7ffe0000`, where Windows has its own shared data and never lets go. Large work for one image.
+b. **mono** hung in 2 of 4 sweeps with the same code, in the normal run and in the traced one (F147). The report has the processor since; if it comes back, the lines `winlinux: busy` of its trace say where.
+c. The 43 tests without a recording, on a machine with Docker and internet; and new images in groups of 10 to 15 with the tools of `docs/FASTER.md`, §4.
+d. gVisor's group of POSIX ACLs (30 cases, D163) has not run since it was built.
 
 Further, as before:
 
@@ -263,6 +264,7 @@ bash scripts/ci-results.sh COMMIT .harness/ltp-NAME SUITE   # annotations of one
 | `7b0abb8` | broken by F137 | sweep: 60 pass, 59 fail, then stopped; etcd, aspnet, pandoc and syncthing pass now; the gate was stopped |
 | `6de103a` (gVisor only) | | **11,090 pass**, 859 fail, 33 hang, 1 crash, 784 skip, 644 not run |
 | `078bf66` (end of session 15) | **916**, 2 more when run again, 12 fail, 3 hang, 34 skip; nothing pinned lost | **everything green, the gate too**; containerd and all fixtures on real Linux pass; sweeps of named images before it: 19 of 19 pass |
+| `373b72f` (48 more images) | **917**, 2 of them when run again, 14 fail, 2 hang, 34 skip; nothing pinned lost | **everything green, the gate too**; containerd passes; of the 48 new images only mssql fails |
 | `76282ba` (gVisor, engine of session 11) | | 4549 pass, 3792 fail, 161 hang, 21 crash, 625 skip, 4265 not run |
 
 **What the files contain** (`windows_(N).txt`): `===== LEVEL why N-xx` blocks with `## TEST FAIL|SKIP|HANG` and the test's own
@@ -306,10 +308,10 @@ A new push to the same branch cancels the LTP run in progress: wait for the resu
 
 | Branch | State |
 |---|---|
-| `main` | everything up to the end of session 15. The user merged `9519b1c` with pull request 1; the rest was merged after the full run of `078bf66` was green |
+| `main` | everything up to the end of session 15. The user merged `9519b1c` with pull request 1; the rest was merged after the full runs of `078bf66` and `373b72f` were green |
 | `s12` | sessions 12 and 13, is in `main` |
 | `s14` | all of session 14 (`56a00f7`). Its gate was last green at `4dc2ea2`; the merges after it (arm64 JIT, dockerd, vDSO, spares) were not checked as a whole |
-| `claude/cool-ritchie-6u3351` | session 15, the same as `main` |
+| `claude/cool-ritchie-6u3351` | session 15; merged into `main` after each full green run |
 
 **Rules from the merges.** Remove fds with `FdTable::take`/`close`, never `fds[i] = None`. `truncate(p, f, len)` is the one way to
 change a file's size. `mmap` and friends are in `memory.rs`, read/write/sync/fallocate in `files.rs`, pipes in `ring.rs`. Two builds with

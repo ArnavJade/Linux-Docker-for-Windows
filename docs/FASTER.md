@@ -59,7 +59,7 @@ Look at each place it calls "missed" with `objdump`: so far all were data, or th
 
 ### E2. What do the images use, and do we have it?
 *Question:* how much can be found by comparing lists, without running anything on Windows? **Status: works.**
-`python3 scripts/diverge.py --files tests/record/*.gz` lists the files of `/proc` and `/sys` that the 109 recorded images find on Linux. `tests/kernel-files.txt` keeps those that do not
+`python3 scripts/diverge.py --files tests/record/*.gz` lists the files of `/proc` and `/sys` that the recorded images (109 then) find on Linux. `tests/kernel-files.txt` keeps those that do not
 depend on the machine, and the unit test `what_images_open` looks for each of them here (also under Wine). First use: 10 files were missing, one of them the reason why scylla ended.
 Lines with a `-` are known gaps that no image is known to need (CPU caches: .NET and scylla read them and go on without).
 The images use 194 different system calls; all are implemented. Compared by hand, their options for prctl, fcntl, ioctl and sockets are too, but for four that only give hints: `SIOCETHTOOL` (.NET), `ioctl 0x8954` (squid),
@@ -72,11 +72,13 @@ one led to the missing file. For aspnet, redisstack and mongo the programs of bo
 | Piece | What it does |
 |---|---|
 | `scripts/record.sh NAME...` | runs tests of `sweep.sh` in Docker under `strace`, condenses what passed into `tests/record/NAME.gz`; `list.tsv` has the image digest and date. `RMI=1` removes images again. `-o DIR` keeps the whole trace |
-| `tests/record/` | **109 of the 149 tests, 8 MB. They need not run on Linux again**, unless a test in `sweep.sh` changes |
+| `tests/record/` | **154 of the 197 tests, 13 MB. They need not run on Linux again**, unless a test in `sweep.sh` changes |
 | `winlinux run --strace` | prints each call with paths, files, all arguments and the result, and which process and thread made it |
-| `scripts/diverge.py LINUX OURS` | 1. calls with an outcome that the same call never had on Linux, 2. programs that end in another way or hang, 3. programs that ran on one side only |
+| `scripts/diverge.py LINUX OURS` | 1. calls with an outcome that the same call never had on Linux, 2. programs that end in another way (what they did last and said) or hang (what each thread is in and did before), 3. programs that ran on one side only |
+| `winlinux: busy PID TID` (with `--strace`) | what no trace of calls shows: a thread that makes no call for 15 s and does not sleep says where it is, three times; so do the first two faults that the program handles itself, and the last one if it ends with an error. File and offset (add the segment's difference for objdump), code bytes, registers, callers |
+| `WINLINUX_WARN=1` | the same for a fault that ends the program |
 
-Not recorded: 40 tests. Containers of a cloud session have no internet (tests with `pip install`, `apk add`, ...), quay.io and Red Hat's registry are blocked there, and nextcloud and redmine are too large (over 1 MB).
+Not recorded: 43 tests. Containers of a cloud session have no internet (tests with `pip install`, `apk add`, ...), quay.io, Red Hat's registry and the layers of ghcr.io are blocked there, and nextcloud and redmine are too large (over 1 MB).
 A machine with Docker and internet can add them with the same command.
 
 *Limits.* It compares outcomes, not data: a wrong byte that was read shows only later. Items that come first are not always the cause: what a run of some seconds left behind on Linux
@@ -116,9 +118,21 @@ A push looks only at its own commits: after one with `[skip ci]`, the next full 
 
 ## 4. Order
 
-1. The 40 tests without a recording, on a machine with internet.
+1. The 43 tests without a recording, on a machine with internet.
 2. New images, five to ten at a time: record here, one `[sweep: ...]` on Windows, read the differences, fix by group.
 3. E4 only if there is still a need.
+
+What this way gave on its first evening (2026-12-24/25): 48 new images in three groups, with one Windows runner for each run. What failed (jellyfin is an older test):
+
+| Image | What the report said | Cause |
+|---|---|---|
+| sbcl | its own message, `mmap` with a wish and MAP_32BIT | F143 |
+| crate | it published another port for each address | F144 |
+| jellyfin | registers and callers at the crash: a type looked up by a number was not there | F145 |
+| mssql | its own message (F142); then the place of a fault that it handles itself, `mov rsp, [rcx]` with rcx from `gs:` | F146, open |
+| mono | one thread in its own code for 60 s | F147, open |
+
+The first report of mssql and mono said too little each time. **It paid to make the report better before the next guess**: that is where `busy` and "what each thread is in" come from.
 
 What this cannot do: images that need a real Linux kernel (modules, eBPF, KVM, real mounts) will not run, however good the tools are. Passing all tests of `sweep.sh`
 also says little about images that are not in it: one command each was tried.

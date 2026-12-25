@@ -43,7 +43,8 @@ for n; do
   done
   docker logs "rec-$n" >"$O/$n.out" 2>&1; cat "$W/http" >>"$O/$n.out" 2>/dev/null
   [[ $end =~ exited\ with\ ([0-9]+) ]] && code=${BASH_REMATCH[1]} || code=$(docker inspect -f '{{if .State.Running}}-{{else}}{{.State.ExitCode}}{{end}}' "rec-$n"); docker rm -f "rec-$n" >/dev/null
-  r=FAIL; tr -d '\r' <"$O/$n.out" | grep -qE "$pat" && r=PASS
+  # not grep -q: it ends at the first match, tr gets SIGPIPE, and with pipefail that is "not found"
+  r=FAIL; tr -d '\r' <"$O/$n.out" | grep -E "$pat" >/dev/null && r=PASS
   gzip -9c "$W/t" >"$O/$n.trace.gz"; rm -rf "$W"
   printf 'image\t%s\ndigest\t%s\nresult\t%s\nexit\t%s\ndate\t%s\n' "$img" \
     "$(docker image inspect -f '{{index .RepoDigests 0}}' "$img")" $r "$code" "$(date -u +%F)" >"$O/$n.meta"

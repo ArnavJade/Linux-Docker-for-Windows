@@ -66,11 +66,21 @@ fn sites(code: &[u8], at: usize) -> Vec<usize> {
     for at in (0..first - 1).filter(|&i| code[i..i + 2] == SYSCALL) {
         // mov eax, imm32 with a number below 512, up to 24 bytes before
         let loads = |k: &usize| matches!(code[*k..], [0xB8, _, 0 | 1, 0, 0, ..]);
-        let hit = (at.saturating_sub(24)..at).filter(loads).any(|k| {
+        let reaches = |k: usize| {
             let mut d = decoder(k);
             while d.can_decode() && (d.ip() as usize) < at && !d.decode().is_invalid() {}
             d.ip() as usize == at
-        });
+        };
+        // But not in `mov rax, imm64`: .NET's stubs load 0x050F_0000_0003 and the like, the number of
+        // a type and of its method. Its upper 16 bits are zero, which no code after a call is.
+        let wide = |k: usize| {
+            k > 0
+                && code[k - 1] & 0xf8 == 0x48
+                && matches!(code[k..], [_, _, _, _, _, _, _, 0, 0, ..])
+        };
+        let hit = (at.saturating_sub(24)..at)
+            .filter(loads)
+            .any(|k| reaches(k) && (!wide(k) || reaches(k - 1)));
         if hit && !out.contains(&at) {
             out.push(at);
         }
@@ -213,5 +223,12 @@ mod tests {
         // mov eax, 39; mov edi, 5; syscall: also when it is not reached
         code.extend([0xB8, 39, 0, 0, 0, 0xBF, 5, 0, 0, 0, 0x0F, 5]);
         assert_eq!(sites(&code, 6), [13, 26]);
+        // mov rax, 0x050F_0000_0003; ret: not even if it is not reached
+        code.extend([0x48, 0xB8, 3, 0, 0, 0, 0x0F, 5, 0, 0, 0xC3]);
+        assert_eq!(sites(&code, 6), [13, 26]);
+        // the same with a call behind it, and a call behind something that ends in 0x48
+        code.extend([0x48, 0xB8, 3, 0, 0, 0, 0, 0, 0, 0, 0x0F, 5]);
+        code.extend([0x8B, 0x48, 0xB8, 39, 0, 0, 0, 0x0F, 5, 0xC3, 0xCC]);
+        assert_eq!(sites(&code, 6), [13, 26, 49, 58]);
     }
 }

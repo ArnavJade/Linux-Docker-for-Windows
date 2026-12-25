@@ -9,6 +9,7 @@ use crate::bridge::{ip_of, port_of, with_port};
 use crate::dest::{self, For};
 use crate::events::{EPOLLIN, EPOLLOUT};
 use crate::guest::{copy, fill, read_val, slice, slice_mut, write, write_val};
+use crate::ports::Side;
 use crate::tcp::{LISTENING, WSAEWOULDBLOCK};
 use crate::vfs::{FileKind, OpenFile};
 use crate::waiter::*;
@@ -751,7 +752,7 @@ impl Sock {
             });
         };
         if peer {
-            return Ok(from_win(crate::bridge::peer(raw, self.ty == 2)));
+            return Ok(from_win(crate::bridge::called(raw, self.ty == 2)));
         }
         let to = self.raw_name(true).ok().and_then(|a| ip_of(&a));
         if let Some(b) = self.bound.lock().unwrap().clone()
@@ -770,9 +771,15 @@ impl Sock {
         a
     }
 
+    /// What bind() asked for.
+    pub(crate) fn side(&self) -> Side {
+        let bound = self.bound.lock().unwrap();
+        bound.as_ref().map_or(Side::Any, |a| Side::of(a))
+    }
+
     /// Bridge network: binds to `a` on the container's own address and registers the
     /// port. A port Windows refuses (a host service has it) is served by a free one.
-    pub(crate) fn bind_port(&self, a: Vec<u8>, loopback: bool) -> R<()> {
+    pub(crate) fn bind_port(&self, a: Vec<u8>, side: Side) -> R<()> {
         let bind = |a: &[u8]| {
             // SAFETY: valid socket and sockaddr buffer.
             match unsafe { ws::bind(self.s(), a.as_ptr() as _, a.len() as i32) } {
@@ -785,9 +792,9 @@ impl Sock {
             return bind(&a).map_err(map_err);
         };
         let (udp, asked) = (self.ty == 2, port_of(&a));
-        match crate::ports::real(udp, ip, asked) {
+        match crate::ports::in_the_way(udp, ip, asked, side) {
             // bound by another socket: Windows decides (EADDRINUSE)
-            Some((real, _)) if asked != 0 => bind(&with_port(a, real)).map_err(map_err)?,
+            Some(real) if asked != 0 => bind(&with_port(a, real)).map_err(map_err)?,
             _ => match bind(&a) {
                 Err(WSAEACCES | WSAEADDRINUSE) if asked != 0 => {
                     bind(&with_port(a, 0)).map_err(map_err)?
@@ -795,13 +802,12 @@ impl Sock {
                 r => r.map_err(map_err)?,
             },
         }
-        self.register_port(asked, loopback);
+        self.register_port(asked, side);
         Ok(())
     }
 
-    /// Registers the bound port, known to the guest as `guest` (0 = the same). A socket
-    /// bound on 127.0.0.1 is not for other containers.
-    fn register_port(&self, guest: u16, loopback: bool) {
+    /// Registers the bound port, known to the guest as `guest` (0 = the same).
+    fn register_port(&self, guest: u16, side: Side) {
         if crate::bridge::net().is_none() {
             return;
         }
@@ -810,13 +816,8 @@ impl Sock {
         };
         if let (Some(ip), real @ 1..) = (ip_of(&raw), port_of(&raw)) {
             let guest = if guest == 0 { real } else { guest };
-            *self.port.lock().unwrap() = Some(crate::ports::register(
-                self.ty == 2,
-                ip,
-                guest,
-                real,
-                loopback,
-            ));
+            *self.port.lock().unwrap() =
+                Some(crate::ports::register(self.ty == 2, ip, guest, real, side));
         }
     }
 
@@ -827,9 +828,12 @@ impl Sock {
     pub fn with_guest_port(self, guest: u16) -> Sock {
         if guest != 0 {
             // our parent still holds its registration, which says the rest
-            let ip = self.raw_name(false).ok().and_then(|a| ip_of(&a));
-            let old = ip.and_then(|ip| crate::ports::real(self.ty == 2, ip, guest));
-            self.register_port(guest, old.is_some_and(|r| r.1));
+            let raw = self.raw_name(false).unwrap_or_default();
+            let old = ip_of(&raw).and_then(|ip| {
+                let mut all = crate::ports::sides(self.ty == 2, ip, guest);
+                all.find(|s| s.1 == port_of(&raw))
+            });
+            self.register_port(guest, old.map_or(Side::Any, |s| s.0));
         }
         self
     }
@@ -1377,11 +1381,14 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 addr[..2].copy_from_slice(&WIN_AF_INET6.to_le_bytes());
                 addr[23] = 1;
             }
-            if s.left_behind(&addr) {
+            let alone = s.ty == 1
+                && crate::bridge::net().is_none()
+                && s.flag(crate::sockopt::SOL_SOCKET, 15) == 0;
+            if s.left_behind(&addr) || alone && crate::procfs::clashes(&addr) {
                 return Err(EADDRINUSE);
             }
-            let loopback = ip_of(&asked).is_some_and(|i| i.is_loopback());
-            s.bind_shared(&addr.clone(), || s.bind_port(addr, loopback))?;
+            let side = Side::of(&asked);
+            s.bind_shared(&addr.clone(), || s.bind_port(addr, side))?;
             s.sends_groups_by(&asked);
             *s.bound.lock().unwrap() = Some(from_win(asked));
             ok(0)
@@ -1409,7 +1416,7 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             s.conn.set(LISTENING);
             f.waiters.notify();
             if s.guest_port() == 0 {
-                s.register_port(0, false);
+                s.register_port(0, Side::Any);
             }
             ok(0)
         }

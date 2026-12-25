@@ -165,6 +165,54 @@ kali|200|bin/nmap|kalilinux/kali-rolling||apt-get update -qq && apt-get install 
 minecraft|200|^mc-ok|eclipse-temurin:21-jre||cd /tmp && curl -sLo s.jar https://piston-data.mojang.com/v1/objects/4707d00eb834b446575d89a61a11b5d548d8c001/server.jar; echo eula=true >eula.txt; (sleep 90; echo stop) | timeout 150 java -Xmx900m -jar s.jar nogui >/tmp/l 2>&1; grep -q 'Done (' /tmp/l && echo mc-ok; tail -3 /tmp/l
 ollama|60|Ollama is running|ollama/ollama:0.5.4||@11434 /
 syncthing|60|<title|syncthing/syncthing:1.28||@8384 /
+whoami|30|^Hostname: |traefik/whoami:v1.10||@80 /
+gotify|60|<title>Gotify|gotify/server:2.6.1||@80 /
+httpbin|60|"url": |kennethreitz/httpbin||@80 /get
+freshrss|60|FreshRSS|freshrss/freshrss:1.24.3||@80 /
+matomo|60|Matomo|matomo:5-apache||@80 /
+metabase|240|"status":"ok"|metabase/metabase:v0.51.5||@3000 /api/health
+emqx|120|is running|emqx/emqx:5.8.3||@18083 /status
+victoria|40|VictoriaMetrics|victoriametrics/victoria-metrics:v1.107.0||@8428 /
+tarantool|40|^t-3$|tarantool/tarantool:3||echo 'print("t-" .. (1+2)) os.exit(0)' >/tmp/a.lua && env -i PATH=$PATH tarantool /tmp/a.lua
+flink|120|"taskmanagers"|flink:1.20||@8081 /overview jobmanager
+spark|180|^Pi is roughly 3|apache/spark:3.5.3||/opt/spark/bin/run-example SparkPi 2
+tensorflow|180|^tf-6$|tensorflow/tensorflow:2.18.0||python -c 'import tensorflow as tf; print("tf-%d" % tf.reduce_sum(tf.ones([2,3])))'
+mssql|240|^ *3 *$|mcr.microsoft.com/mssql/server:2022-latest|-e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=Passw0rd_x1|/opt/mssql/bin/sqlservr >/tmp/l 2>&1 & for i in $(seq 100); do sleep 2; kill -0 $! 2>/dev/null || break; /opt/mssql-tools18/bin/sqlcmd -C -l 2 -S 127.0.0.1 -U sa -P Passw0rd_x1 -h -1 -Q "set nocount on; select 1+2" && break; done; tail -40 /tmp/l | cut -c1-200
+activemq|90|^HTTP/1.1 [24]0[01]|apache/activemq-classic:6.1.4||@8161 /
+nocodb|150|^HTTP/1.1 200|nocodb/nocodb:0.258.0||@8080 /api/v1/health
+trino|240|"starting":false|trinodb/trino:467||@8080 /v1/info
+adguard|40|AdGuard Home|adguard/adguardhome:v0.107.55||@3000 /install.html
+rstudio|90|RStudio|rocker/rstudio:4.4.2|-e DISABLE_AUTH=true|@8787 /
+postgis|120|^POINT\(3 4\)$|postgis/postgis:17-3.5|-e POSTGRES_PASSWORD=pw|(docker-entrypoint.sh postgres >/tmp/l 2>&1 &); for i in $(seq 90); do psql -h127.0.0.1 -Upostgres -Atc 'create extension if not exists postgis; select ST_AsText(ST_Point(3,4))' 2>/dev/null && break; sleep 1; done; tail -4 /tmp/l
+verdaccio|60|Verdaccio|verdaccio/verdaccio:6||@4873 /
+gogs|60|Gogs|gogs/gogs:0.13||@3000 /install
+wiremock|60|^HTTP/1.1 200|wiremock/wiremock:3.10.0||@8080 /__admin/mappings
+swaggerui|40|Swagger UI|swaggerapi/swagger-ui:v5.18.2||@8080 /
+plantuml|90|PlantUML|plantuml/plantuml-server:jetty-v1.2024.8||@8080 /
+directus|150|^HTTP/1.1 200|directus/directus:11.3.5|-e SECRET=x -e ADMIN_EMAIL=a@example.com -e ADMIN_PASSWORD=pw|@8055 /server/ping
+filebrowser|40|File Browser|filebrowser/filebrowser:v2.31.2||@80 /
+crate|120|"cluster_name"|crate:5.9||@4200 / crate -Cdiscovery.type=single-node
+rabbit4|120|RabbitMQ Management|rabbitmq:4-management||@15672 /
+airflow|240|"scheduler"|apache/airflow:2.10.4||@8080 /health standalone
+nifi|240|^HTTP/1.1 [234]|apache/nifi:1.28.1|-e NIFI_WEB_HTTP_PORT=8080|@8080 /nifi/
+mono|120|^mono-5-3$|mono:6||cd /tmp && echo 'class A{static void Main(string[] a){System.Console.WriteLine("mono-"+a[0]+"-"+(1+2));}}' >a.cs && for i in 1 2 3 4 5; do mcs a.cs && mono a.exe $i || break; date +%T; done
+racket|40|^rkt-3$|racket/racket:8.14||racket -e '(printf "rkt-~a\n" (+ 1 2))'
+groovy|60|^gr-3$|groovy:4-jdk21||groovy -e 'println "gr-${1+2}"'
+oracle|40|^ol-9|oraclelinux:9||. /etc/os-release; rpm -qa | wc -l; echo ol-$VERSION_ID
+sbcl|40|^cl-3$|clfoundation/sbcl:2.2.4||sbcl --noinform --eval '(progn (format t "cl-~a~%" (+ 1 2)) (exit))'
+rakudo|60|^raku-3$|rakudo-star:latest||raku -e 'say "raku-{1+2}"'
+openresty|40|^resty-3$|openresty/openresty:1.27.1.1-alpine-fat||resty -e 'print("resty-" .. 1 + 2)'
+rqlite|60|"sqlite3"|rqlite/rqlite:8.34.0||@4001 /status
+unit|40|Unit|unit:1.34.1-minimal||@80 /
+semeru|60|^j9-OpenJ9-3$|ibm-semeru-runtimes:open-21-jdk||cd /tmp && echo 'class A{public static void main(String[] a){System.out.println("j9-"+System.getProperty("java.vm.name").replaceAll(".*OpenJ9.*","OpenJ9")+"-"+(1+2));}}' >A.java && java A.java
+geth|60|"result":"0x539"|ethereum/client-go:v1.14.12||geth --dev --http >/tmp/l 2>&1 & for i in $(seq 40); do wget -qO- --header 'Content-Type: application/json' --post-data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' http://127.0.0.1:8545 && break; sleep 1; done; tail -5 /tmp/l
+pgadmin|150|^PING|dpage/pgadmin4:8.14|-e PGADMIN_DEFAULT_EMAIL=a@example.com -e PGADMIN_DEFAULT_PASSWORD=x12345 -e PGADMIN_LISTEN_PORT=8080 -e PGADMIN_LISTEN_ADDRESS=0.0.0.0|@8080 /misc/ping
+netdata|90|"version"|netdata/netdata:v2.1||@19999 /api/v1/info
+nodeexporter|40|node_memory_MemTotal_bytes|prom/node-exporter:v1.8.2||@9100 /metrics
+tidb|60|"connections"|pingcap/tidb:v8.5.0||@10080 /status
+manticore|60|^[^0-9]*3[^0-9]*$|manticoresearch/manticore:6.3.8||searchd --nodetach >/tmp/l 2>&1 & for i in $(seq 30); do sleep 1; mysql -h127.0.0.1 -P9306 -Ne "select 1+2" && break; done; tail -5 /tmp/l
+redpanda|120|^redpanda-topic|redpandadata/redpanda:v24.3.1||rpk redpanda start --mode dev-container --smp 1 >/tmp/l 2>&1 & for i in $(seq 40); do sleep 2; rpk topic create redpanda-topic && break; done; rpk topic list; tail -5 /tmp/l
+ros|60|^/rosout|ros:jazzy-ros-core||. /opt/ros/jazzy/setup.sh && ros2 topic list
 T
 }
 
@@ -191,6 +239,7 @@ one() {
     log=$L/sweep-$n.trace NAME=--strace s=$(date +%s); [ "$to" -le 120 ] || to=120; go
     P=python3; timeout 20 python3 -c '' </dev/null 2>/dev/null || P=python # Windows' python3 may be a link to its shop
     timeout 300 $P scripts/diverge.py tests/record/$n.gz $log >$L/sweep-$n.why 2>&1 </dev/null
+    grep '^winlinux: busy' $log | head -80 >>$L/sweep-$n.why
     gzip -f $log
   fi
   echo "$r $n rc=$code $took"

@@ -487,7 +487,54 @@ fn pkeys() {
     }
 }
 
+/// Below 0x4000_0000_0000 is only what asked for it: SQL Server keeps its own Windows there, and
+/// refuses to start if anything else is.
+fn low_half_is_free() {
+    const LOW: i64 = 0x4000_0000_0000;
+    let f = file("low", 4 * PG as u64);
+    let local = 0u8;
+    assert!(&raw const local as i64 > LOW, "the stack");
+    for (what, at) in [
+        ("private", anon(1, PRIVATE)),
+        ("shared", anon(1, SHARED)),
+        ("large", mmap(0, 1 << 18, 0, PRIVATE | ANON | 0x4000, -1, 0)),
+        ("file", mmap(0, 4, R, PRIVATE, f.as_raw_fd(), 0)),
+        ("shared file", mmap(0, 4, RW, SHARED, f.as_raw_fd(), 0)),
+    ] {
+        assert!(at > LOW, "{what} at {at:#x}");
+    }
+    // a wish with MAP_32BIT (SBCL ends without it)
+    let low = mmap(0x5000_0000, 256, RWX, PRIVATE | ANON | 0x4040, -1, 0);
+    assert_eq!(low, 0x5000_0000);
+    let next = mmap(0x5000_0000, 256, RWX, PRIVATE | ANON | 0x4040, -1, 0);
+    assert!(next != low && (0x1_0000..0x8000_0000).contains(&next), "{next:#x}");
+    assert_eq!((munmap(low, 256), munmap(next, 256)), (0, 0));
+    const NOREPLACE: i64 = 0x10_0000;
+    let place = |at, n| assert_eq!(mmap(at, n, RW, PRIVATE | ANON | NOREPLACE, -1, 0), at);
+    let (heap, image) = (0x3000_0000_0000, 0x3fff_8540_0000);
+    place(LOW, 1);
+    place(heap, 1090);
+    place(heap + 1090 * PG, 2);
+    place(image, 4096);
+    number(heap, 1092);
+    number(image, 4096);
+    let over = mmap(image + 512 * PG, 2, RW, PRIVATE | FIXED, f.as_raw_fd(), 1);
+    assert_eq!(over, image + 512 * PG);
+    put(over + PG, 7);
+    let look = || {
+        assert_eq!((get(image + 511 * PG), get(over), get(over + PG)), (0, 0, 7));
+        assert_eq!(get(image + 514 * PG), 3);
+        assert_eq!(get(heap + 1091 * PG), (1092 % 256) as u8);
+    };
+    look();
+    assert_eq!(child(look), 0);
+    assert_eq!(munmap(image, 4096), 0);
+    assert_eq!(munmap(heap, 1092), 0);
+    assert_eq!(munmap(LOW, 1), 0);
+}
+
 fn main() {
+    low_half_is_free();
     pkeys();
     behind_the_file();
     hints();

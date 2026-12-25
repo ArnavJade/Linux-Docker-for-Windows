@@ -50,7 +50,15 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
         // Calls that may block: also log the entry so a hang shows where each thread sits.
         crate::strace::line(p, &format!("{t} ..."));
     }
+    let sig = p.strace.then(crate::signal::thread_sig);
+    if let Some(s) = &sig {
+        s.doing.store(nr + 1, SeqCst);
+        s.calls.fetch_add(1, SeqCst);
+    }
     let r = call(p, ctx, nr, a);
+    if let Some(s) = &sig {
+        s.doing.store(0, SeqCst);
+    }
     edges(p, nr, &a, &r);
     if let Some(t) = &text {
         crate::strace::line(p, &format!("{t} = {}", crate::strace::result(&r)));
@@ -2951,6 +2959,12 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
                 ok(0)
             }
             ARCH_SET_GS => {
+                // shortcut: `gs:` in the guest's code still means the TEB of Windows, as only
+                // `fs:` is rewritten. SQL Server's Windows programs are the only known users.
+                static SAID: std::sync::Once = std::sync::Once::new();
+                if a[1] != 0 && std::env::var_os("WINLINUX_WARN").is_some() {
+                    SAID.call_once(|| eprintln!("winlinux: gs of a program is not implemented"));
+                }
                 ctx.regs.gs_base = a[1];
                 ok(0)
             }

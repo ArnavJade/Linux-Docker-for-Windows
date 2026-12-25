@@ -581,6 +581,31 @@ pub(crate) fn listens(a: &[u8]) -> bool {
         })
 }
 
+/// Does a socket of this container listen on the port of `a` (Windows side) so that Linux would
+/// not let another one have `a`: on all addresses, or `a` is for all? Windows lets it.
+/// shortcut: IPv4 next to `::` is not seen, as the table does not say which `::` is IPv6 only.
+pub(crate) fn clashes(a: &[u8]) -> bool {
+    let (v6, port) = (a.len() >= 24, [a[2], a[3], 0, 0]);
+    if port == [0; 4] {
+        return false;
+    }
+    let t = host_table(true, if v6 { 23 } else { 2 });
+    // rows as in `listens`
+    let (len, state, at, port_at, pid) = if v6 {
+        (56, 48, 0..16, 20, 52)
+    } else {
+        (24, 0, 4..8, 8, 20)
+    };
+    let mine = if v6 { &a[8..24] } else { &a[4..8] };
+    let zero = |ip: &[u8]| ip.iter().all(|&b| b == 0);
+    let pids: Vec<u32> = (t.get(4..).unwrap_or_default().chunks_exact(len))
+        .filter(|r| r[state] == 2 && r[port_at..port_at + 4] == port)
+        .filter(|r| zero(mine) || zero(&r[at.clone()]))
+        .map(|r| u32::from_le_bytes(r[pid..pid + 4].try_into().unwrap()))
+        .collect();
+    !pids.is_empty() && (crate::proctab::list().iter()).any(|i| pids.contains(&i.winpid))
+}
+
 /// /proc/net/{tcp,tcp6,udp,udp6} rows for sockets owned by this container's processes.
 /// shortcut: inode is 0 (no socket inode numbers), queues/timers are 0.
 pub fn net(name: &[u8]) -> Option<Vec<u8>> {

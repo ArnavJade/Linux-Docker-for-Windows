@@ -87,6 +87,51 @@ fn main() {
         drop(c4);
     }
 
+    // each address of a machine has its own ports (CrateDB listens on all three): the listener
+    // on the address that is called answers
+    let me = UdpSocket::bind("0.0.0.0:0").unwrap();
+    me.connect("198.51.100.1:9").unwrap();
+    let own = me.local_addr().unwrap().ip();
+    assert!(!own.is_loopback() && !own.is_unspecified(), "{own}");
+    let first = TcpListener::bind((own, 0)).unwrap();
+    let port = first.local_addr().unwrap().port();
+    let mut all = vec![first, TcpListener::bind(("127.0.0.1", port)).unwrap()];
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+        Ok(l) => all.push(l),
+        Err(e) => assert!(e.kind() != ErrorKind::AddrInUse, "::1: {e}"), // there is no IPv6
+    }
+    let taken = TcpListener::bind(("0.0.0.0", port)).unwrap_err();
+    assert_eq!(taken.kind(), ErrorKind::AddrInUse);
+    for l in &all {
+        let at = l.local_addr().unwrap();
+        assert_eq!(at.port(), port);
+        let c = TcpStream::connect(at).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let t = std::time::Instant::now();
+        let s = loop {
+            match l.accept() {
+                Ok((s, _)) => break s,
+                Err(e) => assert!(t.elapsed().as_secs() < 5, "{at}: {e}"),
+            }
+        };
+        assert_eq!(c.peer_addr().unwrap(), at);
+        drop((c, s));
+    }
+    let own_only = all.swap_remove(0);
+    drop(all);
+    let e = TcpStream::connect(("127.0.0.1", port)).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::ConnectionRefused);
+    drop(own_only);
+    let (u4, u5) = (UdpSocket::bind((own, 0)).unwrap(), UdpSocket::bind("0.0.0.0:0").unwrap());
+    let port = u4.local_addr().unwrap().port();
+    let u6 = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+    for (u, ip) in [(&u4, own), (&u6, [127, 0, 0, 1].into())] {
+        u5.send_to(ip.to_string().as_bytes(), (ip, port)).unwrap();
+        u.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (n, _) = u.recv_from(&mut ub).unwrap();
+        assert_eq!(&ub[..n], ip.to_string().as_bytes());
+    }
+
     // listening socket inherited across fork: the child accepts, the parent connects
     // SAFETY: fork/waitpid/_exit with valid arguments.
     unsafe {

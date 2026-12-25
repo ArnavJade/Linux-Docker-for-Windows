@@ -475,16 +475,17 @@ impl Sock {
         self.base.store(0, SeqCst);
         abort(old);
         self.replay();
+        let side = self.side();
         if let Some(at) = at {
-            if self.bind_port(at.clone(), false).is_err() {
-                let _ = self.bind_port(with_port(at, 0), false);
+            if self.bind_port(at.clone(), side).is_err() {
+                let _ = self.bind_port(with_port(at, 0), side);
             }
         } else if let Some(name) = name {
             if listener || asked != Some(0) {
                 // SAFETY: valid socket and sockaddr buffer.
                 unsafe { ws::bind(self.s(), name.as_ptr() as _, name.len() as i32) };
             } else {
-                let _ = self.bind_port(with_port(name, 0), false);
+                let _ = self.bind_port(with_port(name, 0), side);
             }
         }
         drop(lock);
