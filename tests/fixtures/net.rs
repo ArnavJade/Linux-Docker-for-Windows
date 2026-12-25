@@ -378,6 +378,24 @@ fn main() {
         assert_eq!((&ub[..n], from), (&b"answer"[..], to));
     }
 
+    // the same as radclient does it: many senders one after the other, with IP_PKTINFO and
+    // IP_MTU_DISCOVER set, to a server on 0.0.0.0
+    let server = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let to = SocketAddr::from(([127, 0, 0, 1], server.local_addr().unwrap().port()));
+    server.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    for i in 0..40 {
+        let u = UdpSocket::bind("0.0.0.0:0").unwrap();
+        for (name, v) in [(8, 1i32), (10, 0)] {
+            // SAFETY: an int and its length.
+            let r = unsafe { setsockopt(u.as_raw_fd(), 0, name, (&raw const v).cast(), 4) };
+            assert_eq!(r, 0, "IP option {name}");
+        }
+        u.send_to(b"login", to).unwrap();
+        let (_, from) = server.recv_from(&mut ub).unwrap();
+        let port = u.local_addr().unwrap().port();
+        assert_eq!(from, SocketAddr::from(([127, 0, 0, 1], port)), "sender {i}");
+    }
+
     // IPv6 listener is dual-stack like Linux (v6only=0): an IPv4 client reaches it
     if let Ok(l6) = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)) {
         let port = l6.local_addr().unwrap().port();

@@ -365,6 +365,13 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
     }
 }
 
+/// For whoever looks for a fault (WINLINUX_WARN): what we did otherwise than Linux.
+pub(crate) fn warn(text: impl FnOnce() -> String) {
+    if std::env::var_os("WINLINUX_WARN").is_some() {
+        eprintln!("winlinux: {}", text());
+    }
+}
+
 fn unimplemented(p: &Arc<Process>, nr: u64) -> R<Flow> {
     // libc does without rseq
     if p.strace || nr != 334 && std::env::var_os("WINLINUX_WARN").is_some() {

@@ -109,12 +109,16 @@ impl Sock {
     /// there comes from 127.0.0.1 then, which stands for the host.
     pub(crate) fn on_wildcard(&self, to: &[u8]) -> bool {
         let container = |a: &[u8]| ip_of(a).is_some_and(crate::bridge::is_container);
-        self.ty == 2
-            && crate::bridge::net().is_some()
-            && container(to)
-            && self
-                .raw_name(false)
-                .is_ok_and(|a| port_of(&a) != 0 && ip_of(&a).is_some_and(|i| i.is_unspecified()))
+        if self.ty != 2 || crate::bridge::net().is_none() || !container(to) {
+            return false;
+        }
+        let name = self.raw_name(false).unwrap_or_default();
+        let ip = ip_of(&name);
+        let wild = ip.is_some_and(|i| i.is_unspecified()) && port_of(&name) != 0;
+        if !wild && !container(&name) {
+            crate::sys::warn(|| format!("a datagram to a container from {ip:?}"));
+        }
+        wild
     }
 
     /// Takes a new Windows socket with the same port on the container's own address.

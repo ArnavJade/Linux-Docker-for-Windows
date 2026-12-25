@@ -718,6 +718,12 @@ impl Sock {
                     if n >= 0 {
                         return Ok(n as usize);
                     }
+                    // it comes from the host for the one who gets it: say so
+                    let e = last();
+                    crate::sys::warn(|| {
+                        let to = to.and_then(ip_of);
+                        format!("a datagram to {to:?} not from our address: Windows error {e}")
+                    });
                 }
                 let n = if ctl.is_empty() {
                     // SAFETY: buffers are valid for the given lengths.
