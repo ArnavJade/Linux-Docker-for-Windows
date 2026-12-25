@@ -1,7 +1,7 @@
-key: 6630762210857657aeeaa043dbe8b7392f7907b19359fc056cb0ba7c9d6b3e84
+key: 170a440b60d6ed88a760681ab8d468493e26bbdb132c9cb6bebdd8a2056e3733
 exit: 0
 kernel: 7.0.0-1020-azure
 date: 2026-12-25
-calls: accept4 bind brk clone close connect execve exit exit_group futex getpeername getsockname getsockopt gettid ioctl listen lseek mmap mprotect munmap ppoll recvfrom rt_sigaction rt_sigprocmask sendto set_tid_address setsockopt shutdown sigaltstack socket wait4 write
+calls: accept accept4 bind brk clone close connect execve exit exit_group fcntl fstat futex getpeername getsockname getsockopt gettid getuid ioctl listen lseek mmap mprotect munmap openat pipe2 ppoll read recvfrom recvmsg rt_sigaction rt_sigprocmask sendmsg sendto set_tid_address setsockopt shutdown sigaltstack socket socketpair wait4 write
 --
 net OK
