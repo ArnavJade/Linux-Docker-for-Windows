@@ -35,10 +35,32 @@ fn put(p: &Process, parent: &[&str], name: &str, data: &[u8], mode: u32) {
     std::fs::write(p.vfs.ov.spill(&n).unwrap(), data).unwrap();
 }
 
+/// In a host process of its own, as `winlinux run` does it: the engine is bound to one guest
+/// process for good (atime, set-id bits, /proc/self/cmdline).
 fn run(fix: &str, args: &[&str], env: &[&str]) -> i32 {
-    let (ov, dir) = rootfs(fix);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["one_fixture", "--exact", "--ignored", "--nocapture"])
+        .env("WL_FIXTURE", fix)
+        .env("WL_ARGS", args.join("\n"))
+        .env("WL_ENV", env.join("\n"))
+        .status();
+    status.unwrap().code().unwrap() - RAN
+}
+
+/// Added to the exit code of a fixture, so that no other end of the process looks like one.
+const RAN: i32 = 1000;
+
+#[test]
+#[ignore = "started by fixtures_run for each fixture"]
+fn one_fixture() {
+    let fix = std::env::var("WL_FIXTURE").unwrap();
+    let list = |name| -> Vec<Vec<u8>> {
+        let all = std::env::var(name).unwrap_or_default();
+        all.lines().map(|a| a.as_bytes().to_vec()).collect()
+    };
+    let (ov, dir) = rootfs(&fix);
     let p = std::sync::Arc::new(Process::new(ov, "test", false).unwrap());
-    put(&p, &[], fix, &fixture(fix), 0o755);
+    put(&p, &[], &fix, &fixture(&fix), 0o755);
     put(
         &p,
         &["etc"],
@@ -46,27 +68,33 @@ fn run(fix: &str, args: &[&str], env: &[&str]) -> i32 {
         b"root:x:0:0:root:/root:/bin/sh\n",
         0o644,
     );
-    let mut argv = vec![format!("/{fix}").into_bytes()];
-    argv.extend(args.iter().map(|a| a.as_bytes().to_vec()));
-    let envp = env.iter().map(|e| e.as_bytes().to_vec()).collect();
-    let ctx = p.exec(format!("/{fix}").as_bytes(), argv, envp).unwrap();
+    let path = format!("/{fix}").into_bytes();
+    let mut argv = vec![path.clone()];
+    argv.extend(list("WL_ARGS"));
+    let ctx = p.exec(&path, argv, list("WL_ENV")).unwrap();
     let code = p.run(ctx).docker_code();
     drop(p);
     let _ = std::fs::remove_dir_all(dir);
-    code
+    std::process::exit(RAN + code);
 }
 
-// One test (not several) because a Process owns the fixed guest arena; tests in the
-// same binary would race for it.
 #[test]
 fn fixtures_run() {
-    // first: a host process binds its guest process once, which atime and set-id bits need
-    assert_eq!(run("fsem", &[], &[]), 0);
-    assert_eq!(run("hello", &["x"], &[]), 0);
-    assert_eq!(run("hello_nopie", &[], &[]), 0);
-    assert_eq!(run("sys_basic", &["arg1"], &["SB_VAR=x=1"]), 7);
-    assert_eq!(run("sys_basic_nopie", &["arg1"], &["SB_VAR=x=1"]), 7);
-    assert_eq!(run("fileops", &[], &[]), 0);
-    // packet sockets and what the tap shows them; the host's network has no eth0 of its own
-    assert_eq!(run("packet", &[], &["PACKET_LO_ONLY=1"]), 0);
+    let fixtures: [(&str, &[&str], &[&str], i32); 7] = [
+        ("fsem", &[], &[], 0),
+        ("hello", &["x"], &[], 0),
+        ("hello_nopie", &[], &[], 0),
+        ("sys_basic", &["arg1"], &["SB_VAR=x=1"], 7),
+        ("sys_basic_nopie", &["arg1"], &["SB_VAR=x=1"], 7),
+        ("fileops", &[], &[], 0),
+        // packet sockets and what the tap shows them; the host's network has no eth0 of its own
+        ("packet", &[], &["PACKET_LO_ONLY=1"], 0),
+    ];
+    // all of them, to see each that fails
+    let bad: Vec<_> = fixtures
+        .iter()
+        .map(|&(name, args, env, want)| (name, run(name, args, env), want))
+        .filter(|(_, got, want)| got != want)
+        .collect();
+    assert!(bad.is_empty(), "(fixture, exit code, expected): {bad:?}");
 }
