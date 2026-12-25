@@ -13,7 +13,7 @@ command of an image, without calls that never returned, and tests without a reco
 import collections, functools, glob, gzip, importlib.util, json, os, re, subprocess, sys
 
 os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
-ENGINE = ["crates", "vendor", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ":!crates/*/tests"]
+ENGINE = ["crates", "vendor", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ":(exclude,glob)crates/*/tests/**"]
 ALL = None  # "it may concern any test"
 
 
