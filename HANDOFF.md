@@ -22,7 +22,8 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 ## 2. State
 
 - `main` holds steps 1 to 4 of the pipeline; its last full run (`a4668cb`, 2026-12-25 18:48 UTC) is green: gate (157 steps), containerd, dockerd, 20 images, LTP **918** of the 967 tests that pass on Linux.
-  The next full run is due from 2026-12-26 18:27 UTC.
+  The next full run is due from 2026-12-26 18:27 UTC. It is what the work branch `claude/gracious-cray-cde6gv` waits for: F170 and F173 to F183, green there at level 1
+  (`60baf95`: gate and 20 images). Then merge it into `main`.
 - Images: count them in `tests/status.tsv`. gVisor: 11,090 cases passed at `6de103a`, 859 failed; not run since. A pass from before `34d314a` (memory layout, D172) says little about the present engine.
 - Branches: work happens on one `claude/...` branch and goes into `main`. `s12`, `s14`, `wip/*` and the older `claude/*` branches hold nothing that `main` lacks.
 
@@ -72,7 +73,7 @@ Two builds with different layouts of the shared sections must not run in one con
   scripts/ci/sweep.sh -j 2 [NAME...]` (`elastic` alone, about 150 s).
 - **An image fails: do not guess.** `[sweep: NAME]` in a commit message runs it on Windows, traces it and says where it first differs from Linux (`docs/PIPELINE.md` §8).
 - `winlinux run --strace IMAGE CMD`: every syscall as `[strace PID TID] name(paths, fd<file>, ...) = result`; a last line that ends in `...` is where a thread is blocked.
-  `scripts/debug/diverge.py tests/truth/images/NAME.gz OUTPUT` compares it with Linux. `WINLINUX_WARN=1`: unimplemented calls. `WINLINUX_TIMING=1`: fork/exec phases.
+  `scripts/debug/diverge.py tests/truth/images/NAME.gz OUTPUT` compares it with Linux. `WINLINUX_WARN=1`: unimplemented calls, datagrams with a wrong sender. `WINLINUX_TIMING=1`: fork/exec phases.
 - One fixture: `winlinux run --security-opt seccomp=unconfined --host-elf target/fixtures/NAME alpine:3.20` (some need calls that Docker's profile refuses), parameters with `-e K=V`.
 - Something fails only here and not without `--security-opt seccomp=unconfined`: see `seccomp::profile` (D154).
 - Hang: first `scripts/debug/stackscan.ps1 -ProcessId PID` for each winlinux.exe of the container, while it hangs. A Go program prints its goroutines on `winlinux exec CID kill -QUIT PID`.
@@ -84,7 +85,7 @@ Two builds with different layouts of the shared sections must not run in one con
 
 `[n]`: section of `docs/REMAINING.md`. The full lists as of 2026-12-25 are at the end of the archive.
 
-- **Images that fail:** `tests/status.tsv`. Known not to run on 2026-12-25: `tcpdump` (F183), `crac` (F182), `rspamd` (F180): batch 1 of step 6. SQL Server answers a query; CLR, Agent and load were not tried.
+- **Images that fail:** `tests/status.tsv`. The core set passes, `crac`, `rspamd` and `tcpdump` too since 2026-12-25; `freeradius` does not (F185). Most FAILs in the table are of the broken push `7b0abb8` and need only a new run. SQL Server answers a query; CLR, Agent and load were not tried.
 - **Where hard failures come from:** the bytes of a `syscall` in data (F134, F161, F164). An unexplained crash, or a call that returns 0xC0000005: look at `plan.rs`, `judge.rs`, `mem/jit.rs` first, and run `scripts/dev/corpus.sh IMAGE`.
   A program with addresses of its own: `ARENA_BASE`, `PROGRAMS`, `ensure_most` in `mem.rs` (D172).
 - **Open faults, found by reading:** F169 (a signal to a child that was just forked), F184 (a unix message read in part before a fork). `s3-redis-bgsave` waits a fixed 1.5 s for the disk, as `s3-postgres` did (F168).
