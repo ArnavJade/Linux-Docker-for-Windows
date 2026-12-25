@@ -27,6 +27,8 @@ pub mod fork;
 pub mod fpos;
 #[path = "ipc/futex.rs"]
 pub mod futex;
+#[path = "ipc/futex_call.rs"]
+mod futex_call;
 #[path = "ipc/futex_shared.rs"]
 pub mod futex_shared;
 pub mod guest;
@@ -88,6 +90,8 @@ pub mod seccomp_profile;
 pub mod shm;
 #[path = "signal/sigbox.rs"]
 pub mod sigbox;
+#[path = "signal/sigcalls.rs"]
+mod sigcalls;
 pub mod signal;
 #[path = "signal/sigsend.rs"]
 pub mod sigsend;
