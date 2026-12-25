@@ -67,4 +67,6 @@ fn fixtures_run() {
     assert_eq!(run("sys_basic", &["arg1"], &["SB_VAR=x=1"]), 7);
     assert_eq!(run("sys_basic_nopie", &["arg1"], &["SB_VAR=x=1"]), 7);
     assert_eq!(run("fileops", &[], &[]), 0);
+    // packet sockets and what the tap shows them; the host's network has no eth0 of its own
+    assert_eq!(run("packet", &[], &["PACKET_LO_ONLY=1"]), 0);
 }

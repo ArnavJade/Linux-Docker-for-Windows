@@ -150,6 +150,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
     # IP_RECVERR, ICMP for traceroute, inodes and counters in /proc/net, what `ip` asks by netlink
     Invoke-Expect 's3-netdiag-fixture' '^netdiag OK$' { & $wl run --host-elf target/fixtures/netdiag alpine:3.20 }
+    # AF_PACKET as tcpdump uses it: this container's own TCP on lo and its own address
+    Invoke-Expect 's3-packet-fixture' '^packet OK$' { & $wl run --network bridge --host-elf target/fixtures/packet alpine:3.20 }
     Invoke-Expect 's3-shm-fixture' '^shm OK$' { & $wl run --host-elf target/fixtures/shm alpine:3.20 }
     # madvise/mprotect/mincore/mlock/msync semantics (D-G3..D-G11)
     Invoke-Expect 's3-memadv-fixture' '^memadv OK$' { & $wl run --host-elf target/fixtures/memadv alpine:3.20 }
