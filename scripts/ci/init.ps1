@@ -10,7 +10,9 @@
   mounts, limits, dockerd) stay together, in order, in shard 1.
   Verbose output goes to .harness/logs/; only summaries are printed.
   GATE_ONLY=REGEX: besides the builds only the steps whose names match, and the pulls.
-  With GATE_KEEP_GOING=1 (the "gate" workflow) a failed step does not end the run: all of
+  GATE_LEVEL=1: without what level 0 has shown (fmt, clippy, unit tests) and without dockerd, unless GATE_DOCKER=1.
+  GATE_PREBUILT=1: target/release and target/fixtures are there already.
+  With GATE_KEEP_GOING=1 (the "ci" workflow) a failed step does not end the run: all of
   them are listed at the end, which is red all the same.
 #>
 param([switch]$Setup, [switch]$Quick, [int]$Stage = -1, [switch]$Serial, [string]$Shard = '')
@@ -59,6 +61,9 @@ function Stop-Gate($name) {
 # Does this process skip step $name? (never without -Shard)
 function Test-Skip($name) {
   if (-not $Shard) { return $false }
+  if ($env:GATE_LEVEL -eq '1' -and $name -match '^(fmt|clippy|unit-tests)$') { return $true }
+  if ($env:GATE_LEVEL -eq '1' -and $env:GATE_DOCKER -ne '1' -and $name -match '^(s5-|pull-docker-cli$)') { return $true }
+  if ($env:GATE_PREBUILT -and $name -match '^build-') { return $true }
   $prep = $name -match '^(fmt|clippy|linux-truth|build-.*|unit-tests|pull-.*)$'
   if ($env:GATE_ONLY -and $name -ne 's5-' -and $name -notmatch '^(linux-truth|build-|pull-)' -and $name -notmatch $env:GATE_ONLY) { return $true }
   if ($Shard -eq 'prep') { return -not $prep }

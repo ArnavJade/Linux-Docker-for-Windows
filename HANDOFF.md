@@ -101,15 +101,15 @@ Two builds with different layouts of the shared sections must not run in one con
 
 | Workflow | Starts with | Does |
 |---|---|---|
-| `gate` | a push that touches `crates/`, fixtures or `init.ps1`, to `main` or `claude/**` | `init.ps1 -Stage 6` with all failures in one run; who opened lsass.exe; Defender; `bench.sh`; `gate-watch.ps1` ends a step after 7 min |
-| `conformance` | a push that touches `crates/`, `tests/conformance/` | LTP on 10 runners; red if a test of `tests/conformance/ltp.txt` no longer passes |
-| `containerd` | a push that touches `crates/` | two versions of containerd |
-| `sweep` | `[sweep: NAMES]` in the last commit's message, or by hand | up to 20 tests of `scripts/ci/sweep.sh`; one that fails is traced and compared with Linux; `[trace]` does that for all |
+| `ci`, level 1 | a push to `claude/**` that touches the engine, fixtures or `scripts/ci` | one build; the gate (`init.ps1 -Stage 6`) without clippy, unit tests and dockerd; 12 guard images and up to 8 that use what changed |
+| `ci`, level 2 | a push to `main`, `[level: 2]`, or by hand | one build; the whole gate with who opened lsass.exe, Defender and `bench.sh`; LTP on 10 runners; two versions of containerd; 20 images of the core set, stalest first |
+| `linux-reference` | by hand | asks Linux what `tests/truth` lacks, and nothing else; then `python3 scripts/ci/truth.py import RUN_ID` |
 | `probe` | a change of `scripts/ci/probe.sh` | a single question to Windows; lines with `##` are the answer |
-| `linux-reference`, `arm64-reference` | changed fixtures | all fixtures on real Linux |
 | `gvisor` | by hand | 1 to 3 hours |
 
-`[skip ci]`: nothing runs. `[gate: REGEX]`: only those steps of the gate, and no LTP.
+In the message of the last commit: `[skip ci]`: nothing runs. `[gate: REGEX]`, `[sweep: NAMES]`: only these. `[level: 1] [sweep: NAMES]`: level 1 with these images first. `[trace]`: compare images that pass with Linux too.
+`Calls: bind, socketpair` (or `all`, `none`) in each commit that touches the engine: `scripts/ci/affected.py` chooses images and marks results stale by it.
+After a run: `python3 scripts/dev/status.py` writes `tests/status.tsv`; `--sum` counts.
 Results are in annotations: `bash scripts/dev/ci-results.sh COMMIT [OUTDIR SUITE]` (without a login 60 requests an hour), logs with `gh api repos/arnavjade/linux-docker-for-windows/actions/jobs/JOB/logs`. Artifacts cannot be downloaded in a cloud session.
 A test that changes between two runs of the same code is a finding, not noise (F96, F97).
 

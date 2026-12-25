@@ -171,7 +171,7 @@ the `mov eax` before it. Programs that compare their own code with their file se
 
 Left, by use: speed (native division, FP and SIMD in `a64/jit.rs`; guests that are JITs themselves lose all compiled code at each IC IVAU: drop only what lies on the page);
 `--platform` in the containerd shim; ptrace; FP16; about 20 fixtures with x86 numbers. Read the first run of
-`arm64-reference.yml` before you change semantics.
+`linux-reference.yml` before you change semantics.
 
 ## 9. Memory and CPU correctness
 

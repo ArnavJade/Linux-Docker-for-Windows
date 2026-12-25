@@ -27,7 +27,7 @@ You are in a git worktree of your own. The lead merges. How we work as a whole: 
 
 **Hand-in: level 0 is green**
 - `cargo fmt --all`, `scripts/dev/cross.sh clippy`, `scripts/dev/cross.sh test`, `scripts/dev/cross.sh fixtures NAME` for each fixture you touched, `scripts/dev/corpus.sh` if you touched `crates/engine-cpu`.
-  `mapping`, `procs`, `rlimits`, `sockets` and `unix` fail in the cloud container because of its kernel or processor, not because of you.
-- Commit on your branch: small commits, conventional titles, the card in the message, and the trailer lines the lead gives you. **Never push**, never start a GitHub run.
+  `scripts/ci/truth.py check` must be green; `mapping`, `procs`, `rlimits`, `sockets` and `unix` cannot be recorded in the cloud container because of its kernel or processor: tell the lead if you changed one.
+- Commit on your branch: small commits, conventional titles, the card in the message, `Calls: NAME, NAME` (the calls whose behaviour changed, or `all`, `none`) and the trailer lines the lead gives you. **Never push**, never start a GitHub run.
 - Do NOT edit `HANDOFF.md`, `docs/archive/HANDOFF-archive.md` or `feature_list.json`. Put into your answer, short: commits; what works now; decisions and findings with numbers you measured;
   what is left or not checked; what failed. A bug outside your task: report it, do not fix it.

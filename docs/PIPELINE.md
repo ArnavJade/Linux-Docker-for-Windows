@@ -1,12 +1,9 @@
 # Development pipeline: what went wrong, and how we work from now on
 
 Written 2026-12-25. Status: **adopted by the user on 2026-12-25**. The rules (cause card, agents, order of work, limits on GitHub) hold now.
-The tools it names (`scripts/affected.py`, `tests/status.tsv`, level 1 as one workflow) do not exist until their step in §5 is done; until then:
 
-- Who else uses a call: `for f in tests/truth/images/*.gz; do zcat "$f" | grep -q CALL && basename "$f" .gz; done`, and grep `tests/fixtures`.
-- Level 1: one push with `[gate: REGEX]` and `[sweep: NAMES]` in the message (`HANDOFF.md` §8).
-- Level 2: a push that touches `crates/`, with neither of them in the message of its last commit. Its images separately: `gh api -X POST repos/OWNER/REPO/actions/workflows/sweep.yml/dispatches -f ref=BRANCH -f 'inputs[names]=NAMES'`.
-- Which images pass: `tests/status.tsv` (images only until step 3), with the commit of each result.
+- Who else uses a call: `scripts/ci/affected.py CALL...`. Which tests pass, and which of those results are stale: `tests/status.tsv`.
+- Level 0: `scripts/dev/cross.sh clippy`, `test`, `fixtures`; `scripts/ci/truth.py check`. Levels 1 and 2: `.github/workflows/ci.yml` (`HANDOFF.md` §8).
 - Rules for agents: `docs/agent-brief.md`.
 
 Evidence: all 332 workflow runs on GitHub (2026-12-21 to 25), the logs of 42 gate runs, the 243 Linux recordings, and the git
@@ -73,7 +70,7 @@ One more cause, found on the way: `rust-toolchain.toml` says `stable`, without a
 | Level | When | What | Where | Time |
 |---|---|---|---|---|
 | **0** | each change | format, clippy, unit tests under Wine, touched fixtures against stored Linux truth, `corpus.sh` if the rewriter changed | cloud container | 1 to 3 min. Measured: check 1 s, unit tests 65 s and release build 39 s after a change, all fixtures on Linux 48 s |
-| **1** | each batch of merged changes | one build; all fixtures and short gate steps; 12 guard images; images that use what changed, at most 20 in all | one Windows runner | aim: 10 min |
+| **1** | each batch of merged changes | one build; all fixtures and short gate steps; 12 guard images (`tests/guard-set.txt`); images that use what changed, at most 20 in all | one run on GitHub: build, gate, two runners for images | aim: 10 min |
 | **2** | before `main`, at most once a day | full gate, dockerd, containerd, LTP, 20 images: the stalest of the core set first | GitHub | about 40 min |
 
 - **Core set: 40 images** chosen by coverage, not by popularity: `tests/core-set.txt`, made by `scripts/dev/core-set.py`. The other recordings stay in the repository; their images run only if a change concerns them.
@@ -87,10 +84,10 @@ One more cause, found on the way: `rust-toolchain.toml` says `stable`, without a
 fixture source and build flags, or image digest and command, or the LTP Dockerfile and script.
 
 - Same key: Linux is **not** asked again. New key: only that entry is recorded.
-- Recording happens in the cloud container. Five of 53 fixtures (`mapping`, `procs`, `rlimits`, `sockets`, `unix`) fail there because of its kernel or processor and need GitHub's Linux runner.
+- `scripts/ci/truth.py` does this. Recording happens in the cloud container. Five of 55 fixtures (`mapping`, `procs`, `rlimits`, `sockets`, `unix`) fail there because of its kernel or processor and need GitHub's Linux runner.
 - The 243 image recordings (18 MB) move in as they are. LTP and gVisor results are small and go in too; their programs do not.
-  **LTP is stored already** (`tests/truth/ltp`, taken from an artifact that would have expired on 2027-01-01). No workflow reads it yet. gVisor's has to be recorded once more, about 25 minutes.
-- The two reference workflows then start by hand only.
+  LTP's are in `tests/truth/ltp`. gVisor's have to be recorded once more, about 25 minutes.
+- The reference workflow starts by hand only, and records only what is missing.
 
 ### 3.3 No fix without a cause card
 
@@ -104,6 +101,8 @@ Before code changes, the agent writes five lines, which go into the commit messa
 3. **Change:** files, and which rule of `HANDOFF.md` §4 it touches.
 4. **Who else uses this:** output of `scripts/affected.py CALL`, which lists the recorded images and fixtures that use the call.
 5. **Check:** the fixture that fails before the change and passes after it.
+
+The commit ends with `Calls: NAME, NAME` (or `all`, `none`), the calls whose behaviour it changes. A run is planned and results become stale by that line; without it the change concerns everything.
 
 Two failed attempts on the same cause: stop, improve the trace, and only then go on. A change to the rewriter, the memory layout, fork or ports counts as
 high risk: it goes alone into a batch, never together with others.
@@ -126,7 +125,7 @@ high risk: it goes alone into a batch, never together with others.
 
 ### 3.5 One status, written by a program
 
-`tests/status.tsv` lists each test with its last result, commit and date, and marks a pass as **stale** once an engine change concerned it.
+`tests/status.tsv` lists each test with its last result, commit and date, and marks a pass as **stale** once an engine change concerned it (`scripts/dev/status.py`, from the logs of the runs).
 `HANDOFF.md` links to it and holds no numbers of its own.
 
 **A step is done when its check is green at the commit that is to be merged**, not at some earlier one.

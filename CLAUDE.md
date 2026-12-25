@@ -12,7 +12,7 @@ Rules:
   add a dependency that uses raw-dylib or C code; see HANDOFF.md §3.
 - Tests go by level (`docs/PIPELINE.md` §3.1). On Linux: `scripts/dev/cross.sh clippy`, `test`, `fixtures NAME`. On
   Windows: `powershell -NoProfile -File scripts/ci/init.ps1` must print `ALL GREEN` (`-Stage N` adds the real images of stage N).
-- No fix without a cause card (`docs/PIPELINE.md` §3.3).
+- No fix without a cause card (`docs/PIPELINE.md` §3.3), and a `Calls:` line in each commit that touches the engine.
 - Linux fixtures: `tests/fixtures/*.rs` -> `scripts/dev/build-fixtures.ps1`.
 - Unsafe code: confine to small modules, `// SAFETY:` comment on each block.
 - Long logs go to `.harness/logs/`, never into the conversation.
