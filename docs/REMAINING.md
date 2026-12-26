@@ -215,13 +215,14 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
 - A11 descriptors are lost when they arrive through plain `read()` or their sender has exited.
 - From cards F174 to F179, seen and not built: a process in SCHED_IDLE cannot leave it on Linux without CAP_SYS_NICE, here it can;
   a pty's `c_cflag` always has `CS8|CREAD` on Linux after TCSETS, here it has what was given; `read` of a pipe into a buffer that ends in a hole: Linux says EFAULT and keeps the data, we give a short count.
-- From batch 1 (F170, F180 to F183), seen and not built: `docker top` shows the arguments and not the title that a program gave itself (`docker-api/src/extra.rs` reads the process table); `shutdown` of a socket does not reach a fork child that holds it too, and
-  what one of them sets as SO_LINGER later the other does not learn; SO_REUSEPORT is forgotten in the child; on the host's network the listener of a daemon whose parent has ended is not in /proc/net/tcp;
+- From batch 1 (F170, F180 to F183), seen and not built: `docker top` shows the arguments and not the title that a program gave itself (`docker-api/src/extra.rs` reads the process table); on the host's network the listener of a daemon whose parent has ended is not in /proc/net/tcp;
   packet sockets show TCP over IPv4 of this container only, no UDP, no FIN, no SOCK_DGRAM, no TPACKET_V3; code that was changed already and is then moved with mremap does not run (`remap.rs`).
 - F185, limits: where Windows refuses the sender's address, a UDP socket moves between 0.0.0.0 and the container's address. Datagrams that are unread then are lost, a fork child
   that shares the socket keeps the old one, and answers from outside that are under way are lost if the socket talks to both sides by turns. Why Windows refuses for a while is not known.
 - **F169** (found by reading, not measured): a signal to a process that was just forked can be lost, or end it (`sigbox::listen`; card in the archive).
-- **F184** (fork, so alone in a batch): the rest of a unix stream message that was read in part is in the reader's process only (`rx.pending`, `Unix::from_bytes`), a fork child would lose it. Found by reading, not measured.
+- One socket, several holders (fork, SCM_RIGHTS). Unix connections share a shutdown, TCP shares SHUT_WR (Winsock's; fixture `net` asks). Not shared: SHUT_RD of TCP, the shutdown of a listener, and what
+  one holder sets later (SO_LINGER, timeouts, O_NONBLOCK). No program was found that needs it: of the 87 recorded images with `shutdown`, openldap and sonarqube shut a listener down, seemingly their own.
+- F184, limits: a message with descriptors that was looked at with MSG_PEEK stays with the process that looked. Who waits in a read since before the fork sees only the pipe until that read ends.
 - inotify: mmap writes, fallocate and changes made
   by Windows are silent.
 

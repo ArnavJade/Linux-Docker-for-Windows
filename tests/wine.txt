@@ -109,6 +109,7 @@ seccomp::tests::rejects_bad_programs
 seccomp_profile::tests::rules_follow_arguments_and_capabilities
 seccomp_profile::tests::security_options
 seccomp_profile::tests::what_is_refused
+sockopt::tests::a_copy_keeps_the_port_shared
 spares::tests::keys_share_the_places
 sparse::tests::next_data_or_hole
 supervise::tests::program_name_is_cut_off
@@ -119,6 +120,10 @@ tap::tests::frames_have_right_lengths_and_checksums
 tap::tests::only_ipv4_counts
 timer::tests::expire_counts_missed_intervals
 timer::tests::timerfd_interval_and_disarm
+unix::tests::a_peeked_message_is_there_for_the_others
+unix::tests::a_rest_is_read_once_by_whoever_holds_the_socket
+unix::tests::a_rest_keeps_its_sender
+unix::tests::who_waits_gets_the_rest
 userland::tests::addresses_are_told_from_numbers
 vdso::tests::clocks_run
 vdso::tests::is_a_library_with_versions
