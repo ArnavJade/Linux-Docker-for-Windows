@@ -22,9 +22,9 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | P7a | A descriptor in a unix datagram that nobody read stays open after the receiver's close, until the sender ends | `unix_peers`; probe 14 of 200 | card |
 | P7b | Datagrams of two senders change places | `unix_peers`; probe 18 of 200 | card |
 | P7c | epoll misses the edge of a datagram on top of unread data | `unix_peers`, 1 of 14 runs under load | card, cause not measured |
-| P7d | A forked child in read() on a bound datagram socket is not ended by a signal (`bb20cbf` claims it) | probe, 4 of 4 | research |
+| P7d | A forked child in read() on a bound datagram socket is not ended by a signal (`bb20cbf` claims it) | probe, 4 of 4 | card: Wine only, same cause as P14 A |
 | P7e | FIONREAD counts 28 bytes too many for each further message; a non-blocking sendto() gives EAGAIN if the receiver gets no CPU for 20 ms | by reading; once in a unit test | card |
-| P8 | A wait whose timer is signalled too early spins until its deadline and sleeps through wake-ups | `epoll` under Wine, 5 of 6 runs | research |
+| P8 | A wait whose timer is signalled too early spins until its deadline and sleeps through wake-ups | `epoll` under Wine, 5 of 6 runs | card: Wine only |
 | P9 | F187: a child that got a signal at its start shows as R while it sleeps | by reading | research |
 | P10 | seccomp filters hold for all threads; no TRACE, no USER_NOTIF; ptrace tracers per process | gVisor 7 + 25, LTP ptrace08 to 10 | research |
 | P11 | exec, uid_map, setns, timers, aio ring, mempolicy: what is left of gVisor's groups | gVisor, about 80 cases | research |
@@ -35,7 +35,7 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | # | Problem | State |
 |---|---|---|
 | P13 | Memory: mapping, shadow, sysvipc, unix, overflow, rlimits, gostack, sparse, conform, futex_ops, vdso | card; open: conform's second exec, rlimits |
-| P14 | Signals and processes: arch, signals, sigstress, forksig, jobctl, ptrace, timers, children, sleeps | research |
+| P14 | Signals and processes: arch, signals, sigstress, forksig, jobctl, ptrace, timers, children, sleeps | card; open: ptrace |
 | P15 | Network: inet and net (Wine has no SIO_TCP_INFO: measured for inet), netdiag, packet, mqueue; sockets (this kernel has no IPv6) | card |
 
 ## D. Needs a run on Windows
@@ -82,3 +82,21 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
   Solution for all four: a line in `tests/truth/wine.txt`. **conform@profile:** `truth.py engine` gives the program a wrong name (measured); 1 line.
 - **Not known:** conform hangs after a second exec of an ELF without sections. Settled by `strace -f` on the hung child: a raw exit(5) means that its `syscall` was not patched, which would be ours.
 - **Who else:** no product code changes. **Check:** `wine.sh setup` from nothing, then all fixtures once. State: W1 to W3 are written and tried (shadow, unix, mapping pass), not in the repository.
+
+### P8: a timer that is signalled at once
+- **Cause** (read; fits what was measured): `timer()` in `waiter.rs` has one auto-reset timer per thread. If something else ends a wait, the timer fires later and stays signalled. Setting it again clears that on Windows: "When a timer is set, it is canceled
+  if it was already active, the state of the timer is nonsignaled" (Microsoft, Waitable Timer Objects). Wine's `server/timer.c`, `set_timer`, clears it for manual-reset timers only. So no fault on Windows.
+- **Solution:** the same line for all timers in Wine, which needs `wineserver` built too. **Not chosen:** a guard in `sleep_or_look`, as every blocking call would change for something Windows does not do.
+- **Check:** timer to 1 ms, end the wait by an event, wait 5 ms, timer to 3 s, wait with limit 0: must time out. As a unit test of `waiter.rs` it runs on Windows too and proves the sentence above.
+
+### P14: signals and processes under Wine
+- **A** (arch, signals, sigstress, P7d, sysvipc, gostack's hang): our own `wine-fs.patch` is wrong (measured). `init_handler` asks for the TEB through `pthread_getspecific` while FS is still the guest's, gets a wrong one, and Wine ends the thread that SuspendThread
+  meant. Solution: take the TEB from the signal stack, and a barrier around `wrfsbase`. Written and tried: the three pass, `signals` 4 of 4.
+- **B** (jobctl, forksig, children): the same page table as P13 W1, filled anew in each process: restoring a fork child took 235 ms, with the change 2 ms (measured). Two solutions exist (wmem: no table; wsig: one shared empty table); take wsig's, it is the smaller one,
+  and add W2 and W3. All three fixtures pass with it.
+- **C** (timers): QueryThreadCycleTime and ProcessCycleTime are stubs in Wine (read). Solution with P13 vdso; `kernelbase.dll` would have to be built, so first a line in `wine.txt`.
+- **D** (ptrace): **cause not known**; 3 of 3 failed before B, 2 of 2 passed after it. The order of the reports to `wait(-1)` decides: if the end of the vfork child comes before its event 2, the fixture counts wrongly; if not, a report to init is lost, which would be ours.
+  Settled by printing each `(pid, status)` with the slow Wine, and by asking Linux whether that order occurs.
+- **E** (sleeps): Wine's server rounds to whole milliseconds (read). A line in `wine.txt`.
+- **Also:** `cpu_tests` and `mem_tests` crash now and then under the stock Wine that `cross.sh test` uses (seen: 1 of 6). After A they should run in the patched one.
+- **Risk:** none for the product. **Check:** `wine.sh setup` from nothing, then all fixtures and unit tests.
