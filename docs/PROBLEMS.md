@@ -25,10 +25,10 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | P7d | A forked child in read() on a bound datagram socket is not ended by a signal (`bb20cbf` claims it) | probe, 4 of 4 | card: Wine only, same cause as P14 A |
 | P7e | FIONREAD counts 28 bytes too many for each further message; a non-blocking sendto() gives EAGAIN if the receiver gets no CPU for 20 ms | by reading; once in a unit test | card |
 | P8 | A wait whose timer is signalled too early spins until its deadline and sleeps through wake-ups | `epoll` under Wine, 5 of 6 runs | card: Wine only |
-| P9 | F187: a child that got a signal at its start shows as R while it sleeps | by reading | research |
-| P10 | seccomp filters hold for all threads; no TRACE, no USER_NOTIF; ptrace tracers per process | gVisor 7 + 25, LTP ptrace08 to 10 | research |
-| P11 | exec, uid_map, setns, timers, aio ring, mempolicy: what is left of gVisor's groups | gVisor, about 80 cases | research |
-| P12 | LTP: connect02, epoll01, fcntl14, fork14, futex_cmp_requeue01, inotify09, ioctl_ns06, kcmp03, name_to_handle_at03, prctl10 | LTP, 11 tests | research |
+| P9 | F187: a child that got a signal at its start shows as R while it sleeps | measured: 30 of 30, Linux 0 of 30 | card |
+| P10 | **a** PTRACE_ATTACH to a stopped process never reports a stop: `strace -p`, `gdb -p` hang. **b** no hardware watchpoints (EIO). **c** seccomp filters hold for all threads; no TRACE, no USER_NOTIF | a measured, 6 of 6; b LTP ptrace08 to 10 | a: card; b: later; c: no |
+| P11 | **a** Other processes see a process with threads as one with a single thread. **b** /proc may list a process 0. **c** small: script nesting off by one, `thread-self/status` shows the leader's ids, CPU clock of another process | a, c measured; b by reading | card |
+| P12 | LTP: connect02, epoll01, fcntl14, fork14, futex_cmp_requeue01, inotify09, ioctl_ns06, kcmp03, name_to_handle_at03, prctl10 | LTP, 10 tests | no: nothing to build |
 
 ## C. The engine under Wine: what stops its use as a test here
 
@@ -49,7 +49,7 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 ## Order of building (chosen 2026-12-26)
 
 1. **Now, side by side, no shared files:** the Wine patch (P8, P13, P14, P15); unix sockets (P7a, b, c, e, then P6 once Linux is recorded); packet sockets V3 and /proc, /sys (P2, P4).
-2. **Then:** io_uring (P3), and what the cards of P9 to P12 give.
+2. **As soon as one of the three is done:** P9, P10a, P11a, b, c (one worker: `proctab.rs`, `run.rs`, `exit.rs`, `sigbox.rs`). Then io_uring (P3).
 3. **Alone, in a batch of its own:** CLONE_VM (P1), because it changes fork, wait and exit for every program.
 
 Each goes in only after its test failed before and passes after the change, in the engine under Wine where that can run it.
@@ -139,3 +139,25 @@ Each goes in only after its test failed before and passes after the change, in t
 - **Risk:** low; CRaC reads smaps. **Check:** `what_images_open` without the "-" of those lines in `tests/kernel-files.txt`; a fixture that compares the names of the fields.
 - **Not worth it:** `/sys/block` (Linux shows the host's disks), `/sys/dev/block` (our `st_dev` has major 0, nobody asks), `weighted_interleave` (came with 6.9, we are 6.6), `cpu_capacity`, `/proc/bus/pci`. `net/snmp` and `net/netstat` exist, their counters are 0:
   Windows counts for the whole host.
+
+### P9: F187
+- **Cause** (measured by its effect, read): `process/exit.rs` starts `sigbox::listen` before `proctab::register`. The listener finds no row, `posts()` is 0, so posted and taken stay unequal and `proctab.rs` hides that the process sleeps. A SIGKILL in that window also loses its status (read).
+- **Solution** (about 15 lines): split `listen` into `open` (section and event, where it is) and `serve` (the thread, after `register`). Not chosen: moving `listen` as a whole, since `docker exec` would then have a visible process without a mailbox, and kill() ESRCH.
+- **Risk:** low; the event stays signalled, so nothing is lost. **Check:** a fixture: 30 children that get a signal at once must show S after 100 ms.
+
+### P10: ptrace and seccomp
+- **a, cause** (measured; read): the thread is parked in `stopped_for()` (`signal/mod.rs`); the attach wakes it, it returns true, `run.rs` does the call again and never comes to `trace_point`. **Solution** (2 lines, not tried): `stopped_for` returns `ptrace::mine().is_none()` after `do_stop`.
+  Risk low. Check: child in pause(), SIGSTOP, attach, wait: status 0x137f.
+- **b, later:** real debug registers per tracee (`SetThreadContext`, SIGTRAP with TRAP_HWBKPT), about 100 lines in `engine-cpu`, a batch with Windows runs. Storing them without effect would pass LTP and let gdb's watchpoints never fire: worse than EIO.
+- **c, not built:** every seccomp() in the recordings passes TSYNC, which is what we do.
+
+### P11: what is left of gVisor's groups
+- **a, cause** (measured: parent reads 1 thread, Linux 4): the count in the process table is written only by `proctab::update`; `spawn_thread` and `thread_exit` (`run.rs`) do not refresh it. **Solution** (8 lines): `proctab::set_threads`, one atomic store, at both. Who: `ps -L`, `top -H`, monitoring agents;
+  50 recorded images read `/proc/N/status`. Risk low.
+- **b, cause** (read): `Slot::live` checks the pid and reads the row again, which may be free by then. **Solution:** keep the pid it checked, 1 line.
+- **c** (measured on Linux): `exec.rs` allows 4 scripts, Linux 5; `thread-self/status` (`vfs.rs`) asks the leader; `clock_getcpuclockid` of another process gives ESRCH (`time/clock.rs`, 20 lines).
+- **Not built, no program known:** user namespaces (uid_map, setns), si_overrun, moving the aio ring, mempolicy (EPERM under Docker's profile), execute-only programs, late events of inotify, ids per thread beyond c.
+
+### P12: LTP
+- epoll01, fcntl14, fork14, futex_cmp_requeue01: thousands of forks against a limit of 60 s; no wrong answer known (a guess, settled by one run with a longer limit). inotify09 needs 150 s. ioctl_ns06: user namespaces. kcmp03: after P1. name_to_handle_at03: the call is refused, as many file systems do.
+  prctl10: a faulting rdtsc cannot be had from user mode. connect02: IPV6_ADDRFORM, one old CVE.
