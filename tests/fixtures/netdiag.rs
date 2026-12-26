@@ -1,12 +1,14 @@
 // What diagnostic programs ask about the network: refused datagrams in the error queue
 // (IP_RECVERR, as tracepath) and at a raw ICMP socket (traceroute), socket inode numbers and
-// counters in /proc/net, /sys/class/net/*/statistics, /proc/zoneinfo, and netlink requests of
-// `ip`. Prints "netdiag OK". Run with `winlinux run --host-elf target/fixtures/netdiag alpine:3.20`.
+// counters in /proc/net, /sys/class/net/*/statistics, /proc/zoneinfo, netlink requests of `ip`,
+// and what a socket that is corked sends by itself. Prints "netdiag OK".
+// Run with `winlinux run --host-elf target/fixtures/netdiag alpine:3.20`.
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
+use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn socket(d: i32, t: i32, p: i32) -> i32;
@@ -460,7 +462,33 @@ fn netlink() {
     assert_eq!(bad(1, 0), (-1, ESOCKTNOSUPPORT));
 }
 
+/// Data that MSG_MORE or TCP_CORK holds back goes out after 200 ms, whatever the sender does.
+fn corked() {
+    const MORE: i32 = 0x8000;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    for (how, flags) in [("TCP_CORK", 0), ("MSG_MORE", MORE)] {
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut a = l.accept().unwrap().0;
+        a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        if flags == 0 {
+            set(c.as_raw_fd(), 6, 3, 1);
+        }
+        for round in 0..2 {
+            let (t, mut b) = (Instant::now(), [0u8; 16]);
+            for part in [&b"one "[..], b"two"] {
+                // SAFETY: a valid buffer.
+                let n = unsafe { send(c.as_raw_fd(), part.as_ptr(), part.len(), flags) };
+                assert_eq!(n, part.len() as isize);
+            }
+            let n = a.read(&mut b).unwrap_or_else(|e| panic!("{how}, round {round}: {e}"));
+            assert_eq!(&b[..n], b"one two", "{how}");
+            assert!(t.elapsed() > Duration::from_millis(100), "{how} held nothing back");
+        }
+    }
+}
+
 fn main() {
+    corked();
     error_queue();
     error_queue_v6();
     raw_icmp();

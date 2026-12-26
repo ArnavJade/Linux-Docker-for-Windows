@@ -33,8 +33,6 @@ const MSG_WAITALL: u32 = 0x100;
 const MSG_OOB: u32 = 1;
 const MSG_ERRQUEUE: u32 = 0x2000;
 const MSG_MORE: u32 = 0x8000;
-/// What MSG_MORE and TCP_CORK hold back at most.
-const CORK_MAX: usize = 1 << 16;
 const WSAEACCES: i32 = 10013;
 const WSAEADDRINUSE: i32 = 10048;
 
@@ -117,9 +115,8 @@ pub struct Sock {
     /// Options as set (sockopt.rs).
     pub(crate) opts: std::sync::Mutex<crate::sockopt::Opts>,
     pub(crate) corked: std::sync::atomic::AtomicBool,
-    /// Data held back by MSG_MORE / TCP_CORK, and its destination.
-    held: std::sync::Mutex<(Vec<u8>, Option<Vec<u8>>)>,
-    holds: std::sync::atomic::AtomicBool,
+    /// Data held back by MSG_MORE / TCP_CORK.
+    pub(crate) cork: std::sync::Arc<crate::cork::Cork>,
     pub(crate) dgram: crate::udp::Dgram,
     /// See icmp.rs.
     pub(crate) is_echo: std::sync::atomic::AtomicBool,
@@ -137,10 +134,7 @@ pub struct Sock {
 
 impl Drop for Sock {
     fn drop(&mut self) {
-        if *self.holds.get_mut() {
-            let (data, to) = std::mem::take(self.held.get_mut().unwrap());
-            let _ = self.send_now(&data, 0, true, to.as_deref());
-        }
+        self.uncork();
         if let Some(&m) = self.acc.get()
             && m != 0
         {
@@ -346,8 +340,7 @@ impl Sock {
             rcvtimeo_ms: AtomicU64::new(0),
             opts: Default::default(),
             corked: Default::default(),
-            held: Default::default(),
-            holds: Default::default(),
+            cork: Default::default(),
             dgram: Default::default(),
             is_echo: Default::default(),
             share: Default::default(),
@@ -608,39 +601,14 @@ impl Sock {
             return Err(EOPNOTSUPP);
         }
         let more = flags & MSG_MORE != 0 || self.corked.load(Ordering::Relaxed);
-        if !more && !self.holds.load(Ordering::Relaxed) {
-            return self.send_now(buf, flags, nonblock, to);
+        match self.send_corked(buf, flags, more, to) {
+            Some(r) => r,
+            None => self.send_now(buf, flags, nonblock, to),
         }
-        let mut held = self.held.lock().unwrap();
-        // shortcut: no 200 ms limit as in Linux; recv, poll and close flush instead
-        if more && held.0.len() + buf.len() < CORK_MAX {
-            held.0.extend_from_slice(buf);
-            if let Some(to) = to {
-                held.1 = Some(to.to_vec());
-            }
-            self.holds.store(true, Ordering::Relaxed);
-            return Ok(buf.len());
-        }
-        let (mut all, kept) = std::mem::take(&mut *held);
-        self.holds.store(false, Ordering::Relaxed);
-        all.extend_from_slice(buf);
-        self.send_all(&all, flags, to.or(kept.as_deref()))?;
-        Ok(buf.len())
-    }
-
-    /// Sends what MSG_MORE or a cork holds back.
-    pub(crate) fn flush(&self) -> R<()> {
-        if !self.holds.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        let mut held = self.held.lock().unwrap();
-        let (data, to) = std::mem::take(&mut *held);
-        self.holds.store(false, Ordering::Relaxed);
-        self.send_all(&data, 0, to.as_deref())
     }
 
     /// shortcut: held data waits for room even on a non-blocking socket.
-    fn send_all(&self, mut data: &[u8], flags: u32, to: Option<&[u8]>) -> R<()> {
+    pub(crate) fn send_all(&self, mut data: &[u8], flags: u32, to: Option<&[u8]>) -> R<()> {
         loop {
             let n = self.send_now(data, flags & !MSG_DONTWAIT, false, to)?;
             data = &data[n..];
@@ -651,7 +619,13 @@ impl Sock {
     }
 
     /// Winsock takes a buffer of any size at once; Linux what fits the send buffer.
-    fn send_now(&self, buf: &[u8], flags: u32, nonblock: bool, to: Option<&[u8]>) -> R<usize> {
+    pub(crate) fn send_now(
+        &self,
+        buf: &[u8],
+        flags: u32,
+        nonblock: bool,
+        to: Option<&[u8]>,
+    ) -> R<usize> {
         let nb = nonblock || flags & MSG_DONTWAIT != 0;
         if self.ty != 1 || buf.len() <= 65536 {
             return self.send_part(buf, flags, nb, to, &[]);

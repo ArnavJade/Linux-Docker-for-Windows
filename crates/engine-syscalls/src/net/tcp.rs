@@ -471,6 +471,9 @@ impl Sock {
         let lock = listener.then(|| self.lock_accept());
         // whoever waits in connect() must not take the new handle for an answer
         let dial = self.conn.dial.lock().unwrap();
+        if self.ty == 1 {
+            self.cork.clear(); // Linux drops what was not sent
+        }
         let old = self.h.swap(new.h.swap(ws::INVALID_SOCKET, SeqCst), SeqCst);
         self.base.store(0, SeqCst);
         if crate::unix::last_handle(old as _) {
