@@ -86,7 +86,7 @@ pub(crate) fn ok(v: impl TryInto<u64>) -> R<Flow> {
 /// Arms edge-triggered epoll interests again (events.rs): after any read, because programs
 /// take a short read for an empty file and wait at once; after a write only if the file was
 /// full, else every write would wake the event loop.
-fn edges(p: &Process, nr: u64, a: &[u64; 6], r: &R<Flow>) {
+pub(crate) fn edges(p: &Process, nr: u64, a: &[u64; 6], r: &R<Flow>) {
     let edge = |fd: u64, side: usize| {
         if let Ok(f) = p.fd(fd) {
             f.edge(side);
@@ -128,7 +128,7 @@ fn edges(p: &Process, nr: u64, a: &[u64; 6], r: &R<Flow>) {
     }
 }
 
-fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
+pub(crate) fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> {
     match nr {
         0 | 1 | 17 | 18 => crate::files::rw(p, nr, a),
         2 => p.openat(AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32, 0),
@@ -156,6 +156,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         70 => crate::sysvipc::sys_msgrcv(p, a),
         71 => ok(crate::sysvipc::msgctl(p, a[0] as i32, a[1], a[2])?),
         206..=210 | 333 => crate::aio::call(p, nr, a),
+        425..=427 => crate::uring::call(p, ctx, nr, a),
         240..=245 => ok(crate::mqueue::call(p, nr, a)?),
         11 => memory::munmap(p, a[0], a[1]),
         12 => ok(p.mem.brk(a[0])),

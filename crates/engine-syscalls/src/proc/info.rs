@@ -120,6 +120,7 @@ impl Process {
             FileKind::TimerFd(_) => b"anon_inode:[timerfd]".to_vec(),
             FileKind::SignalFd(_) => b"anon_inode:[signalfd]".to_vec(),
             FileKind::PidFd(_) => b"anon_inode:[pidfd]".to_vec(),
+            FileKind::Uring(_) => b"anon_inode:[io_uring]".to_vec(),
             FileKind::Inotify(_) => b"anon_inode:inotify".to_vec(),
             FileKind::Mq(m) => m.path(),
             FileKind::Pty(t) if t.master => b"/dev/ptmx".to_vec(),

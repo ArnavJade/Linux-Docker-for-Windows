@@ -250,6 +250,15 @@ fn encode_file<T: Write>(
         }
         // shortcut: not inherited; when a child reads its parent's capture
         FileKind::Netlink(_) | FileKind::Packet(_) => o.u64(99)?,
+        // the requests under way stay the parent's
+        FileKind::Uring(u) => {
+            o.u64(17)?;
+            let [n @ .., h] = u.snapshot();
+            for n in n {
+                o.u64(n)?;
+            }
+            o.u64(put_h(h))?;
+        }
         FileKind::Mq(m) => {
             o.u64(16)?;
             o.u64(put_h(m.handle()))?;
@@ -483,6 +492,14 @@ fn decode_file<T: Read>(
         16 => {
             let h = get_h(i.u64().map_err(e)?);
             crate::mqueue::Mq::attach(p, h).map(|m| OpenFile::new(FileKind::Mq(m), flags))
+        }
+        17 => {
+            let mut n = [0; 5];
+            for n in &mut n {
+                *n = i.u64().map_err(e)?;
+            }
+            n[4] = get_h(n[4]);
+            crate::uring::Uring::restore(n).ok()
         }
         99 => None,
         _ => return Err("bad file kind in snapshot".into()),
