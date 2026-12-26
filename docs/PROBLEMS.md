@@ -29,6 +29,7 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | P10 | **a** PTRACE_ATTACH to a stopped process never reports a stop: `strace -p`, `gdb -p` hang. **b** no hardware watchpoints (EIO). **c** seccomp filters hold for all threads; no TRACE, no USER_NOTIF | a measured, 6 of 6; b LTP ptrace08 to 10 | a: built (`4b2ba8e`); b: later; c: no |
 | P11 | **a** Other processes see a process with threads as one with a single thread. **b** /proc may list a process 0. **c** small: script nesting off by one, `thread-self/status` shows the leader's ids, CPU clock of another process | a, c measured; b by reading | built (`dee1d80`, `e104012`, `2239963`, `b284522`, `d3773aa`); that the CPU clock runs is shown only on Windows (`timers`) |
 | P19 | A `syscall` right behind the headers of an ELF without section headers is not patched | `conform` under Wine (hung); its gate step on Windows never ran with this part | built (`90b734f`) |
+| P20 | A tracer that is init is told twice of an adopted child's end before the end of the child's parent | fixture `ptrace`, 40 of 40; Linux 300 of 300: one before, one after | research: order read, solution open |
 | P12 | LTP: connect02, epoll01, fcntl14, fork14, futex_cmp_requeue01, inotify09, ioctl_ns06, kcmp03, name_to_handle_at03, prctl10 | LTP, 10 tests | no: nothing to build |
 
 ## C. The engine under Wine: what stops its use as a test here
@@ -162,6 +163,12 @@ Each goes in only after its test failed before and passes after the change, in t
 ### P12: LTP
 - epoll01, fcntl14, fork14, futex_cmp_requeue01: thousands of forks against a limit of 60 s; no wrong answer known (a guess, settled by one run with a longer limit). inotify09 needs 150 s. ioctl_ns06: user namespaces. kcmp03: after P1. name_to_handle_at03: the call is refused, as many file systems do.
   prctl10: a faulting rdtsc cannot be had from user mode. connect02: IPV6_ADDRFORM, one old CVE.
+
+### P20: an orphan's end is told before its parent's
+- **Cause** (measured by its effect; the order is read, not proven to be the cause): `child_ended` in `process/fork.rs` moves the orphans (`proctab::orphan`, `adopt`) before it sets `ch.code`, so init can reap them while the parent does not count as ended yet.
+  The order is wanted: whoever reaps the parent must find its orphans moved.
+- **Who:** only a tracer that is init and adopts what it traces (a debugger or `strace -f` as PID 1). No image known to fail.
+- **Solution, open:** both must appear at once, that is under the lock of `p.children`. It changes wait and exit for every program, so it belongs in the batch of P1. **Check:** in the fixture `ptrace`, `ends <= 2` becomes `ends <= 1`.
 
 ### P19: system calls of an ELF without section headers
 - **Cause** (measured with `analyse()`: 0 sites; `strace` shows a raw `exit(5)`): without section headers `functions.rs` knows no functions, `e_entry` is not used, and the sweep starts in the ELF header. A zero in front of the entry swallows its first byte, and zeroes beside the call make `Judge` take it for data.
