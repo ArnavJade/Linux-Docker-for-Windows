@@ -25,6 +25,8 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
   dockerd, 20 images and the gate; only `unit-tests` was red, a fault of that test (F186), and is green since `c829b60` with the same engine (run 51848816310). The user agreed to the merge on that ground.
   Batch 2 (F169, F184, F188): gate green at `f82f431` (run 51911210191). Batch 3 (`docs/PROBLEMS.md`): level 1 green at `1181442` (run 51980904449); its last fix (P21) is not in `main` yet. The next full run is due from 2026-12-26 20:51 UTC, for both.
 - Images: count them in `tests/status.tsv`. gVisor: 11,090 cases passed at `6de103a`, 859 failed; not run since. A pass from before `34d314a` (memory layout, D172) says little about the present engine.
+- **Waiting for a run of their own on Windows** (level 0 is green, cards in their `docs/PROBLEMS.md`): `clonevm` (P1: memory shared after `clone`; `lsan`); `bindm` (P24: symlinks, modes, owners in folders of the host); `dopts` on top of it (P25, P26: options of `docker run`, Linux paths as mount sources). Not to be merged into the branch of batches 2 and 3 before its full run.
+  Only `clonevm` is on GitHub; the other two exist in the cloud container alone until the user agrees to push them.
 - Branches: work happens on one `claude/...` branch and goes into `main`. `s12`, `s14`, `wip/*` and the older `claude/*` branches hold nothing that `main` lacks.
 
 ## 3. Environment and toolchain (not obvious)
