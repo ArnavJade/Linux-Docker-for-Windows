@@ -26,9 +26,10 @@ impl Process {
         self.announce_main();
         self.threads.fetch_add(1, Ordering::SeqCst);
         crate::tty::attach(self);
-        crate::sigbox::listen(self);
+        let mail = crate::sigbox::open(self);
         crate::inotify::bind(self);
         crate::proctab::register(self);
+        crate::sigbox::serve(self, mail);
         crate::locks::init(&self.hostname, self.pid);
         crate::futex_shared::table(&self.hostname);
         match self.thread_loop(ctx) {

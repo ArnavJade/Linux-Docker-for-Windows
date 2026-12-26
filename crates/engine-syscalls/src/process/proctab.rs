@@ -1061,7 +1061,7 @@ mod tests {
 
         // TIOCNOTTY: a member of the session changes nothing, its leader ends it
         let (sid, notty) = (my_slot().unwrap(), 0x5422);
-        crate::sigbox::listen(&p);
+        crate::sigbox::serve(&p, crate::sigbox::open(&p));
         let slave = {
             let master = crate::pty::Pty::create(&p.hostname).unwrap();
             put(&[0]);
