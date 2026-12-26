@@ -1,8 +1,8 @@
-key: e3ffbb54a9bb8e75bcaebc5ff3505e940cde8cd116e45f673ecca077de729c6d
+key: 2233b5cfae6bd5d66a031cf8931c9e352fccd9b61d8fe39a84fe28dba030f46e
 exit: 0
 kernel: 6.18.44-fc-v5705
-date: 2026-12-25
+date: 2026-12-26
 calls: accept4 arch_prctl bind brk clock_gettime clock_nanosleep clone close connect epoll_create1 epoll_ctl epoll_pwait eventfd2 execve exit exit_group fcntl fork futex getsockname gettid listen mmap mprotect munmap open pipe poll prlimit64 read recvfrom rt_sigaction rt_sigprocmask rt_sigreturn sendto set_tid_address setsockopt shutdown sigaltstack socket socketpair timerfd_create timerfd_settime tkill wait4 write
 --
-idle 2 s: 31.882µs CPU; wake [("tcp", 127.445µs), ("udp", 125.543µs), ("pipe", 101.564µs), ("unix", 103.444µs), ("unixgram", 61.964µs), ("eventfd", 105.595µs), ("timerfd", 140.315µs)]
+idle 2 s: 34.012µs CPU; wake [("tcp", 73.229µs), ("udp", 82.387µs), ("pipe", 60.483µs), ("unix", 76.985µs), ("unixgram", 83.631µs), ("eventfd", 77.824µs), ("timerfd", 86.99µs)]
 epoll OK

@@ -452,8 +452,45 @@ fn checks() {
     assert_eq!(ready(ep), IN | RDHUP);
 }
 
+/// As Go and tokio register it: data that was reported (EPOLLET) and stays unread costs a waiter
+/// no CPU, also where a message was read in part and a fork child had the socket too.
+fn unread_after_an_edge() {
+    let (a, b) = UnixStream::pair().unwrap();
+    let (c, d) = UnixStream::pair().unwrap();
+    let (r, w) = pipes();
+    let (s, t) = tcp();
+    for (from, to, part) in [
+        (a.as_raw_fd(), b.as_raw_fd(), false),
+        (c.as_raw_fd(), d.as_raw_fd(), true),
+        (w.as_raw_fd(), r.as_raw_fd(), false),
+        (s.as_raw_fd(), t.as_raw_fd(), false),
+    ] {
+        let ep = Ep::new();
+        put(from, b"abcdef");
+        if part {
+            // SAFETY: the child only exits.
+            unsafe {
+                let pid = fork();
+                if pid == 0 {
+                    _exit(0);
+                }
+                assert_eq!(waitpid(pid, std::ptr::null_mut(), 0), pid);
+            }
+            assert_eq!(take(to, 2), 2);
+        }
+        ep.ctl(ADD, to, IN | RDHUP | ET);
+        assert_eq!(ep.wait(1000), [(IN, to)]);
+        let c0 = cpu();
+        assert!(ep.wait(500).is_empty());
+        let used = cpu() - c0;
+        assert!(used < Duration::from_millis(100), "{to}: {used:?} CPU for unread data");
+        assert_eq!(take(to, 9), if part { 4 } else { 6 });
+    }
+}
+
 fn main() {
     modes();
+    unread_after_an_edge();
     changes_while_waiting();
     idle_and_latency();
     checks();

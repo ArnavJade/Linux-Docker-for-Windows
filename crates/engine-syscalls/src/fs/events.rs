@@ -347,7 +347,8 @@ pub fn arm(f: &Arc<OpenFile>, want: u32, set: &mut WaitSet) {
         FileKind::Packet(k) => k.sock.arm(want & EPOLLIN, set),
         FileKind::Pipe(h) => h.arm(want, set),
         FileKind::Pty(t) => t.arm(want, f, set),
-        FileKind::Unix(u) => u.arm(input, want & EPOLLOUT != 0, set),
+        // unread data is no news for one who waits for EPOLLRDHUP alone (after an edge)
+        FileKind::Unix(u) => u.arm(want & EPOLLIN != 0, want & EPOLLOUT != 0, set),
         FileKind::TimerFd(t) if input => {
             if let Some(t) = t.next() {
                 set.by(t);
