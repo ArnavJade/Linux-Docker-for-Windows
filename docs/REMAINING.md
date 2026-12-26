@@ -172,7 +172,7 @@ Left, by use: speed (native division, FP and SIMD in `a64/jit.rs`; guests that a
 MINSIGSTKSZ is 5120 (from memory of the kernel's header, not checked, and no fixture asks).
 
 **Compared with Linux by the gate:** each of the 16 fixtures in `tests/truth/fixtures-arm64` is a step `s6-arm64-NAME-fixture` (`init.ps1`, level 1 and 2), and `s3-arch-fixture`
-is the x86-64 step of `arch`. The steps are new and have not run on Windows yet: until they are green, do not call arm64 compared with Linux.
+is the x86-64 step of `arch`. All green on their first run (51908104629, 2026-12-26).
 
 ## 9. Memory and CPU correctness
 
@@ -219,7 +219,7 @@ Fix them when an image or [5] shows the need. "Note" = section of that name in t
   packet sockets show TCP over IPv4 of this container only, no UDP, no FIN, no SOCK_DGRAM, no TPACKET_V3; code that was changed already and is then moved with mremap does not run (`remap.rs`).
 - F185, limits: where Windows refuses the sender's address, a UDP socket moves between 0.0.0.0 and the container's address. Datagrams that are unread then are lost, a fork child
   that shares the socket keeps the old one, and answers from outside that are under way are lost if the socket talks to both sides by turns. Why Windows refuses for a while is not known.
-- **F169** (found by reading, not measured): a signal to a process that was just forked can be lost, or end it (`sigbox::listen`; card in the archive).
+- **F187** (found by reading): a child that got a signal while it started shows as R in /proc while it sleeps, until its next signal (card in the archive, batch 2).
 - One socket, several holders (fork, SCM_RIGHTS). Unix connections share a shutdown, TCP shares SHUT_WR (Winsock's; fixture `net` asks). Not shared: SHUT_RD of TCP, the shutdown of a listener, and what
   one holder sets later (SO_LINGER, timeouts, O_NONBLOCK). No program was found that needs it: of the 87 recorded images with `shutdown`, openldap and sonarqube shut a listener down, seemingly their own.
 - F184, limits: a message with descriptors that was looked at with MSG_PEEK stays with the process that looked. Who waits in a read since before the fork sees only the pipe until that read ends.
