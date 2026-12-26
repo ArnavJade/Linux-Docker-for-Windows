@@ -771,14 +771,60 @@ pub fn my_ids(p: &Process) -> (u32, u32) {
 /// No member of this process's group has a parent in another group of the same session,
 /// so nobody could continue it: Linux ignores SIGTSTP/SIGTTIN/SIGTTOU there.
 pub fn pgrp_orphaned(p: &Process) -> bool {
-    let (pgid, sid) = my_ids(p);
-    let all = list();
-    let minder = |ppid| {
-        all.iter()
-            .any(|i| i.pid == ppid && i.pgid != pgid && i.sid == sid)
+    orphaned(&list(), my_ids(p).0, 0)
+}
+
+/// The same for group `pgid` among `all`, without the ending process `dead`.
+fn orphaned(all: &[Info], pgid: u32, dead: u32) -> bool {
+    let minds = |m: &Info, i: &Info| m.pid == i.ppid && m.pgid != pgid && m.sid == i.sid;
+    let left = |i: &&Info| i.pid != dead && !i.zombie();
+    !(all.iter().filter(left)).any(|i| i.pgid == pgid && all.iter().any(|m| minds(m, i)))
+}
+
+/// The groups that the end of process `dead` may orphan: its own if its parent is in another one
+/// of the session, and those of its children. To ask before `orphan`.
+pub fn minded(dead: u32) -> Vec<u32> {
+    let Some(t) = table() else { return Vec::new() };
+    // most containers never have a stopped process, and `list` asks Windows about each one
+    let stopped = |s: &Slot| s.job.load(SeqCst) >> 8 & 0xff == JOB_STOPPED;
+    match t.slots.iter().any(stopped) {
+        true => minded_by(&list(), dead),
+        false => Vec::new(),
+    }
+}
+
+fn minded_by(all: &[Info], dead: u32) -> Vec<u32> {
+    let Some(me) = all.iter().find(|i| i.pid == dead) else {
+        return Vec::new();
     };
-    !all.iter()
-        .any(|i| i.pgid == pgid && !i.zombie() && minder(i.ppid))
+    let beside = |i: &&Info| i.pgid != me.pgid && i.sid == me.sid;
+    let mut groups: Vec<_> = (all.iter().filter(beside))
+        .filter_map(|i| match i {
+            i if i.pid == me.ppid => Some(me.pgid),
+            i if i.ppid == dead => Some(i.pgid),
+            _ => None,
+        })
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups
+}
+
+/// The other members of those `groups` that are orphaned now that `dead` ends and have a stopped
+/// member: nobody is left to continue it, so they get SIGHUP and SIGCONT.
+pub fn abandoned(groups: Vec<u32>, dead: u32) -> Vec<u32> {
+    match groups[..] {
+        [] => groups,
+        _ => abandoned_of(&list(), &groups, dead),
+    }
+}
+
+fn abandoned_of(all: &[Info], groups: &[u32], dead: u32) -> Vec<u32> {
+    let of = |g: u32| (all.iter()).filter(move |i| i.pgid == g && i.pid != dead && !i.zombie());
+    (groups.iter())
+        .filter(|&&g| of(g).any(Info::stopped) && orphaned(all, g, dead))
+        .flat_map(|&g| of(g).map(|i| i.pid))
+        .collect()
 }
 
 /// setpgid(pid, pgid) after the caller checked permissions.
@@ -942,5 +988,50 @@ mod tests {
         let s = super::stat_line(&i, 4096);
         assert!(s.starts_with("7 (sh) R 1 7 1 "));
         assert_eq!(s.split_whitespace().count(), 52);
+    }
+
+    #[test]
+    fn an_end_abandons_stopped_groups() {
+        use super::{JOB_STOPPED, abandoned_of, minded_by};
+        // (pid, parent, group, session, stopped)
+        let row = |(pid, ppid, pgid, sid, stop): (u32, u32, u32, u32, bool)| super::Info {
+            pid,
+            ppid,
+            pgid,
+            sid,
+            job: if stop { JOB_STOPPED << 8 } else { 0 },
+            ..Default::default()
+        };
+        // a shell (10) of its own session with a job (11), which has a stopped member (12)
+        let before = [
+            (1, 0, 1, 1, false),
+            (10, 1, 10, 10, false),
+            (11, 10, 11, 10, false),
+            (12, 11, 11, 10, true),
+        ];
+        let all = before.map(row);
+        assert_eq!(minded_by(&all, 10), [11]);
+        assert_eq!(minded_by(&all, 11), [11]);
+        assert!(minded_by(&all, 12).is_empty());
+        // the job's first process ends: 12 goes to init, in another session
+        let mut after = before;
+        after[3].1 = 1;
+        assert_eq!(abandoned_of(&after.map(row), &[11], 11), [12]);
+        after[3].4 = false; // not stopped
+        assert!(abandoned_of(&after.map(row), &[11], 11).is_empty());
+        // the shell ends
+        let mut after = before;
+        after[2].1 = 1;
+        assert_eq!(abandoned_of(&after.map(row), &[11], 10), [11, 12]);
+        // another process of the job still has the shell for a parent
+        let mut after = before.to_vec();
+        after[3].1 = 1;
+        after.push((13, 10, 11, 10, false));
+        let all: Vec<_> = after.into_iter().map(row).collect();
+        assert!(abandoned_of(&all, &[11], 11).is_empty());
+        // the session of init itself: whoever loses the shell still has init
+        let mut after = before.map(|r| (r.0, r.1, r.2, 1, r.4));
+        after[2].1 = 1;
+        assert!(abandoned_of(&after.map(row), &[11], 10).is_empty());
     }
 }

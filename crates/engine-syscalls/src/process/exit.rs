@@ -76,8 +76,13 @@ impl Process {
         {
             l.give_back(self);
         }
+        let groups = proctab::minded(self.pid);
         if let Some(to) = proctab::orphan(self.pid) {
             sigbox::notify_adopt(self, to);
+        }
+        for pid in proctab::abandoned(groups, self.pid) {
+            let _ = sigbox::post(&self.hostname, 0, pid, 1, 0); // SIGHUP
+            let _ = sigbox::post(&self.hostname, 0, pid, signal::SIGCONT, 0);
         }
         proctab::set_exited(self.pid, e.win_code());
         e
