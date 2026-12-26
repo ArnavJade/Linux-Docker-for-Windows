@@ -5,6 +5,7 @@
     truth.py record [SUITE] [NAME...]  asks Linux (Docker here) what is missing; what is NAMEd in any case
     truth.py export                    prints new files of tests/truth, for the log of a runner on GitHub
     truth.py import RUN_ID             fetches them from there (needs `gh api` with a login)
+    truth.py engine [SUITE] [NAME...]  runs them in our engine here, under Wine (scripts/dev/wine.sh), side by side
 
 SUITE: fixtures, fixtures-arm64 (tests/fixtures/*.rs), ltp. The key of a result is a hash of everything that decides
 it. Same key: Linux is not asked again. Kernel, date and calls are for the reader and not part of it."""
@@ -204,6 +205,42 @@ def fetch(run_id):
                 print(m.name)
 
 
+def engine(suite, wanted):
+    """Wine is not Windows: tests/truth/wine.txt has what is known to fail in it. A name not in there that fails is news."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    arm = suite.endswith("arm64")
+    out_dir = f"target/{suite}"
+    os.makedirs(out_dir, exist_ok=True)
+    known = dict(l.split(" ", 1) for l in text(f"{TRUTH}/wine.txt").splitlines() if l and l[0] != "#")
+
+    def one(name):
+        docker, path, args, want, code = how(name)
+        args = args and [path, *args]
+        src, short = name.split("@")[0], suite.replace("fixtures", "f") + "/" + name
+        flags = text("tests/fixtures/rustc.flags").split()
+        subprocess.run(["rustc", "--target", target(suite), *flags, f"tests/fixtures/{src}.rs", "-o", f"{out_dir}/{name}"],
+                       check=True, env={**os.environ, "RUSTUP_TOOLCHAIN": rust()})
+        elf = "Z:" + os.path.abspath(f"{out_dir}/{name}").replace("/", "\\")
+        cmd = ["scripts/dev/wine.sh", "run", *docker, *(["--platform", "linux/arm64"] if arm else []),
+               "--host-elf", elf, "localhost:5055/alpine:3.20", *args]
+        start = datetime.datetime.now()
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        out = r.stdout.decode(errors="replace").replace("\r", "")
+        open(f"{out_dir}/{name}.out", "w").write(out)
+        good = r.returncode == code and re.search(want, out, re.M)
+        last = [l for l in out.splitlines() if l.strip() and "RUST_BACKTRACE" not in l][-3:]
+        return short, good, (datetime.datetime.now() - start).seconds, f"exit {r.returncode}, not {code}: " + " | ".join(last)[:200]
+
+    news = 0
+    with ThreadPoolExecutor(int(os.environ.get("JOBS", 3))) as pool:
+        for done in as_completed([pool.submit(one, n) for n in wanted or names(suite)]):
+            name, good, secs, why = done.result()
+            state = "ok" if good else "known" if name in known else "FAIL"
+            news += state == "FAIL"
+            print(f"{state:5} {name} {secs}s" + ("" if good else " " + why) + (" (is in wine.txt)" if good and name in known else ""), flush=True)
+    return not news
+
+
 SUITES = ["fixtures", "fixtures-arm64", "ltp"]
 what, rest = (sys.argv[1:2] or ["-h"])[0], sys.argv[2:]
 if what == "check" and set(rest) <= set(SUITES):
@@ -211,6 +248,9 @@ if what == "check" and set(rest) <= set(SUITES):
 elif what == "record":
     suite = rest.pop(0) if rest and rest[0] in SUITES else "fixtures"
     sys.exit(0 if record(suite, rest) else 1)
+elif what == "engine":
+    suite = rest.pop(0) if rest and rest[0] in SUITES[:2] else "fixtures"
+    sys.exit(0 if engine(suite, rest) else 1)
 elif what == "export":
     export()
 elif what == "import" and len(rest) == 1:
