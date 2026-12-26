@@ -77,9 +77,13 @@ impl Creds {
     }
 
     pub fn leader(&self) -> Cred {
+        self.of(self.leader.load(Relaxed))
+    }
+
+    /// The credentials of thread `tid`.
+    pub fn of(&self, tid: u32) -> Cred {
         let s = self.s.lock().unwrap();
-        let t = self.leader.load(Relaxed);
-        s.own.get(&t).unwrap_or(&s.all).clone()
+        s.own.get(&tid).unwrap_or(&s.all).clone()
     }
 
     pub fn set_leader(&self, tid: u32) {
