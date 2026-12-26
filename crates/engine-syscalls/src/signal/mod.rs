@@ -1065,3 +1065,32 @@ pub fn fault_signal(code: u32, access: u64) -> (u32, i32) {
         _ => (11, 1),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fork child whose main thread does not run yet (F169).
+    #[test]
+    fn a_starting_process_has_its_mask() {
+        let dir = std::env::temp_dir().join(format!("winlinux-test-mask-{}", std::process::id()));
+        let store = engine_vfs::Store::new(&dir).unwrap();
+        // never opened: no file is asked for
+        let layer = engine_vfs::layer::Layer::open_later(&dir.join("none"));
+        let ov = engine_vfs::Overlay::new(store, layer, Vec::new());
+        let p = Process::new(ov, "test", false).unwrap();
+        init_thread(bit(SIGCHLD) | bit(15));
+        p.announce_main();
+        // asked as the listener of the mailbox does, by a thread with a mask of its own
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(!p.discards(SIGCHLD, None) && p.discards(28, None));
+                assert!(p.blocked_everywhere(15) && !p.blocked_everywhere(10));
+                p.raise(SigInfo::user(SIGCHLD, 0));
+            });
+        });
+        assert_eq!(p.pending_set(), bit(SIGCHLD));
+        drop(p);
+        _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,16 +1,29 @@
 //! The main thread's run and the end of the process.
 use crate::{
-    ENDER, ENDING, Exit, Process, TID, ThreadEnd, perm, proctab, rlimit, sigbox, strace, sys,
+    ENDER, ENDING, Exit, Process, TID, ThreadEnd, perm, proctab, rlimit, sigbox, signal, strace,
+    sys,
 };
 use engine_cpu::ThreadCtx;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl Process {
+    /// Makes the calling thread known as the main one before it runs, as `spawn_thread` does:
+    /// what comes for a fork child from now on must find the mask it inherited (F169).
+    pub(crate) fn announce_main(&self) {
+        let main = signal::GThread {
+            handle: 0,
+            ctx: 0,
+            sig: signal::thread_sig(),
+        };
+        self.gthreads.lock().unwrap().insert(self.pid, main);
+    }
+
     /// Runs the guest's main thread until the process exits; returns how it ended.
     pub fn run(self: &Arc<Self>, ctx: Box<ThreadCtx>) -> Exit {
         TID.set(self.pid);
         self.cred.set_leader(self.pid);
+        self.announce_main();
         self.threads.fetch_add(1, Ordering::SeqCst);
         crate::tty::attach(self);
         crate::sigbox::listen(self);
