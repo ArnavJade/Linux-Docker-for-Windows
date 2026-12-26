@@ -55,7 +55,7 @@ impl Side {
 pub struct Reg {
     /// The port as the guest knows it.
     pub guest: u16,
-    handles: Vec<usize>,
+    pub(crate) handles: Vec<usize>,
 }
 
 impl Drop for Reg {

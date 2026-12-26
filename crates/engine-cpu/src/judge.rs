@@ -17,7 +17,7 @@ const BEFORE: u64 = 5;
 const AFTER: u8 = 3;
 
 /// Compilers do not write this into programs.
-fn odd(i: &Instruction) -> bool {
+pub(crate) fn odd(i: &Instruction) -> bool {
     use Mnemonic as M;
     match i.mnemonic() {
         M::Hlt => return false, // musl's abort
@@ -31,7 +31,7 @@ fn odd(i: &Instruction) -> bool {
         M::Lahf | M::Sahf | M::Cmc | M::Clc | M::Stc | M::Std | M::Loop | M::Loope | M::Loopne => {
             return true;
         }
-        M::Jrcxz | M::Jecxz | M::Wait | M::Lss | M::Lfs | M::Lgs => return true,
+        M::Jrcxz | M::Jecxz | M::Lss | M::Lfs | M::Lgs => return true,
         _ => {}
     }
     let memory = i.op_count() > 0 && i.op0_kind() == OpKind::Memory;
@@ -134,6 +134,11 @@ impl Judge {
     /// The next instruction. `site`: it may have to be patched, and this is its name. `found`
     /// gets the names of those that are code.
     pub fn next(&mut self, i: &Instruction, site: Option<usize>, mut found: impl FnMut(usize)) {
+        if i.mnemonic() == Mnemonic::Wait {
+            // Plex's compiler puts one behind each system call and `lock`: it is no evidence
+            // for data, and being a single byte none for code
+            return;
+        }
         self.now += 1;
         let now = self.now;
         let odd = odd(i);
@@ -218,6 +223,14 @@ mod tests {
         // Go's Syscall6: nothing in front that loads rax, but cmp rax, -4095 behind it
         let go = [0x48, 0x89, 0xF2, 0x0F, 5, 0x48, 0x3D, 1, 0xF0, 0xFF, 0xFF];
         assert_eq!(taken(&go), [3]);
+        // Plex's musl: mov eax, 231; syscall; fwait; mov edx, 1; ret
+        let plex = [0xB8, 231, 0, 0, 0, 0x0F, 5, 0x9B, 0xBA, 1, 0, 0, 0, 0xC3];
+        assert_eq!(taken(&plex), [5]);
+        // but it does not count: zeroes behind it
+        assert_eq!(
+            taken(&[0xB8, 1, 0, 0, 0, 0x0F, 5, 0x9B, 0x9B, 0x9B, 0, 0, 0, 0]),
+            []
+        );
         // no number; one that no call has
         assert_eq!(taken(&[0x48, 0x89, 0xF2, 0x0F, 5, 0xC3]), []);
         assert_eq!(taken(&[0xB8, 0, 0, 1, 0, 0x0F, 5, 0xC3]), []);

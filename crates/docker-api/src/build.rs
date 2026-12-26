@@ -419,13 +419,78 @@ fn is_archive(p: &Path) -> Res<bool> {
     Ok(head.get(257..262) == Some(b"ustar"))
 }
 
+/// What `COPY` takes of a directory.
+#[derive(Clone, Default)]
+struct Pick {
+    /// Where the directory is, seen from where the patterns count.
+    base: Comps,
+    /// `--parents`: only what this pattern names, with the directories above it.
+    only: Option<String>,
+    /// `--exclude`, in their order; true for `!pattern`.
+    not: Vec<(bool, String)>,
+}
+
+impl Pick {
+    fn exclude(&mut self, p: &str) -> Res<()> {
+        let (back, p) = match p.trim().strip_prefix('!') {
+            Some(p) => (true, p.trim()),
+            None => (false, p.trim()),
+        };
+        if p.is_empty() && !back {
+            return Ok(());
+        }
+        if p.is_empty() || p.rfind('[') > p.rfind(']') {
+            return Err(format!("invalid excludepatterns: [{p}]: syntax error"));
+        }
+        // with a slash in front it matches nothing, as in BuildKit
+        let all = join(&clean(p));
+        let p = all[!p.starts_with('/') as usize..].to_string();
+        self.not.push((back, p));
+        Ok(())
+    }
+
+    /// A pattern also counts for all that is below what it names.
+    fn keeps(&self, at: &[Vec<u8>]) -> bool {
+        let at = [&self.base[..], at].concat();
+        let hit = |p: &String| (1..=at.len()).any(|k| images::path_glob(p, &join(&at[..k])[1..]));
+        let last = self.not.iter().rfind(|(_, p)| hit(p));
+        self.only.as_ref().is_none_or(hit) && last.is_none_or(|(back, _)| *back)
+    }
+
+    /// `--parents`: the entries of the directory that `path` counts from which lead to it.
+    fn parents(&self, ov: &Overlay, path: &str) -> Res<Vec<(Node, Vec<u8>, Pick)>> {
+        let (from, path) = path.split_once("/./").unwrap_or(("", path));
+        let missing = || format!("{path}: not found");
+        let errno = |e| format!("{path}: errno {e}");
+        let top = found(ov, from).ok_or_else(missing)?;
+        let want = clean(path);
+        let mut p = self.clone();
+        // only a wildcard may name nothing
+        if !path.contains(['*', '?', '[']) {
+            let there = ov.walk(&[real(ov, from)?, want.clone()].concat());
+            if want.is_empty() || there.is_err() || !p.keeps(&want) {
+                return Err(missing());
+            }
+        }
+        p.only = Some(join(&want)[1..].to_string());
+        let mut out = Vec::new();
+        for (name, n) in ov.readdir(&top).map_err(errno)? {
+            p.base = vec![name.clone()];
+            if pack::wanted(ov, &n, &|at| p.keeps(at)).map_err(text)? {
+                out.push((n, name, p.clone()));
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// A `COPY` or `ADD` with its paths worked out.
 struct Copy {
     /// `--from`; None is the build context.
     src: Option<Overlay>,
     target: Overlay,
     perm: Perm,
-    items: Vec<(Node, Comps)>,
+    items: Vec<(Node, Comps, Pick)>,
     /// `ADD x.tar`: the file, its node, where to unpack it.
     archives: Vec<(PathBuf, Node, Comps)>,
     /// Files from here-documents and URLs: their tree, and as in `items`.
@@ -453,14 +518,17 @@ impl Copy {
     /// What the result depends on besides the image it goes into.
     fn hash(&self, ctx: &Unpacked) -> io::Result<String> {
         let ov = self.src.as_ref().unwrap_or(ctx.overlay());
-        let nodes = self.items.iter().map(|(n, _)| n);
-        nodes
-            .chain(self.archives.iter().map(|(_, n, _)| n))
-            .map(|n| pack::tree_hash(ov, n))
+        let all = |ov, n| pack::tree_hash(ov, n, &|_| true);
+        // where to: a wildcard may find the same contents under another name
+        let item = |(n, to, p): &(Node, Comps, Pick)| {
+            Ok(join(to) + "\0" + &pack::tree_hash(ov, n, &|at| p.keeps(at))?)
+        };
+        (self.items.iter().map(item))
+            .chain(self.archives.iter().map(|(_, n, _)| all(ov, n)))
             .chain(
                 self.made
                     .iter()
-                    .flat_map(|(u, l)| l.iter().map(|(n, _)| pack::tree_hash(u.overlay(), n))),
+                    .flat_map(|(u, l)| l.iter().map(|(n, _)| all(u.overlay(), n))),
             )
             .collect()
     }
@@ -471,20 +539,22 @@ impl Copy {
         for (p, _, to) in &self.archives {
             tars.push((Unpacked::new(store, fs::File::open(p)?)?, to));
         }
-        let mut items: Vec<_> = self
-            .items
-            .iter()
-            .map(|(n, to)| (ov, n.clone(), to.clone()))
+        let all: &pack::Keep = &|_| true;
+        let picks: Vec<_> = (self.items.iter())
+            .map(|(_, _, p)| move |at: &[Vec<u8>]| p.keeps(at))
+            .collect();
+        let mut items: Vec<_> = (self.items.iter().zip(&picks))
+            .map(|((n, to, _), p)| (ov, n.clone(), to.clone(), p as &pack::Keep))
             .collect();
         if let Some((u, l)) = &self.made {
-            items.extend(l.iter().map(|(n, to)| (u.overlay(), n.clone(), to.clone())));
+            items.extend((l.iter()).map(|(n, to)| (u.overlay(), n.clone(), to.clone(), all)));
         }
         for (u, to) in &tars {
             let root = u
                 .overlay()
                 .root()
                 .map_err(|e| io::Error::other(format!("errno {e}")))?;
-            items.push((u.overlay(), root, (*to).clone()));
+            items.push((u.overlay(), root, (*to).clone(), all));
         }
         pack::copy_layer(store, &self.target, &[], &items, self.perm)
     }
@@ -829,7 +899,7 @@ impl Builder<'_> {
                     let path = get(&["source", "src"]).unwrap_or("/".into());
                     let node = found(from, &path)
                         .ok_or_else(|| format!("--mount={v}: {path} does not exist"))?;
-                    let items = vec![(node, real(&target, &need()?)?)];
+                    let items = vec![(node, real(&target, &need()?)?, Pick::default())];
                     let (perm, archives, made) = (Perm::default(), vec![], None);
                     m.binds.push(Copy {
                         src,
@@ -964,6 +1034,7 @@ impl Builder<'_> {
         let target = img.open(&store)?;
         let mut perm = Perm::default();
         let (mut src, mut sum) = (None, None);
+        let (mut pick, mut parents) = (Pick::default(), false);
         for (k, v) in &i.flags {
             let v = img.one(v)?;
             match k.as_str() {
@@ -975,6 +1046,9 @@ impl Builder<'_> {
                     perm.mode = Some(m.ok_or(format!("invalid --chmod={v}, it must be octal"))?);
                 }
                 "link" => {}
+                "parents" if i.kw == "COPY" => parents = v != "false",
+                // shortcut: not for what ADD unpacks; neither does BuildKit
+                "exclude" => pick.exclude(&v)?,
                 _ => return Err(format!("Unknown flag: {k}")),
             }
         }
@@ -986,11 +1060,16 @@ impl Builder<'_> {
             return Err(format!("{} requires at least two arguments", i.kw));
         };
         let from = src.as_ref().unwrap_or(self.ctx.overlay());
+        let mut trees = Vec::new();
         let (mut hits, mut names, mut files) = (Vec::new(), Vec::new(), Vec::new());
         let mut docs = i.docs.iter();
         for p in pats {
             let web = i.kw == "ADD" && (p.starts_with("http://") || p.starts_with("https://"));
             let doc = docs.as_slice().first().filter(|_| is_doc(p));
+            if doc.is_none() && !web && parents {
+                trees.extend(pick.parents(from, p)?);
+                continue;
+            }
             if doc.is_none() && !web {
                 hits.extend(sources(from, p)?);
                 continue;
@@ -1053,7 +1132,10 @@ impl Builder<'_> {
             if into && !n.inode.is_dir() {
                 to.push(name); // of a directory the contents are copied
             }
-            items.push((n, to));
+            items.push((n, to, pick.clone()));
+        }
+        for (n, name, p) in trees {
+            items.push((n, [&at[..], &[name]].concat(), p));
         }
         let mut made = None;
         if !files.is_empty() {
@@ -1333,4 +1415,120 @@ pub fn commit(d: &Daemon, req: &Req) -> io::Result<Resp> {
     }
     d.cevent(&c, "commit", json!({"imageID": rec_id(&rec)}));
     Ok(Json(201, json!({"Id": rec_id(&rec)})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What BuildKit of docker 29 copied for the same lines.
+    #[test]
+    fn copy_exclude_and_parents() {
+        let dir = std::env::temp_dir().join(format!("wl-pick-{}", std::process::id()));
+        let store = Store::new(&dir).unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        for f in "a/b/c/f.txt a/b/g.md a/h.md a/node/x/i.js d/k.md top.md".split(' ') {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(1);
+            h.set_mode(0o644);
+            b.append_data(&mut h, f, &b"x"[..]).unwrap();
+        }
+        let tar = dir.join("ctx.tar");
+        fs::write(&tar, b.into_inner().unwrap()).unwrap();
+        let u = Unpacked::new(&store, fs::File::open(&tar).unwrap()).unwrap();
+        let ctx = u.overlay();
+        let none = pack::open_layers(&store, &[]).unwrap();
+        // the names the line leaves, those of files and of empty directories
+        let copy = |not: &[&str], parents: bool, what: &str| -> Res<String> {
+            let mut p = Pick::default();
+            not.iter().try_for_each(|n| p.exclude(n))?;
+            let l = if parents {
+                p.parents(ctx, what)?
+            } else {
+                vec![(found(ctx, what).unwrap(), b"o".to_vec(), p)]
+            };
+            let keep: Vec<_> = (l.iter().map(|(_, _, p)| p))
+                .map(|p| move |at: &[Vec<u8>]| p.keeps(at))
+                .collect();
+            let items: Vec<_> = (l.iter().zip(&keep))
+                .map(|((n, to, _), k)| (ctx, n.clone(), vec![to.clone()], k as &pack::Keep))
+                .collect();
+            let layer = pack::copy_layer(&store, &none, &[], &items, Perm::default());
+            let ov = pack::open_layers(&store, &[layer.map_err(text)?]).map_err(text)?;
+            fn leaves(ov: &Overlay, n: &Node, at: &str, out: &mut Vec<String>) {
+                let mut l = ov.readdir(n).unwrap();
+                l.sort_by(|a, b| a.0.cmp(&b.0));
+                if l.is_empty() {
+                    out.push(format!("{at}/"));
+                }
+                for (name, c) in l {
+                    let at = format!("{at}/{}", String::from_utf8(name).unwrap());
+                    match c.inode.is_dir() {
+                        true => leaves(ov, &c, &at, out),
+                        false => out.push(at),
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            leaves(&ov, &ov.root().unwrap(), "", &mut out);
+            let short = |s: String| s.trim_start_matches("/o").trim_start_matches('/').into();
+            Ok(out
+                .into_iter()
+                .map(short)
+                .collect::<Vec<String>>()
+                .join(" "))
+        };
+        for (not, want) in [
+            (&["*.md"][..], "b/c/f.txt b/g.md node/x/i.js"),
+            (&["**/*.md"], "b/c/f.txt node/x/i.js"),
+            (&["**.md"], "b/c/f.txt node/x/i.js"),
+            (&["b"], "h.md node/x/i.js"),
+            (&["b/"], "h.md node/x/i.js"),
+            (&["a/../b"], "h.md node/x/i.js"),
+            (&["/b"], "b/c/f.txt b/g.md h.md node/x/i.js"),
+            (&["a/b"], "b/c/f.txt b/g.md h.md node/x/i.js"),
+            (&[""], "b/c/f.txt b/g.md h.md node/x/i.js"),
+            (&["b/c"], "b/g.md h.md node/x/i.js"),
+            (&["b/**"], "b/ h.md node/x/i.js"),
+            (&["**/x"], "b/c/f.txt b/g.md h.md node/"),
+            (&["**/f.txt"], "b/c/ b/g.md h.md node/x/i.js"),
+            (&["**/*.md", "!h.md"], "b/c/f.txt h.md node/x/i.js"),
+            (&["b", "!b/g.md"], "b/g.md h.md node/x/i.js"),
+            (&["**"], ""),
+        ] {
+            assert_eq!(copy(not, false, "a").unwrap(), want, "{not:?}");
+        }
+        assert_eq!(copy(&["*.md"], false, "top.md").unwrap(), "");
+        for (not, what, want) in [
+            (&[][..], "a/b/c/f.txt", "a/b/c/f.txt"),
+            (&[], "a/**/*.md", "a/b/g.md a/h.md"),
+            (&[], "**/*.md", "a/b/g.md a/h.md d/k.md top.md"),
+            (&[], "a/**/c", "a/b/c/f.txt"),
+            (&[], "a/*/c", "a/b/c/f.txt"),
+            (&[], "a/[bh]*", "a/b/c/f.txt a/b/g.md a/h.md"),
+            (&[], "a/./b/c", "b/c/f.txt"),
+            (&[], "a/b/./c/f.txt", "c/f.txt"),
+            (&[], "./a/h.md", "a/h.md"),
+            (&[], "/a/h.md", "a/h.md"),
+            (&[], "../a/h.md", "a/h.md"),
+            (&[], "nothere/*", ""),
+            (&["**/*.md"], "a", "a/b/c/f.txt a/node/x/i.js"),
+            (&["h.md", "a/b"], "a", "a/h.md a/node/x/i.js"),
+            (&["a/b/**"], "a/b", "a/b/"),
+            (&["c/f.txt"], "a/./b", "b/c/f.txt b/g.md"),
+            (&["b/c/f.txt"], "a/./b", "b/c/ b/g.md"),
+        ] {
+            assert_eq!(copy(not, true, what).unwrap(), want, "{not:?} {what}");
+        }
+        for (not, what) in [
+            (&[][..], "nothere"),
+            (&[], "."),
+            (&["top.md"], "top.md"),
+            (&["!"], "a"),
+            (&["["], "a"),
+        ] {
+            assert!(copy(not, true, what).is_err(), "{not:?} {what}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
 }

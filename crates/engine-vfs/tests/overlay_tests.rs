@@ -867,6 +867,11 @@ fn volumes_are_linux_filesystems() {
     assert_eq!(o.remove(&ro, b"file", false), Err(EROFS));
     assert_eq!(o.copy_up(&comps("empty/ro/file")).unwrap_err(), EROFS);
     assert_eq!(o.set_meta(&ro, |_| ()).unwrap_err(), EROFS);
+    let locked = ["empty", "empty/ro", "empty/ro/file", "data", "data/sub"];
+    assert_eq!(
+        locked.map(|p| o.read_only(&comps(p))),
+        [false, true, true, false, false]
+    );
     // mount points stay; nothing moves between filesystems
     assert_eq!(o.remove(&[], b"data", true), Err(EBUSY));
     assert_eq!(o.rename(&data, b"file", &[], b"file", false), Err(EXDEV));
@@ -924,7 +929,7 @@ fn layers_survive_tar_and_copy_merges_into_the_image() {
         &store,
         &empty,
         &[],
-        &[(u.overlay(), root, vec![])],
+        &[(u.overlay(), root, vec![], &|_| true)],
         Perm::default(),
     )
     .unwrap();
@@ -963,7 +968,7 @@ fn layers_survive_tar_and_copy_merges_into_the_image() {
         &store,
         &image,
         &[all("made/up")],
-        &[(&image, src, all("tmp"))],
+        &[(&image, src, all("tmp"), &|_| true)],
         perm,
     )
     .unwrap();
@@ -976,7 +981,13 @@ fn layers_survive_tar_and_copy_merges_into_the_image() {
     assert_eq!(get("tmp/a"), (0o640, 5, 6));
     assert_eq!(get("made/up"), (0o755, 5, 6));
     let n = image.walk(&all("usr/lib/a")).unwrap();
-    let e = copy_layer(&store, &image, &[], &[(&image, n, all("tmp"))], perm);
+    let e = copy_layer(
+        &store,
+        &image,
+        &[],
+        &[(&image, n, all("tmp"), &|_| true)],
+        perm,
+    );
     assert!(e.unwrap_err().to_string().contains("over directory"));
     // a name moved to another image leaves the old image reachable by its id
     let rec = |id: &str| serde_json::json!({"name": "x:1", "manifest_digest": id, "config": {"os": "linux", "architecture": "amd64"}, "layers": [base]});

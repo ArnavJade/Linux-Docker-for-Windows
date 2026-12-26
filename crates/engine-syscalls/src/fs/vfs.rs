@@ -98,6 +98,8 @@ pub enum FileKind {
     Packet(Box<crate::packet::Packet>),
     /// POSIX message queue (mqueue.rs).
     Mq(crate::mqueue::Mq),
+    /// io_uring (uring.rs).
+    Uring(crate::uring::Uring),
     /// One end of a software pseudo-terminal (pty.rs).
     Pty(crate::pty::Pty),
 }
@@ -234,7 +236,7 @@ impl OpenFile {
         matches!(self.acc(), O_WRONLY | O_RDWR) && !self.is_path()
     }
     pub fn nonblock(&self) -> bool {
-        self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0
+        self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0 || crate::uring::at_once()
     }
 
     /// Positional read (`off` = None uses and advances the file position).
@@ -382,7 +384,9 @@ impl OpenFile {
                 buf[..n].copy_from_slice(&left[..n]);
                 n
             }
-            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) => return Err(EINVAL),
+            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) | FileKind::Uring(_) => {
+                return Err(EINVAL);
+            }
             FileKind::Dir { .. } => return Err(EISDIR),
         };
         if let (None, Some(p)) = (off, pos.as_deref_mut()) {
@@ -507,6 +511,7 @@ impl OpenFile {
             | FileKind::PidFd(_)
             | FileKind::Inotify(_)
             | FileKind::Mq(_)
+            | FileKind::Uring(_)
             | FileKind::SignalFd(_) => return Err(EINVAL),
             FileKind::Dev(Dev::Full) => return Err(ENOSPC),
             FileKind::Dev(_) => buf.len(),
@@ -1349,6 +1354,10 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     if !t.comm.is_empty() {
                         me.comm = t.comm.clone();
                     }
+                    // a thread's ids and capabilities are its own
+                    if let Some(p) = crate::inotify::process() {
+                        me.cred = Some(p.cred.of(t.tid));
+                    }
                 }
                 me
             };
@@ -1404,6 +1413,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                         ("comm", 8),
                         ("maps", 8),
                         ("smaps", 8),
+                        ("smaps_rollup", 8),
                         ("stat", 8),
                         ("status", 8),
                         ("mounts", 8),
@@ -1462,6 +1472,9 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 [b"self", b"limits"] => VNode::File(crate::rlimit::proc_limits().into_bytes()),
                 [b"self", b"maps"] => VNode::File(crate::memory::maps(&pi.mem, false).into_bytes()),
                 [b"self", b"smaps"] => VNode::File(crate::memory::maps(&pi.mem, true).into_bytes()),
+                [b"self", b"smaps_rollup"] => {
+                    VNode::File(crate::memory::smaps_rollup(&pi.mem).into_bytes())
+                }
                 [b"self", b"map_files"] => VNode::Dir(
                     crate::memory::map_files(&pi.mem)
                         .into_iter()
@@ -1528,31 +1541,7 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                 }
                 [b"filesystems"] => VNode::File(b"nodev\tproc\nnodev\ttmpfs\n\toverlay\n".to_vec()),
                 [b"stat"] => VNode::File(crate::procfs::stat()),
-                [b"self", b"net"] => dir(&[
-                    ("dev", 8),
-                    ("route", 8),
-                    ("if_inet6", 8),
-                    ("igmp", 8),
-                    ("igmp6", 8),
-                    ("tcp", 8),
-                    ("tcp6", 8),
-                    ("udp", 8),
-                    ("udp6", 8),
-                    ("unix", 8),
-                    ("arp", 8),
-                    ("netstat", 8),
-                    ("psched", 8),
-                    ("snmp", 8),
-                    ("snmp6", 8),
-                    ("sockstat", 8),
-                    ("sockstat6", 8),
-                ]),
-                [b"self", b"net", b"dev"] => VNode::File(crate::netlink::proc_net_dev()),
-                [b"self", b"net", b"route"] => VNode::File(crate::netlink::proc_net_route()),
-                [b"self", b"net", b"if_inet6"] => VNode::File(crate::netlink::proc_net_if_inet6()),
-                [b"self", b"net", b"igmp"] => VNode::File(crate::netlink::proc_net_igmp()),
-                [b"self", b"net", b"igmp6"] => VNode::File(crate::netlink::proc_net_igmp6()),
-                [b"self", b"net", t] => VNode::File(crate::procfs::net(t).ok_or(ENOENT)?),
+                [b"self", b"net", rest @ ..] => net_node(rest).ok_or(ENOENT)?,
                 [b"self", tail @ ..] => {
                     crate::procself::node(tail, &pi.me, &pi.hostname).ok_or(ENOENT)?
                 }
@@ -1660,6 +1649,38 @@ fn mount_fields(m: &engine_vfs::overlay::Mounted) -> (String, String, &'static s
     }
 }
 
+/// /proc/<pid>/net: the processes of a container have one network.
+fn net_node(rest: &[&[u8]]) -> Option<VNode> {
+    Some(match rest {
+        [] => dir(&[
+            ("dev", 8),
+            ("route", 8),
+            ("if_inet6", 8),
+            ("igmp", 8),
+            ("igmp6", 8),
+            ("tcp", 8),
+            ("tcp6", 8),
+            ("udp", 8),
+            ("udp6", 8),
+            ("unix", 8),
+            ("arp", 8),
+            ("netstat", 8),
+            ("psched", 8),
+            ("snmp", 8),
+            ("snmp6", 8),
+            ("sockstat", 8),
+            ("sockstat6", 8),
+        ]),
+        [b"dev"] => VNode::File(crate::netlink::proc_net_dev()),
+        [b"route"] => VNode::File(crate::netlink::proc_net_route()),
+        [b"if_inet6"] => VNode::File(crate::netlink::proc_net_if_inet6()),
+        [b"igmp"] => VNode::File(crate::netlink::proc_net_igmp()),
+        [b"igmp6"] => VNode::File(crate::netlink::proc_net_igmp6()),
+        [t] => VNode::File(crate::procfs::net(t)?),
+        _ => return None,
+    })
+}
+
 /// /proc/<pid> of another process of the container (proctab.rs).
 /// shortcut: the reader's mount table; and fd/N can be read, not opened.
 fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
@@ -1710,6 +1731,7 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
                 ("limits", 8),
                 ("mounts", 8),
                 ("mountinfo", 8),
+                ("net", 4),
                 ("task", 4),
             ][..],
             &ASKED,
@@ -1728,6 +1750,8 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
             _ if i.zombie() => return Err(ENOENT),
             _ => crate::procask::ask(&pi.hostname, pid, tail)?,
         },
+        [b"net", ..] if i.zombie() => return Err(ENOENT),
+        [b"net", rest @ ..] => net_node(rest).ok_or(ENOENT)?,
         [b"exe"] => link(|f| f.exe)?,
         [b"cwd"] => link(|f| f.cwd)?,
         [b"root"] => link(|f| f.root)?,
@@ -1744,24 +1768,7 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
         [b"mountinfo"] => VNode::File(mountinfo(&pi.mounts).into_bytes()),
         [b"stat"] => VNode::File(crate::proctab::stat_line(&i, 0).into_bytes()),
         [b"statm"] => VNode::File(crate::proctab::statm(&i, 0).into_bytes()),
-        [b"status"] => {
-            // shortcut: the container's set for another root process, none otherwise
-            let mut i = i.clone();
-            if let Some(me) = &pi.me.cred {
-                let mut caps = crate::Caps::of(me.caps.container);
-                if i.uid != 0 {
-                    (caps.eff, caps.perm) = (0, 0);
-                }
-                let (uid, gid, caps) = ([i.uid; 3], [i.gid; 3], caps);
-                i.cred = Some(crate::Cred {
-                    uid,
-                    gid,
-                    caps,
-                    ..Default::default()
-                });
-            }
-            VNode::File(crate::proctab::status(&i, 0, 0).into_bytes())
-        }
+        [b"status"] => VNode::File(crate::proctab::status(&i.whole(), 0, 0).into_bytes()),
         [b"comm"] => VNode::File([&i.comm[..], b"\n"].concat()),
         [b"cmdline"] => strings(i.cmdline.clone()),
         [b"cgroup"] => VNode::File(b"0::/\n".to_vec()),
@@ -1770,11 +1777,12 @@ fn other_process(pid: u32, tail: &[&[u8]], pi: &ProcInfo) -> R<VNode> {
 }
 
 /// Files of /proc/<pid> that only the process itself knows (procask.rs).
-const ASKED: [(&str, u8); 5] = [
+const ASKED: [(&str, u8); 6] = [
     ("fd", 4),
     ("fdinfo", 4),
     ("maps", 8),
     ("smaps", 8),
+    ("smaps_rollup", 8),
     ("auxv", 8),
 ];
 

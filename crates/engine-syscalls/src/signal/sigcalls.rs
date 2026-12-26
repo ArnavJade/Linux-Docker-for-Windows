@@ -54,6 +54,7 @@ pub(crate) fn sys_rt_sigaction(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
         let old = s.actions[sig];
         if let Some(n) = new {
             s.actions[sig] = n;
+            crate::proctab::handles(&s);
         }
         old
     };
@@ -142,7 +143,8 @@ pub(crate) fn sys_rt_sigsuspend(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
 }
 
 pub(crate) fn sys_sigaltstack(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<Flow> {
-    crate::signal::sigaltstack(p, a[0], a[1], ctx.regs.rsp)?;
+    let sp = ctx.a64.as_ref().map_or(ctx.regs.rsp, |a| a.regs.sp());
+    crate::signal::sigaltstack(p, a[0], a[1], sp)?;
     ok(0)
 }
 

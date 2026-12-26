@@ -67,6 +67,9 @@ const TIOCGLCKTRMIOS: u64 = 0x5456;
 const TIOCSLCKTRMIOS: u64 = 0x5457;
 const EPERM: i32 = 1;
 const EFAULT: i32 = 14;
+const ENOTTY: i32 = 25;
+const TIOCNOTTY: u64 = 0x5422;
+const TIOCGSID: u64 = 0x5429;
 
 static WINCH: AtomicI32 = AtomicI32::new(0);
 extern "C" fn on_winch(_: i32) {
@@ -321,8 +324,97 @@ fn job_control() {
     unsafe { close(m) };
 }
 
+/// TIOCNOTTY: only the session's leader gives up its terminal, with SIGHUP and then SIGCONT to
+/// the foreground group; and who may ask for the session.
+fn given_up() {
+    static GOT: AtomicI32 = AtomicI32::new(0);
+    extern "C" fn on(sig: i32) {
+        GOT.store(GOT.load(SeqCst) * 100 + sig, SeqCst);
+    }
+    let (m, name) = new_pty();
+    let none = std::ptr::null_mut::<i32>();
+    let mut sid = 0i32;
+    // SAFETY: plain libc call.
+    unsafe { unlockpt(m) };
+    assert_eq!(ctl(m, TIOCGSID, &mut sid), -ENOTTY);
+    let leader = spawn(|| {
+        for sig in [1, 18] {
+            let a = SigAction {
+                handler: on as extern "C" fn(i32) as usize,
+                mask: [!0; 16],
+                flags: 0x1000_0000, // SA_RESTART
+                restorer: 0,
+            };
+            // SAFETY: a valid struct.
+            unsafe { sigaction(sig, &a, std::ptr::null_mut()) };
+        }
+        // SAFETY: plain libc calls in the forked child.
+        unsafe {
+            setsid();
+            let c = open_path(&name, O_RDWR);
+            let me = getpid();
+            let mut sid = 0i32;
+            if (ctl(c, TIOCGSID, &mut sid), sid) != (0, me) {
+                return 1;
+            }
+            if ctl(m, TIOCNOTTY, none) != -ENOTTY {
+                return 2;
+            }
+            // a daemon that was not started as a leader: its session keeps the terminal
+            if wait(spawn(|| -ctl(c, TIOCNOTTY, none))) != 0 {
+                return 3;
+            }
+            usleep(50_000);
+            if tcgetpgrp(c) != me || GOT.load(SeqCst) != 0 {
+                return 4;
+            }
+            // another session has nothing to do with it
+            let stranger = || {
+                setsid();
+                let mut sid = 0i32;
+                let asked = [ctl(c, TIOCGSID, &mut sid), ctl(c, TIOCNOTTY, none)];
+                (asked != [-ENOTTY; 2]) as i32
+            };
+            if wait(spawn(stranger)) != 0 {
+                return 5;
+            }
+            // two in the foreground, one of them the leader, and one beside it
+            let count = |want: i32| {
+                for _ in 0..200 {
+                    if GOT.load(SeqCst) == want && want != 0 {
+                        return 0;
+                    }
+                    usleep(10_000);
+                }
+                (GOT.load(SeqCst) != want) as i32
+            };
+            let front = spawn(|| count(118));
+            let beside = spawn(|| {
+                setpgid(0, 0);
+                count(0)
+            });
+            setpgid(beside, beside);
+            if ctl(c, TIOCNOTTY, none) != 0 {
+                return 6;
+            }
+            if wait(front) != 0 || wait(beside) != 0 || count(118) != 0 {
+                return 7;
+            }
+            if ctl(c, TIOCGSID, &mut sid) != -ENOTTY || open_path("/dev/tty", O_RDWR) >= 0 {
+                return 8;
+            }
+            0
+        }
+    });
+    let st = wait(leader);
+    assert_eq!(st, 0, "TIOCNOTTY: exit status {st:#x}");
+    // SAFETY: closing our fd.
+    unsafe { close(m) };
+}
+
 fn main() {
     handed_over();
+    given_up();
     let (mut m, name) = new_pty();
     let n: u32 = name.strip_prefix("/dev/pts/").unwrap().parse().unwrap();
     // locked until unlockpt

@@ -175,8 +175,7 @@ impl Process {
                 }
                 if matches!(node, VNode::File(_)) && flags & O_PATH == 0 {
                     let write = flags & (O_ACCMODE | O_TRUNC) != 0;
-                    // Docker mounts them read-only
-                    if write && (path.starts_with(b"/sys/") || path.starts_with(b"/proc/sys/")) {
+                    if write && crate::stat::read_only_path(&path) {
                         return Err(EROFS);
                     }
                     let s = virt_stat(&path, &node);

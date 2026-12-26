@@ -17,6 +17,8 @@ pub mod cgroup;
 mod clock;
 #[path = "process/clone.rs"]
 mod clone;
+#[path = "net/cork.rs"]
+mod cork;
 #[path = "process/cred.rs"]
 mod cred;
 #[path = "net/dest.rs"]
@@ -108,6 +110,8 @@ pub mod ptrace;
 pub mod pty;
 #[path = "fs/relay.rs"]
 pub mod relay;
+#[path = "net/rest.rs"]
+mod rest;
 #[path = "ipc/ring.rs"]
 pub mod ring;
 #[path = "process/rlimit.rs"]
@@ -165,6 +169,8 @@ pub mod tty;
 mod udp;
 #[path = "net/unix.rs"]
 pub mod unix;
+#[path = "fs/uring.rs"]
+pub mod uring;
 #[path = "fs/vfs.rs"]
 pub mod vfs;
 #[path = "process/wait.rs"]
@@ -195,6 +201,19 @@ pub type R<T> = Result<T, i32>;
 
 pub struct Signals {
     pub actions: [KSigaction; 65],
+}
+
+impl Signals {
+    /// SigIgn and SigCgt of /proc/PID/status: bit N-1 for signal N.
+    pub fn shown(&self) -> [u64; 2] {
+        let mut sets = [0; 2];
+        for (n, a) in self.actions.iter().enumerate().skip(1) {
+            if a.handler != 0 {
+                sets[(a.handler > 1) as usize] |= 1 << (n - 1);
+            }
+        }
+        sets
+    }
 }
 
 pub struct Process {

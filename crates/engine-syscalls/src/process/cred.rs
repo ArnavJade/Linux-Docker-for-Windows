@@ -77,9 +77,13 @@ impl Creds {
     }
 
     pub fn leader(&self) -> Cred {
+        self.of(self.leader.load(Relaxed))
+    }
+
+    /// The credentials of thread `tid`.
+    pub fn of(&self, tid: u32) -> Cred {
         let s = self.s.lock().unwrap();
-        let t = self.leader.load(Relaxed);
-        s.own.get(&t).unwrap_or(&s.all).clone()
+        s.own.get(&tid).unwrap_or(&s.all).clone()
     }
 
     pub fn set_leader(&self, tid: u32) {
@@ -192,6 +196,15 @@ pub(crate) fn sys_getresuid(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
     ok(0)
 }
 
+/// setfsuid (122), setfsgid (123)
+pub(crate) fn sys_setfsuid(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    let old = p.cred.lock().unwrap().set_fs(nr == 123, a[0] as u32);
+    if old != a[0] as u32 {
+        crate::proctab::creds(p);
+    }
+    ok(old)
+}
+
 pub(crate) fn sys_setgroups(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
     let m = &p.mem;
     let mut c = p.cred.lock().unwrap();
@@ -204,6 +217,8 @@ pub(crate) fn sys_setgroups(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
     c.groups = (0..a[0])
         .map(|i| read_val::<u32>(m, a[1] + i * 4))
         .collect::<R<_>>()?;
+    drop(c);
+    crate::proctab::creds(p);
     ok(0)
 }
 
@@ -255,8 +270,10 @@ pub(crate) fn sys_capget(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
     }
     let mut c = p.cred.lock().unwrap();
     if nr == 125 {
-        // shortcut: another pid reports our own sets, until caps live in the proctab.
-        let k = c.caps;
+        let k = match me {
+            true => c.caps,
+            false => crate::proctab::cred_of(pid as u32).ok_or(ESRCH)?.caps,
+        };
         for i in 0..n {
             let w = |v: u64| (v >> (32 * i)) as u32;
             write_val(m, a[1] + 12 * i, &[w(k.eff), w(k.perm), w(k.inh)])?;
@@ -282,6 +299,8 @@ pub(crate) fn sys_capget(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
     }
     (k.eff, k.perm, k.inh) = (eff, perm, inh);
     k.amb &= perm & inh;
+    drop(c);
+    crate::proctab::creds(p);
     ok(0)
 }
 

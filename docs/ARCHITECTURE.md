@@ -34,8 +34,8 @@ engine-syscalls  src/      lib (Process, thread-locals), sys (one `match` for al
                            file of their area), waiter (all sleeping, AFD, WaitSet), guest (guest memory), strace, arm64
                  fs/       vfs (fds, /dev), paths (arguments to files), open, files (read, write, sync), dirs, names, stat, attr,
                            fcntl, locks, ioctl, poll, events (epoll), eventfd, inotify, splice, truncate, fpos, perm, xattr,
-                           memfd, moves, aio, pty, tty (console), relay (-t without console), setup, lookup
-                 net/      mod (sockets), tcp, udp, unix, icmp (ping), sockopt, bridge, ports, dest, netlink, errqueue (IP_RECVERR), packet + bpf + tap (AF_PACKET; frames rebuilt from
+                           memfd, moves, aio, uring, pty, tty (console), relay (-t without console), setup, lookup
+                 net/      mod (sockets), tcp, udp, unix + rest (of a message, for all holders), icmp (ping), sockopt, bridge, ports, dest, netlink, errqueue (IP_RECVERR), packet + bpf + tap (AF_PACKET; frames rebuilt from
                            socket calls), shutdown
                  process/  run (threads, guest loop), exec, exit, clone, fork, wait, caps, cred, session, proctab, pidfd, ptrace,
                            procctl (prctl), seccomp, seccomp_profile, rlimit, rusage, sched, window, postmortem

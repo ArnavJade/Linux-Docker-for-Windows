@@ -1,0 +1,274 @@
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -441,6 +441,8 @@
+     struct syscall_frame *syscall_frame; /* 0328 syscall frame pointer */
+     SYSTEM_SERVICE_TABLE *syscall_table; /* 0330 syscall table */
+     DWORD                 fs;            /* 0338 WOW TEB selector */
++    ULONG_PTR             user_fs;       /* 0340 the program's fs base during a syscall */
++    ULONG_PTR             signal_fs;     /* 0348 the same during a signal */
+ };
+ 
+ C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
+@@ -819,10 +821,14 @@
+ static inline ucontext_t *init_handler( void *sigcontext )
+ {
+ #ifdef __linux__
+-    if (fs32_sel)
+     {
+         struct ntdll_thread_data *thread_data = (struct ntdll_thread_data *)&get_current_teb()->GdiTebBatch;
+-        arch_prctl( ARCH_SET_FS, ((struct amd64_thread_data *)thread_data->cpu_data)->pthread_teb );
++        struct amd64_thread_data *amd64 = (struct amd64_thread_data *)thread_data->cpu_data;
++        ULONG_PTR fs, off = RSP_sig((ucontext_t *)sigcontext) - (ULONG_PTR)get_current_teb();
++        /* NtCurrentTeb() needs our fs base: nothing may call it before (it is "pure", hence the clobber) */
++        __asm__ volatile( "rdfsbase %0" : "=r" (fs) );
++        if (off < teb_size || off >= teb_size + signal_stack_size) amd64->signal_fs = fs;
++        __asm__ volatile( "wrfsbase %0" :: "r" (amd64->pthread_teb) : "memory" );
+     }
+ #endif
+     return sigcontext;
+@@ -835,8 +841,8 @@
+ static inline void leave_handler( ucontext_t *sigcontext )
+ {
+ #ifdef __linux__
+-    if (fs32_sel && !is_inside_signal_stack( (void *)RSP_sig(sigcontext )) && !is_inside_syscall(sigcontext))
+-        __asm__ volatile( "movw %0,%%fs" :: "r" (fs32_sel) );
++    if (!is_inside_signal_stack( (void *)RSP_sig(sigcontext )))
++        __asm__ volatile( "wrfsbase %0" :: "r" (amd64_thread_data()->signal_fs)  : "memory" );
+ #endif
+ #ifdef DS_sig
+     DS_sig(sigcontext) = ds64_sel;
+@@ -1601,7 +1607,8 @@
+ #ifdef __linux__
+                    "testl $12,%r14d\n\t"       /* SYSCALL_HAVE_PTHREAD_TEB | SYSCALL_HAVE_WRFSGSBASE */
+                    "jz 1f\n\t"
+-                   "movw 0x338(%r8),%fs\n"     /* amd64_thread_data()->fs */
++                   "movq 0x340(%r8),%rax\n\t"
++                   "wrfsbase %rax\n"
+                    "1:\n\t"
+ #endif
+                    "jmpq *%rcx" )              /* func */
+@@ -2399,6 +2406,7 @@
+     if (xstate_compaction_enabled) syscall_flags |= SYSCALL_HAVE_XSAVEC;
+ 
+ #ifdef __linux__
++    syscall_flags |= SYSCALL_HAVE_PTHREAD_TEB | SYSCALL_HAVE_WRFSGSBASE;
+     if (wow_teb)
+     {
+         int sel;
+@@ -2483,6 +2491,7 @@
+ #if defined __linux__
+     arch_prctl( ARCH_SET_GS, teb );
+     arch_prctl( ARCH_GET_FS, &thread_data->pthread_teb );
++    thread_data->user_fs = (ULONG_PTR)thread_data->pthread_teb;
+     if (fs32_sel) alloc_fs_sel( fs32_sel >> 3, get_wow_teb( teb ));
+ #elif defined (__FreeBSD__) || defined (__FreeBSD_kernel__)
+     amd64_set_gsbase( teb );
+@@ -2685,6 +2694,8 @@
+ #ifdef __linux__
+                    "testl $12,%r14d\n\t"           /* SYSCALL_HAVE_PTHREAD_TEB | SYSCALL_HAVE_WRFSGSBASE */
+                    "jz 2f\n\t"
++                   "rdfsbase %rsi\n\t"
++                   "movq %rsi,%gs:0x340\n\t"
+                    "movq %gs:0x320,%rsi\n\t"       /* amd64_thread_data()->pthread_teb */
+                    "testl $8,%r14d\n\t"            /* SYSCALL_HAVE_WRFSGSBASE */
+                    "jz 1f\n\t"
+@@ -2771,7 +2782,8 @@
+ #ifdef __linux__
+                    "testl $12,%r14d\n\t"           /* SYSCALL_HAVE_PTHREAD_TEB | SYSCALL_HAVE_WRFSGSBASE */
+                    "jz 1f\n\t"
+-                   "movw %gs:0x338,%fs\n"          /* amd64_thread_data()->fs */
++                   "movq %gs:0x340,%r14\n\t"
++                   "wrfsbase %r14\n"
+                    "1:\n\t"
+ #endif
+                    "movq 0x60(%rcx),%r14\n\t"
+@@ -2892,6 +2904,8 @@
+ #ifdef __linux__
+                    "testl $12,%r14d\n\t"           /* SYSCALL_HAVE_PTHREAD_TEB | SYSCALL_HAVE_WRFSGSBASE */
+                    "jz 2f\n\t"
++                   "rdfsbase %rsi\n\t"
++                   "movq %rsi,%gs:0x340\n\t"
+                    "movq %gs:0x320,%rsi\n\t"       /* amd64_thread_data()->pthread_teb */
+                    "testl $8,%r14d\n\t"            /* SYSCALL_HAVE_WRFSGSBASE */
+                    "jz 1f\n\t"
+@@ -2923,7 +2937,8 @@
+ #ifdef __linux__
+                    "testl $12,%r14d\n\t"           /* SYSCALL_HAVE_PTHREAD_TEB | SYSCALL_HAVE_WRFSGSBASE */
+                    "jz 1f\n\t"
+-                   "movw %gs:0x338,%fs\n"          /* amd64_thread_data()->fs */
++                   "movq %gs:0x340,%r14\n\t"
++                   "wrfsbase %r14\n"
+                    "1:\n\t"
+ #endif
+                    "movq 0x60(%rcx),%r14\n\t"
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -200,6 +200,7 @@
+ static const size_t pages_vprot_mask = (1 << 20) - 1;
+ static size_t pages_vprot_size;
+ static BYTE **pages_vprot;
++static BYTE *no_vprot;  /* what all directories without a protection share: a reservation of terabytes costs nothing */
+ #else  /* on 32-bit we use a simple array with one byte per page */
+ static BYTE *pages_vprot;
+ #endif
+@@ -929,7 +930,15 @@
+     for (; curr_idx < end_idx; curr_idx += sizeof(UINT_PTR), vprot_ptr += sizeof(UINT_PTR))
+     {
+ #ifdef _WIN64
+-        if (!(curr_idx & pages_vprot_mask)) vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift];
++        if (!(curr_idx & pages_vprot_mask))
++        {
++            vprot_ptr = pages_vprot[curr_idx >> pages_vprot_shift];
++            if (vprot_ptr == no_vprot && !(*vprot & mask))
++            {
++                curr_idx += pages_vprot_mask + 1 - sizeof(UINT_PTR);
++                continue;
++            }
++        }
+ #endif
+         if ((vprot_word ^ *(UINT_PTR *)vprot_ptr) & mask_word)
+         {
+@@ -941,6 +950,29 @@
+     return size;
+ }
+ 
++#ifdef _WIN64
++/***********************************************************************
++ *           own_vprot
++ *
++ * The directory for writing.
++ */
++static BYTE *own_vprot( size_t dir )
++{
++    if (pages_vprot[dir] == no_vprot)
++    {
++        void *ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ | PROT_WRITE );
++        if (ptr == MAP_FAILED)
++        {
++            ERR( "anon mmap error %s for vprot table\n", strerror(errno) );
++            abort_process( 1 );
++        }
++        pages_vprot[dir] = ptr;
++    }
++    return pages_vprot[dir];
++}
++#endif
++
++
+ /***********************************************************************
+  *           set_page_vprot
+  *
+@@ -955,10 +987,12 @@
+     while (idx >> pages_vprot_shift != end >> pages_vprot_shift)
+     {
+         size_t dir_size = pages_vprot_mask + 1 - (idx & pages_vprot_mask);
+-        memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, dir_size );
++        if (vprot || pages_vprot[idx >> pages_vprot_shift] != no_vprot)
++            memset( own_vprot( idx >> pages_vprot_shift ) + (idx & pages_vprot_mask), vprot, dir_size );
+         idx += dir_size;
+     }
+-    memset( pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask), vprot, end - idx );
++    if (idx < end && (vprot || pages_vprot[idx >> pages_vprot_shift] != no_vprot))
++        memset( own_vprot( idx >> pages_vprot_shift ) + (idx & pages_vprot_mask), vprot, end - idx );
+ #else
+     memset( pages_vprot + idx, vprot, end - idx );
+ #endif
+@@ -978,7 +1012,13 @@
+ #ifdef _WIN64
+     for ( ; idx < end; idx++)
+     {
+-        BYTE *ptr = pages_vprot[idx >> pages_vprot_shift] + (idx & pages_vprot_mask);
++        BYTE *ptr;
++        if (!set && pages_vprot[idx >> pages_vprot_shift] == no_vprot)
++        {
++            idx |= pages_vprot_mask;
++            continue;
++        }
++        ptr = own_vprot( idx >> pages_vprot_shift ) + (idx & pages_vprot_mask);
+         *ptr = (*ptr & ~clear) | set;
+     }
+ #else
+@@ -998,18 +1038,17 @@
+     size_t idx = (size_t)addr >> page_shift;
+     size_t end = ((size_t)addr + size + page_mask) >> page_shift;
+     size_t i;
+-    void *ptr;
+ 
+     assert( end <= pages_vprot_size << pages_vprot_shift );
++    if (!no_vprot)
++    {
++        void *ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ );
++        if (ptr == MAP_FAILED) return FALSE;
++        no_vprot = ptr;
++    }
+     for (i = idx >> pages_vprot_shift; i < (end + pages_vprot_mask) >> pages_vprot_shift; i++)
+     {
+-        if (pages_vprot[i]) continue;
+-        if ((ptr = anon_mmap_alloc( pages_vprot_mask + 1, PROT_READ | PROT_WRITE )) == MAP_FAILED)
+-        {
+-            ERR( "anon mmap error %s for vprot table, size %08lx\n", strerror(errno), pages_vprot_mask + 1 );
+-            return FALSE;
+-        }
+-        pages_vprot[i] = ptr;
++        if (!pages_vprot[i]) pages_vprot[i] = no_vprot;
+     }
+ #endif
+     return TRUE;
+@@ -4023,7 +4062,7 @@
+  */
+ void *virtual_setup_exception( void *stack_ptr, size_t size, EXCEPTION_RECORD *rec )
+ {
+-    char *stack = stack_ptr;
++    char *page, *stack = stack_ptr;
+     struct thread_stack_info stack_info;
+ 
+     if (!is_inside_thread_stack( stack, &stack_info ))
+@@ -4036,6 +4075,12 @@
+         WARN( "exception outside of stack limits addr %p stack %p (%p-%p-%p)\n",
+               rec->ExceptionAddress, stack, NtCurrentTeb()->DeallocationStack,
+               NtCurrentTeb()->Tib.StackLimit, NtCurrentTeb()->Tib.StackBase );
++        /* no room for the record: Windows ends the process with the code of the exception */
++        mutex_lock( &virtual_mutex );
++        for (page = ROUND_ADDR( stack - size, page_mask ); page < stack; page += page_size)
++            if (!(get_unix_prot( get_page_vprot( page )) & PROT_WRITE)) break;
++        mutex_unlock( &virtual_mutex );
++        if (page < stack) NtTerminateProcess( GetCurrentProcess(), rec->ExceptionCode );
+         return stack - size;
+     }
+ 
+@@ -5535,6 +5580,8 @@
+     }
+ #endif
+ 
++    if (alloc_type & MEM_REPLACE_PLACEHOLDER) mask = page_mask;  /* a placeholder is at any page, and so is its view */
++
+     if ((offset.u.LowPart & mask) || (*addr_ptr && ((UINT_PTR)*addr_ptr & mask)))
+         return STATUS_MAPPED_ALIGNMENT;
+ 
+--- a/dlls/nsiproxy.sys/ip.c
++++ b/dlls/nsiproxy.sys/ip.c
+@@ -1578,7 +1578,11 @@
+         UINT rtf_flags;
+         FILE *fp;
+ 
+-        if (!(fp = fopen( "/proc/net/ipv6_route", "r" ))) return STATUS_NOT_SUPPORTED;
++        if (!(fp = fopen( "/proc/net/ipv6_route", "r" )))
++        {
++            *count = 0; /* a kernel without IPv6; else GetAdaptersAddresses() fails */
++            return STATUS_SUCCESS;
++        }
+ 
+         while ((ptr = fgets( buf, sizeof(buf), fp )))
+         {
+--- a/server/timer.c
++++ b/server/timer.c
+@@ -180,8 +180,8 @@
+     if (timer->manual)
+     {
+         period = 0;  /* period doesn't make any sense for a manual timer */
+-        timer->signaled = 0;
+     }
++    timer->signaled = 0;  /* "the state of the timer is nonsignaled", for each kind */
+     timer->when     = (expire <= 0) ? expire - monotonic_time : max( expire, current_time );
+     timer->period   = period;
+     timer->callback = callback;

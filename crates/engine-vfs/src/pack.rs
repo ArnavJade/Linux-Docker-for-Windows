@@ -423,25 +423,59 @@ impl Drop for Unpacked {
     }
 }
 
+/// Which entries below a source belong to it, by their path from there.
+pub type Keep<'a> = dyn Fn(&[Vec<u8>]) -> bool + 'a;
+
+/// Whether `keep` wants the source `n` or something below it.
+pub fn wanted(ov: &Overlay, n: &Node, keep: &Keep) -> io::Result<bool> {
+    any(ov, n, &vec![], keep)
+}
+
+fn any(ov: &Overlay, n: &Node, at: &Comps, keep: &Keep) -> io::Result<bool> {
+    if keep(at) || !n.inode.is_dir() {
+        return Ok(keep(at));
+    }
+    for (name, c) in ov.readdir(n).map_err(errno)? {
+        if any(ov, &c, &[&at[..], &[name]].concat(), keep)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The entries of the directory `n`, which is at `at` of the source, that belong to it:
+/// also a directory that `keep` refuses, if it wants something below it.
+fn kept(ov: &Overlay, n: &Node, at: &Comps, keep: &Keep) -> io::Result<Vec<(Comps, Node)>> {
+    let mut l = Vec::new();
+    for (name, c) in ov.readdir(n).map_err(errno)? {
+        let at = [&at[..], &[name]].concat();
+        if any(ov, &c, &at, keep)? {
+            l.push((at, c));
+        }
+    }
+    Ok(l)
+}
+
 /// Hash of a file tree as `COPY` sees it: names, types, modes and contents, no times.
-pub fn tree_hash(ov: &Overlay, n: &Node) -> io::Result<String> {
-    fn add(ov: &Overlay, n: &Node, h: &mut Hasher) -> io::Result<()> {
+pub fn tree_hash(ov: &Overlay, n: &Node, keep: &Keep) -> io::Result<String> {
+    fn add(ov: &Overlay, n: &Node, at: &Comps, keep: &Keep, h: &mut Hasher) -> io::Result<()> {
         let i = &n.inode;
         h.update(format!("{:o} {:?} {}\0", i.mode, i.data, i.rdev));
         if i.is_dir() {
-            let mut l = ov.readdir(n).map_err(errno)?;
+            let mut l = kept(ov, n, at, keep)?;
             l.sort_by(|a, b| a.0.cmp(&b.0));
-            for (name, c) in l {
+            for (at, c) in l {
+                let name = &at[at.len() - 1];
                 h.update((name.len() as u64).to_le_bytes());
-                h.update(&name);
-                add(ov, &c, h)?;
+                h.update(name);
+                add(ov, &c, &at, keep, h)?;
             }
             h.update(b"end\0");
         }
         Ok(())
     }
     let mut h = Hasher::new();
-    add(ov, n, &mut h)?;
+    add(ov, n, &vec![], keep, &mut h)?;
     Ok(hex(&h.finalize()))
 }
 
@@ -504,8 +538,14 @@ impl Copier<'_> {
         }
     }
 
-    /// Copies `n` to `to`; a directory's contents are merged into a directory there.
-    fn copy(&self, w: &mut Writer, src: &Overlay, n: &Node, to: &Comps) -> io::Result<()> {
+    /// Copies `n`, which is at `at` of the source, to `to`; a directory's contents are merged into a directory there.
+    fn copy(
+        &self,
+        w: &mut Writer,
+        (src, n, at): (&Overlay, &Node, &Comps),
+        to: &Comps,
+        keep: &Keep,
+    ) -> io::Result<()> {
         let old = self.existing(to)?;
         if n.inode.is_dir() {
             if old.as_ref().is_some_and(|o| !o.is_dir()) {
@@ -515,10 +555,9 @@ impl Copier<'_> {
             if old.is_none() {
                 w.put_inode(ino, &self.owned(&n.inode))?;
             }
-            for (name, c) in src.readdir(n).map_err(errno)? {
-                let mut to = to.clone();
-                to.push(name);
-                self.copy(w, src, &c, &to)?;
+            for (at, c) in kept(src, n, at, keep)? {
+                let to = [&to[..], &at[at.len() - 1..]].concat();
+                self.copy(w, (src, &c, &at), &to, keep)?;
             }
             return Ok(());
         }
@@ -563,13 +602,13 @@ fn not_dir(p: &[Vec<u8>]) -> io::Error {
 }
 
 /// A layer for the image `target` with the directories `dirs` and copies of `items`:
-/// (tree the source is in, source, where to). Paths must be free of symlinks. Sources
+/// (tree the source is in, source, where to, what of it). Paths must be free of symlinks. Sources
 /// come from image layers or `Unpacked`, so files are shared blobs.
 pub fn copy_layer(
     store: &Store,
     target: &Overlay,
     dirs: &[Comps],
-    items: &[(&Overlay, Node, Comps)],
+    items: &[(&Overlay, Node, Comps, &Keep)],
     perm: Perm,
 ) -> io::Result<String> {
     let c = Copier { target, perm };
@@ -577,8 +616,8 @@ pub fn copy_layer(
         for d in dirs {
             c.dir(w, d)?;
         }
-        for (src, n, to) in items {
-            c.copy(w, src, n, to)?;
+        for (src, n, to, keep) in items {
+            c.copy(w, (src, n, &vec![]), to, keep)?;
         }
         Ok(())
     })

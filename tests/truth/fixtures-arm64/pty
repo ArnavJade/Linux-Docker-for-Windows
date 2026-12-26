@@ -1,7 +1,7 @@
-key: 27c68538448f22fd4c55f4a3f06aa2fafee927e4f75d0c2db7f62d33f6930ac0
+key: bedcaf088044d2c119fb1083446c0718e33eaf042e9afc0f3940e8bed8c5a78c
 exit: 0
 kernel: 7.0.0-1020-azure
-date: 2026-12-25
+date: 2026-12-26
 calls: brk clock_nanosleep clone close execve exit_group fcntl fstat getdents64 getpid ioctl kill mmap mprotect munmap nanosleep newfstatat openat ppoll read readlinkat rt_sigaction rt_sigprocmask rt_sigreturn set_tid_address setpgid setsid sigaltstack wait4 write
 --
 pty OK

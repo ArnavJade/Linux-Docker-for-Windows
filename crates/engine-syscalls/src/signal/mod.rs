@@ -107,6 +107,8 @@ thread_local! {
     static RESTART: Cell<Option<u64>> = const { Cell::new(None) };
     /// When the current syscall gives up, once it has asked (see `deadline`).
     static DEADLINE: Cell<Option<Option<Instant>>> = const { Cell::new(None) };
+    /// The current syscall waits with a socket's SO_RCVTIMEO or SO_SNDTIMEO.
+    static LIMITED: Cell<bool> = const { Cell::new(false) };
     /// The current syscall is being done again (see `redo`).
     static REDONE: Cell<bool> = const { Cell::new(false) };
 }
@@ -169,10 +171,11 @@ impl SigInfo {
 /// SA_RESTART and the call is one Linux restarts (ERESTARTSYS), rt_sigreturn redoes it.
 pub fn set_restart(nr: u64, args: &[u64; 6]) {
     let restartable = match nr {
-        // read write ioctl pread pwrite readv writev sendfile accept sendto recvfrom
+        _ if LIMITED.get() => false, // signal(7): not where a socket has a time limit
+        // read write ioctl pread pwrite readv writev sendfile connect accept sendto recvfrom
         // sendmsg recvmsg wait4 fcntl(F_SETLKW) flock waitid accept4 preadv pwritev;
         // open openat openat2 (FIFO opens wait for a partner: ERESTARTSYS)
-        0 | 1 | 2 | 16..=20 | 40 | 43..=47 | 61 | 73 | 247 | 257 | 288 | 295 | 296 | 437 => true,
+        0 | 1 | 2 | 16..=20 | 40 | 42..=47 | 61 | 73 | 247 | 257 | 288 | 295 | 296 | 437 => true,
         // mq_timedsend mq_timedreceive futex_waitv (their timeouts are absolute)
         242 | 243 | 449 => true,
         72 => args[1] == 7 || args[1] == 38, // F_SETLKW, F_OFD_SETLKW
@@ -191,6 +194,7 @@ pub fn restarts() -> bool {
 /// A new syscall begins on this thread.
 pub fn begin_call() {
     DEADLINE.set(None);
+    LIMITED.set(false);
     REDONE.set(false);
 }
 
@@ -217,6 +221,14 @@ pub fn deadline(d: Option<Duration>) -> Option<Instant> {
     t
 }
 
+/// `deadline` of a socket with SO_RCVTIMEO or SO_SNDTIMEO `d`: see `set_restart`.
+pub fn socket_deadline(d: Option<Duration>) -> Option<Instant> {
+    if d.is_some() {
+        LIMITED.set(true);
+    }
+    deadline(d)
+}
+
 /// rt_sigreturn: the syscall number to redo, if the frame asked for a restart.
 pub fn restart_of(uc_flags: u64) -> Option<u64> {
     (uc_flags & UC_RESTART != 0).then_some((uc_flags >> 32) & 0xffff)
@@ -233,6 +245,7 @@ pub fn mask() -> u64 {
 pub fn set_mask(m: u64) {
     let m = m & !(bit(SIGKILL) | bit(SIGSTOP));
     TSIG.with(|t| t.mask.store(m, Ordering::SeqCst));
+    crate::proctab::blocks(m);
 }
 
 /// This thread's signal state (registered in `Process::gthreads`).
@@ -481,7 +494,8 @@ impl Process {
         self.sig_pending.fetch_and(!pend, Ordering::SeqCst);
         TSIG.with(|t| t.pending.fetch_and(!pend, Ordering::SeqCst));
         self.do_stop(pend.trailing_zeros() + 1);
-        true
+        // a tracer that attached while it was stopped: on to the delivery point, to tell it
+        crate::ptrace::mine().is_none()
     }
 
     pub fn stopped(&self) -> bool {
@@ -489,7 +503,7 @@ impl Process {
     }
 
     /// Parks the calling guest thread while the process is stopped.
-    fn stop_point(&self) {
+    pub(crate) fn stop_point(&self) {
         let mut s = self.stop.sig.lock().unwrap();
         // a traced thread stops in `trace_point`
         while *s != 0 && !self.zapped() && crate::ptrace::mine().is_none() {
@@ -796,6 +810,7 @@ impl Process {
             let a = s.actions[sig as usize];
             if a.handler > 1 && a.flags & SA_RESETHAND != 0 {
                 s.actions[sig as usize].handler = 0; // flags and mask stay
+                crate::proctab::handles(&s);
             }
             a
         };
@@ -981,10 +996,10 @@ pub fn wants_watch(sig: usize, a: &KSigaction) -> bool {
         && !engine_cpu::a64::active()
 }
 
-/// sigaltstack(ss, old_ss).
-pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
+/// sigaltstack(ss, old_ss), called with the stack pointer at `now`.
+pub fn sigaltstack(p: &Process, ss: u64, old: u64, now: u64) -> R<()> {
     let (sp, size, flags) = ALTSTACK.get();
-    let on = flags != SS_DISABLE && rsp > sp && rsp <= sp + size;
+    let on = flags != SS_DISABLE && now > sp && now <= sp + size;
     if old != 0 {
         let o: [u64; 3] = [
             sp,
@@ -1006,7 +1021,14 @@ pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
         if fl & SS_DISABLE != 0 {
             ALTSTACK.set((0, 0, SS_DISABLE));
         } else {
-            if n[2] < 2048 {
+            // MINSIGSTKSZ; x86-64 has no other for a larger register state unless it is booted
+            // with strict_sas_size
+            let min = if engine_cpu::a64::active() {
+                5120
+            } else {
+                2048
+            };
+            if n[2] < min {
                 return Err(ENOMEM);
             }
             ALTSTACK.set((n[0], n[2], 0));
@@ -1045,8 +1067,9 @@ pub fn fpe_code(flags: u32) -> i32 {
     }
 }
 
-/// Windows exception code -> (Linux signal, si_code).
-pub fn fault_signal(code: u32, access: u64) -> (u32, i32) {
+/// Windows exception code -> (Linux signal, si_code). Of an access violation the caller knows
+/// whether anything is mapped there.
+pub fn fault_signal(code: u32) -> (u32, i32) {
     match code {
         0xC000_001D => (4, 2),               // ILLEGAL_INSTRUCTION -> ILL_ILLOPN
         0xC000_0096 => (11, SI_KERNEL),      // PRIV_INSTRUCTION: #GP
@@ -1059,9 +1082,37 @@ pub fn fault_signal(code: u32, access: u64) -> (u32, i32) {
         0xC000_0094 | 0xC000_0095 => (8, 1), // INT_DIVIDE_BY_ZERO / OVERFLOW -> SIGFPE
         0x8000_0003 => (5, SI_KERNEL),       // BREAKPOINT -> SIGTRAP
         0x8000_0004 => (5, 2),               // SINGLE_STEP -> TRAP_TRACE
-        0xC000_0005 if access == 8 => (11, 2), // exec fault -> SEGV_ACCERR
-        0xC000_0005 => (11, 1),              // SEGV_MAPERR (approx.)
+        0xC000_0005 => (11, 1),              // SEGV_MAPERR
         0x8000_0002 => (7, 1),               // DATATYPE_MISALIGNMENT -> SIGBUS
         _ => (11, 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fork child whose main thread does not run yet (F169).
+    #[test]
+    fn a_starting_process_has_its_mask() {
+        let dir = std::env::temp_dir().join(format!("winlinux-test-mask-{}", std::process::id()));
+        let store = engine_vfs::Store::new(&dir).unwrap();
+        // never opened: no file is asked for
+        let layer = engine_vfs::layer::Layer::open_later(&dir.join("none"));
+        let ov = engine_vfs::Overlay::new(store, layer, Vec::new());
+        let p = Process::new(ov, "test", false).unwrap();
+        init_thread(bit(SIGCHLD) | bit(15));
+        p.announce_main();
+        // asked as the listener of the mailbox does, by a thread with a mask of its own
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(!p.discards(SIGCHLD, None) && p.discards(28, None));
+                assert!(p.blocked_everywhere(15) && !p.blocked_everywhere(10));
+                p.raise(SigInfo::user(SIGCHLD, 0));
+            });
+        });
+        assert_eq!(p.pending_set(), bit(SIGCHLD));
+        drop(p);
+        _ = std::fs::remove_dir_all(&dir);
     }
 }

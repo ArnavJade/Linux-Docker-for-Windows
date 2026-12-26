@@ -1,5 +1,5 @@
-# Experiments on a Windows machine, for a session without one: builds once and runs
-# scripts/ci/probe.sh, which holds the question of the day. Only a change of that file starts it.
+# Experiments on a Windows machine, for a session without one: takes the engine of an earlier run (or builds one:
+# `cargo build --release -p cli-runner`) and runs scripts/ci/probe.sh, which holds the question of the day. Only a change of that file starts it.
 # The answer is the log and the annotation; it is never red because of what it finds.
 name: probe
 on:
@@ -21,17 +21,26 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Build
-        run: |
-          bash scripts/ci/toolchain.sh
-          cargo build --release -p cli-runner
-      # the engine of 107251f (its gate had s3-postgres green), kept until 2027-01-01
-      - uses: actions/download-artifact@v4
-        continue-on-error: true
+      - name: Toolchain
+        run: bash scripts/ci/toolchain.sh
+      # engines that runs of ci have built (kept for 30 days); for another commit: git worktree add, cargo build
+      - uses: actions/download-artifact@v4 # c779441, main
         with:
           name: winlinux
-          path: old
-          run-id: 51716328549
+          path: main
+          run-id: 51846261159
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4 # 7ebdd16, F169
+        with:
+          name: winlinux
+          path: f169
+          run-id: 51908104629
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4 # f82f431, F169, F184, F188
+        with:
+          name: winlinux
+          path: new
+          run-id: 51911210191
           github-token: ${{ github.token }}
       - name: Probe
         timeout-minutes: 30

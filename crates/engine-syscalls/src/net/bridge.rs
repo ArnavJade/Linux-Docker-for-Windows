@@ -63,7 +63,7 @@ pub fn configure(v: &str) -> Result<(), String> {
 }
 
 /// A machine-wide (logon session) name owned while this lives.
-pub struct Claim(usize);
+pub struct Claim(pub(crate) usize);
 
 impl Drop for Claim {
     fn drop(&mut self) {

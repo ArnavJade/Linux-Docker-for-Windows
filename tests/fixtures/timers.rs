@@ -56,6 +56,7 @@ unsafe extern "C" {
     fn pthread_getcpuclockid(t: usize, c: *mut i32) -> i32;
     fn pthread_self() -> usize;
     fn clock_gettime(c: i32, t: *mut Ts) -> i32;
+    fn clock_getcpuclockid(pid: i32, c: *mut i32) -> i32;
     #[link_name = "read"]
     fn sys_read(fd: i32, b: *mut u8, n: usize) -> isize;
     fn poll(f: *mut PollFd, n: u64, ms: i32) -> i32;
@@ -392,7 +393,38 @@ fn thread_cpu_timers() {
     handle(27, 0, 0);
 }
 
+/// The CPU clock of another process (clock_getcpuclockid): it runs while that one computes, and
+/// is gone with it.
+fn childs_cpu_clock() {
+    // SAFETY: the child only computes until it is killed; valid out-pointers.
+    unsafe {
+        let pid = fork();
+        if pid == 0 {
+            loop {
+                std::hint::black_box(0);
+            }
+        }
+        let mut id = 0;
+        assert_eq!(clock_getcpuclockid(pid, &mut id), 0);
+        let mut t = Ts::default();
+        let end = ms(mono()) + 10_000;
+        loop {
+            assert_eq!(clock_gettime(id, &mut t), 0, "the child's clock");
+            if ms(t) >= 50 {
+                break;
+            }
+            assert!(ms(mono()) < end, "the child's clock does not run");
+            usleep(5_000);
+        }
+        assert_eq!(kill(pid, 9), 0);
+        let mut st = 0;
+        assert_eq!(waitpid(pid, &mut st, 0), pid);
+        assert_eq!(clock_getcpuclockid(pid, &mut id), 3); // ESRCH
+    }
+}
+
 fn main() {
+    childs_cpu_clock();
     thread_cpu_timers();
     clocks_and_sigio();
     sleeps_by_clock();

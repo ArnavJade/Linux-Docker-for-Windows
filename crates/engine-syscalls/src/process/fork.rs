@@ -174,6 +174,7 @@ fn encode_file<T: Write>(
                     o.u64(sk.guest_port() as u64)?;
                     o.bytes(&sk.bound_to_bytes())?;
                     o.bytes(&sk.options_to_bytes())?;
+                    o.bytes(&sk.claims_to_bytes(put_h))?;
                 }
                 None => o.u64(99)?,
             },
@@ -185,6 +186,7 @@ fn encode_file<T: Write>(
                 o.u64(sk.guest_port() as u64)?;
                 o.bytes(&sk.bound_to_bytes())?;
                 o.bytes(&sk.options_to_bytes())?;
+                o.bytes(&sk.claims_to_bytes(put_h))?;
             }
         },
         // shortcut: epoll/eventfd/timerfd/signalfd are copied, not shared, with the
@@ -248,6 +250,15 @@ fn encode_file<T: Write>(
         }
         // shortcut: not inherited; when a child reads its parent's capture
         FileKind::Netlink(_) | FileKind::Packet(_) => o.u64(99)?,
+        // the requests under way stay the parent's
+        FileKind::Uring(u) => {
+            o.u64(17)?;
+            let [n @ .., h] = u.snapshot();
+            for n in n {
+                o.u64(n)?;
+            }
+            o.u64(put_h(h))?;
+        }
         FileKind::Mq(m) => {
             o.u64(16)?;
             o.u64(put_h(m.handle()))?;
@@ -385,9 +396,13 @@ fn decode_file<T: Read>(
             let port = i.u64().map_err(e)? as u16;
             let bound = i.bytes().map_err(e)?;
             let opts = i.bytes().map_err(e)?;
+            let claims = i.bytes().map_err(e)?;
             crate::net::Sock::from_duplicate(&info, ty, fam).map(|s| {
                 s.set_options(&opts);
-                OpenFile::new(FileKind::Socket(s.inherited(port, bound)), flags)
+                OpenFile::new(
+                    FileKind::Socket(s.inherited(port, bound, &claims, get_h)),
+                    flags,
+                )
             })
         }
         8 => {
@@ -397,9 +412,10 @@ fn decode_file<T: Read>(
             let port = i.u64().map_err(e)? as u16;
             let bound = i.bytes().map_err(e)?;
             let opts = i.bytes().map_err(e)?;
+            let claims = i.bytes().map_err(e)?;
             (h != 0).then(|| {
-                let s =
-                    crate::net::Sock::wrap(h as _, ty, fam, crate::tcp::NEW).inherited(port, bound);
+                let s = crate::net::Sock::wrap(h as _, ty, fam, crate::tcp::NEW)
+                    .inherited(port, bound, &claims, get_h);
                 s.set_options(&opts);
                 OpenFile::new(FileKind::Socket(s), flags)
             })
@@ -476,6 +492,14 @@ fn decode_file<T: Read>(
         16 => {
             let h = get_h(i.u64().map_err(e)?);
             crate::mqueue::Mq::attach(p, h).map(|m| OpenFile::new(FileKind::Mq(m), flags))
+        }
+        17 => {
+            let mut n = [0; 5];
+            for n in &mut n {
+                *n = i.u64().map_err(e)?;
+            }
+            n[4] = get_h(n[4]);
+            crate::uring::Uring::restore(n).ok()
         }
         99 => None,
         _ => return Err("bad file kind in snapshot".into()),

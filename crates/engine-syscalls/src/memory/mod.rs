@@ -172,8 +172,10 @@ fn map_file(
     ) {
         return Err(ENODEV);
     }
-    if let FileKind::Packet(k) = &f.kind {
-        return k.map(at, len, prot, off);
+    match &f.kind {
+        FileKind::Packet(k) => return k.map(at, len, prot, off),
+        FileKind::Uring(u) => return u.map(p, at, len, prot, off),
+        _ => {}
     }
     let name = String::from_utf8_lossy(&p.file_path(f)).into_owned();
     // Code of a read-only file has its system calls rewritten, so it is a private copy.
@@ -785,15 +787,98 @@ pub fn map_files(mem: &mem::GuestMemory) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The lines of smaps_rollup, in bytes; smaps has them too, but for the three parts of Pss.
+const NUMBERS: [&str; 22] = [
+    "Rss:",
+    "Pss:",
+    "Pss_Dirty:",
+    "Pss_Anon:",
+    "Pss_File:",
+    "Pss_Shmem:",
+    "Shared_Clean:",
+    "Shared_Dirty:",
+    "Private_Clean:",
+    "Private_Dirty:",
+    "Referenced:",
+    "Anonymous:",
+    "KSM:",
+    "LazyFree:",
+    "AnonHugePages:",
+    "ShmemPmdMapped:",
+    "FilePmdMapped:",
+    "Shared_Hugetlb:",
+    "Private_Hugetlb:",
+    "Swap:",
+    "SwapPss:",
+    "Locked:",
+];
+const PARTS_OF_PSS: std::ops::Range<usize> = 3..6;
+
+/// `NUMBERS` of a mapping with `rss` bytes in memory. There are no huge pages and no KSM here,
+/// and what is shared with other processes is counted in full.
+fn numbers(v: &mem::Vma, rss: u64) -> [u64; NUMBERS.len()] {
+    let has = |b: bool| if b { rss } else { 0 };
+    // what our changes to the code did to the pages is not said
+    let clean = !v.shared && v.is_code_of_file();
+    let in_memory = ["/dev/zero", "/dev/shm/", "/SYSV", "/memfd:"];
+    let shmem = v.shared && (v.name.is_empty() || in_memory.iter().any(|p| v.name.starts_with(p)));
+    let dirty = has(!clean);
+    let mut n = [0; NUMBERS.len()];
+    n[..12].copy_from_slice(&[
+        rss,
+        rss,
+        dirty,
+        has(v.is_anon()),
+        has(!v.is_anon() && !shmem),
+        has(shmem),
+        0,
+        has(v.shared),
+        has(clean),
+        has(!v.shared && !clean),
+        rss,
+        has(v.is_anon()),
+    ]);
+    n[21] = has(v.flags & mem::LOCKED != 0);
+    n
+}
+
+/// Every mapping and its bytes in memory. Our stubs are no memory of the program: one that
+/// saves itself (CRaC) puts back what it finds here, and its code gets stubs of its own then.
+fn measured(mem: &mem::GuestMemory) -> Vec<(u64, mem::Vma, u64)> {
+    let mut all = mem.resident_bytes();
+    all.retain(|(_, v, _)| v.name != engine_cpu::cpu::STUB_VMA);
+    all
+}
+
+fn number(out: &mut String, what: &str, bytes: u64) {
+    let _ = writeln!(out, "{what:<16}{:8} kB", bytes / 1024);
+}
+
+/// /proc/self/smaps_rollup: the sums of smaps.
+pub fn smaps_rollup(mem: &mem::GuestMemory) -> String {
+    let all = measured(mem);
+    let mut sum = [0; NUMBERS.len()];
+    for (_, v, rss) in &all {
+        let n = numbers(v, *rss);
+        sum.iter_mut().zip(n).for_each(|(s, n)| *s += n);
+    }
+    let (lo, hi) = (
+        all.first().map_or(0, |a| a.0),
+        all.last().map_or(0, |a| a.1.end),
+    );
+    let line = format!("{lo:08x}-{hi:08x} ---p 00000000 00:00 0");
+    let mut out = format!("{line:72} [rollup]\n");
+    for (what, b) in NUMBERS.iter().zip(sum) {
+        number(&mut out, what, b);
+    }
+    out
+}
+
 /// /proc/self/maps, or with `smaps` /proc/self/smaps.
 pub fn maps(mem: &mem::GuestMemory, smaps: bool) -> String {
     let mut out = String::new();
     let all = if smaps {
-        // Our stubs are no memory of the program: one that saves itself (CRaC) puts back what
-        // it finds here, and its code gets stubs of its own then.
-        let mut all = mem.resident_bytes();
-        all.retain(|(_, v, _)| v.name != engine_cpu::cpu::STUB_VMA);
-        all
+        measured(mem)
     } else {
         mem.vmas().into_iter().map(|(s, v)| (s, v, 0)).collect()
     };
@@ -822,29 +907,16 @@ pub fn maps(mem: &mem::GuestMemory, smaps: bool) -> String {
         let width = if name.is_empty() { 0 } else { 72 };
         let _ = writeln!(out, "{line:width$} {name}");
         if smaps {
-            let has = |b: bool, n: u64| if b { n / 1024 } else { 0 };
             let locked = v.flags & mem::LOCKED != 0;
-            // what our changes to the code did to the pages is not said
-            let clean = !v.shared && v.is_code_of_file();
-            for (what, kb) in [
-                ("Size:", (v.end - s) / 1024),
-                ("KernelPageSize:", 4),
-                ("MMUPageSize:", 4),
-                ("Rss:", rss / 1024),
-                ("Pss:", rss / 1024),
-                ("Shared_Clean:", 0),
-                ("Shared_Dirty:", has(v.shared, rss)),
-                ("Private_Clean:", has(clean, rss)),
-                ("Private_Dirty:", has(!v.shared && !clean, rss)),
-                ("Referenced:", rss / 1024),
-                ("Anonymous:", has(v.is_anon(), rss)),
-                ("Swap:", 0),
-                ("SwapPss:", 0),
-                ("Locked:", has(locked, rss)),
-            ] {
-                let _ = writeln!(out, "{what:<16}{kb:8} kB");
+            number(&mut out, "Size:", v.end - s);
+            number(&mut out, "KernelPageSize:", 4096);
+            number(&mut out, "MMUPageSize:", 4096);
+            for (i, (what, b)) in NUMBERS.iter().zip(numbers(&v, rss)).enumerate() {
+                if !PARTS_OF_PSS.contains(&i) {
+                    number(&mut out, what, b);
+                }
             }
-            out += "THPeligible:    0\nVmFlags:";
+            out += "THPeligible:           0\nVmFlags:";
             for (on, f) in [
                 (v.prot & PROT_READ != 0, " rd"),
                 (v.prot & PROT_WRITE != 0, " wr"),

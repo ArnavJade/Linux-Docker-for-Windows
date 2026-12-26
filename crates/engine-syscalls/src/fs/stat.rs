@@ -62,6 +62,7 @@ impl Process {
             | FileKind::TimerFd(_)
             | FileKind::PidFd(_)
             | FileKind::Inotify(_)
+            | FileKind::Uring(_)
             | FileKind::SignalFd(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = 0o600;
@@ -127,6 +128,24 @@ impl Process {
         }
         let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
         self.stat_target(self.lookup(dirfd as i32, &path, follow)?, follow)
+    }
+
+    /// Does the file that access() asks for lie on a read-only mount?
+    /// shortcut: not asked for a descriptor (AT_EMPTY_PATH)
+    fn on_read_only(&self, dirfd: u64, pathp: u64, flags: u32) -> R<bool> {
+        if pathp == 0 {
+            return Ok(false);
+        }
+        let path = self.path_arg(pathp)?;
+        if path.is_empty() {
+            return Ok(false);
+        }
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        Ok(match self.lookup(dirfd as i32, &path, follow)? {
+            Target::Ov { comps, .. } => self.vfs.ov.read_only(&comps),
+            Target::OvMissing { .. } => false,
+            Target::Virt { path, .. } => read_only_path(&path),
+        })
     }
 
     /// stat of an open object: its inode as it is now, not as it was at open.
@@ -210,15 +229,30 @@ pub(crate) fn sys_access(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
         gid: s.st_gid,
         ..Default::default()
     };
-    let c = p.cred.lock().unwrap();
     // real ids unless faccessat2(AT_EACCESS)
-    let c = if flags & AT_EACCESS != 0 {
-        c.clone()
-    } else {
-        c.for_access()
+    let c = match p.cred.lock().unwrap() {
+        c if flags & AT_EACCESS != 0 => c.clone(),
+        c => c.for_access(),
     };
     c.may(&i, mode as u32)?;
+    // last: may it be written at all? A device, pipe or socket may, wherever it lies
+    let kind = i.mode & S_IFMT;
+    if mode as u32 & crate::perm::MAY_WRITE != 0
+        && matches!(kind, S_IFREG | S_IFDIR | S_IFLNK)
+        && p.on_read_only(dirfd, pathp, flags)?
+    {
+        return Err(EROFS);
+    }
     ok(0)
+}
+
+/// Docker mounts these read-only.
+pub(crate) fn read_only_path(path: &[u8]) -> bool {
+    let below = |d: &[u8]| {
+        path.strip_prefix(d)
+            .is_some_and(|r| matches!(r, [] | [b'/', ..]))
+    };
+    below(b"/sys") || below(b"/proc/sys")
 }
 
 /// statfs (137), fstatfs (138)

@@ -577,6 +577,13 @@ pub(crate) fn sent(t: &'static Shared, s: &Sock, data: *const u8, n: usize) {
     }
 }
 
+/// `sent` where there is only the Windows socket (cork.rs).
+pub(crate) fn sent_by(t: &'static Shared, s: ws::SOCKET, family: u16, data: &[u8]) {
+    let look = Sock::wrap(s, 1, family, crate::tcp::UP);
+    sent(t, &look, data.as_ptr(), data.len());
+    look.h.store(ws::INVALID_SOCKET, Relaxed); // it is not ours to close
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

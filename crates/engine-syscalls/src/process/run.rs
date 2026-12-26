@@ -28,6 +28,7 @@ impl Process {
         });
         let epoch = EPOCH.get();
         self.threads.fetch_add(1, Ordering::SeqCst);
+        crate::proctab::threads(self);
         self.cred.born(tid);
         // tgkill, /proc/PID/task ... know it as soon as clone returns
         self.gthreads.lock().unwrap().insert(
@@ -56,6 +57,7 @@ impl Process {
             .map_err(|_| {
                 self.gthreads.lock().unwrap().remove(&tid);
                 self.threads.fetch_sub(1, Ordering::SeqCst);
+                crate::proctab::threads(self);
                 self.cred.gone(tid);
                 EAGAIN
             })
@@ -78,6 +80,7 @@ impl Process {
         }
         self.cred.gone(TID.get());
         self.threads.fetch_sub(1, Ordering::SeqCst);
+        crate::proctab::threads(self);
     }
 
     pub(crate) fn thread_loop(self: &Arc<Self>, mut ctx: Box<ThreadCtx>) -> ThreadEnd {
@@ -257,6 +260,7 @@ impl Process {
                             drop(g);
                             reg.1 = self.pid;
                             TID.set(self.pid);
+                            crate::proctab::blocks(signal::mask());
                             CLEAR_TID.set(0);
                             signal::thread_sig().robust.store(0, Ordering::SeqCst);
                             *ctx = new; // the old ctx is freed after the registry moved on
@@ -308,7 +312,7 @@ impl Process {
                         }
                         Some(false) if memory::has_grown(self, addr) => continue,
                         Some(false) => (7, 2), // SIGBUS, BUS_ADRERR
-                        None => signal::fault_signal(code, access),
+                        None => signal::fault_signal(code),
                     };
                     let (si_code, si_addr) = match code {
                         // #GP: no address is known (Windows says -1 for a non-canonical one)

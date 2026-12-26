@@ -1,7 +1,7 @@
-key: c17005b71878cef0a433b795c87695b1b299aff323b3a510d75fd1da8367cc7c
+key: 7fe6693f1bd7ae5bf955090e2beae780b479adab022bf75744017caa4f76277b
 exit: 7
 kernel: 7.0.0-1020-azure
-date: 2026-12-25
+date: 2026-12-26
 calls: brk clone execve exit exit_group futex getpid gettid kill mmap mprotect munmap nanosleep ppoll restart_syscall rt_sigaction rt_sigprocmask rt_sigreturn set_tid_address sigaltstack tkill write
 --
 signals OK

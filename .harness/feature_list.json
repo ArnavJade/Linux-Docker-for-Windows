@@ -499,7 +499,7 @@
    "verify_commands": [],
    "passes": true,
    "verified_commit": "4dc2ea2",
-   "notes": "interpreter and JIT, engine-cpu/src/a64, D146, D153, with AES/SHA/PMULL/dot product; docker build --platform; node, python, Go run; real arm64 Linux's answers to 16 fixtures are in tests/truth/fixtures-arm64, but no step of the gate runs them on our engine (REMAINING 8)"
+   "notes": "interpreter and JIT, engine-cpu/src/a64, D146, D153, with AES/SHA/PMULL/dot product; docker build --platform; node, python, Go run; real arm64 Linux's answers to 16 fixtures are in tests/truth/fixtures-arm64, and the gate runs them on our engine, all green (run 51908104629)"
   },
   {
    "id": "S6-03",
@@ -515,7 +515,7 @@
    "verify_commands": [],
    "passes": false,
    "verified_commit": null,
-   "notes": "LTP 918 of 967 and gate ALL GREEN at a4668cb (run 51829210698), 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a), by hand; images: 288 tests, 243 recorded on Linux, results in tests/status.tsv; batch 1 (F170, F173-F183, F185) green at level 1 at 5cbe4d9, waits for the full run; next: docs/PIPELINE.md section 5"
+   "notes": "LTP 918 of 967 and gate ALL GREEN at a4668cb (run 51829210698), 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a), by hand; images: 288 tests, 243 recorded on Linux, results in tests/status.tsv; batch 1 is in main (87ea9a2); batches 2 (gate green at f82f431) and 3 (tested under Wine only) are in main too and wait for the full run; next: docs/PIPELINE.md section 5"
   }
  ]
 }

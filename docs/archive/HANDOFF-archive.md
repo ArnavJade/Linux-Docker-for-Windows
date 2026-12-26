@@ -3096,3 +3096,45 @@ Found by it: the arm64 fixtures never run on our engine (`REMAINING.md` §8), an
 * **F186** `run_fixtures.rs` ran seven guest programs in one host process. The engine is bound to the first for good (`inotify::bind`), and since F180 `/proc/self/cmdline` asks the bound process: ENOENT in `sys_basic`. In a container each guest process has its own host process,
   so no image is concerned (`s3-procs-fixture` reads its cmdline). Now the test starts itself for each fixture, and runs all of them also after one that fails. The engine is unchanged between `c779441` and `c829b60`; run 51848816310: `unit-tests` green.
 * Why it came so late: level 1 leaves out `unit-tests`, and under Wine this test always fails. Written into PIPELINE §6.
+
+### Batch 2 of step 6 (picked 2026-12-26 06:00 UTC): F169, F184, F188, the arm64 fixtures, the 35 images of `7b0abb8`
+
+Batch 1 went into `main` as `87ea9a2` with the user's consent. Batch 2:
+
+* **The 35 images** marked FAIL since `7b0abb8`, at `87ea9a2`: runs 51905974689 (20) and 51906721490 (15), **35 of 35 pass**. No image test has a FAIL as its last result now. No cause to fix there.
+* **Measured before anything was changed:** probe 51907420647 ran the new checks on the engine of `main` (taken from an earlier run, 5 minutes in all). `forksig`: 34 to 54 of 400 children lose a signal that is ignored by default, 9 to 14 of 80 are ended by one they block;
+  `net`: the rest of a message and the port of a shared listener fail 2 of 2. SHUT_WR by a child reaches the parent (Winsock does it), so nothing to do there.
+* **F169** As its card of 2026-12-25 said, and wider: a blocked signal that is set to SIG_IGN was dropped too, and every signal without a handler ended the child, real-time ones too. The window is all of `Process::run` before `guest_loop`; 8 to 18 % of children that get a signal at once hit it.
+  Change: `announce_main` enters the main thread before the mailbox is served.
+* **F184** Wider than noted: MSG_PEEK took the whole message from the other holders as well, for datagrams too, and SCM_RIGHTS loses the rest as fork does. Copying the rest at the fork is wrong: both would read it.
+* **F188** Its first card (by reading) was half right: the named mutex that says "this port may be shared" was only held by the process that called bind(). A first change let the child open the name again; its check still failed on Windows, 3 of 3 (probe 51909392475, F188 alone; haproxy, nginxupgrade, envoy, unbound,
+  bind9 and squid passed and never ask). The rest of the cause: `fork()` returns once the snapshot is in the pipe, and the child opens names milliseconds later. The bridge's port registration had the same gap: a daemon that binds, forks and ends its parent was not reachable for that time, and a listener on 127.0.0.1 was registered
+  for all addresses afterwards, so open to other containers. Both go as handles now. Rule: what a child must hold from the start is handed over by handle, never by name.
+  (Run 51910498698 said nothing about the gate: a `]` in its `[gate: ...]` ended the tag. plan.py refuses such a pattern now.)
+  Review found that the first version of F184 let a waiter spin: EPOLLIN already reported (EPOLLET), EPOLLRDHUP still wanted (Go and tokio register both), data unread. `epoll` measures the CPU time of that now.
+* **arm64:** the 16 fixtures and x86-64 `arch` are green on their first run on Windows (51908104629, `7ebdd16`, with F169: gate green, `forksig` 0 bad).
+* **`tini` in that run: "zombies 1".** Not F169. Its check counted zombies at one moment, while three loops end a `sleep 0.1` all the time. Linux shows one in 2 of 120 looks; on Windows (probe 51909023927, 36 runs each) the engine of `main` had 14 runs with one, the one with F169 9, and none stayed for more than two
+  looks 30 ms apart. The check asks now for a process that is a zombie in two looks 0.3 s apart; a parent that never waits still gives 1.
+* **Not built:** what one holder of a socket does with SHUT_RD, with shutdown() of a listener, SO_LINGER, timeouts or O_NONBLOCK does not reach the other holders (Linux keeps it on the socket; confirmed there). No recorded image and no program we know of needs it. Unix connections do share their shutdown.
+* **F187** (found by reading, **open**) A child that got a signal while it started is shown as R in `/proc/PID/stat` when it sleeps, until its next signal: the listener empties the mailbox before `proctab::register`, `posts()` answers 0 and `taken` never reaches `posted`. Change: `sigbox::listen` after `register`;
+  first look at who waits for the mailbox meanwhile (`procask`, ptrace attach, the shim). Check: fork, signal at once with a handler, the parent waits for S.
+* `accept` on a unix socket does not set `st.peer`, so `getpeername` may miss the name of a client that is bound (by reading only).
+* **Batch 2, results** (tested at `f82f431`): gate with `unit-tests`, 137 of 137 steps (run 51911210191); 20 images with F184 (51909392454), 10 daemons with F188 (51910498698, whose gate did not run), tini and 7 more (51912843741): 38 images, all pass. Level 0: 143 unit tests under Wine, clippy, fmt, Linux truth.
+  In that gate the steps that fork took up to 5 times as long. Not the fixes: probe 51912793788 ran the engines of `main`, F169 and the whole batch by turns on one machine: 300 forks in a shell 2.39, 2.38 and 2.37 s (median of 5), `unix`, `procs` and `children` the same too. `unit-tests` beside them or a slow machine; a gate of the day before had such times without `unit-tests`.
+  Not verified: LTP, containerd and dockerd with this batch; they are in the full run.
+
+### Batch 3 of step 6 (2026-12-26): what was decided and found while it was built
+
+* **D191 The engine runs in the cloud container**, under Wine 9 with a patch of ours (`scripts/dev/wine.sh`, `wine-fs.patch`): an x86-64 guest sets FS, and so does Wine's Linux side; Wine switches between them for 32-bit programs only. Now for all. x86-64 and arm64 guests, about 45 s to set up.
+  `truth.py engine NAME` compares a fixture with Linux's record. It finds faults of our logic in seconds; it proves nothing about Windows (no sandbox, no private namespaces, Winsock is Wine's).
+* **D192 `docs/PROBLEMS.md`** holds the list of open problems and their cards. Reason: the failures under Wine were first hunted with debug prints, one by one; the user stopped that. List all, card each, choose the solutions together, then build side by side.
+* **F189** `fwait` (9B) counted as evidence that bytes are data, so a `syscall` near one was not patched: 652 of 9072 calls in Plex. It is ordinary code before x87 instructions. Now 0 missed in Plex, .NET SDK 8 and Debian 12; nothing new is taken for a call in 154 MB of .NET DLLs.
+* **F190** Our Wine patch was wrong and looked like three faults of the engine (lost signals, a child that hangs in read(), hangs of `arch` and `sigstress`): it asked for Wine's TEB while FS was the guest's, and Wine ended the thread. Lesson: a tool of our own is the first suspect.
+* **F191** Wine leaves an auto-reset waitable timer signalled when it is set again, Windows does not (Microsoft, Waitable Timer Objects). A wait then ends at once. Our code is right.
+* The first cards for unix datagrams were merged before their fixture had run in the engine; it then showed four faults of the same file (P7). Rule: merge after the test has passed in the engine.
+* **F192** In a file without section headers no function is known, and a `syscall` right behind the headers was not patched (P19): hand-made programs only; UPX and stripped programs ran before, too. `functions.rs` follows such a file from `e_entry` now. Found because the engine runs under Wine: there the raw call
+  reached Linux and ended one thread, so the parent waited for ever. On Windows it would have reached the NT kernel.
+* **D193** The user asked on 2026-12-26 for batch 3 in `main` before its run on Windows ("Merge all changes to the main branch once the agent finished the patches. Then, start the test."). Merged with `[skip ci]`, so that the merge itself starts no full run. The last state that a full run has passed is `87ea9a2`.
+* **D194** io_uring (`fs/uring.rs`) carries out each entry with the engine's own system call; the rings are a section. Docker's default profile refuses it, so only containers with another profile see it. Limits: head of the file.
+* **F193** (P9, F187) The mailbox was read before the process had its row in the table, so the count of signals seen never caught up. The mailbox opens first, its listener starts after the row.
+* A lost half hour: an agent hunted a hang (P19) that another branch had fixed already. Rule: a merged fix is told to each agent whose tests it touches, and they merge it.

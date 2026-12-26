@@ -1,7 +1,10 @@
 //! Where a program's functions are, from its `.eh_frame`: the unwind entries (FDEs) of C, C++ and
 //! Rust code cover the functions and nothing else. The rewriter takes what it decodes there for
 //! code; elsewhere there may be tables (`plan.rs`).
-//! shortcut: 64-bit little-endian files with section headers only; others have no known functions.
+//! A file without section headers (packed, or made by hand) has the code that its entry point leads to.
+//! shortcut: 64-bit little-endian files only; others have no known functions.
+use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
+use std::collections::HashSet;
 
 /// Reads from a file: true = the buffer was filled.
 pub type Read<'a> = &'a dyn Fn(u64, &mut [u8]) -> bool;
@@ -64,7 +67,85 @@ fn sections(read: Read) -> Option<(Vec<Section>, usize)> {
 /// The functions in [off, off + len) of a file, which lies in one section: (start, end) from
 /// `off`, ascending, none in another. Empty: not known.
 pub fn functions(read: Read, off: u64, len: u64) -> Vec<(u32, u32)> {
+    let mut eh = [0; 64];
+    let elf = read(0, &mut eh) && eh[..6] == *b"\x7fELF\x02\x01";
+    if elf && u16_at(&eh, 0x3c) == Some(0) {
+        return led_to(read, &eh, off, len).unwrap_or_default();
+    }
     find(read, off, len).unwrap_or_default()
+}
+
+/// The runs of code in [off, off + len) that the entry point leads to by jumps and calls. A run ends
+/// where the program need not go on: at a jump or a return, behind a call, which may never
+/// return, and at what no compiler writes, as that may be the data behind the last system call.
+fn led_to(read: Read, eh: &[u8], off: u64, len: u64) -> Option<Vec<(u32, u32)>> {
+    /// Instructions; the supervisor does this for the files of a container.
+    const MOST: usize = 1 << 20;
+    let (entry, at) = (u64_at(eh, 0x18)?, u64_at(eh, 0x20)?);
+    let (each, count) = (u16_at(eh, 0x36)?, u16_at(eh, 0x38)?);
+    if entry == 0 || each < 56 {
+        return None;
+    }
+    let from = (0..count).find_map(|k| {
+        let mut h = [0; 56];
+        if !read(at.checked_add(k * each)?, &mut h) || u32_at(&h, 0)? != 1 {
+            return None; // not PT_LOAD
+        }
+        let (offset, addr, size) = (u64_at(&h, 8)?, u64_at(&h, 16)?, u64_at(&h, 32)?);
+        let into = entry.checked_sub(addr).filter(|n| *n < size)?;
+        // executable, and the entry is in the part asked about
+        let place = offset.checked_add(into)?.checked_sub(off)?;
+        (u32_at(&h, 4)? & 1 != 0 && place < len).then_some(place)
+    })?;
+    let mut code = vec![
+        0;
+        usize::try_from(len)
+            .ok()
+            .filter(|n| *n as u64 <= MAX_FRAMES)?
+    ];
+    if !read(off, &mut code) {
+        return None;
+    }
+    let (mut todo, mut seen, mut out) = (vec![from], HashSet::new(), Vec::new());
+    while let Some(from) = todo.pop() {
+        let mut d = Decoder::with_ip(64, &code[from as usize..], from, DecoderOptions::NONE);
+        let mut end = from;
+        while d.can_decode() && seen.len() < MOST && !seen.contains(&d.ip()) {
+            let i = d.decode();
+            if crate::judge::odd(&i) {
+                break;
+            }
+            seen.insert(i.ip());
+            end = i.next_ip();
+            if i.op0_kind() == OpKind::NearBranch64 && i.near_branch_target() < len {
+                todo.push(i.near_branch_target());
+            }
+            let call = matches!(
+                i.flow_control(),
+                FlowControl::Call | FlowControl::IndirectCall
+            );
+            if call || crate::judge::ends(&i) {
+                break;
+            }
+        }
+        if from < end {
+            out.push((from as u32, end as u32));
+        }
+    }
+    Some(in_order(out))
+}
+
+/// Ascending, and none in another.
+fn in_order(mut all: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    all.sort_unstable();
+    let mut end = 0;
+    all.retain_mut(|(a, b)| {
+        *a = (*a).max(end);
+        let any = *a < *b;
+        end = end.max(*b);
+        any
+    });
+    all
 }
 
 fn find(read: Read, off: u64, len: u64) -> Option<Vec<(u32, u32)>> {
@@ -98,16 +179,8 @@ fn find(read: Read, off: u64, len: u64) -> Option<Vec<(u32, u32)>> {
             out.push(((from - start) as u32, (to - start) as u32));
         }
     });
-    out.sort_unstable();
     // the linker may leave the entry of a function it merged with another
-    let mut end = 0;
-    out.retain_mut(|(a, b)| {
-        *a = (*a).max(end);
-        let any = *a < *b;
-        end = end.max(*b);
-        any
-    });
-    Some(out)
+    Some(in_order(out))
 }
 
 /// glibc's entry for `__restore_rt` begins one byte before the function, as old unwinders look
@@ -243,6 +316,31 @@ mod tests {
             }
         }
         f
+    }
+
+    /// Without section headers: a program right behind the headers, between zeroes.
+    #[test]
+    fn code_is_followed_from_the_entry() {
+        let mut f = vec![0; 256];
+        f[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        // the entry; one program header at 64: PT_LOAD r-x of 256 bytes at 0x400000
+        for (i, v) in [(0x18, 0x40_0000 + 200), (0x20, 64), (0x36, 56), (0x38, 1)] {
+            f[i..i + 4].copy_from_slice(&u32::to_le_bytes(v));
+        }
+        for (i, v) in [(64, 1), (68, 5), (80, 0x40_0000), (96, 256), (104, 256)] {
+            f[i..i + 4].copy_from_slice(&u32::to_le_bytes(v));
+        }
+        // jmp 1f; two bytes of data that look like a call; 1: mov eax, 60; syscall
+        f[200..211].copy_from_slice(&[0xEB, 2, 0x0F, 5, 0xB8, 60, 0, 0, 0, 0x0F, 5]);
+        let read = |at: u64, out: &mut [u8]| {
+            let from = f.get(at as usize..).and_then(|d| d.get(..out.len()));
+            from.map(|d| out.copy_from_slice(d)).is_some()
+        };
+        let known = functions(&read, 0, 256);
+        assert_eq!(known, [(200, 202), (204, 211)]);
+        assert_eq!(functions(&read, 0, 200), [], "the entry is elsewhere");
+        let p = crate::plan::plan(&f, 0, &Default::default(), &|| known.clone(), None);
+        assert_eq!((p.syscalls, p.patches), (1, vec![(204, 7)]));
     }
 
     #[test]

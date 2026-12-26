@@ -4,20 +4,30 @@
 //! `ip route`) works. Replies are queued at send time and read back as
 //! datagrams of at most ~4 KiB of whole messages, like the kernel's dump skbs.
 //! The same interface list feeds /proc/net/{dev,route,if_inet6}.
-//! shortcut: no multicast groups / change notifications, no RTM_NEW*/DEL*
+//! shortcut: groups can be joined but no change is ever told, no RTM_NEW*/DEL*
 //! (they get EPERM like an unprivileged container), IPv4 routes only. There are no neighbours,
 //! filters and such to list, as in a container that has not talked to anybody yet.
-//! NETLINK_GENERIC has the controller, and it knows no family but itself.
+//! NETLINK_GENERIC has the controller, and it knows no family but itself. NETLINK_KOBJECT_UEVENT
+//! tells of devices that come and go, which a container never hears of on Linux either.
 use crate::R;
+use crate::unix::put_cmsg;
 use crate::waiter::Waiters;
 use engine_abi::errno::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 
 pub const AF_NETLINK: u64 = 16;
 pub const ROUTE: u32 = 0;
+pub const UEVENT: u32 = 15;
 pub const GENERIC: u32 = 16;
+const SOL_SOCKET: u32 = 1;
+const SOL_NETLINK: u32 = 270;
+const PASSCRED: (u32, u32) = (SOL_SOCKET, 16);
+const PKTINFO: (u32, u32) = (SOL_NETLINK, 3);
+/// Multicast groups of a protocol, as many as its list of memberships has bits (RTNLGRP_MAX).
+const GROUPS: u32 = 64;
+pub const CAP_NET_ADMIN: u32 = 12;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const NLM_F_REQUEST: u16 = 1;
@@ -256,11 +266,29 @@ fn host_ifaces() -> Vec<Iface> {
 /// One AF_NETLINK socket: replies waiting to be read.
 pub struct Netlink {
     q: Mutex<VecDeque<Vec<u8>>>,
-    pub port: u32,
-    /// `ROUTE` or `GENERIC`.
+    /// getpid(), the port that a socket gets if it asks for none.
+    /// shortcut: a second one gets the same, Linux gives it a number of its own.
+    pid: u32,
+    /// `ROUTE`, `GENERIC` or `UEVENT`.
     pub proto: u32,
+    /// SOCK_DGRAM or SOCK_RAW, for SO_TYPE alone.
+    ty: u32,
     /// For /proc/self/fd.
     pub ino: u64,
+    st: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// 0 = not bound yet.
+    port: u32,
+    /// What was joined, one bit for each group. Nothing is ever told to them.
+    groups: u64,
+    /// Port and groups of connect().
+    peer: (u32, u32),
+    /// SO_RCVTIMEO and SO_SNDTIMEO in microseconds, as `sockopt::timeout` gives them.
+    timeouts: [u64; 2],
+    opts: BTreeMap<(u32, u32), u32>,
 }
 
 /// Type and body of a message.
@@ -606,18 +634,177 @@ fn generic_answer(ty: u16, dump: bool, body: &[u8]) -> R<Vec<Body>> {
 }
 
 impl Netlink {
-    pub fn new(pid: u32, proto: u32) -> Netlink {
+    pub fn new(pid: u32, ty: u32, proto: u32) -> Netlink {
         Netlink {
             q: Mutex::new(VecDeque::new()),
-            port: pid,
+            pid,
             proto,
+            ty,
             ino: crate::sockopt::new_ino(),
+            st: Default::default(),
         }
+    }
+
+    /// Port and groups of a guest's sockaddr_nl.
+    pub fn address(a: &[u8]) -> R<(u32, u32)> {
+        match (int(a, 4), int(a, 8)) {
+            (Some(port), Some(groups)) if a[..2] == (AF_NETLINK as u16).to_le_bytes() => {
+                Ok((port, groups))
+            }
+            _ => Err(EINVAL),
+        }
+    }
+
+    pub fn bind(&self, (port, groups): (u32, u32)) -> R<()> {
+        let mut st = self.st.lock().unwrap();
+        if st.port != 0 && port != st.port {
+            return Err(EINVAL);
+        }
+        // shortcut: no EADDRINUSE
+        st.port = if port != 0 { port } else { self.pid };
+        st.groups = st.groups >> 32 << 32 | groups as u64;
+        Ok(())
+    }
+
+    /// connect(); `to`: None for AF_UNSPEC. `admin`: may we talk to others than the kernel?
+    pub fn connect(&self, to: Option<(u32, u32)>, admin: bool) -> R<()> {
+        if to.is_some_and(|to| to != (0, 0)) && !admin {
+            return Err(EPERM);
+        }
+        if to.is_some() {
+            self.port();
+        }
+        self.st.lock().unwrap().peer = to.unwrap_or_default();
+        Ok(())
+    }
+
+    /// The port; the first use of the socket gives it one.
+    fn port(&self) -> u32 {
+        let mut st = self.st.lock().unwrap();
+        if st.port == 0 {
+            st.port = self.pid;
+        }
+        st.port
+    }
+
+    /// getsockname / getpeername
+    pub fn name(&self, peer: bool) -> [u8; 12] {
+        let st = self.st.lock().unwrap();
+        let (port, groups) = match peer {
+            true => st.peer,
+            false => (st.port, st.groups as u32),
+        };
+        let mut a = Netlink::sockaddr(port);
+        a[8..].copy_from_slice(&groups.to_le_bytes());
+        a
+    }
+
+    pub fn setopt(&self, level: u64, name: u64, val: &[u8], admin: bool) -> R<()> {
+        let mut st = self.st.lock().unwrap();
+        let key = (level as u32, name as u32);
+        if let (SOL_SOCKET, 20 | 21) = key {
+            st.timeouts[key.1 as usize - 20] = crate::sockopt::timeout(val)?;
+            return Ok(());
+        }
+        let v = int(val, 0).ok_or(EINVAL)?;
+        match key {
+            // NETLINK_ADD_MEMBERSHIP, _DROP_MEMBERSHIP
+            (SOL_NETLINK, 1 | 2) => {
+                if !(1..=GROUPS).contains(&v) {
+                    return Err(EINVAL);
+                }
+                let bit = 1u64 << (v - 1);
+                st.groups = st.groups & !bit | if key.1 == 1 { bit } else { 0 };
+            }
+            // PKTINFO, BROADCAST_ERROR, NO_ENOBUFS, LISTEN_ALL_NSID, CAP_ACK, EXT_ACK, GET_STRICT_CHK
+            // shortcut: only the first does anything
+            (SOL_NETLINK, 3 | 4 | 5 | 8 | 10 | 11 | 12) => {
+                st.opts.insert(key, (v != 0) as u32);
+            }
+            // read-only
+            (SOL_SOCKET, 3 | 4 | 19 | 28 | 30 | 38 | 39) => return Err(ENOPROTOOPT),
+            // SO_SNDBUF, SO_RCVBUF: doubled, within limits
+            (SOL_SOCKET, 7 | 8) => {
+                let least = if name == 7 { 4608 } else { 2304 };
+                st.opts.insert(key, (v.min(212_992) * 2).max(least));
+            }
+            // SO_SNDBUFFORCE, SO_RCVBUFFORCE
+            (SOL_SOCKET, 32 | 33) if !admin => return Err(EPERM),
+            (SOL_SOCKET, 32 | 33) => {
+                let key = (SOL_SOCKET, if name == 32 { 7 } else { 8 });
+                st.opts.insert(key, v.saturating_mul(2));
+            }
+            // a filter: nothing comes that it could keep away but answers to our questions
+            (SOL_SOCKET, 26 | 50) => drop(st.opts.insert((SOL_SOCKET, 26), 1)),
+            (SOL_SOCKET, 27) => drop(st.opts.remove(&(SOL_SOCKET, 26)).ok_or(ENOENT)?),
+            (SOL_SOCKET, 1 | 2 | 6 | 9 | 16 | 29 | 34 | 36 | 40) => {
+                st.opts.insert(key, (v != 0) as u32);
+            }
+            (SOL_SOCKET, 1..80) => drop(st.opts.insert(key, v)),
+            _ => return Err(ENOPROTOOPT),
+        }
+        Ok(())
+    }
+
+    pub fn getopt(&self, level: u64, name: u64) -> R<Vec<u8>> {
+        let st = self.st.lock().unwrap();
+        let key = (level as u32, name as u32);
+        let stored = |or| st.opts.get(&key).copied().unwrap_or(or);
+        let v = match key {
+            (SOL_SOCKET, 20 | 21) => {
+                let us = match st.timeouts[key.1 as usize - 20] {
+                    crate::sockopt::NOWAIT => 0,
+                    us => us,
+                };
+                return Ok([us / 1_000_000, us % 1_000_000]
+                    .map(u64::to_le_bytes)
+                    .concat());
+            }
+            (SOL_NETLINK, 9) if st.groups == 0 => return Ok(Vec::new()),
+            (SOL_NETLINK, 9) => return Ok(st.groups.to_le_bytes().to_vec()),
+            (SOL_NETLINK, 3 | 4 | 5 | 8 | 10 | 11 | 12) => stored(0),
+            (SOL_SOCKET, 3) => self.ty,
+            (SOL_SOCKET, 38) => self.proto,
+            (SOL_SOCKET, 39) => AF_NETLINK as u32,
+            (SOL_SOCKET, 7 | 8) => stored(212_992),
+            (SOL_SOCKET, 18 | 19) => stored(1),
+            (SOL_SOCKET, 1..80) => stored(0),
+            _ => return Err(ENOPROTOOPT),
+        };
+        Ok(v.to_le_bytes().to_vec())
+    }
+
+    /// The control messages of a datagram, in `cap` bytes; false if they do not fit.
+    pub fn control(&self, cap: usize) -> (Vec<u8>, bool) {
+        let st = self.st.lock().unwrap();
+        let (mut out, mut fits) = (Vec::new(), true);
+        for (key, ty, data) in [
+            (PKTINFO, 3, &[0u8; 4][..]), // of no group
+            (PASSCRED, 2, &[0; 12]),     // SCM_CREDENTIALS of the kernel
+        ] {
+            if st.opts.get(&key).is_some_and(|&v| v != 0) {
+                fits &= put_cmsg(cap, key.0 as i32, ty, data, &mut out);
+            }
+        }
+        (out, fits)
+    }
+
+    /// sendto/sendmsg to `to`, or to whom connect() named.
+    pub fn send_to(&self, data: &[u8], to: Option<(u32, u32)>, admin: bool) -> R<usize> {
+        let to = to.unwrap_or_else(|| self.st.lock().unwrap().peer);
+        if to != (0, 0) && !admin {
+            return Err(EPERM);
+        }
+        if to.0 != 0 {
+            return Err(ECONNREFUSED); // shortcut: also where another socket has that port
+        }
+        self.send(data)
     }
 
     /// sendto/sendmsg/write: handle each request in `data`, queue the replies.
     pub fn send(&self, data: &[u8]) -> R<usize> {
-        let mut off = 0;
+        self.port();
+        let mut off = if self.proto == UEVENT { data.len() } else { 0 };
         while off + 16 <= data.len() {
             let len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
             if len < 16 || off + len > data.len() {
@@ -633,7 +820,7 @@ impl Netlink {
     }
 
     fn request(&self, req: &[u8], ty: u16, flags: u16, seq: u32) {
-        let port = self.port;
+        let port = self.port();
         // types below 16 are netlink's own and ask for nothing
         let asks = ty >= 16 && flags & NLM_F_REQUEST != 0;
         let dump = asks && flags & NLM_F_DUMP != 0;
@@ -695,12 +882,21 @@ impl Netlink {
 
     /// What a blocking reader does before `recv`; `w`: the waiters of the open file.
     pub fn wait(&self, w: &Arc<Waiters>) -> R<()> {
+        let limit = match self.st.lock().unwrap().timeouts[0] {
+            0 => None,
+            crate::sockopt::NOWAIT => return Ok(()),
+            us => Some(std::time::Duration::from_micros(us)),
+        };
+        let until = crate::signal::deadline(limit);
         let _reg = w.join();
         while !self.readable() {
             if crate::signal::interrupted() {
                 return Err(EINTR);
             }
-            crate::waiter::sleep(&[], None);
+            if until.is_some_and(|t| std::time::Instant::now() >= t) {
+                return Err(EAGAIN);
+            }
+            crate::waiter::sleep(&[], until);
         }
         Ok(())
     }
@@ -938,6 +1134,41 @@ pub fn proc_net_if_inet6() -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_socket_has_a_name_groups_and_a_time_limit() {
+        let n = Netlink::new(42, 2, UEVENT);
+        assert_eq!(n.name(false), Netlink::sockaddr(0), "not bound yet");
+        assert_eq!(n.connect(Some((7, 0)), false), Err(EPERM));
+        n.connect(None, false).unwrap();
+        assert_eq!(n.name(false), Netlink::sockaddr(0));
+        n.connect(Some((0, 0)), false).unwrap();
+        assert_eq!(n.name(false), Netlink::sockaddr(42));
+        assert_eq!(
+            (n.bind((43, 0)), n.bind((0, 1))),
+            (Err(EINVAL), Err(EINVAL))
+        );
+        n.bind((42, 1)).unwrap();
+        let int = |v: u32| v.to_le_bytes();
+        n.setopt(270, 1, &int(33), false).unwrap();
+        assert_eq!(n.getopt(270, 9), Ok([int(1), int(1)].concat()));
+        assert_eq!(n.setopt(270, 1, &int(65), false), Err(EINVAL));
+        assert_eq!(n.setopt(270, 1, &[1], false), Err(EINVAL));
+        assert_eq!(n.name(false)[8..], int(1));
+        assert_eq!(n.getopt(1, 3), Ok(int(2).to_vec()));
+        assert_eq!(n.send_to(b"abc", Some((0, 1)), false), Err(EPERM));
+        // nobody answers, and the wait ends
+        assert_eq!(n.send_to(&[0; 20], None, false), Ok(20));
+        let limit = [0u64, 50_000].map(u64::to_le_bytes).concat();
+        n.setopt(1, 20, &limit, false).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(n.wait(&Arc::default()), Err(EAGAIN));
+        assert!(t.elapsed().as_millis() >= 50);
+        // what a control buffer has no room for is cut
+        n.setopt(270, 3, &int(1), false).unwrap();
+        assert_eq!(n.control(0), (Vec::new(), false));
+        assert_eq!(n.control(64).0.len(), 24);
+    }
+
     fn walk(d: &[u8]) -> Vec<u16> {
         let mut v = Vec::new();
         let mut off = 0;
@@ -970,7 +1201,7 @@ mod tests {
 
     #[test]
     fn getlink_dump_ends_with_done_and_has_lo() {
-        let n = Netlink::new(42, ROUTE);
+        let n = Netlink::new(42, 3, ROUTE);
         let mut req = msg(RTM_GETLINK, 1 | NLM_F_DUMP, 7, 0, &[0; 16]);
         req[0] = req.len() as u8;
         n.send(&req).unwrap();
@@ -989,7 +1220,7 @@ mod tests {
 
     #[test]
     fn unknown_request_gets_error() {
-        let n = Netlink::new(1, ROUTE);
+        let n = Netlink::new(1, 3, ROUTE);
         n.send(&msg(RTM_NEWADDR, 5, 9, 0, &[0; 8])).unwrap();
         let mut buf = [0u8; 256];
         let (k, _) = n.recv(&mut buf, false).unwrap();
@@ -998,7 +1229,7 @@ mod tests {
     }
 
     fn ask(proto: u32, ty: u16, flags: u16, body: &[u8]) -> (Vec<u16>, Vec<u8>) {
-        let n = Netlink::new(1, proto);
+        let n = Netlink::new(1, 3, proto);
         n.send(&msg(ty, NLM_F_REQUEST | flags, 9, 0, body)).unwrap();
         let (mut types, mut all, mut buf) = (Vec::new(), Vec::new(), [0; 8192]);
         while let Ok((k, _)) = n.recv(&mut buf, false) {

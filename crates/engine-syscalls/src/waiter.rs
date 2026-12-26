@@ -747,4 +747,23 @@ mod tests {
         drop(reg);
         assert!(w.0.lock().unwrap().is_empty());
     }
+
+    /// The timer of a wait that something else ended goes off later. To set it again takes that
+    /// back, else the next wait would end at once.
+    #[test]
+    fn a_timer_set_again_is_not_signalled() {
+        let ev = manual_event();
+        ev.set();
+        // SAFETY: a live handle.
+        let signalled = |h| unsafe { WaitForMultipleObjects(1, &h, 0, 0) } == 0;
+        for again in [false, true] {
+            assert_eq!(sleep(&[ev.0], Some(Instant::now() + SPIN + MS)), Some(0));
+            std::thread::sleep(5 * MS);
+            let h = match again {
+                false => TOOLS.with_borrow(|k| k.timer.as_ref().unwrap().0),
+                true => timer(Instant::now() + 3000 * MS),
+            };
+            assert_eq!(signalled(h), !again, "set again: {again}");
+        }
+    }
 }

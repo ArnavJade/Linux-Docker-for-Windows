@@ -153,6 +153,19 @@ fn execs() {
     assert_eq!(out, format!("/dev/fd/{d}/s\n"));
     sc(72, &[fd, 2, 1]).unwrap();
     assert_eq!(at(fd, "", 0x1000), 100 + ENOENT);
+    // five scripts, each the interpreter of the next, run; a sixth is one too many
+    let mut last = "/bin/true".to_string();
+    for n in 1..=6 {
+        let path = format!("/tmp/c/n{n}");
+        std::fs::write(&path, format!("#!{last}\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&path, mode).unwrap();
+        let p = format!("{path}\0");
+        let run = || 100 + sc(59, &[p.as_ptr() as usize, argv.as_ptr() as usize, 0]).unwrap_err();
+        let want = if n <= 5 { 0 } else { 100 + ELOOP };
+        assert_eq!(child(run) >> 8, want, "{n} scripts");
+        last = path;
+    }
     // bad segments are found after the old program is gone
     let mut elf = vec![0u8; 256];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
@@ -167,8 +180,21 @@ fn execs() {
     std::fs::write("/tmp/c/elf", &elf).unwrap();
     std::process::Command::new("/bin/chmod").args(["755", "/tmp/c/elf"]).status().unwrap();
     let p = c"/tmp/c/elf".as_ptr() as usize;
-    let st = child(|| 100 + sc(59, &[p, argv.as_ptr() as usize, 0]).unwrap_err());
+    let run = || child(|| 100 + sc(59, &[p, argv.as_ptr() as usize, 0]).unwrap_err());
+    let st = run();
     assert_eq!(st & 0x7f, 11, "{st:x}");
+    // a second PT_LOAD (rw-) with nothing from the file: its p_offset does not have to fit.
+    // The program writes there and exits with what it reads back.
+    let code = b"\xc6\x04\x25\x10\x10\x40\x00\x05\x0f\xb6\x3c\x25\x10\x10\x40\x00\xb8\x3c\0\0\0\x0f\x05";
+    elf[200..200 + code.len()].copy_from_slice(code);
+    for (at, v) in [(24, 0x40_0000u32 + 200), (56, 2), (104, 256), (120, 1), (124, 6), (128, 0x123),
+        (136, 0x40_1010), (160, 0x100)]
+    {
+        elf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write("/tmp/c/elf", &elf).unwrap();
+    let st = run();
+    assert_eq!(st, 5 << 8, "{st:x}");
 }
 
 extern "C" fn exit3(_: usize) -> i32 {

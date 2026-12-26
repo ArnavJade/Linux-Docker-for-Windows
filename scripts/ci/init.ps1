@@ -11,7 +11,7 @@
   Verbose output goes to .harness/logs/; only summaries are printed.
   GATE_ONLY=REGEX: besides the builds only the steps whose names match, and the pulls.
   GATE_LEVEL=1: without what level 0 has shown (fmt, clippy, unit tests) and without dockerd, unless GATE_DOCKER=1.
-  GATE_PREBUILT=1: target/release and target/fixtures are there already.
+  GATE_PREBUILT=1: target/release, target/fixtures and target/fixtures-arm64 are there already.
   With GATE_KEEP_GOING=1 (the "ci" workflow) a failed step does not end the run: all of
   them are listed at the end, which is red all the same.
 #>
@@ -113,6 +113,7 @@ Invoke-Step 'fmt' { cargo fmt --all --check }
 Invoke-Step 'clippy' { cargo clippy --workspace --all-targets -- -D warnings }
 Invoke-Step 'linux-truth' { python scripts/ci/truth.py check } # is what the fixtures say of Linux true?
 Invoke-Step 'build-fixtures' { powershell -NoProfile -File scripts/dev/build-fixtures.ps1 }
+if ($Stage -ge 6) { Invoke-Step 'build-fixtures-arm64' { powershell -NoProfile -File scripts/dev/build-fixtures.ps1 -Arch aarch64 } }
 Invoke-Step 'unit-tests' { cargo test --workspace --no-fail-fast }
 
 if ($Stage -ge 0) {
@@ -148,6 +149,8 @@ if ($Stage -ge 0) {
     $tos = if ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').InstallationType -like 'Server*') { '-e', 'HOST_WITHOUT_TOS=1' }
     Invoke-Expect 's3-inet-fixture' '^inet OK$' { & $wl run @tos --host-elf target/fixtures/inet alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
+    # AF_UNIX: what the two ends know of each other (full and closed datagram sockets, credentials, names, signals)
+    Invoke-Expect 's3-unix-peers-fixture' '^unix_peers OK$' { & $wl run --host-elf target/fixtures/unix_peers alpine:3.20 }
     # IP_RECVERR, ICMP for traceroute, inodes and counters in /proc/net, what `ip` asks by netlink
     Invoke-Expect 's3-netdiag-fixture' '^netdiag OK$' { & $wl run --host-elf target/fixtures/netdiag alpine:3.20 }
     # AF_PACKET as tcpdump uses it: this container's own TCP on lo and its own address
@@ -161,16 +164,24 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-sleeps-fixture' '^sleeps OK$' { & $wl run --host-elf target/fixtures/sleeps alpine:3.20 }
     Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
     Invoke-Expect 's3-restart-fixture' '^restart OK$' { & $wl run --host-elf target/fixtures/restart alpine:3.20 }
+    # SA_RESTART does not restart a socket call with SO_RCVTIMEO or SO_SNDTIMEO
+    Invoke-Expect 's3-socktimeo-fixture' '^socktimeo OK$' { & $wl run --host-elf target/fixtures/socktimeo alpine:3.20 }
     Invoke-Expect 's3-locks-fixture' '^locks OK$' { & $wl run --host-elf target/fixtures/locks alpine:3.20 }
     # wait/auto-reap/pgrp selectors, signal right after fork, init survives kill -9, FIN at exit
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }
+    # blocked signals to a child that was just forked stay pending (F169)
+    Invoke-Expect 's3-forksig-fixture' '^forksig OK$' { & $wl run --host-elf target/fixtures/forksig alpine:3.20 }
     # zombies and S state in /proc, subreaper/orphans, CLONE_PARENT, kill permissions
     Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/procs alpine:3.20 }
+    # what /proc says of another process
+    Invoke-Expect 's3-procview-fixture' '^procview OK$' { & $wl run --host-elf target/fixtures/procview alpine:3.20 }
     # faults and signals on small stacks (Go) write nothing below the stack pointer
     Invoke-Expect 's3-gostack-fixture' '^gostack OK$' { & $wl run --host-elf target/fixtures/gostack alpine:3.20 }
     # a used-up stack still reaches the SIGSEGV handler on the alternate stack
     Invoke-Expect 's3-overflow-fixture' '^overflow OK$' { & $wl run --host-elf target/fixtures/overflow alpine:3.20 }
     Invoke-Expect 's3-vdso-fixture' '^vdso OK$' { & $wl run --host-elf target/fixtures/vdso alpine:3.20 }
+    # what differs between x86-64 and arm64 at the system call border; s6 has it for arm64
+    Invoke-Expect 's3-arch-fixture' '^arch OK$' { & $wl run --security-opt seccomp=unconfined --tmpfs /q:size=1m --host-elf target/fixtures/arch alpine:3.20 }
     # a GS base of the program's own, and the page that Windows keeps for itself (userland.rs)
     Invoke-Expect 's3-gs-fixture' '^gs OK$' { & $wl run --host-elf target/fixtures/gs alpine:3.20 }
     # terabytes at fixed places, as programs built with a sanitizer have them (mem.rs, ensure_most)
@@ -219,6 +230,8 @@ if ($Stage -ge 0) {
     # POSIX message queues (A15) and Linux AIO (A14)
     Invoke-Expect 's3-mqueue-fixture' '^mqueue OK$' { & $wl run --host-elf target/fixtures/mqueue alpine:3.20 }
     Invoke-Expect 's3-aio-fixture' '^aio OK$' { & $wl run --host-elf target/fixtures/aio alpine:3.20 }
+    # io_uring, which Docker's own seccomp profile refuses (P3)
+    Invoke-Expect 's3-uring-fixture' '^uring OK$' { & $wl run --security-opt seccomp=unconfined --tmpfs /q:size=1m --host-elf target/fixtures/uring alpine:3.20 }
     Invoke-Expect 's3-pipes-fixture' '^pipes OK$' { & $wl run --host-elf target/fixtures/pipes alpine:3.20 }
     Invoke-Expect 's3-python-pidfd' '^True 1 1 7$' { & $wl run python:3.12-slim python3 -c 'import os,select,time; p=os.fork(); (time.sleep(0.3), os._exit(7)) if p==0 else None; fd=os.pidfd_open(p); q=select.poll(); q.register(fd,select.POLLIN); a=q.poll(0); b=q.poll(10000); r=os.waitid(os.P_PIDFD,fd,os.WEXITED); print(a==[], len(b), r.si_code, r.si_status)' }
     Invoke-Expect 's3-stop-term-cont' '^T-alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 5 & p=$!; sleep 0.3; kill -STOP $p; sleep 0.3; read x y s z < /proc/$p/stat; kill -TERM $p; sleep 0.3; kill -0 $p && a=alive; kill -CONT $p; wait $p; echo $s-$a-$?' }
@@ -516,6 +529,14 @@ if ($Stage -ge 6) {
   Invoke-Step 'pull-alpine-arm64' { & $wl pull --platform linux/arm64 alpine:3.20 }
   Invoke-Expect 's6-arm64-uname' '^aarch64$' { & $wl run --platform linux/arm64 alpine:3.20 uname -m }
   Invoke-Expect 's6-arm64-fork-pipe' '^9$' { & $wl run --platform linux/arm64 alpine:3.20 sh -c 'for i in $(seq 9); do (echo $i | sort) & done | wc -l' }
+  # every fixture whose answer from real arm64 Linux is stored (tests/truth/fixtures-arm64)
+  $want = @{ signals = 7; threads = 5 }; $opt = @{ inet = $tos; tmpfs = '--tmpfs', '/q:size=1m' }
+  foreach ($f in (Get-ChildItem tests/truth/fixtures-arm64).Name) {
+    $o = @($opt[$f] | Where-Object { $_ })
+    $pat = if ($f -eq 'hello') { '^sum=4999950000$' } else { "^$f OK$" }
+    # the exit code must be the fixture's own
+    Invoke-Expect "s6-arm64-$f-fixture" $pat { & $wl run --platform linux/arm64 @o --host-elf target/fixtures-arm64/$f alpine:3.20; $global:LASTEXITCODE = [int]($LASTEXITCODE -ne [int]$want[$f]) }
+  }
 }
 if ($script:failed) { Write-Host "$($script:failed.Count) failed: $($script:failed)"; exit 1 }
 Write-Host $(if ($Shard) { "shard $Shard ok" } else { 'ALL GREEN' })

@@ -1,8 +1,8 @@
-key: e68e0c4fcbe9b5854fcabfb9144f25c42ad1af1c7ce00c41e375398a4d361a52
+key: 8f2fd8ca5cbe0d6a4836fd8594fe25e93713425b30e94b5773b9435a7e2e5b3b
 exit: 0
 kernel: 7.0.0-1020-azure
-date: 2026-12-25
+date: 2026-12-26
 calls: accept4 bind brk clock_gettime clock_nanosleep clone close connect epoll_create1 epoll_ctl epoll_pwait eventfd2 execve exit exit_group fcntl futex getsockname gettid listen mmap mprotect munmap openat pipe2 ppoll prlimit64 read recvfrom rt_sigaction rt_sigprocmask rt_sigreturn sendto set_tid_address setsockopt shutdown sigaltstack socket socketpair timerfd_create timerfd_settime tkill wait4 write
 --
-idle 2 s: 23.728µs CPU; wake [("tcp", 78.411µs), ("udp", 67.434µs), ("pipe", 47.362µs), ("unix", 57.722µs), ("unixgram", 57.634µs), ("eventfd", 42.65µs), ("timerfd", 44.778µs)]
+idle 2 s: 40.856µs CPU; wake [("tcp", 42.25µs), ("udp", 34.897µs), ("pipe", 15.928µs), ("unix", 18.576µs), ("unixgram", 21.537µs), ("eventfd", 15.681µs), ("timerfd", 14.48µs)]
 epoll OK

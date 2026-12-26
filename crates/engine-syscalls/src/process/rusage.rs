@@ -168,6 +168,14 @@ pub fn cpu_time(thread: Option<HANDLE>) -> Duration {
     Duration::from_secs_f64(c as f64 / tsc_hz())
 }
 
+/// CPU time of another process of ours; None once there is nothing to ask.
+pub fn cpu_time_of(winpid: u32) -> Option<Duration> {
+    let h = peer::open(winpid, peer::LOOK)?;
+    Some(Duration::from_secs_f64(
+        cycles(h.0, false) as f64 / tsc_hz(),
+    ))
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn QueryThreadCycleTime(thread: HANDLE, cycles: *mut u64) -> i32;
