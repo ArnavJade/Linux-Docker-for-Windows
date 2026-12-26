@@ -235,6 +235,16 @@ fn create_start_wait_logs_inspect_delete() {
         None,
     );
     assert_eq!(demux(&b), ("".into(), "err\n".into()));
+    for (when, out) in [
+        ("since=1.5", "hi\n"),
+        ("until=1.5", ""),
+        ("since=99999999999", ""),
+    ] {
+        let path = format!("/containers/{id}/logs?stdout=1&{when}");
+        assert_eq!(demux(&d.req("GET", &path, None).2).0, out, "{when}");
+    }
+    let path = format!("/containers/{id}/logs?stdout=1&since=today");
+    assert_eq!(d.req("GET", &path, None).0, 400);
     let (_, l) = d.json("GET", "/containers/json?all=1", None);
     assert_eq!(l[0]["Id"].as_str(), Some(id.as_str()));
     assert_eq!(

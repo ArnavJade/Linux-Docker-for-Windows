@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
@@ -456,7 +456,11 @@ pub const UPGRADE: &str = "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vn
 
 /// RFC 3339 UTC with nanoseconds (docker's format), via days-from-civil.
 pub fn rfc3339(t: SystemTime) -> String {
-    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    since_1970(t.duration_since(UNIX_EPOCH).unwrap_or_default())
+}
+
+/// The same for a time that `SystemTime` cannot hold: on Windows it counts by 100 ns.
+pub fn since_1970(d: Duration) -> String {
     let (days, rem) = ((d.as_secs() / 86400) as i64, d.as_secs() % 86400);
     let z = days + 719468;
     let era = z.div_euclid(146097);
