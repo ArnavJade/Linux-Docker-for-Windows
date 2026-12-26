@@ -179,7 +179,6 @@ spec::tests::linux_spec
 spec::tests::refused
 spec::tests::windows_spec
 st_ino_stable_across_copy_up
-stubs_keep_out_of_memory_that_the_program_divides_up
 supervise::tests::program_name_is_cut_off
 sweep_removes_only_dead_containers
 symlinks_eloop_and_relative
