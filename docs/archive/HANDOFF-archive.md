@@ -3030,3 +3030,69 @@ of a private file mapping. Sockets: see REMAINING [10].
 * Run 51813527845 (`f3b406e`, level 1, 9:48 min): gate 136 of 136, images 20 of 20 after the split. `s3-bridge-exec` passed with the change for F172; the failure was seen once in all, so one pass fits the cause but does not prove it.
 * Run 51829210698 (`a4668cb`, level 2, started by hand on the branch, 21 min; the user asked for it before the 24 hours were over): all green. LTP 918 pass, 34 skip, 12 fail, 3 hang, the same as `main`; `clock_gettime04`, `epoll_pwait03` and
   `epoll_wait02` passed only when run again alone. 20 of 20 images, 14 of them for the first time on this engine. fork 10.4 ms, program 13.7 ms, fork with 300 MB 99 ms, the old exe beside it 10.3, 13.8 and 100. Nobody but Windows' WmiPrvSE opened lsass.exe. Step 4 is done.
+
+### Batch of 2026-12-25 (evening): F173 repaired, cards F174 to F179
+
+Linux's side is measured in Docker (kernel 6.18) for each; the full cards are in the commit messages. On Windows none had run when this was written.
+
+* **F173, repaired.** Linux: `select` carries microseconds over into seconds and refuses only a negative sum, so `{-1, 1000000}` is 0. `clock_nanosleep` on a CPU clock waits for work, not for time: an idle process sleeps until a signal, with one busy
+  thread 50 ms take 51 ms; a thread's own clock is EINVAL. We look again at the clock (`cpu_sleep`), because nothing announces the CPU time of a process.
+* **F174** `clone` with an exit signal above 64 (stress-ng's `clone` asks for 0x80) made the parent panic: `actions[128]` of 65, in the thread that waits for the child, with the table locked. Who used the table next died of `PoisonError` with 101.
+  Linux takes any byte, sends nothing above 64, and only `__WCLONE` finds such a child. **Inferred:** that this was the panic of run 51735264760; the report had cut its first line. `sweep-report.sh` prints each `panicked at` with its place now.
+  **Not done on purpose:** locks that ignore poison. They would turn a visible exit into a silent hang. Better, open: a panic hook that names the place and ends the process at once (a panic in a guest's thread leaves the process waiting today).
+* **F175** `vmsplice` from a pipe took the data out before it knew that it could store them. fio's engine `splice` maps its buffer read-only first, takes EFAULT and tries again, and then waited for ever for data that were gone.
+  Whether fio's later engines (pvsync2 to ftruncate) pass on Windows is not known: none of them has run there.
+* **F176** `stressipc` failed by `msg`, not by `mq` as the log suggested: we had 128 SysV message queues, two instances of the stressor hold up to 1026, and one that gets ENOSPC is "skipped". On Linux with `kernel.msgmni=128` the same line comes. Now 4096 (Linux: 32000);
+  a queue commits its 64 KiB when it is made, the section reserves 256 MiB more of the address space of a process that uses SysV IPC.
+* **F177** A descriptor of a POSIX queue can be read (80 bytes long by `stat`, one line `QSIZE: NOTIFY: SIGNO: NOTIFY_PID:`) and not be mapped (ENODEV). After a fork the child has a copy of the position; Linux shares it.
+* **F178** `TIOCGLCKTRMIOS`, `TIOCSLCKTRMIOS`: a pty has a mask of locked termios bits; `TCSETS*` answers 0 and leaves them as they are.
+* **F179** `sched_setattr`: a refusal is EPERM (`setpriority` says EACCES), SCHED_IDLE ignores nice, SCHED_DEADLINE without CAP_SYS_NICE is EPERM here and EINVAL by `sched_setscheduler`. It also changed processes of other users; it asks for the owner now.
+* Run 51831967533 (`4c5a4e0`, level 1, 8:09 min): gate green, 18 of 20 images. `fio`, `stressipc` and `stressproc` pass, so their causes were F175, F176, and F174, F178 and F179; couchbase and pulsar passed in their first run. Red: `crac` (F182) and `rspamd` (F180).
+
+### Batch 1 of step 6 (picked 2026-12-25 19:05 UTC): F180 `/proc` titles, F181 panics, F182 crac, F170 linger, F183 tcpdump
+
+* **F180** `/proc/PID/cmdline` and `environ` were the copies made at execve. Linux reads them from the memory of the process, so a title that a program writes over its arguments (setproctitle: nginx, postgres, redis, rspamd) shows, also in `ps` and `pgrep`.
+  If the last byte of the arguments is no NUL, Linux goes on up to the next NUL, into the environment. Of another process we showed 432 bytes at most, too few for Java. The process is asked now; one that ends meanwhile is noticed within 50 ms.
+* **F181** A panic in the engine ended one thread and left the process waiting for it. The hook in `crash.rs` ends the process with 101 and names the place. Rejected: `panic = "abort"` (dockerd shares the profile, one bad request would end it).
+* **F182** `crac` restores its threads and then all of them jump to 0x7cffff61b320, the data of libc. **Cause:** the restorer maps each library where nothing is, and moves it into its place with `mremap(MAYMOVE|FIXED)`. We change code when it is mapped, and `remap` copies the bytes:
+  the relative jumps to our stubs then lead nowhere. Proof: a unit test with that image's libc and `remap` gives exactly this address. On Linux `setarch -R` forces the same way, and it works. Change: code that is mapped where nothing was is changed at its first run (as in static programs), and a signal
+  return into code that has not run yet has it changed first. It decides when code is rewritten: a batch of its own.
+* **F170**, card. As described, but none of the 177 recorded images sets TCP_LINGER2 below 60 s. `last_handle()` (one handle left to the object) already says whether somebody else has the socket. Found with it, by reading: the row of a listener goes from /proc/net/tcp when the process that made it
+  has ended (daemons); `shutdown` of a shared listener resets connections that were accepted later; a unix socket with unread data that one of two holders closes looks reset to the other side.
+  **Open, not in the batch:** `shutdown` by one holder does not reach the others; SO_REUSEPORT is forgotten in the child; **F184** the rest of a unix stream message that was read in part lies in the reader's process and is not passed to a fork child, which would lose it (fork: alone in a batch).
+* **F183** `tcpdump`: no AF_PACKET. No driver sees our frames, since our sockets are those of Windows, so they are built from the calls of the container's own sockets, and only while a capture is open. That shows no retransmission, no window, no traffic of others.
+  libpcap goes back to TPACKET_V2 if V3 is refused (measured on Linux with strace's fault injection), so only V2 is built. One recorded image needs it, and no test of LTP that we lack.
+* Run 51837529222 (`61cefae`, level 1, all of the batch but crac): 19 of 20 images. `rspamd` and `tcpdump` pass, and in their first run ever `hitch`, `kapacitor`, `powerdns`, `spiped` and `yugabyte`. `s3-packet-fixture` is green. Two reds:
+  * `s3-net-fixture`: SO_LINGER {1, 0}, one of the two checks that nobody could predict. closesocket() resets although a fork child holds the socket. We set the option on the last handle only now (`Sock::leave`).
+  * `freeradius`, first run: 60 s were not enough. Its 600 logins start 600 shells; about 340 had run. F185, whether slow or stuck: run 51838841795 with 200 s.
+* Run 51838841795 (`c9cefa4`, `s3-net-` and freeradius): both `net` steps green, so SO_LINGER is right with two holders, by fork and by SCM_RIGHTS. `freeradius` ended in 102 s and was wrong: each login "from unknown client 172.30.0.1", which is the host, not 127.0.0.1.
+* **Run 51839873782 (`60baf95`, level 1, with F182): gate green, 20 of 20 images, `crac` for the first time.** Also `valgrind`, `qemuuser`, `gdb`, `mssql`, `wine`, `caddy` and `etcd`, which come nearest to the code that F182 changed.
+
+### F185: a datagram inside a container came from the host (`freeradius`, 2026-12-25)
+
+* **Seen:** 0 of 600 logins, "unknown client 172.30.0.1" (run 51838841795). Not slow, as the first card supposed: slow and wrong. Alone it takes 88 to 102 s for 600 shells, so its limit in `sweep.sh` stays at 200 s; that number is ours, not Linux's.
+* **Linux:** a datagram from a socket on 0.0.0.0 carries the address of the interface it leaves by; `radclient` binds 0.0.0.0:0 and gets 127.0.0.1 or the container's address (the calls were traced here, the sender is asserted by the fixture `net`).
+* **Cause 1:** such a socket is on Windows' 0.0.0.0, and we name the sender with IN_PKTINFO. Windows refused that (10022) for each datagram in run 51840805863, and we fell back to a plain send without a word, whose sender is 127.0.0.1, which stands for the host.
+  Probe 51842115731, a plain Rust program without our engine: on a fresh runner every 127.x but 127.0.0.1 is refused, 42 of 42 (10022 with interface 0, 10049 with interface 1), whatever the options of the socket; a socket bound to the address may send.
+  About 90 s later, after `freeradius` had passed, the same program got 0 refusals. **Why it changes is not known**: time, or something that ran in between. quinn (issue 2957) and Sunshine (issue 5443) report the same error, on LAN addresses, also without a cause.
+* **Cause 2**, found by reading: the first datagram of a socket without bind() came from the host on every machine, since `on_wildcard` looked at a name that Windows gives only with that datagram.
+* **Change:** if Windows refuses, the socket moves to the container's address with its port (as connect() did already), and back before it sends to the outside, where nothing goes from 127.x. Without a name it is bound first. Whoever sleeps in poll or epoll is woken to look at the new socket.
+  Rejected: always bind to the container's address (nothing goes outside then); a second socket for each (two queues, two ports). **Limits:** datagrams that are unread at the move are lost; a fork child that shares the socket keeps the old one.
+* **Who else:** each program that talks UDP inside its container or to a neighbour: DNS servers, statsd, syslog, RADIUS, gossip (consul, elixir).
+* **Tests:** `net` sends without bind() to the inside, the outside and the inside again, while another thread waits for the answer; `s3-net-bridge-refused` runs it with `WINLINUX_NO_PKTINFO=1`, as if Windows refused, so that it does not depend on the state of the machine.
+* **Run 51843513147 (`5cbe4d9`, level 1, 2026-12-25): gate green with `s3-net-bridge-refused`, 20 of 20 images, `freeradius` for the first time (89 s).** Whether Windows refused on that machine is not known, since the engine no longer says so.
+
+**Batch 1 of step 6 is done but for the merge:** F170, F180, F181, F182, F183, and F185 on top, are fixed and green at level 1 on `claude/gracious-cray-cde6gv`. Engine code goes into `main` after a full run, and the next one is due from 2026-12-26 18:27 UTC.
+
+### All documents compared with the code (2026-12-25)
+
+`ARCHITECTURE.md` now names every module but the parts of `a64/` (23 were missing). `REMAINING.md` had containerd as unproven, IP_RECVERR as open and LTP as impossible to build; `containerd.md` named a workflow that is gone.
+Found by it: the arm64 fixtures never run on our engine (`REMAINING.md` §8), and the 35 images marked FAIL are all from the push `7b0abb8`, so batch 2 begins with running them again.
+
+### Full run of batch 1 (2026-12-25 20:51 UTC, by hand; the user asked for it before the 24 hours were over)
+
+* Run 51846261159 (`c779441`, level 2, 19 min). Green: LTP 919 of 967 (nothing lost; `timerfd_settime02` passed instead of hanging, a race test, so not pinned; `epoll_pwait03` passed when run again), containerd 2.0.7 and 2.4.3,
+  dockerd, 20 images of the core set, Defender without a finding, and 158 steps of the gate. Red: `unit-tests`.
+* **F186** `run_fixtures.rs` ran seven guest programs in one host process. The engine is bound to the first for good (`inotify::bind`), and since F180 `/proc/self/cmdline` asks the bound process: ENOENT in `sys_basic`. In a container each guest process has its own host process,
+  so no image is concerned (`s3-procs-fixture` reads its cmdline). Now the test starts itself for each fixture, and runs all of them also after one that fails. The engine is unchanged between `c779441` and `c829b60`; run 51848816310: `unit-tests` green.
+* Why it came so late: level 1 leaves out `unit-tests`, and under Wine this test always fails. Written into PIPELINE §6.

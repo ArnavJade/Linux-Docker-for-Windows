@@ -2,8 +2,8 @@
 //! is a section of its own, so Windows keeps it while somebody has it open, also after
 //! mq_unlink. The directory's mutex guards them all; blocked calls wait in the futex table
 //! (futex_shared.rs) under keys of their own.
-//! shortcuts: RLIMIT_MSGQUEUE is counted per container and given back at mq_unlink; the
-//! descriptor cannot be read (Linux shows QSIZE/NOTIFY text); there is no /dev/mqueue.
+//! shortcuts: RLIMIT_MSGQUEUE is counted per container and given back at mq_unlink; a fork
+//! child gets a copy of the read position, Linux shares it; there is no /dev/mqueue.
 use crate::guest::{copy, path as gpath, read_val, write, write_val};
 use crate::sysvipc::{Locked, Shared, block, wake};
 use crate::vfs::{FileKind, OpenFile};
@@ -27,6 +27,8 @@ const PRIO_MAX: u32 = 32768;
 const MAX: (i64, i64) = (10, 8192);
 const HARD_MAX: (i64, i64) = (65536, 16 << 20);
 const RLIMIT_MSGQUEUE: u64 = 12;
+/// The size of a queue's file: what stat and SEEK_END say.
+pub(crate) const FILENT_SIZE: u64 = 80;
 const CAP_FOWNER: u32 = 3;
 const CAP_SYS_RESOURCE: u32 = 24;
 pub const SI_MESGQ: i32 = -3;
@@ -272,9 +274,27 @@ impl Mq {
         (s.st_uid, s.st_gid) = (q.h.uid, q.h.gid);
         s.st_ino = q.h.id as u64;
         s.st_nlink = (q.h.unlinked == 0) as u64;
-        s.st_size = 80; // FILENT_SIZE
+        s.st_size = FILENT_SIZE as i64;
         let t = q.h.time as i64;
         (s.st_atime, s.st_mtime, s.st_ctime) = (t, t, t);
+    }
+
+    /// What read() of the descriptor gives: the bytes queued and who wants a notification.
+    pub(crate) fn text(&self) -> String {
+        let mut q = self.lock();
+        let bytes: u32 = (0..q.h.count as usize)
+            .map(|k| {
+                let i = q.order[k];
+                q.slot(i).0[1]
+            })
+            .sum();
+        let h = &q.h;
+        let (how, signo, pid) = match h.winpid != 0 && crate::proctab::alive(h.winpid) {
+            true if h.how == SIGEV_SIGNAL => (h.how, h.signo, h.pid),
+            true => (h.how, 0, h.pid),
+            false => (0, 0, 0),
+        };
+        format!("QSIZE:{bytes:<10} NOTIFY:{how:<5} SIGNO:{signo:<5} NOTIFY_PID:{pid:<6}\n")
     }
 
     /// A descriptor of this queue was closed: the notification of this process goes.

@@ -121,6 +121,8 @@ impl Ring {
 #[repr(C)]
 struct Shared {
     termios: Termios,
+    /// TIOCSLCKTRMIOS: what TCSETS* cannot change. All zero, as in a new section: nothing.
+    lock_mask: Termios,
     ws: Winsize,
     /// TIOCSPTLCK: the slave cannot be opened while set.
     locked: u32,
@@ -975,6 +977,24 @@ const TIOCGPTN: u32 = 0x8004_5430;
 const TIOCSPTLCK: u32 = 0x4004_5431;
 const TIOCGPTLCK: u32 = 0x8004_5439;
 const TIOCGPTPEER: u32 = 0x5441;
+const TIOCGLCKTRMIOS: u32 = 0x5456;
+const TIOCSLCKTRMIOS: u32 = 0x5457;
+const CAP_CHECKPOINT_RESTORE: u32 = 40;
+
+/// What TCSETS* makes of `new` where `mask` keeps `old`: flags bit by bit, c_line and the
+/// control characters whole.
+fn locked(new: Termios, old: &Termios, mask: &Termios) -> Termios {
+    let bits = |new: u32, old: u32, mask: u32| new & !mask | old & mask;
+    let byte = |new: u8, old: u8, mask: u8| if mask != 0 { old } else { new };
+    Termios {
+        c_iflag: bits(new.c_iflag, old.c_iflag, mask.c_iflag),
+        c_oflag: bits(new.c_oflag, old.c_oflag, mask.c_oflag),
+        c_cflag: bits(new.c_cflag, old.c_cflag, mask.c_cflag),
+        c_lflag: bits(new.c_lflag, old.c_lflag, mask.c_lflag),
+        c_line: byte(new.c_line, old.c_line, mask.c_line),
+        c_cc: std::array::from_fn(|i| byte(new.c_cc[i], old.c_cc[i], mask.c_cc[i])),
+    }
+}
 
 /// Terminal ioctls on a pty end. None = not a tty ioctl (caller handles FIONBIO etc.).
 pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
@@ -1004,6 +1024,7 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
                     None => read_val(m, arg)?,
                 };
                 let mut s = t.lock();
+                let new = locked(new, &s.termios, &s.lock_mask);
                 if req == TCSETSF {
                     s.inq.tail = s.inq.head;
                     s.lines = 0;
@@ -1034,6 +1055,16 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
                     s.canon_len = 0;
                 }
                 s.termios = new;
+            }
+            // the master's are the slave's, as with its termios
+            TIOCGLCKTRMIOS => write_val(m, arg, &t.lock().lock_mask)?,
+            TIOCSLCKTRMIOS => {
+                let c = p.cred.lock().unwrap().clone();
+                if !c.cap(crate::perm::CAP_SYS_ADMIN) && !c.cap(CAP_CHECKPOINT_RESTORE) {
+                    return Err(EPERM);
+                }
+                let mask: Termios = read_val(m, arg)?;
+                t.lock().lock_mask = mask;
             }
             TIOCGWINSZ => write_val(m, arg, &t.lock().ws)?,
             TIOCSWINSZ => {
@@ -1200,6 +1231,32 @@ mod tests {
             q.pop();
         }
         v
+    }
+
+    #[test]
+    fn locked_termios_bits_stay() {
+        let old = crate::tty::default_termios();
+        let mut new = old;
+        (new.c_iflag, new.c_oflag, new.c_cflag, new.c_lflag) = (0, 0, 0, 0);
+        (new.c_line, new.c_cc[VINTR], new.c_cc[VEOF]) = (2, 9, 7);
+        assert_eq!(
+            locked(new, &old, &Termios::default()).c_cc[..],
+            new.c_cc[..]
+        );
+        let mut mask = Termios {
+            c_iflag: ICRNL,
+            c_oflag: ONLCR,
+            c_lflag: ECHO,
+            c_line: 1,
+            ..Default::default()
+        };
+        mask.c_cc[VINTR] = 1;
+        let t = locked(new, &old, &mask);
+        assert_eq!(
+            (t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag),
+            (ICRNL, ONLCR, 0, ECHO)
+        );
+        assert_eq!((t.c_line, t.c_cc[VINTR], t.c_cc[VEOF]), (0, 3, 7));
     }
 
     #[test]

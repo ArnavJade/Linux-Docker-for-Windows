@@ -211,6 +211,12 @@ fn clones() {
     assert_eq!(USR1.load(SeqCst), 1);
     let c = make(0).unwrap();
     assert_eq!(wait(c, WALL), Ok((c, 3 << 8)));
+    // a number that is no signal: none is sent, and only __WCLONE finds the child
+    for sig in [65, 128, 255] {
+        let c = make(sig).unwrap();
+        assert_eq!(wait(c, 0), Err(ECHILD), "exit signal {sig}");
+        assert_eq!(wait(c, WCLONE), Ok((c, 3 << 8)), "exit signal {sig}");
+    }
     let c = make(17).unwrap();
     assert_eq!(wait(c, WCLONE | WNOHANG), Err(ECHILD));
     let other = std::thread::spawn(move || {
@@ -619,6 +625,50 @@ fn map_files() {
     assert!(std::fs::read_link("/proc/self/map_files/1000-2000").is_err());
 }
 
+/// A program that writes over its arguments (setproctitle): /proc shows them as they are in memory, and what follows
+/// them up to a NUL once their last byte is not one.
+fn titles() {
+    unsafe extern "C" {
+        static environ: *const *mut u8;
+        fn getpid() -> i32;
+    }
+    let at = |pid: i32, f: &str| std::fs::read(format!("/proc/{pid}/{f}")).unwrap();
+    // SAFETY: plain call.
+    let me = unsafe { getpid() };
+    let (args, env) = (at(me, "cmdline"), at(me, "environ"));
+    // SAFETY: the first string of the environment, which nobody has changed; the arguments lie before it.
+    let start = unsafe { (*environ).sub(args.len()) };
+    let st = child(|| {
+        // SAFETY: plain call.
+        let me = unsafe { getpid() };
+        // SAFETY: arguments and environment, which this child does not use any more.
+        let put = |b: &[u8]| unsafe { start.copy_from_nonoverlapping(b.as_ptr(), b.len()) };
+        // what we see of ourselves, and what a child sees of us
+        let see = |f: &'static str, want: &[u8]| {
+            assert_eq!(at(me, f), want, "own {f}");
+            assert_eq!(child(|| (at(me, f) != want) as i32), 0, "{f} of another process");
+        };
+        see("cmdline", &args);
+        put(b"T");
+        see("cmdline", &[b"T", &args[1..]].concat());
+        let long = [&vec![b't'; args.len()][..], b"ail\0"].concat();
+        put(&long);
+        see("cmdline", &long);
+        see("environ", &[b"ail\0", &env[4..]].concat());
+        0
+    });
+    assert_eq!(st, 0);
+    // a long command line of another process is all there, once it runs
+    let (long, pipe) = ("x".repeat(5000), std::process::Stdio::piped);
+    let mut sh = std::process::Command::new("/bin/sh");
+    let mut c = sh.args(["-c", "echo; read x", &long]).stdin(pipe()).stdout(pipe()).spawn().unwrap();
+    std::io::Read::read_exact(c.stdout.as_mut().unwrap(), &mut [0]).unwrap();
+    let got = at(c.id() as i32, "cmdline");
+    assert!(got == format!("/bin/sh\0-c\0echo; read x\0{long}\0").as_bytes(), "{} bytes", got.len());
+    drop(c.stdin.take());
+    c.wait().unwrap();
+}
+
 fn small() {
     let bad = usize::MAX;
     let mut b = [0u64; 32];
@@ -640,6 +690,30 @@ fn small() {
         assert_eq!(sc(113, &[1000, 2000]), Ok(0));
         assert_eq!(sc(113, &[2000, 1000]), Ok(0));
         assert_eq!(sc(113, &[bad, 0]), Err(EPERM));
+        0
+    });
+    assert_eq!(st, 0);
+    // the timeval of select: microseconds carry over, only the sum must not be negative
+    for (s, us, want) in [(-1, 0, Err(EINVAL)), (0, -1, Err(EINVAL)), (-1, 1_000_000, Ok(0)), (0, 1001, Ok(0))] {
+        let t = [s as i64, us as i64];
+        assert_eq!(sc(23, &[0, 0, 0, 0, t.as_ptr() as usize]), want, "select {s} {us}");
+    }
+    // years that do not fit in microseconds: it waits for the pipe, not for a moment
+    let st = child(|| {
+        let mut fd = [0i32; 2];
+        assert_eq!(sc(22, &[fd.as_mut_ptr() as usize]), Ok(0));
+        let (r, w) = (fd[0] as usize, fd[1] as usize);
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            sc(1, &[w, c"x".as_ptr() as usize, 1]).unwrap();
+        });
+        for s in [i64::MAX / 1_000_000 + 1, i64::MAX] {
+            let (mut set, t) = (1u64 << r, [s, 0]);
+            assert_eq!(sc(23, &[r + 1, &mut set as *mut u64 as usize, 0, 0, t.as_ptr() as usize]), Ok(1));
+        }
+        // a descriptor is 32 bits of the register
+        assert_eq!(sc(16, &[r | 5 << 32, 0x5451]), Ok(0));
+        assert_eq!(sc(72, &[r, 1]), Ok(1), "FIOCLEX");
         0
     });
     assert_eq!(st, 0);
@@ -1112,6 +1186,7 @@ fn main() {
         ("maps", maps),
         ("faults", faults),
         ("procfs", procfs),
+        ("titles", titles),
         ("small", small),
         ("rare", rare),
         ("signals", signals),

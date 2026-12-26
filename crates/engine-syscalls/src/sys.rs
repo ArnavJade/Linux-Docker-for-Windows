@@ -41,6 +41,9 @@ pub fn dispatch(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> 
                 | 247
                 | 270
                 | 271
+                | 275
+                | 276
+                | 278
                 | 281
                 | 288
         )

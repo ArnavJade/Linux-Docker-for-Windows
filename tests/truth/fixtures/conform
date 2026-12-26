@@ -1,4 +1,4 @@
-key: d6fcf802421c070fbac893e2a14b448db832d0cb413e6da1c452ec6857f65133
+key: e1a0cbc26428d23dc073440f69ccded7bf5fecd124db600dbeb8f30630db0a74
 exit: 0
 kernel: 6.18.44-fc-v5705
 date: 2026-12-25
@@ -12,6 +12,7 @@ waits
 maps
 faults
 procfs
+titles
 small
 rare
 signals

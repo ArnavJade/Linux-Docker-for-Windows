@@ -5,7 +5,7 @@ use crate::vfs::{FileKind, VNode};
 use crate::{Flow, Process, R, guest, procask};
 use engine_abi::Iovec;
 use engine_abi::errno::*;
-use engine_abi::flags::{O_CLOEXEC, PROT_READ, PROT_WRITE};
+use engine_abi::flags::{AT_EXECFN, O_CLOEXEC, PROT_READ, PROT_WRITE};
 use engine_vfs::peer;
 use std::sync::atomic::Ordering::SeqCst;
 use windows_sys::Win32::System::Threading::*;
@@ -252,6 +252,42 @@ pub fn auxv(p: &Process) -> Vec<u8> {
         }
     }
     out
+}
+
+/// cmdline (or, with `env`, environ) as it is in memory now: a program writes its title over it
+/// (setproctitle), and if that is longer than the arguments, into the environment behind them.
+pub fn strings(p: &Process, env: bool) -> Vec<u8> {
+    let kept = if env { &p.environ } else { &p.cmdline };
+    let kept = kept.lock().unwrap().clone();
+    // the name of the program lies behind the environment (elf.rs `build_stack`)
+    let auxv = auxv(p);
+    let mut auxv = auxv
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|b| u64::from_le_bytes(*b));
+    let end = std::iter::from_fn(|| auxv.next().zip(auxv.next())).find(|e| e.0 == AT_EXECFN);
+    let Some((_, env_end)) = end else {
+        return kept;
+    };
+    let env_len = p.environ.lock().unwrap().len() as u64;
+    let env_start = env_end.wrapping_sub(env_len); // the program can write to its auxv
+    let copy = |at: u64, n: u64| {
+        let n = guest::usable(&p.mem, at, n as usize, PROT_READ).unwrap_or(0);
+        guest::copy(&p.mem, at, n).unwrap_or_default()
+    };
+    if env {
+        return copy(env_start, env_len);
+    }
+    let len = kept.len() as u64;
+    let start = env_start.wrapping_sub(len);
+    let mut b = copy(start, len);
+    if b.last().is_some_and(|&c| c != 0) {
+        b = copy(start, (len + env_len).min(4096));
+        let n = b.iter().position(|&c| c == 0).map_or(b.len(), |n| n + 1);
+        b.truncate(n);
+    }
+    b
 }
 
 /// /proc/self/fdinfo/<fd>

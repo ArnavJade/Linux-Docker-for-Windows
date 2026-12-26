@@ -935,6 +935,9 @@ impl Process {
     /// Where a thread really goes on that the program sends to `rip`.
     pub(crate) fn real_rip(&self, rip: u64) -> u64 {
         use engine_cpu::cpu::{PATCH_AROUND, PATCH_BEFORE};
+        if self.mem.patches_late() {
+            crate::memory::first_run(self, rip); // else it would change under this thread
+        }
         let mut code = [0u8; PATCH_AROUND];
         let from = rip.wrapping_sub(PATCH_BEFORE as u64);
         match crate::guest::read(&self.mem, from, &mut code) {

@@ -23,10 +23,13 @@ a_large_mapping_is_committed_when_touched
 acl::tests::list_and_mode_go_together
 acl::tests::only_complete_lists
 arm64::tests::numbers
+bpf::tests::refuses_what_linux_refuses
+bpf::tests::what_tcpdump_attaches
 bridge::tests::pools_avoid_the_hosts_networks
 copy_guest_survives_concurrent_unmap
 cpu::tests::entry_page_is_at_its_fixed_address
 cpu_features
+crash::tests::a_panic_in_any_thread_ends_the_process
 cred::tests::a_thread_differs_until_all_agree
 creds::tests::base64_both_ways
 creds::tests::credentials_by_registry
@@ -56,6 +59,7 @@ limit_tests::memory_suffixes
 limit_tests::sizes_of_filesystems
 mem::jit::tests::finds_calls_not_tables
 more_than_the_arena_holds
+moved_code_waits_for_its_first_run
 moves::tests::paths_follow
 mprotect_mixed_shared_private_applies_both
 net::tests::sockaddr_family_translation
@@ -65,9 +69,11 @@ netlink::tests::adapters_survive_the_broker
 netlink::tests::getlink_dump_ends_with_done_and_has_lo
 netlink::tests::routes_lead_to_the_right_interface
 netlink::tests::unknown_request_gets_error
+packet::tests::a_ring_is_checked_like_linux
 peer::tests::nobody_else_opens_processes
 peer::tests::only_our_programs
 perm::tests::classes_and_caps
+plan::tests::a_short_site_behind_a_window
 plan::tests::cached_plans_are_exact_or_missing
 private_remap_keeps_unreadable_pages
 procfs::tests::cpu_lists_and_masks
@@ -81,6 +87,7 @@ procnet::tests::unix_rows_and_what_a_process_sends
 procself::tests::paths_and_modes
 proctab::tests::stat_line_has_52_fields
 pty::tests::canonical_editing_echo_and_eof
+pty::tests::locked_termios_bits_stay
 pty::tests::raw_mode_and_opost
 publish::tests::specs
 refused_shared_prot_leaves_no_vma
@@ -107,9 +114,12 @@ sparse::tests::next_data_or_hole
 supervise::tests::program_name_is_cut_off
 sweep_removes_only_dead_containers
 sysno::tests::table_is_aligned
-userland::tests::addresses_are_told_from_numbers
+tap::tests::a_side_that_comes_later_joins_the_connection
+tap::tests::frames_have_right_lengths_and_checksums
+tap::tests::only_ipv4_counts
 timer::tests::expire_counts_missed_intervals
 timer::tests::timerfd_interval_and_disarm
+userland::tests::addresses_are_told_from_numbers
 vdso::tests::clocks_run
 vdso::tests::is_a_library_with_versions
 waiter::tests::close_ends_the_wait
@@ -117,4 +127,3 @@ waiter::tests::sockets_wake_when_ready
 waiter::tests::timers_and_wakes_are_exact
 window::tests::memory_arrives
 window::tests::rounds_fit_and_cover
-plan::tests::a_short_site_behind_a_window

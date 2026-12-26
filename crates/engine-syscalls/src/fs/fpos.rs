@@ -189,7 +189,11 @@ impl Process {
         }
         match &f.kind {
             FileKind::Stdio(_) if !f.is_tty() => return Err(ESPIPE),
-            FileKind::Pipe(_) | FileKind::Socket(_) | FileKind::Unix(_) | FileKind::Netlink(_) => {
+            FileKind::Pipe(_)
+            | FileKind::Socket(_)
+            | FileKind::Unix(_)
+            | FileKind::Netlink(_)
+            | FileKind::Packet(_) => {
                 return Err(ESPIPE);
             }
             FileKind::Stdio(_) | FileKind::Dev(_) => return ok(0),

@@ -2,9 +2,9 @@
 use engine_abi::errno::*;
 use engine_abi::flags::*;
 use engine_cpu::GuestMemory;
-use engine_cpu::mem::{At, Backing, PAGE, reserve_early};
+use engine_cpu::mem::{At, Backing, LATER, PAGE, reserve_early};
 use engine_cpu::section::Object;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, atomic::Ordering::SeqCst};
 use windows_sys::Win32::System::Memory::*;
 
 /// One test at a time: they share the arena, so another could map into a hole just made.
@@ -290,6 +290,44 @@ fn private_remap_keeps_unreadable_pages() {
     assert_eq!(m.remap(a, 4 * P, 4 * P, 3, to + P), Ok(to + P));
     m.protect(to + P, 4 * P, PROT_READ).unwrap();
     assert_eq!((page(to + P), page(to + 4 * P)), (1, 4));
+}
+
+/// Code that waits for its first run is moved as it is, and still waits (CRaC's restorer).
+#[test]
+fn moved_code_waits_for_its_first_run() {
+    let m = mem();
+    let a = m.map(0, 2 * P, RW, false, false, "/lib/x.so").unwrap();
+    fill_pages(a, 2);
+    m.set_later(a, a + 2 * P, true);
+    m.protect(a, 2 * P, PROT_READ | PROT_EXEC).unwrap();
+    let to = m.map(0, 64 * P, PROT_NONE, false, false, "").unwrap();
+    assert_eq!(m.remap(a, 2 * P, 2 * P, 3, to + P), Ok(to + P));
+    let to = to + P;
+    assert_eq!((page(to), page(to + P)), (1, 2));
+    let (start, v) = m.vma_at(to).unwrap();
+    assert_eq!((start, v.end), (to, to + 2 * P));
+    assert_eq!(v.prot, PROT_READ | PROT_EXEC);
+    assert_ne!(v.flags & LATER, 0);
+    assert_eq!(m.fault_in(to, PROT_EXEC, to), Some(false));
+
+    // others may come to it while it gets ready: they wait, or it is there
+    let ended = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let other = s.spawn(|| {
+            let mut n = 0;
+            while !ended.load(SeqCst) {
+                n += m.fault_in(to, PROT_EXEC, to).is_none() as u32;
+            }
+            n
+        });
+        for _ in 0..3000 {
+            m.set_later(to, to + 2 * P, true);
+            m.protect(to, 2 * P, RW).unwrap();
+            m.run_now(to, to + 2 * P, PROT_READ | PROT_EXEC).unwrap();
+        }
+        ended.store(true, SeqCst);
+        assert_eq!(other.join().unwrap(), 0);
+    });
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! /proc/<pid>/{maps,smaps,auxv,fd,fdinfo,task} and prlimit64 of another process: only that
+//! /proc/<pid>/{cmdline,environ,maps,smaps,auxv,fd,fdinfo,task} and prlimit64 of another process: only that
 //! one knows, so its mailbox listener is asked. So it is for its memory (/proc/<pid>/mem,
 //! process_vm_readv, ptrace): no process of ours opens another one to read or write there
 //! (D159), and the owner knows which pages are the guest's. The question and the answer are in a section of the one
@@ -21,6 +21,7 @@ const ROOM: usize = 1 << 20;
 const HEAD: usize = 8;
 /// A process that does not answer is ending or suspended.
 const PATIENCE_MS: u32 = 2000;
+const LOOK_MS: u32 = 50;
 
 /// {kind of answer, length of what follows} and the path, or the answer.
 struct Page {
@@ -122,7 +123,14 @@ fn question(host: &[u8], pid: u32, kind: u32, b: &[u8]) -> R<(u32, Vec<u8>)> {
     page.put(kind, b);
     crate::sigbox::ask(host, pid, id)?;
     // SAFETY: a live event handle.
-    if unsafe { WaitForSingleObject(page.done, PATIENCE_MS) } != WAIT_OBJECT_0 {
+    let answered = |ms| unsafe { WaitForSingleObject(page.done, ms) } == WAIT_OBJECT_0;
+    // `ps` asks every process, and some end meanwhile
+    let ended = || crate::proctab::get(pid).is_some_and(|i| i.zombie());
+    let got = (0..PATIENCE_MS / LOOK_MS).find_map(|_| match answered(LOOK_MS) {
+        true => Some(true),
+        false => ended().then(|| answered(0)),
+    });
+    if got != Some(true) {
         return Err(ENOENT); // and never use this page again: the answer may still come
     }
     let answer = page.take();

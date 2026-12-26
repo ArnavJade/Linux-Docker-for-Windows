@@ -132,13 +132,13 @@ high risk: it goes alone into a batch, never together with others.
 
 ## 4. File structure
 
-    README.md  CLAUDE.md  HANDOFF.md        entry points, HANDOFF under 120 lines
+    CLAUDE.md  HANDOFF.md                   entry points, HANDOFF under 120 lines
     crates/                                 as now
       engine-syscalls/src/{fs,net,process,memory,ipc,signal,time,proc}/
     tests/{fixtures,truth,conformance}/
     scripts/{ci,dev,debug}/
     docs/
-      PIPELINE.md  ARCHITECTURE.md  REMAINING.md  docker-api.md  containerd.md
+      PIPELINE.md  ARCHITECTURE.md  REMAINING.md  agent-brief.md  docker-api.md  containerd.md
       archive/                              not needed for the present goal
 
 Moved on 2026-12-25 (step 1). Older texts name the old places:
@@ -155,7 +155,7 @@ Moved on 2026-12-25 (step 1). Older texts name the old places:
 | `tests/record`, `tests/sweep-linux.tsv` | `tests/truth/images`, `tests/truth/images/linux.tsv` |
 | `tests/sweep-windows.tsv` | `tests/status.tsv` |
 
-`engine-syscalls/src/` follows in step 4. Moves and changes of content never share a commit, so that history stays readable.
+`engine-syscalls/src/` followed in step 4. Moves and changes of content never share a commit, so that history stays readable.
 
 ## 5. Order of work
 
@@ -168,8 +168,8 @@ No new images and no features until step 5 is done.
 | 2 | Truth store and its check; fixtures first, then LTP | a push without a new key starts no Linux job | done 2026-12-25: [run 51810306148](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/51810306148) found all keys and started no Linux job; design: `docs/archive/notes/step-2-card.md` |
 | 3 | One workflow with one build; `affected.py`; status table; core set | each commit is built once; level 1 takes 10 min or less | done 2026-12-25: the same run built once and took 7:49 min (build 4:53, then the gate 2:36 next to 20 images 2:54). One gate step was red by a fault of the test (F172); design: `docs/archive/notes/step-3-card.md` |
 | 4 | Split `sys.rs` and `lib.rs` by area, without a change in behaviour | LTP, fixtures and guard images give the same results as before | done 2026-12-25: full [run 51829210698](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/51829210698) at `a4668cb` is green: gate, LTP 918 as before, containerd, 20 images. Plan: `docs/archive/notes/step-4-card.md` |
-| 5 | Run the images of the core set without a result from the present engine, at most 20 per run; look at the 3 that fail (`crac`, `stressipc`, `stressproc`) | each has a result from the present engine, each failure a cause card | **next**: 10 of 40 are left: selenium, stressipc, couchbase, pulsar, stressproc, arango, crac, rspamd, wordpress, neo4j. The cards of stressipc and stressproc are F174 and F176 to F179, that of crac is F166 |
-| 6 | Development goes on with 3 to 5 agents | | open |
+| 5 | Run the images of the core set without a result from the present engine, at most 20 per run; look at the 3 that fail (`crac`, `stressipc`, `stressproc`) | each has a result from the present engine, each failure a cause card | done 2026-12-25: 38 of 40 pass on the present engine ([run 51831967533](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/51831967533)), `stressipc` and `stressproc` among them; cards of the other two: `rspamd` F180, `crac` F182 |
+| 6 | Development goes on with 3 to 5 agents, in batches of 3 to 5 causes | each cause of the batch is fixed and merged, or has a card that says what blocks it | **next**: batch 1 (F180, F181, F182, F170, F183, and F185 found with it) is fixed and green at level 1 ([run 51843513147](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/51843513147), 20 of 20 images). [Full run 51846261159](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/51846261159): all green but `unit-tests`, a fault of the test, repaired and green in [run 51848816310](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/51848816310). Merged into `main` with the user's consent. Batch 2: the 35 images that failed at `7b0abb8`, in two runs, then causes from what still fails, F184, F169 |
 
 What this does not solve: only Windows shows how the engine behaves, and we have it only on GitHub, minutes away. A Windows machine that a session can use
 directly would shorten that wait more than anything else on this page.
@@ -179,6 +179,7 @@ directly would shorten that wait more than anything else on this page.
 - Coverage counts kinds of system calls, options and outcomes. It does not see timing, data or the instruction rewriter, which caused the worst regression. The rewriter has its own check, `corpus.sh`.
 - The recordings leave out calls such as `futex` on purpose, because their results depend on timing. For those, `affected.py` must answer "all images", not "none".
 - "Behaviour that two or more images share" leaves out what a single image does. Such an image is still needed for that behaviour.
+- Level 1 leaves out `unit-tests`, and Wine cannot run the engine: what only fails there (`run_fixtures.rs`) shows at level 2. After a change of that file or of what `/proc/self` shows, run it: `[gate: ^unit-tests$]`, about 10 min.
 - Measured: level 1 took 7:49 and 9:48 min, of which the build took 4:53 and 6:43; level 2 took 21 min (build 5, gate 16).
 
 ## 7. Sources

@@ -12,9 +12,15 @@ grep -h '^PASS' sweep-summary.txt | cut -c1-60 | paste -sd, | head -c 3800 | say
 mkdir -p why && rm -f why/*
 grep -v '^PASS' sweep-summary.txt | while read -r r n rest; do
   echo "## $r $n $rest"
+  # all of it, for the log of the job: what is said below has little room (an indent, or a line could be a command to GitHub)
+  for f in sweep-$n.log sweep-$n.why; do
+    [ ! -s $f ] || { echo "=== $f"; tr -d '\r\000' < $f | cut -c1-2000 | head -c 400000; echo; } | sed 's/^/ /' >&2
+  done
   l=sweep-$n.log; [ "$r" = PULL-FAIL ] && l=sweep-$n.pull.log
   # where the calls first differ from those on Linux
   [ ! -s sweep-$n.why ] || clean < sweep-$n.why | head -130
+  # the engine's own panics with their place, the first one first: the others follow from it
+  clean < "$l" | grep -A1 'panicked at' | grep -v '^--' | head -12
   # what we do not implement, then what went wrong, then the end
   # a crash of a program with its callers (`post_mortem` in process/postmortem.rs), in order: the last one
   clean < "$l" | awk '/winlinux: guest fault/ { b = ""; k = 0 } /winlinux: guest fault|winlinux:   / { if (k++ < 48) b = b $0 "\n" } END { printf "%s", b }'

@@ -246,7 +246,8 @@ fn encode_file<T: Write>(
                 o.u64(put_h(h))?;
             }
         }
-        FileKind::Netlink(_) => o.u64(99)?,
+        // shortcut: not inherited; when a child reads its parent's capture
+        FileKind::Netlink(_) | FileKind::Packet(_) => o.u64(99)?,
         FileKind::Mq(m) => {
             o.u64(16)?;
             o.u64(put_h(m.handle()))?;
@@ -1725,7 +1726,8 @@ fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
     // else it lands late and interrupts the parent's next blocking call.
     // Always generated: `raise` drops it when ignored and unblocked, but a blocked
     // SIGCHLD must reach sigtimedwait/signalfd (tini, s6).
-    if ch.exit_sig != 0 {
+    // clone takes any byte as exit signal; above 64 it is none, and the waiter is woken all the same
+    if matches!(ch.exit_sig, 1..=64) {
         p.raise(crate::signal::SigInfo {
             code: si_code,
             status,

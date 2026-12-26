@@ -43,6 +43,8 @@ impl GuestMemory {
         // shortcut: no MREMAP_DONTUNMAP of file pages, as before Linux 5.13 (V8 asks for its
         // code and has another way): the old ones would have to be read again, and rewritten
         // code cannot be copied, its jumps to the stubs are relative.
+        // shortcut: code that has its changes already (what is `LATER` has none) is moved all the
+        // same and does not run there; if a program does that, change it again from its file.
         if !v.shared && (old_len == 0 || keep && !v.is_anon()) {
             return Err(EINVAL);
         }

@@ -195,20 +195,50 @@ pub(crate) fn sys_clock_nanosleep(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
         c if c > 11 || c == 10 => return Err(EINVAL),
         _ => {}
     }
+    let id = a[0] as u32;
     let d = read_ts(p, a[2])?;
-    wake_alarm(p, a[0] as u32)?;
-    let d = if a[1] & 1 != 0 {
-        // TIMER_ABSTIME
-        let base = if a[0] as u32 == CLOCK_REALTIME {
-            now()
+    wake_alarm(p, id)?;
+    let abs = a[1] & 1 != 0; // TIMER_ABSTIME
+    let rem = if abs { 0 } else { a[3] };
+    if id == CLOCK_PROCESS_CPUTIME_ID || (id as i32) < 0 {
+        let who = !(id as i32 >> 3) as u32;
+        if (id as i32) < 0 && id & 4 != 0 && (who == 0 || who == crate::current_tid()) {
+            return Err(EINVAL); // its own time stands still while it sleeps
+        }
+        let start = if abs {
+            Duration::ZERO
         } else {
-            crate::timer::mono()
+            clock_time(p, id)?
         };
-        d.saturating_sub(base)
+        return cpu_sleep(p, id, start.saturating_add(d), rem);
+    }
+    let d = if abs {
+        d.saturating_sub(clock_time(p, id)?)
     } else {
         d
     };
-    interruptible_sleep(p, d, if a[1] & 1 != 0 { 0 } else { a[3] })
+    interruptible_sleep(p, d, rem)
+}
+
+/// Sleeps until the CPU time of clock `id` is `end`: only the work of others moves it.
+/// shortcut: nothing announces that, so it looks as often as all processors could get there.
+fn cpu_sleep(p: &Process, id: u32, end: Duration, rem: u64) -> R<Flow> {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+    loop {
+        let left = end.saturating_sub(clock_time(p, id)?);
+        if left.is_zero() {
+            return ok(0);
+        }
+        if p.signal_pending() {
+            if rem != 0 {
+                write_val(&p.mem, rem, &ts(left))?;
+            }
+            return Err(EINTR);
+        }
+        let look = (left / cpus).clamp(Duration::from_millis(1), Duration::from_secs(1));
+        let look = std::time::Instant::now() + look;
+        crate::waiter::sleep_or_look(&[], None, Some(look));
+    }
 }
 
 /// clock_settime: the clock and the time before the right to set it

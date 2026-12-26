@@ -1,6 +1,6 @@
-key: c84cf89a24a9d9f6714139f8d8ad816b0bd33181fd9b40358d0900d4170376c4
+key: 6ff1bd031b18758d2420992a870e5415e6ad403c450b9aa0504645f0d5b5f338
 exit: 0
-kernel: 7.0.0-1024-azure
+kernel: 7.0.0-1021-aws
 date: 2026-12-25
 calls: accept accept4 arch_prctl bind brk clock_nanosleep clone close connect epoll_create1 epoll_ctl epoll_pwait execve exit exit_group fchmod fcntl fork fstatfs futex getpid getsockopt gettid ioctl kill listen mmap mprotect munmap open pipe pipe2 poll read recvfrom recvmsg rt_sigaction rt_sigprocmask sendmsg sendto set_tid_address setgid setsockopt setuid shutdown sigaltstack socket socketpair stat umask unlink wait4 write
 --

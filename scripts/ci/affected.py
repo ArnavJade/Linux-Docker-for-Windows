@@ -2,6 +2,7 @@
 """Who uses a system call? The recorded images and the fixtures (docs/PIPELINE.md §3.3).
 
     affected.py CALL...              the images and fixtures whose Linux recording has one of these calls
+    affected.py /proc/N/cmdline      ... opens this file of a process (its own or another); in `Calls:` too
     affected.py --since COMMIT       those that the engine commits after COMMIT concern
     affected.py --pick N [--since COMMIT | CALL...]    N images for a run: the guards, then those concerned, stalest first
 
@@ -40,6 +41,9 @@ def users():
     for f in glob.glob("tests/truth/images/*.gz"):
         for k, _ in json.load(gzip.open(f))["calls"]:
             u[k[0]].add(os.path.basename(f)[:-3])
+            for path in k[1]:
+                if path.startswith("/proc/"):
+                    u[re.sub(r"^/proc/(self|\d+)(/task/\d+)?/", "/proc/N/", path)].add(os.path.basename(f)[:-3])
     for f in glob.glob("tests/truth/fixtures/*"):
         m = re.search(r"^calls: (.*)$", open(f).read(), re.M)
         for c in m[1].split() if m else []:
@@ -48,8 +52,15 @@ def users():
 
 
 def concerned(calls):
-    """The tests that use one of the calls, or ALL."""
+    """The tests that use one of the calls or files, or ALL."""
     calls = set(calls)
+    if files := {c for c in calls if c.startswith("/proc/")}:
+        tests = set().union(*(users()[c] for c in files))
+        for f in glob.glob("tests/fixtures/*.rs"):
+            if any(c.rsplit("/", 1)[1] in open(f, encoding="utf-8").read() for c in files):
+                tests.add("fixture:" + os.path.basename(f)[:-3])
+        rest = concerned(calls - files) if calls - files else set()
+        return ALL if rest is ALL else tests | rest
     if calls == {"none"}:
         return set()
     if "all" in calls:
@@ -69,7 +80,7 @@ def only_comments(commit):
 
 
 def words(s):
-    return re.findall(r"[a-z0-9_]+", s)
+    return re.findall(r"/proc/[\w/]+|[a-z0-9_]+", s)
 
 
 @functools.cache

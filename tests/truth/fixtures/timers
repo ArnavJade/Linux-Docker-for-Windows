@@ -1,7 +1,7 @@
-key: 923232cd6428b1779a3c3e39304b2954d85eaec3172b12b92f1cec1726bf2947
+key: 349231688afa7601fb0e4086769e1c84261ed9f22ca67f8e35f82bee05587e09
 exit: 0
 kernel: 6.18.44-fc-v5705
 date: 2026-12-25
-calls: arch_prctl brk clock_getres clock_gettime clock_nanosleep clone close execve exit exit_group fcntl fstat futex getitimer getpid gettid lseek mmap mprotect munmap nanosleep open pause pipe poll read rt_sigaction rt_sigprocmask rt_sigreturn rt_sigtimedwait sched_getaffinity set_robust_list set_tid_address setitimer sigaltstack stat timer_create timer_delete timer_getoverrun timer_settime timerfd_create timerfd_settime write
+calls: arch_prctl brk clock_getres clock_gettime clock_nanosleep clone close epoll_create1 epoll_ctl epoll_pwait execve exit exit_group fcntl fork fstat futex getitimer getpid gettid kill lseek mmap mprotect munmap nanosleep open pause pipe pipe2 poll read rt_sigaction rt_sigprocmask rt_sigreturn rt_sigtimedwait sched_getaffinity sched_yield set_robust_list set_tid_address setitimer sigaltstack signalfd4 stat tgkill timer_create timer_delete timer_getoverrun timer_settime timerfd_create timerfd_gettime timerfd_settime wait4 write
 --
 timers OK

@@ -499,7 +499,7 @@
    "verify_commands": [],
    "passes": true,
    "verified_commit": "4dc2ea2",
-   "notes": "interpreter and JIT, engine-cpu/src/a64, D146, D153, with AES/SHA/PMULL/dot product; docker build --platform; node, python, Go run; never compared with real arm64 yet (arm64-reference.yml)"
+   "notes": "interpreter and JIT, engine-cpu/src/a64, D146, D153, with AES/SHA/PMULL/dot product; docker build --platform; node, python, Go run; real arm64 Linux's answers to 16 fixtures are in tests/truth/fixtures-arm64, but no step of the gate runs them on our engine (REMAINING 8)"
   },
   {
    "id": "S6-03",
@@ -515,7 +515,7 @@
    "verify_commands": [],
    "passes": false,
    "verified_commit": null,
-   "notes": "LTP 918 of 967 and gate ALL GREEN at 3659f6e, 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a); sweep: 197 tests, 154 recorded on Linux (D166); all that failed at 40b7b2a pass now (F134-F139); the 48 added since passed too, mssql last at 87c125e (D170, D171, F148-F153); mono hung twice (F147); next: docs/archive/FASTER.md; HANDOFF 9, 10"
+   "notes": "LTP 918 of 967 and gate ALL GREEN at a4668cb (run 51829210698), 888 pinned; gVisor 11090 cases pass, 859 fail, 7184 pinned (6de103a), by hand; images: 288 tests, 243 recorded on Linux, results in tests/status.tsv; batch 1 (F170, F173-F183, F185) green at level 1 at 5cbe4d9, waits for the full run; next: docs/PIPELINE.md section 5"
   }
  ]
 }

@@ -167,9 +167,13 @@ fn map_file(
         FileKind::Dir { .. }
             | FileKind::Stdio(_)
             | FileKind::Pipe(_)
+            | FileKind::Mq(_)
             | FileKind::Dev(Dev::Null | Dev::Full | Dev::Random | Dev::Tty)
     ) {
         return Err(ENODEV);
+    }
+    if let FileKind::Packet(k) = &f.kind {
+        return k.map(at, len, prot, off);
     }
     let name = String::from_utf8_lossy(&p.file_path(f)).into_owned();
     // Code of a read-only file has its system calls rewritten, so it is a private copy.
@@ -207,15 +211,17 @@ fn map_file(
     }
     // a file of the image is shown, until it is written to
     let whole = page_down(f.size().saturating_sub(off).min(len));
-    let later = prot & PROT_EXEC != 0 && p.mem.patches_late();
-    let code = prot & PROT_EXEC != 0 && !later;
     let wine = engine_cpu::userland::is_wine(&name);
     if let At::Fixed(a) = at
-        && code
+        && prot & PROT_EXEC != 0
+        && !(wine || p.mem.patches_late() || engine_cpu::a64::active())
         && p.mem.covered(a, len) == 0
     {
         p.mem.stubs_away();
+        p.mem.patch_late(); // it may be moved before it runs
     }
+    let later = prot & PROT_EXEC != 0 && p.mem.patches_late();
+    let code = prot & PROT_EXEC != 0 && !later;
     let shown = match &f.kind {
         FileKind::Host { .. } if wine && code => None, // is changed more than others
         FileKind::Host { node, .. } if whole >= SHOWN && prot & PROT_WRITE == 0 => {
@@ -277,8 +283,7 @@ pub fn first_run(p: &Process, addr: u64) -> bool {
         .protect(start, v.end - start, PROT_READ | PROT_WRITE)
         .is_ok()
         && rewrite_mapped(p, start, v.end).is_ok();
-    p.mem.set_later(start, v.end, false);
-    p.mem.protect(start, v.end - start, v.prot).is_ok() && done
+    p.mem.run_now(start, v.end, v.prot).is_ok() && done
 }
 
 /// The guest touched the page of `addr` behind the end of a mapped file: is it there by now?
