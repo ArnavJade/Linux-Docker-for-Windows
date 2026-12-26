@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # Our engine in this Linux container, without Windows: winlinux.exe under Wine (docs/PIPELINE.md §3.1).
-#   wine.sh setup          builds the Wine for it, once per container (about 4 min), and pulls alpine:3.20
+#   wine.sh setup          builds the Wine for it, once per container (about 1 min); then `pull-from-docker alpine:3.20` for the fixtures
 #   wine.sh run ...        winlinux.exe of target/ with its arguments, as on Windows (also pull, exec, images)
 #   wine.sh pull-from-docker IMAGE [linux/arm64]   an image that Docker here has, through a registry on this machine
 # WD=+seh,+file ... shows Wine's own trace, EXE= another program, SECS= the limit (60).
 #
 # Why a Wine of our own: an x86-64 guest sets FS for its threads, and Wine's Linux side needs FS too. Wine switches
-# it only for 32-bit programs; wine-fs.patch lets it do so for all. The rest is the Wine of the distribution.
+# it only for 32-bit programs; wine-fs.patch lets it do so for all. It also makes Wine do as Windows does where our
+# engine needs it: reservations of terabytes that cost nothing, views at any page of a placeholder, the end of a process
+# without a stack for its exception, timers that are set again, adapters on a kernel without IPv6 (docs/PROBLEMS.md, P8 and
+# P13 to P15). The rest is the Wine of the distribution.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 HOME_=${WINLINUX_WINE:-$HOME/.cache/winlinux-wine}
@@ -50,13 +53,15 @@ setup() {
     ../src/configure --enable-win64 --prefix=/usr --bindir=/usr/lib/wine --libdir=/usr/lib/x86_64-linux-gnu --without-x \
       --without-freetype --disable-tests --without-mingw --without-vulkan
     ln -sf "$HOME_/src/include/wine/server_tmpdir.h" include/wine/server_tmpdir.h
-    make -j"$(nproc)" dlls/ntdll/ntdll.so
+    make -j"$(nproc)" dlls/ntdll/ntdll.so dlls/nsiproxy.sys/nsiproxy.so server/wineserver
   ) > "$HOME_/build.log" 2>&1 || { tail -20 "$HOME_/build.log"; exit 1; }
   mkdir -p "$HOME_/tree/lib/x86_64-linux-gnu" "$HOME_/tree/share"
   cp -a /usr/lib/wine "$HOME_/tree/lib/"; cp -a /usr/lib/x86_64-linux-gnu/wine "$HOME_/tree/lib/x86_64-linux-gnu/"
   ln -sfn /usr/share/wine "$HOME_/tree/share/wine"
   for f in /usr/share/wine/*; do ln -sfn "$f" "$HOME_/tree/share/"; done
-  cp "$HOME_/build/dlls/ntdll/ntdll.so" "$HOME_/tree/lib/x86_64-linux-gnu/wine/x86_64-unix/ntdll.so"
+  cp "$HOME_"/build/dlls/{ntdll/ntdll,nsiproxy.sys/nsiproxy}.so "$HOME_/tree/lib/x86_64-linux-gnu/wine/x86_64-unix/"
+  cp "$HOME_/build/server/wineserver" "$HOME_/tree/lib/wine/wineserver64"
+  printf '#!/bin/sh\nexec "${0%%/*}/wineserver64" -p0 "$@"\n' > "$HOME_/tree/lib/wine/wineserver" # Debian's starts the one in /usr
   rm -rf "$HOME_/src" "$HOME_/build"
   (wine cmd /c ver) > /dev/null 2>&1 || true
   touch "$HOME_/done"
