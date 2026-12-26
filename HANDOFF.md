@@ -11,7 +11,7 @@
 > | dockerd, containerd | `docs/docker-api.md`, `docs/containerd.md` |
 > | Original design (881 KB) | `docs/archive/original-design.md`: grep, never read it whole |
 >
-> **Under 120 lines.** Change it in place; decisions (next: D191), findings (next: F187) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
+> **Under 120 lines.** Change it in place; decisions (next: D191), findings (next: F189) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
 
 ## 1. Goal
 
@@ -23,7 +23,7 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 
 - `main` holds steps 1 to 4 of the pipeline and batch 1 of step 6 (F170, F173 to F183, F185). Its full run is 51846261159 (`c779441`, 2026-12-25 20:51 UTC): LTP **919** of the 967 tests that pass on Linux, containerd,
   dockerd, 20 images and the gate; only `unit-tests` was red, a fault of that test (F186), and is green since `c829b60` with the same engine (run 51848816310). The user agreed to the merge on that ground.
-  The next full run is due from 2026-12-26 20:51 UTC.
+  The next full run is due from 2026-12-26 20:51 UTC. **Batch 2 is on the work branch and not in `main`** (engine: F169, F184, F188; tests: the arm64 fixtures). Gate green at `f82f431` (run 51911210191). It waits for the full run.
 - Images: count them in `tests/status.tsv`. gVisor: 11,090 cases passed at `6de103a`, 859 failed; not run since. A pass from before `34d314a` (memory layout, D172) says little about the present engine.
 - Branches: work happens on one `claude/...` branch and goes into `main`. `s12`, `s14`, `wip/*` and the older `claude/*` branches hold nothing that `main` lacks.
 
@@ -50,7 +50,7 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 - Not AppContainer: it blocks loopback, and the bridge network is loopback (172.B.C.D is 127.B.C.D, D102).
 - Every transaction on a writable layer goes through `gate.rs` (D33); one overlay change is one transaction (D61).
 - Touch guest memory only through `guest.rs` / `cpu::copy_guest` (gives EFAULT, D60, D73).
-- `fork` starts a new process and sends it a snapshot: new state per fd or process must be added to `encode`/`decode` in `fork.rs`. State shared between processes lives in named `winlinux-*`
+- `fork` starts a new process and sends it a snapshot: new state per fd or process must be added to `encode`/`decode` in `fork.rs`. The parent goes on before the child has read it: what the child must hold from the start goes by handle, never by name (F188). State shared between processes lives in named `winlinux-*`
   sections (`named.rs`); a mutex left by a dead process is normal, carry on.
 - Blocking calls sleep in `waiter.rs`: register, check again, sleep; every wake-up may be spurious. Whatever makes a file ready must call `f.edge(side)` or `waiters.notify()`, and whatever
   must end a thread's wait sets its `ThreadSig.wake` (D124). Do not hold the `Arc<OpenFile>` of a pipe or socket while you sleep: it delays the close.
@@ -64,8 +64,7 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 
 ## 5. Where things are
 
-`docs/ARCHITECTURE.md`. Two rules from merges: remove fds with `FdTable::take`/`close`, never `fds[i] = None`; `truncate(p, f, len)` is the one way to change a file's size.
-Two builds with different layouts of the shared sections must not run in one container.
+`docs/ARCHITECTURE.md`. Two rules from merges: remove fds with `FdTable::take`/`close`, never `fds[i] = None`; `truncate(p, f, len)` is the one way to change a file's size. Two builds with different layouts of the shared sections must not run in one container.
 
 ## 6. Commands and debugging
 
@@ -85,14 +84,14 @@ Two builds with different layouts of the shared sections must not run in one con
 
 `[n]`: section of `docs/REMAINING.md`. The full lists as of 2026-12-25 are at the end of the archive.
 
-- **Images that fail:** `tests/status.tsv`. The core set passes, `crac`, `rspamd`, `tcpdump` and `freeradius` too since 2026-12-25. The 35 FAILs in the table are all of the broken push `7b0abb8` and passed one push before it: run them again first, in two parts (20 at most). SQL Server answers a query; CLR, Agent and load were not tried.
+- **Images that fail:** `tests/status.tsv`. The core set passes, `crac`, `rspamd`, `tcpdump` and `freeradius` too since 2026-12-25. No test has a FAIL as its last result (the 35 of `7b0abb8` pass), but most results are of older engines. SQL Server answers a query; CLR, Agent and load were not tried.
 - **Where hard failures come from:** the bytes of a `syscall` in data (F134, F161, F164). An unexplained crash, or a call that returns 0xC0000005: look at `plan.rs`, `judge.rs`, `mem/jit.rs` first, and run `scripts/dev/corpus.sh IMAGE`.
   A program with addresses of its own: `ARENA_BASE`, `PROGRAMS`, `ensure_most` in `mem.rs` (D172).
-- **Open faults, found by reading:** F169 (a signal to a child that was just forked), F184 (a unix message read in part before a fork). `s3-redis-bgsave` waits a fixed 1.5 s for the disk, as `s3-postgres` did (F168).
+- **Open faults, found by reading:** F187 (a child that got a signal at its start shows as R in /proc while it sleeps; card in the archive, batch 2). `s3-redis-bgsave` waits a fixed 1.5 s for the disk, as `s3-postgres` did (F168).
 - **LTP, 14 left:** setns/clone of namespaces, ptrace08 to 10, epoll01, inotify09 (hang; timerfd_settime02, a race test, passed once), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02 [5].
 - **gVisor:** ports bound twice, `/proc`, ptrace and seccomp per thread, keys, multicast, tty jobs, aio's ring; ACLs (D163), IP_RECVERR (D180) and packet sockets (F183) were built after its last run [5, 10].
 - **Security: do not run images you do not trust** (D120 to D123): a container reaches the host's loopback and LAN, can fill the disk without `--storage-opt size=`, can hold mutexes that all containers share, and can cross bridge networks (D127) [1].
-- **arm64:** no step of the gate runs the fixtures on our engine, though Linux's answers are stored; the containerd shim, ptrace, FP16 [8]. **Speed:** fork + exec about 28 ms, 0.12 s with 300 MB [4], `fs:` stubs [9]; pipes that are full, ptys, inotify and the console are polled every 10 ms (D124).
+- **arm64:** the gate compares 16 fixtures with Linux. Missing: the containerd shim, ptrace, FP16 [8]. **Speed:** fork + exec about 28 ms, 0.12 s with 300 MB [4], `fs:` stubs [9]; pipes that are full, ptys, inotify and the console are polled every 10 ms (D124).
 - **Not explained:** the redb hang between processes, avoided by the gate (C16) [10]; `-m 64m` is too small for a shell pipeline; `owner.lock of ... could be had after` in a log means F157 again.
 
 ## 8. CI on GitHub
@@ -116,4 +115,5 @@ A test that changes between two runs of the same code is a finding, not noise (F
 
 ## 9. Next steps
 
-`docs/PIPELINE.md` §5, the step marked **next**. Batch 2 of step 6: run the 35 images that failed at `7b0abb8`, and pick its causes from what still fails, F184 and F169.
+`docs/PIPELINE.md` §5, the step marked **next**. Batch 2 of step 6 is done but for its full run: `[level: 2]` on the work branch (from 2026-12-26 20:51 UTC). Green: merge into `main` with `[skip ci]`.
+Batch 3: no image fails, so look where nothing has looked yet: images that have no test, and results of old engines (`status.py --sum`, stale). F187 is small and has its card.
