@@ -57,7 +57,8 @@ fn segments<'a>(elf: &'a Elf) -> Result<Vec<&'a goblin::elf::ProgramHeader>, i32
         p.p_filesz > p.p_memsz
             || p.p_offset.checked_add(p.p_filesz).is_none()
             || (p.p_vaddr.checked_add(p.p_memsz)).is_none_or(|e| e >= 1 << 47)
-            || p.p_vaddr.wrapping_sub(p.p_offset) & 0xfff != 0
+            // nothing is mapped from the file then: its offset says nothing
+            || p.p_filesz != 0 && p.p_vaddr.wrapping_sub(p.p_offset) & 0xfff != 0
     }) {
         return Err(EINVAL);
     }
@@ -236,7 +237,10 @@ pub fn load_elf(
             let to = At::Fixed(from);
             let offset = p.p_offset.wrapping_add(from.wrapping_sub(at));
             // pages behind those of the file are anonymous
-            let end = page_up(at + p.p_filesz).clamp(from, e);
+            let end = match p.p_filesz {
+                0 => from,
+                n => page_up(at + n).clamp(from, e),
+            };
             let image = src.image.filter(|_| !rel.is_empty());
             let map = |o| mem.map_image(to, end - from, name, o, offset, &rel);
             let rw = PROT_READ | PROT_WRITE;
@@ -712,6 +716,7 @@ mod tests {
         };
         assert_eq!(elf(0, 0x1000, 256, 256), Ok(1));
         assert_eq!(elf(0x7000, 0x1000, 256, 256), Ok(1)); // not in the file: zeroes
+        assert_eq!(elf(0x123, 0x1000, 0, 256), Ok(1)); // nothing from the file
         for (off, at, file, mem) in [
             (0, 0x1000, 256, 255),
             (1, 0x1000, 256, 256),
