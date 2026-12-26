@@ -25,7 +25,6 @@ struct Head {
     off: u32,
     from: u32,
     cred: Cred,
-    flagged: u32,
 }
 
 /// Where the sender's address and the data begin.
@@ -143,16 +142,8 @@ impl Kept<'_> {
         }
     }
 
-    /// The credentials, and whether they were sent on purpose.
-    pub fn cred(&self) -> (Cred, bool) {
-        (self.head().cred, self.head().flagged != 0)
-    }
-
-    pub fn set_cred(&mut self, cred: Cred) {
-        self.set(Head {
-            cred,
-            ..self.head()
-        });
+    pub fn cred(&self) -> Cred {
+        self.head().cred
     }
 
     pub fn from(&self) -> Vec<u8> {
@@ -162,7 +153,7 @@ impl Kept<'_> {
     }
 
     /// Keeps `data`; false if that does not work (there is one already, no memory).
-    pub fn put(&mut self, data: &[u8], from: &[u8], (cred, flagged): (Cred, bool)) -> bool {
+    pub fn put(&mut self, data: &[u8], from: &[u8], cred: Cred) -> bool {
         if !self.is_empty() || from.len() > DATA - FROM || !self.0.commit(DATA + data.len()) {
             return false;
         }
@@ -177,7 +168,6 @@ impl Kept<'_> {
             off: 0,
             from: from.len() as u32,
             cred,
-            flagged: flagged as u32,
         });
         true
     }

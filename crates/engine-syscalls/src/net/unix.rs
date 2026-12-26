@@ -46,7 +46,7 @@ pub const STREAM: u32 = 1;
 pub const DGRAM: u32 = 2;
 const RAW: u32 = 3;
 pub const SEQPACKET: u32 = 5;
-const HDR: usize = 32;
+const HDR: usize = 28;
 const KIND_DATA: u32 = 0;
 const KIND_HELLO: u32 = 1;
 const KIND_EOF: u32 = 2;
@@ -56,15 +56,15 @@ const KIND_WAKE: u32 = 3;
 const SHUT_RD: u32 = 1;
 const SHUT_WR: u32 = 2;
 const UNREAD: u32 = 4;
+/// Without SO_PASSCRED: credentials go with a message only if one side wants them when it is
+/// sent. What a client sends before it is accepted always has them (as before Linux 6.16).
+const PLAIN: u32 = 8;
 /// Largest datagram (Linux default wmem_max-ish); stream writes are chunked to this.
 const MAX_MSG: usize = 212_992;
 const PIPE_ROOM: u32 = 1 << 19;
 const SCM_RIGHTS: i32 = 1;
 const SCM_CREDENTIALS: i32 = 2;
-/// Header flag: the credentials of this message go to the receiver even if it enabled
-/// SO_PASSCRED only after the message had arrived.
-const F_CRED: u32 = 1;
-/// What the receiver reads where no credentials were recorded.
+/// The credentials of a message that was sent without any.
 const NO_CRED: Cred = [0, 65534, 65534];
 /// Linux's wmem_max / rmem_max.
 const BUF_MAX: u32 = 212_992;
@@ -90,8 +90,6 @@ struct Msg {
     fds: Vec<Arc<OpenFile>>,
     from: Vec<u8>,
     cred: Cred,
-    /// `cred` was sent on purpose (F_CRED).
-    flagged: bool,
 }
 
 /// What the two ends of a connection know of each other beyond the pipe: a shared section
@@ -168,6 +166,15 @@ impl Link {
 
     fn end(&self, other: bool) -> &AtomicU32 {
         &self.shared().bits[self.side ^ other as usize]
+    }
+
+    /// Our end has SO_PASSCRED, or not.
+    fn passcred(&self, on: bool) {
+        if on {
+            self.end(false).fetch_and(!PLAIN, Ordering::SeqCst);
+        } else {
+            self.end(false).fetch_or(PLAIN, Ordering::SeqCst);
+        }
     }
 
     /// What we have on the way to the peer.
@@ -470,8 +477,6 @@ struct Rx {
     /// A message that `drain_hello` met.
     raw: Option<Vec<u8>>,
     eof: bool,
-    /// Bytes of messages that were already there when SO_PASSCRED was switched on.
-    stale: usize,
 }
 
 pub struct Unix {
@@ -1081,7 +1086,6 @@ fn frame(kind: u32, cred: Cred, from: &[u8], fds: &[u8], data: &[u8]) -> Vec<u8>
         cred[2],
         from.len() as u32,
         fds.len() as u32,
-        0,
     ] {
         m.extend_from_slice(&v.to_le_bytes());
     }
@@ -1196,6 +1200,8 @@ impl Unix {
             let mut st = u.st.lock().unwrap();
             st.peer_cred = Some(me);
             st.link = Link::open(link.clone(), side);
+            drop(st);
+            u.set_passcred(false);
         }
         Ok((a, b))
     }
@@ -1254,6 +1260,7 @@ impl Unix {
             if let Some(l) = &st.own {
                 // a sender may still have that of the last socket with an abstract name
                 l.shared().bits[1].store(0, Ordering::SeqCst);
+                l.passcred(self.passcred());
                 l.took_all();
             }
             let first = instance(&name, false).ok();
@@ -1337,6 +1344,9 @@ impl Unix {
             link = Link::open(name.clone(), 0);
             pipe::write(h.0, &frame(KIND_HELLO, me, &[], &[], name.as_bytes()))?;
         }
+        if let Some(l) = &link {
+            l.passcred(self.passcred());
+        }
         let mut st = self.st.lock().unwrap();
         st.link = link;
         st.far = (self.ty == DGRAM).then(|| served(&name, 0)).flatten();
@@ -1372,7 +1382,7 @@ impl Unix {
         let u = Unix::connected(self.ty, h, me);
         u.read_hello();
         u.st.lock().unwrap().local = self.st.lock().unwrap().local.clone();
-        u.passcred.store(self.passcred(), Ordering::Relaxed);
+        u.set_passcred(self.passcred());
         Ok(u)
     }
 
@@ -1508,15 +1518,11 @@ impl Unix {
             }
             None => me,
         });
-        let flags = if creds.is_some() || self.passcred() {
-            F_CRED
-        } else {
-            0
-        };
-        let msg = |from: &[u8], fds: &[u8], data: &[u8]| {
-            let mut m = frame(KIND_DATA, cred, from, fds, data);
-            m[HDR - 4..HDR].copy_from_slice(&flags.to_le_bytes());
-            m
+        let asked = creds.is_some() || self.passcred();
+        let msg = |link: Option<&Arc<Link>>, from: &[u8], fds: &[u8], data: &[u8]| {
+            let plain = link.is_some_and(|l| l.end(true).load(Ordering::SeqCst) & PLAIN != 0);
+            let cred = if asked || !plain { cred } else { NO_CRED };
+            frame(KIND_DATA, cred, from, fds, data)
         };
         let from = self.st.lock().unwrap().local.clone();
         let sndbuf = self.buffer(7) as usize;
@@ -1534,7 +1540,7 @@ impl Unix {
             }
             Some(addr) if self.ty == DGRAM => {
                 let name = resolve(p.ok_or(EDESTADDRREQ)?, addr, DGRAM)?;
-                let m = msg(&from, fds, data);
+                let m = |link: Option<&Arc<Link>>| msg(link, &from, fds, data);
                 return self
                     .post(&name, data.len(), &m, sndbuf, nonblock)
                     .map(|_| data.len());
@@ -1556,7 +1562,7 @@ impl Unix {
         let link = self.st.lock().unwrap().out().cloned();
         let link = link.as_ref();
         if self.ty != STREAM {
-            let m = msg(&from, fds, data);
+            let m = msg(link, &from, fds, data);
             let mut r = self.put_queued(link, h.0, sndbuf, data.len(), &m, nonblock);
             if self.ty == DGRAM && r == Err(EPIPE) && !self.over().1 {
                 r = match self.reach_again(nonblock) {
@@ -1575,7 +1581,14 @@ impl Unix {
         let piece = (sndbuf / 2).saturating_sub(64).clamp(1, MAX_MSG);
         for (i, c) in data.chunks(piece).enumerate() {
             let f = if i == 0 { fds } else { &[] };
-            match self.put_queued(link, h.0, sndbuf, c.len(), &msg(&from, f, c), nonblock) {
+            match self.put_queued(
+                link,
+                h.0,
+                sndbuf,
+                c.len(),
+                &msg(link, &from, f, c),
+                nonblock,
+            ) {
                 Ok(_) => done += c.len(),
                 Err(_) if done > 0 => break,
                 Err(e) => return Err(e),
@@ -1586,7 +1599,14 @@ impl Unix {
 
     /// sendto(): the message `m` with `len` payload bytes to the datagram socket that serves
     /// `name`. The way to the last one is kept.
-    fn post(&self, name: &str, len: usize, m: &[u8], sndbuf: usize, nonblock: bool) -> R<()> {
+    fn post(
+        &self,
+        name: &str,
+        len: usize,
+        m: &dyn Fn(Option<&Arc<Link>>) -> Vec<u8>,
+        sndbuf: usize,
+        nonblock: bool,
+    ) -> R<()> {
         let mut way = self.st.lock().unwrap().dest.clone();
         way = way.filter(|d| d.0 == name);
         loop {
@@ -1603,7 +1623,8 @@ impl Unix {
                 Some(d) => d.1,
                 None => Arc::new(open_server(name, nonblock, self.deadline(1))?),
             };
-            match self.put_queued(link.as_ref(), h.0, sndbuf, len, m, nonblock) {
+            let msg = m(link.as_ref());
+            match self.put_queued(link.as_ref(), h.0, sndbuf, len, &msg, nonblock) {
                 Err(EPIPE) if known => {} // again; a shutdown is seen then
                 Err(EPIPE) => return Err(ECONNREFUSED),
                 r => {
@@ -1749,8 +1770,6 @@ impl Unix {
                 }
             };
             let Some(m) = raw else { return Ok(None) };
-            let stale = rx.stale >= m.len() && !m.is_empty();
-            rx.stale = if stale { rx.stale - m.len() } else { 0 };
             if m.len() < HDR {
                 continue;
             }
@@ -1789,14 +1808,12 @@ impl Unix {
                     l.took(data.len());
                 }
             }
-            let flagged = u32_at(&m, HDR - 4) & F_CRED != 0;
             return Ok(Some(Msg {
                 data,
                 off: 0,
                 fds,
                 from,
-                cred: if stale && !flagged { NO_CRED } else { cred },
-                flagged,
+                cred,
             }));
         }
     }
@@ -1876,7 +1893,7 @@ impl Unix {
         if k.is_empty() || rx.pending.is_some() {
             return false;
         }
-        let ((cred, flagged), left) = (k.cred(), k.left());
+        let (cred, left) = (k.cred(), k.left());
         if self.ty != STREAM {
             let mut data = vec![0; left];
             k.copy(&mut data);
@@ -1887,7 +1904,6 @@ impl Unix {
                 fds: Vec::new(),
                 from: k.from(),
                 cred,
-                flagged,
             });
             return false;
         }
@@ -1909,7 +1925,7 @@ impl Unix {
     /// shortcut: one with descriptors that was looked at (MSG_PEEK) stays with us.
     fn put_rest(&self, k: &mut Kept, rx: &mut Rx) {
         if let Some(m) = rx.pending.take_if(|m| m.fds.is_empty())
-            && !k.put(&m.data[m.off..], &m.from, (m.cred, m.flagged))
+            && !k.put(&m.data[m.off..], &m.from, m.cred)
         {
             rx.pending = Some(m);
         }
@@ -2124,13 +2140,10 @@ impl Unix {
         while rx.raw.is_none() && control_first(h) {
             match read_msg(h, true) {
                 Ok(Some(m)) if m.len() >= HDR && u32_at(&m, 0) == KIND_HELLO => {
-                    rx.stale = rx.stale.saturating_sub(m.len());
                     self.st.lock().unwrap().peer_cred =
                         Some([u32_at(&m, 8), u32_at(&m, 12), u32_at(&m, 16)]);
                 }
-                Ok(Some(m)) if m.len() >= HDR && u32_at(&m, 0) == KIND_WAKE => {
-                    rx.stale = rx.stale.saturating_sub(m.len());
-                }
+                Ok(Some(m)) if m.len() >= HDR && u32_at(&m, 0) == KIND_WAKE => {}
                 Ok(m) => {
                     rx.raw = m;
                     return;
@@ -2435,41 +2448,10 @@ impl Unix {
     }
 
     fn set_passcred(&self, on: bool) {
-        if self.passcred.swap(on, Ordering::Relaxed) || !on {
-            return;
-        }
-        // What has arrived by now was sent without credentials. A reader that holds the
-        // lock waits for input: then there is none.
-        let Ok(mut rx) = self.rx.try_lock() else {
-            return;
-        };
-        let (conn, dgram) = {
-            let st = self.st.lock().unwrap();
-            (st.conn.clone(), self.ty == DGRAM && st.name.is_some())
-        };
-        let queued = if let Some(pump) = dgram.then(|| self.pump()).flatten() {
-            let q = pump.q.lock().unwrap();
-            q.iter()
-                .map(|i| match i {
-                    Item::Dgram(m) => m.len(),
-                    Item::Conn(_) => 0,
-                })
-                .sum()
-        } else {
-            conn.and_then(|h| pipe::available(h.0)).unwrap_or(0) as usize
-        };
-        rx.stale = queued + rx.raw.as_ref().map_or(0, Vec::len);
-        if let Some(m) = &mut rx.pending
-            && !m.flagged
-        {
-            m.cred = NO_CRED;
-        }
-        if let Some(rest) = self.rest.get() {
-            rest.locked(|k| {
-                if !k.cred().1 {
-                    k.set_cred(NO_CRED);
-                }
-            });
+        self.passcred.store(on, Ordering::Relaxed);
+        let st = self.st.lock().unwrap();
+        for l in [&st.link, &st.own].into_iter().flatten() {
+            l.passcred(on);
         }
     }
 
@@ -2923,7 +2905,7 @@ mod tests {
 
     /// One that does not block gives up on a receiver whose thread gets no CPU for 20 ms.
     fn post_as(u: &Unix, name: &str, s: &[u8], nonblock: bool) -> R<()> {
-        let m = frame(KIND_DATA, [1; 3], &[], &[], s);
+        let m = |_: Option<&Arc<Link>>| frame(KIND_DATA, [1; 3], &[], &[], s);
         u.post(&pipe_name(name), s.len(), &m, BUF_MAX as usize, nonblock)
     }
 
@@ -3111,6 +3093,33 @@ mod tests {
         say(&a, "4567");
         assert_eq!(all.join().unwrap().0, "23456");
         assert_eq!(get(&b, 9, 0), is("7"));
+    }
+
+    #[test]
+    fn credentials_go_along_if_somebody_wants_them_then() {
+        let me = [1; 3];
+        let whose = |u: &Unix| u.recv(None, &mut [0; 9], MSG_DONTWAIT, false).unwrap().cred;
+        for i in 0..4 {
+            let (a, b) = match i {
+                0 => {
+                    let b = named("cred");
+                    (joined("cred"), b)
+                }
+                i => Unix::pair([STREAM, DGRAM, SEQPACKET][i - 1], me).unwrap(),
+            };
+            say(&a, "before");
+            b.set_passcred(true);
+            say(&a, "with");
+            b.set_passcred(false);
+            say(&a, "out");
+            b.set_passcred(true);
+            assert_eq!([(); 3].map(|_| whose(&b)), [NO_CRED, me, NO_CRED], "{i}");
+            b.set_passcred(false);
+            a.set_passcred(true);
+            say(&a, "mine");
+            b.set_passcred(true);
+            assert_eq!(whose(&b), me, "{i}");
+        }
     }
 
     /// Credentials go with the rest, and a reader that waited before the socket was handed on

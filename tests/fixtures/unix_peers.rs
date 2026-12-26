@@ -1,5 +1,6 @@
 // What the two ends of an AF_UNIX socket know of each other. Datagram sockets with a name: a full
 // receiver stops its senders, its close and shutdown reach them at once, an edge for each message.
+// Credentials as they were asked for when a message was sent.
 // Run with `winlinux run --host-elf target/fixtures/unix_peers alpine:3.20`.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
@@ -67,6 +68,8 @@ const EPIPE: i32 = 32;
 const ECONNRESET: i32 = 104;
 const EISCONN: i32 = 106;
 const ECONNREFUSED: i32 = 111;
+/// What a message says that was sent when nobody had asked for credentials.
+const NOBODY: [u32; 3] = [0, 65534, 65534];
 
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
@@ -189,6 +192,28 @@ fn put_ctl(fd: i32, b: &[u8], ty: i32, data: &[u8]) {
     };
     // SAFETY: m points at valid locals.
     assert_eq!(unsafe { sendmsg(fd, &m, 0) }, b.len() as isize, "sendmsg: {}", errno());
+}
+
+/// recvmsg: how many bytes and whose they are.
+fn whose(fd: i32, room: usize) -> (usize, [u32; 3]) {
+    let mut b = vec![0u8; room];
+    let mut iov = [b.as_mut_ptr() as usize, room];
+    let mut ctl = [0u8; 64];
+    let mut m = MsgHdr {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        control: ctl.as_mut_ptr(),
+        controllen: 64,
+        flags: 0,
+    };
+    // SAFETY: m points at valid locals.
+    let n = unsafe { recvmsg(fd, &mut m, DONTWAIT) };
+    assert!(n >= 0, "recvmsg: {}", errno());
+    assert_eq!(ctl[8..16], [1, 0, 0, 0, 2, 0, 0, 0], "SCM_CREDENTIALS");
+    let at = |i: usize| u32::from_le_bytes(ctl[i..i + 4].try_into().unwrap());
+    (n as usize, [at(16), at(20), at(24)])
 }
 
 fn child(f: impl FnOnce() -> bool) -> i32 {
@@ -383,11 +408,79 @@ fn arrivals() {
     shut(b);
 }
 
+/// Credentials go with a message if one side wants them when it is sent, not when it is read.
+fn credentials() {
+    // SAFETY: plain call.
+    let me = [unsafe { getpid() } as u32, 0, 0];
+    let on = |fd: i32, v: i32| set(fd, SO_PASSCRED, &v.to_le_bytes());
+    let accepted = |ty: i32| {
+        let l = bound(ty, "\0peers-l");
+        let c = new(ty);
+        // SAFETY: our listener; no address wanted.
+        let s = unsafe {
+            assert_eq!(listen(l, 1), 0);
+            assert_eq!(conn(c, "\0peers-l"), Ok(0));
+            accept(l, std::ptr::null_mut(), std::ptr::null_mut())
+        };
+        shut(l);
+        [c, s]
+    };
+    let kinds: [(i32, &dyn Fn() -> [i32; 2]); 8] = [
+        (STREAM, &|| pair(STREAM)),
+        (DGRAM, &|| pair(DGRAM)),
+        (PACKET, &|| pair(PACKET)),
+        (STREAM, &|| accepted(STREAM)),
+        (PACKET, &|| accepted(PACKET)),
+        (STREAM, &|| {
+            let [c, s] = accepted(STREAM);
+            [s, c]
+        }),
+        (DGRAM, &|| friends(["\0peers-a", "\0peers-b"], 0)),
+        (DGRAM, &|| {
+            let b = bound(DGRAM, "\0peers-b");
+            let a = new(DGRAM);
+            assert_eq!(conn(a, "\0peers-b"), Ok(0));
+            [a, b]
+        }),
+    ];
+    for (i, (ty, make)) in kinds.into_iter().enumerate() {
+        // before anybody asked; the next with; then without again
+        let [a, b] = make();
+        assert_eq!(put(a, b"before"), Ok(6));
+        on(b, 1);
+        assert_eq!(put(a, b"with"), Ok(4));
+        on(b, 0);
+        assert_eq!(put(a, b"out"), Ok(3));
+        on(b, 1);
+        assert_eq!(whose(b, 3), (3, NOBODY), "kind {i}");
+        if ty == STREAM {
+            assert_eq!(whose(b, 99), (3, NOBODY), "kind {i}: the rest");
+        }
+        assert_eq!(whose(b, 99), (4, me), "kind {i}");
+        assert_eq!(whose(b, 99), (3, NOBODY), "kind {i}");
+        // the sender's own option does the same, and what it says itself always goes along
+        on(b, 0);
+        on(a, 1);
+        assert_eq!(put(a, b"mine"), Ok(4));
+        on(a, 0);
+        assert_eq!(put(a, b"no"), Ok(2));
+        let mine: Vec<u8> = me.iter().flat_map(|v| v.to_le_bytes()).collect();
+        put_ctl(a, b"told", 2, &mine);
+        on(b, 1);
+        assert_eq!(whose(b, 99), (4, me), "kind {i}");
+        assert_eq!(whose(b, 99), (2, NOBODY), "kind {i}");
+        assert_eq!(whose(b, 99), (4, me), "kind {i}");
+        shut(a);
+        shut(b);
+    }
+}
+
 fn main() {
     for (name, f) in [
         ("full", full as fn()),
         ("gone", gone),
         ("arrivals", arrivals),
+        ("credentials", credentials),
     ] {
         f();
         println!("{name}");
