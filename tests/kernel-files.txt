@@ -10,6 +10,7 @@
 /proc/sys/fs/aio-nr
 /proc/sys/fs/file-nr
 /proc/sys/fs/pipe-max-size
+/proc/sys/kernel/arch
 /proc/sys/kernel/cap_last_cap
 /proc/sys/kernel/hostname
 /proc/sys/kernel/ngroups_max
@@ -73,7 +74,6 @@
 -/proc/bus/pci/devices
 -/proc/fs
 -/proc/irq
--/proc/sys/kernel/arch
 -/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size
 -/sys/devices/system/cpu/cpu0/cache/index0/id
 -/sys/devices/system/cpu/cpu0/cache/index0/level

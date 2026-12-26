@@ -108,6 +108,9 @@ fn sysctl(key: &str, hostname: &[u8]) -> Option<String> {
             "kernel/ostype" => "Linux".into(),
             "kernel/osrelease" => OSRELEASE.into(),
             "kernel/version" => "#1 SMP PREEMPT_DYNAMIC winlinux".into(),
+            // the guest's: what uname says, for filebeat and others that ask here
+            "kernel/arch" if engine_cpu::a64::active() => "aarch64".into(),
+            "kernel/arch" => "x86_64".into(),
             "kernel/pid_max" => "4194304".into(),
             "kernel/threads-max" => "126877".into(),
             "kernel/cap_last_cap" => crate::CAP_LAST.to_string(),
@@ -208,6 +211,7 @@ const SYSCTL_KEYS: &[&str] = &[
     "kernel/ostype",
     "kernel/osrelease",
     "kernel/version",
+    "kernel/arch",
     "kernel/pid_max",
     "kernel/threads-max",
     "kernel/cap_last_cap",
