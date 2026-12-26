@@ -70,6 +70,21 @@ fn per_thread() {
         assert_eq!(syscall(125, &hdr, &mut caps), 0);
         caps[0]
     };
+    // the file system ids too, and /proc/thread-self/status shows the thread's own
+    std::thread::spawn(|| {
+        // SAFETY: setfsuid and setfsgid with numbers only.
+        unsafe {
+            syscall(122, 65534);
+            syscall(123, 65534);
+        }
+        assert_eq!(status("thread-self", &["Uid", "Gid"]), [
+            "Uid:\t0\t0\t0\t65534",
+            "Gid:\t0\t0\t0\t65534"
+        ]);
+        assert_eq!(status("self", &["Uid", "Gid"]), ["Uid:\t0\t0\t0\t0", "Gid:\t0\t0\t0\t0"]);
+    })
+    .join()
+    .unwrap();
     let (go, gone) = channel::<()>();
     let (report, reports) = channel::<(i64, bool)>();
     // there before the change: it keeps its own

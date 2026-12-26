@@ -1,13 +1,14 @@
-key: cf0acbb01f7512a52910daf22885534a8be5d3573c6847a40cfd234b44b30011
+key: 21a1854154c1718ce793594e2974808b84c2019d5ab147d864a68e904c35b462
 exit: 0
 kernel: 6.18.44-fc-v5705
-date: 2026-12-25
+date: 2026-12-26
 calls: arch_prctl brk execve exit_group fork getpid gettid mmap mprotect munmap poll ptrace rt_sigaction rt_sigprocmask set_tid_address sigaltstack wait4 write
 --
 calls ok
 signals ok
 events ok
 attach ok
+stopped ok
 threads ok
 steps ok
 orphans ok
