@@ -1,6 +1,7 @@
 // DAC permission checks (C1): as root build files/dirs with modes, drop to uid
 // 1000 and check open/create/unlink/rename/sticky/chmod/chown/utimes/access/
 // truncate/link/chdir/path-search results; then exec a set-uid-root copy of this binary.
+// Also what /proc/PID/status and capget say of another process.
 // Prints "perm OK".
 use std::ffi::CString;
 use std::fs;
@@ -21,6 +22,16 @@ unsafe extern "C" {
     fn chdir(p: *const i8) -> i32;
     fn syscall(n: i64, ...) -> i64;
     fn execv(p: *const i8, argv: *const *const i8) -> i32;
+    fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+    fn raise(sig: i32) -> i32;
+}
+
+#[repr(C)]
+struct SigAction {
+    handler: usize,
+    mask: [u64; 16],
+    flags: i32,
+    restorer: usize,
 }
 
 const EPERM: i32 = 1;
@@ -118,6 +129,118 @@ fn per_thread() {
     bystander.join().unwrap();
 }
 
+/// The lines of /proc/`who`/status that begin with one of `names`.
+fn status(who: &str, names: &[&str]) -> Vec<String> {
+    let all = fs::read_to_string(format!("/proc/{who}/status")).unwrap();
+    let mine = |l: &&str| names.iter().any(|n| l.starts_with(n));
+    all.lines().filter(mine).map(|l| l.trim_end().to_string()).collect()
+}
+
+/// Runs `f` in a child, then `look` with its pid while it waits.
+fn beside(f: impl FnOnce(), look: impl FnOnce(i64)) {
+    let (mut to, mut from) = ([0i32; 2], [0i32; 2]);
+    let mut b = 0u8;
+    // SAFETY: pipes and one byte of our own; the child ends in `exit`.
+    unsafe {
+        assert_eq!((syscall(22, &mut to), syscall(22, &mut from)), (0, 0));
+        let pid = fork() as i64;
+        if pid == 0 {
+            syscall(3, to[1] as i64);
+            f();
+            assert_eq!(syscall(1, from[1] as i64, &b, 1i64), 1);
+            syscall(0, to[0] as i64, &mut b, 1i64); // until the parent has looked
+            std::process::exit(0);
+        }
+        syscall(3, from[1] as i64);
+        assert_eq!(syscall(0, from[0] as i64, &mut b, 1i64), 1, "the child failed");
+        look(pid);
+        let mut st = 1i32;
+        for fd in [to[0], to[1], from[0]] {
+            syscall(3, fd as i64);
+        }
+        assert_eq!((syscall(61, pid, &mut st, 0, 0), st), (pid, 0));
+    }
+}
+
+extern "C" fn nothing(_: i32) {}
+
+/// Anyone may read the status of a process. `jcmd` and `jstack` do: they send SIGQUIT to a JVM
+/// that has a handler for it only.
+fn seen_by_others() {
+    const QUIT: i32 = 3;
+    const USR1: i32 = 10;
+    const USR2: i32 = 12;
+    const WINCH: i32 = 28;
+    const BIND: u32 = 1 << 10;
+    const KILL: u32 = 1 << 5;
+    let bit = |sig: i32| 1u64 << (sig - 1);
+    let on = |sig, handler, flags| {
+        let a = SigAction { handler, mask: [0; 16], flags, restorer: 0 };
+        // SAFETY: a valid struct, and a handler that does nothing.
+        assert_eq!(unsafe { sigaction(sig, &a, std::ptr::null_mut()) }, 0);
+    };
+    let sigs = |who: &str| {
+        let hex = |l: &String| u64::from_str_radix(&l[8..], 16).unwrap();
+        status(who, &["SigBlk", "SigIgn", "SigCgt"]).iter().map(hex).collect::<Vec<_>>()
+    };
+    let some = bit(QUIT) | bit(USR1) | bit(USR2) | bit(WINCH);
+    let handler = nothing as extern "C" fn(i32) as usize;
+    let inherited = ["Uid", "Gid", "Groups", "SigBlk", "SigIgn", "SigCgt", "Cap", "NoNewPrivs"];
+
+    // a child is as its parent from the first moment on
+    on(QUIT, handler, 0);
+    on(USR2, 1, 0);
+    let me = status("self", &inherited);
+    beside(|| {}, |pid| assert_eq!(status(&pid.to_string(), &inherited), me));
+
+    let bounds = status("self", &["CapBnd"]);
+    let change = || {
+        on(QUIT, 0, 0);
+        on(USR1, handler, 0);
+        on(WINCH, handler, 0x8000_0000u32 as i32); // SA_RESETHAND
+        let set = bit(USR1);
+        let (hdr, mut caps) = ([0x2008_0522u32, 0], [0u32; 6]);
+        // SAFETY: raw calls on this process's own ids, capabilities and signals.
+        unsafe {
+            assert_eq!(raise(WINCH), 0);
+            assert_eq!(syscall(14, 0, &set, 0, 8), 0);
+            assert_eq!(syscall(116, 2, &[7u32, 8]), 0);
+            assert_eq!(syscall(119, 11, 12, 13), 0);
+            assert_eq!(syscall(157, 8 /* PR_SET_KEEPCAPS */, 1, 0, 0, 0), 0);
+            assert_eq!(syscall(117, 1001, 1002, 1003), 0);
+            caps[..3].copy_from_slice(&[BIND | 1 << 7, BIND | KILL | 1 << 7, BIND]);
+            assert_eq!(syscall(126, &hdr, &caps), 0);
+            assert_eq!(syscall(157, 47, 2 /* RAISE */, 10, 0, 0), 0);
+            assert_eq!(syscall(122, 1004), 1002); // setfsuid, with CAP_SETUID
+            caps[..2].copy_from_slice(&[BIND, BIND | KILL]);
+            assert_eq!(syscall(126, &hdr, &caps), 0);
+        }
+    };
+    beside(change, |pid| {
+        let who = pid.to_string();
+        assert_eq!(status(&who, &["Uid", "Gid", "Groups"]), [
+            "Uid:\t1001\t1002\t1003\t1004",
+            "Gid:\t11\t12\t13\t12",
+            "Groups:\t7 8"
+        ]);
+        assert_eq!(status(&who, &["CapInh", "CapPrm", "CapEff", "CapAmb"]), [
+            "CapInh:\t0000000000000400",
+            "CapPrm:\t0000000000000420",
+            "CapEff:\t0000000000000400",
+            "CapAmb:\t0000000000000400"
+        ]);
+        assert_eq!(status(&who, &["CapBnd"]), bounds);
+        let shown: Vec<u64> = sigs(&who).iter().map(|s| s & some).collect();
+        assert_eq!(shown, [bit(USR1), bit(USR2), bit(USR1)]);
+        let (hdr, mut caps) = ([0x2008_0522u32, pid as u32], [0u32; 6]);
+        // SAFETY: a header and room for what it asks for.
+        assert_eq!(unsafe { syscall(125, &hdr, &mut caps) }, 0);
+        assert_eq!(caps, [BIND, BIND | KILL, BIND, 0, 0, 0]);
+    });
+    on(QUIT, 0, 0);
+    on(USR2, 0, 0);
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("suid") {
         // exec'd as uid 1000 from a set-uid-root file
@@ -190,6 +313,8 @@ fn main() {
         let mut st = 1i32;
         assert_eq!((syscall(61, pid, &mut st, 0, 0), st as i64), (pid as i64, 0));
     }
+
+    seen_by_others();
 
     // --- drop to uid/gid 1000 ---
     unsafe {

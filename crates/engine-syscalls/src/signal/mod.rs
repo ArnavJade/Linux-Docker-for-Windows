@@ -233,6 +233,7 @@ pub fn mask() -> u64 {
 pub fn set_mask(m: u64) {
     let m = m & !(bit(SIGKILL) | bit(SIGSTOP));
     TSIG.with(|t| t.mask.store(m, Ordering::SeqCst));
+    crate::proctab::blocks(m);
 }
 
 /// This thread's signal state (registered in `Process::gthreads`).
@@ -796,6 +797,7 @@ impl Process {
             let a = s.actions[sig as usize];
             if a.handler > 1 && a.flags & SA_RESETHAND != 0 {
                 s.actions[sig as usize].handler = 0; // flags and mask stay
+                crate::proctab::handles(&s);
             }
             a
         };

@@ -1,7 +1,7 @@
-key: 9d4d212aadd4b4d1a75084ada32537800526cdf5bbea38bdd7460535e85b8aa1
+key: 1a4a68bbc22556b130dc05be6ec132cd46290b53bff0bd2ae81af2f9656bb4fe
 exit: 0
 kernel: 6.18.44-fc-v5705
-date: 2026-12-25
-calls: access arch_prctl brk capget capset chdir chmod chown clone close copy_file_range execve exit exit_group fchmod fcntl fork fstat futex geteuid gettid getuid link lstat mkdir mmap mprotect munmap open poll prctl read readlink rename rt_sigaction rt_sigprocmask rt_sigreturn sendfile set_tid_address setgid setgroups setresgid setresuid setuid sigaltstack stat tkill truncate unlink utimensat wait4 write
+date: 2026-12-26
+calls: access arch_prctl brk capget capset chdir chmod chown clone close copy_file_range execve exit exit_group fchmod fcntl fork fstat futex geteuid gettid getuid link lstat mkdir mmap mprotect munmap open pipe poll prctl read readlink rename rt_sigaction rt_sigprocmask rt_sigreturn sendfile set_tid_address setfsuid setgid setgroups setresgid setresuid setuid sigaltstack stat tkill truncate unlink utimensat wait4 write
 --
 perm OK

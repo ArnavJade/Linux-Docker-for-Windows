@@ -199,6 +199,19 @@ pub struct Signals {
     pub actions: [KSigaction; 65],
 }
 
+impl Signals {
+    /// SigIgn and SigCgt of /proc/PID/status: bit N-1 for signal N.
+    pub fn shown(&self) -> [u64; 2] {
+        let mut sets = [0; 2];
+        for (n, a) in self.actions.iter().enumerate().skip(1) {
+            if a.handler != 0 {
+                sets[(a.handler > 1) as usize] |= 1 << (n - 1);
+            }
+        }
+        sets
+    }
+}
+
 pub struct Process {
     pub mem: Arc<GuestMemory>,
     pub cpu: Box<dyn CpuBackend>,

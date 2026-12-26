@@ -110,6 +110,43 @@ pub struct Cred {
 }
 
 impl Cred {
+    /// What other processes see of it (/proc/PID/status, capget), for the process table.
+    pub fn save(&self) -> Vec<u8> {
+        let k = &self.caps;
+        let caps = [k.eff, k.perm, k.inh, k.bnd, k.amb].map(|c| [c as u32, (c >> 32) as u32]);
+        (self.uid.iter().chain(&self.gid))
+            .chain(&[self.fs_id(false), self.fs_id(true)])
+            .chain(caps.as_flattened())
+            .chain(&self.groups)
+            .flat_map(|v| v.to_le_bytes())
+            .collect()
+    }
+
+    /// The reverse of `save`; the table may have cut off the last groups.
+    pub fn load(b: &[u8]) -> Cred {
+        let words = b.as_chunks::<4>().0;
+        let mut v = words.iter().map(|w| u32::from_le_bytes(*w));
+        let mut next = || v.next().unwrap_or(0);
+        let [uid, gid] = std::array::from_fn(|_| std::array::from_fn(|_| next()));
+        let fs = std::array::from_fn(|_| Some(next()));
+        let mut set = || next() as u64 | (next() as u64) << 32;
+        let caps = Caps {
+            eff: set(),
+            perm: set(),
+            inh: set(),
+            bnd: set(),
+            amb: set(),
+            ..Default::default()
+        };
+        Cred {
+            uid,
+            gid,
+            groups: v.collect(),
+            caps,
+            fs,
+        }
+    }
+
     /// CAP_SETGID / CAP_SETUID.
     pub fn may_set(&self, gid: bool) -> bool {
         self.caps.eff & (if gid { 1 << 6 } else { 1 << 7 }) != 0
@@ -225,5 +262,33 @@ impl Cred {
         }
         c.sec &= !SEC_KEEP_CAPS;
         self.fs = [None; 2];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn others_see_the_same_credentials() {
+        let mut c = Cred {
+            uid: [1, 2, 3],
+            gid: [4, 5, 6],
+            groups: (0..100).collect(),
+            ..Default::default()
+        };
+        (c.caps.eff, c.caps.inh, c.caps.amb) = (1 << 40 | 1, 1 << 33, 1 << 10);
+        let (b, resolved) = (c.save(), [Some(2), Some(5)]);
+        let want = Cred {
+            fs: resolved,
+            ..c.clone()
+        };
+        assert_eq!(Cred::load(&b), want);
+        // as much as the table has room for
+        let part = Cred::load(&b[..256]);
+        assert_eq!((part.caps, part.fs), (c.caps, resolved));
+        assert_eq!(part.groups[..], c.groups[..part.groups.len()]);
+        assert_eq!(part.groups.len(), 46);
+        assert_eq!(Cred::load(&[]).uid, [0; 3]);
     }
 }

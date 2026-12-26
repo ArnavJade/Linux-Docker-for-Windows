@@ -257,6 +257,7 @@ impl Process {
                             drop(g);
                             reg.1 = self.pid;
                             TID.set(self.pid);
+                            crate::proctab::blocks(signal::mask());
                             CLEAR_TID.set(0);
                             signal::thread_sig().robust.store(0, Ordering::SeqCst);
                             *ctx = new; // the old ctx is freed after the registry moved on

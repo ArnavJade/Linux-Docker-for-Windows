@@ -281,7 +281,7 @@ fn call(p: &Arc<Process>, ctx: &mut ThreadCtx, nr: u64, a: [u64; 6]) -> R<Flow> 
         117 | 119 => crate::cred::sys_setresuid(p, nr, a),
         116 => crate::cred::sys_setgroups(p, a),
         115 => crate::cred::sys_getgroups(p, a),
-        122 | 123 => ok(p.cred.lock().unwrap().set_fs(nr == 123, a[0] as u32)),
+        122 | 123 => crate::cred::sys_setfsuid(p, nr, a),
         109 => crate::session::sys_setpgid(p, a),
         111 => ok(crate::proctab::my_ids(p).0), // getpgrp
         112 => crate::session::sys_setsid(p),

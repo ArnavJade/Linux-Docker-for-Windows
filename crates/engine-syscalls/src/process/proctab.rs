@@ -77,13 +77,17 @@ const COREDUMP0: u32 = 0x33;
 const _: () = assert!(size_of::<Slot>() == 512);
 
 /// What the slot has no room for, in an array of its own: exe, cwd, root, limits
-/// (`rlimit::save`), environ. shortcut: each is cut at its size here.
-const EXTRA: [usize; 5] = [512, 512, 256, 256, 4096];
+/// (`rlimit::save`), environ, credentials (`Cred::save`). shortcut: each is cut at its size here.
+const EXTRA: [usize; 6] = [512, 512, 256, 256, 4096, 256];
+/// The credentials' place in it.
+const CRED: usize = 5;
 
 #[repr(C)]
 struct Extra {
-    len: [AtomicU32; 5],
-    bytes: [AtomicU8; 512 + 512 + 256 + 256 + 4096],
+    /// See `Info::sigs`.
+    sigs: [AtomicU64; 3],
+    len: [AtomicU32; 6],
+    bytes: [AtomicU8; 512 + 512 + 256 + 256 + 4096 + 256],
 }
 
 /// Another process's /proc/<pid> data.
@@ -120,11 +124,11 @@ pub struct Info {
     pub ioprio: u32,
     pub oom: i32,
     pub coredump: u32,
-    /// Full credentials: only known for the calling process.
+    /// Full credentials: of the calling process, and of another one after `whole`.
     pub cred: Option<crate::Cred>,
     /// A thread's process, for its own files in task/; 0 = this is a process.
     pub tgid: u32,
-    /// Blocked, ignored and caught signals: only known for the calling process.
+    /// Blocked (by the main thread), ignored and caught signals: known as `cred` is.
     pub sigs: [u64; 3],
 }
 
@@ -502,6 +506,8 @@ fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): 
             }
             fill(s, p);
             fill_extra(&t.extra[i], p);
+            // the caller is the process's first thread, or makes it
+            t.extra[i].sigs[0].store(crate::signal::mask(), SeqCst);
             s.pid.store(pid, SeqCst); // published last
             return;
         }
@@ -524,7 +530,48 @@ pub fn update(p: &Process) {
     }
 }
 
+/// `update` for a change of nothing but credentials.
+pub fn creds(p: &Process) {
+    let Some((t, s)) = table().zip(my_slot()) else {
+        return;
+    };
+    let c = p.cred.leader();
+    fill_ids(s, &c);
+    let e = &t.extra[t.mine.load(SeqCst) as usize];
+    let at = EXTRA[..CRED].iter().sum();
+    let n = put_bytes(&e.bytes[at..at + EXTRA[CRED]], &c.save());
+    e.len[CRED].store(n as u32, SeqCst);
+}
+
+fn my_sigs() -> Option<&'static [AtomicU64; 3]> {
+    let t = table()?;
+    Some(&t.extra.get(t.mine.load(SeqCst) as usize)?.sigs)
+}
+
+/// The calling thread blocks the signals `mask` now.
+pub fn blocks(mask: u64) {
+    if my_slot().is_some_and(|s| s.pid.load(SeqCst) == crate::current_tid())
+        && let Some(s) = my_sigs()
+    {
+        s[0].store(mask, SeqCst);
+    }
+}
+
+/// The process's handlers are `s` now; for a caller that holds their lock.
+pub fn handles(s: &crate::Signals) {
+    if let Some(to) = my_sigs() {
+        put_handlers(to, s);
+    }
+}
+
+fn put_handlers(to: &[AtomicU64; 3], s: &crate::Signals) {
+    let [ignored, caught] = s.shown();
+    to[1].store(ignored, SeqCst);
+    to[2].store(caught, SeqCst);
+}
+
 fn fill_extra(e: &Extra, p: &Process) {
+    put_handlers(&e.sigs, &p.sig.lock().unwrap());
     let path = |c: &crate::Comps| crate::vfs::join(c);
     let fields = [
         p.exe.lock().unwrap().clone(),
@@ -532,6 +579,7 @@ fn fill_extra(e: &Extra, p: &Process) {
         path(&p.root.lock().unwrap()),
         crate::rlimit::save(),
         p.environ.lock().unwrap().clone(),
+        p.cred.leader().save(),
     ];
     let mut at = 0;
     for ((len, size), v) in e.len.iter().zip(EXTRA).zip(fields) {
@@ -540,17 +588,30 @@ fn fill_extra(e: &Extra, p: &Process) {
     }
 }
 
-/// The paths, limits and environment of process `pid`.
-pub fn files(pid: u32) -> Option<Files> {
+fn extra(pid: u32) -> Option<&'static Extra> {
     let t = table()?;
     let i = t.slots.iter().position(|s| s.pid.load(SeqCst) == pid)?;
-    let (e, mut at) = (&t.extra[i], 0);
-    let [exe, cwd, root, limits, environ] = std::array::from_fn(|k| {
-        let n = (e.len[k].load(SeqCst) as usize).min(EXTRA[k]);
-        let v = e.bytes[at..at + n].iter().map(|b| b.load(SeqCst)).collect();
-        at += EXTRA[k];
-        v
-    });
+    Some(&t.extra[i])
+}
+
+impl Extra {
+    fn field(&self, k: usize) -> Vec<u8> {
+        let at: usize = EXTRA[..k].iter().sum();
+        let n = (self.len[k].load(SeqCst) as usize).min(EXTRA[k]);
+        let b = &self.bytes[at..at + n];
+        b.iter().map(|b| b.load(SeqCst)).collect()
+    }
+}
+
+/// The credentials of process `pid`.
+pub fn cred_of(pid: u32) -> Option<crate::Cred> {
+    Some(crate::Cred::load(&extra(pid)?.field(CRED)))
+}
+
+/// The paths, limits and environment of process `pid`.
+pub fn files(pid: u32) -> Option<Files> {
+    let e = extra(pid)?;
+    let [exe, cwd, root, limits, environ] = std::array::from_fn(|k| e.field(k));
     Some(Files {
         exe,
         cwd,
@@ -560,12 +621,16 @@ pub fn files(pid: u32) -> Option<Files> {
     })
 }
 
-fn fill(s: &Slot, p: &Process) {
-    let c = p.cred.leader();
+fn fill_ids(s: &Slot, c: &crate::Cred) {
     s.uid.store(c.uid[1], SeqCst);
     s.ruid.store(c.uid[0], SeqCst);
     s.suid.store(c.uid[2], SeqCst);
     s.gid.store(c.gid[1], SeqCst);
+}
+
+fn fill(s: &Slot, p: &Process) {
+    let c = p.cred.leader();
+    fill_ids(s, &c);
     s.threads
         .store(p.threads.load(SeqCst).max(1) as u32, SeqCst);
     let comm = p.comm.lock().unwrap().clone();
@@ -610,6 +675,15 @@ pub fn set_job(kind: u32, sig: u32) {
 }
 
 impl Info {
+    /// With what `status` shows of another process besides its row.
+    pub fn whole(mut self) -> Info {
+        if let Some(e) = extra(self.pid) {
+            self.cred = Some(crate::Cred::load(&e.field(CRED)));
+            self.sigs = std::array::from_fn(|k| e.sigs[k].load(SeqCst));
+        }
+        self
+    }
+
     pub fn stopped(&self) -> bool {
         self.job >> 8 & 0xff == JOB_STOPPED
     }
@@ -775,19 +849,8 @@ pub fn statm(i: &Info, vsize: u64) -> String {
 pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
     let (rss, vsize) = mem(i, vsize);
     let (_, peak, commit) = crate::rusage::mem_of(i.winpid);
-    // others: caps implied by the euid (Docker's set for root, none otherwise)
-    let c = i.cred.clone().unwrap_or_else(|| {
-        let mut c = crate::Cred::default();
-        if i.uid != 0 {
-            (c.caps.eff, c.caps.perm) = (0, 0);
-        }
-        c
-    });
-    let k = c.caps;
-    let (u, g) = match &i.cred {
-        Some(c) => (c.uid, c.gid),
-        None => ([i.uid; 3], [i.gid; 3]),
-    };
+    let c = i.cred.clone().unwrap_or_default();
+    let (k, u, g) = (c.caps, c.uid, c.gid);
     let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
     let kb = |b: u64| b / 1024;
     // another process: its published bits (the caller's own `state` is its thread's)
@@ -818,11 +881,11 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
         u[0],
         u[1],
         u[2],
-        u[1],
+        c.fs_id(false),
         g[0],
         g[1],
         g[2],
-        g[1],
+        c.fs_id(true),
         kb(vsize.max(peak)),
         kb(vsize),
         kb(locked),

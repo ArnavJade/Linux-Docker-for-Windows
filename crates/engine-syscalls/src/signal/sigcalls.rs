@@ -54,6 +54,7 @@ pub(crate) fn sys_rt_sigaction(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
         let old = s.actions[sig];
         if let Some(n) = new {
             s.actions[sig] = n;
+            crate::proctab::handles(&s);
         }
         old
     };
