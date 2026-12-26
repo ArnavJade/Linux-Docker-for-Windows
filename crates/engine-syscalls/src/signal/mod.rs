@@ -983,10 +983,10 @@ pub fn wants_watch(sig: usize, a: &KSigaction) -> bool {
         && !engine_cpu::a64::active()
 }
 
-/// sigaltstack(ss, old_ss).
-pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
+/// sigaltstack(ss, old_ss), called with the stack pointer at `now`.
+pub fn sigaltstack(p: &Process, ss: u64, old: u64, now: u64) -> R<()> {
     let (sp, size, flags) = ALTSTACK.get();
-    let on = flags != SS_DISABLE && rsp > sp && rsp <= sp + size;
+    let on = flags != SS_DISABLE && now > sp && now <= sp + size;
     if old != 0 {
         let o: [u64; 3] = [
             sp,
@@ -1008,7 +1008,14 @@ pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
         if fl & SS_DISABLE != 0 {
             ALTSTACK.set((0, 0, SS_DISABLE));
         } else {
-            if n[2] < 2048 {
+            // MINSIGSTKSZ; x86-64 has no other for a larger register state unless it is booted
+            // with strict_sas_size
+            let min = if engine_cpu::a64::active() {
+                5120
+            } else {
+                2048
+            };
+            if n[2] < min {
                 return Err(ENOMEM);
             }
             ALTSTACK.set((n[0], n[2], 0));

@@ -49,6 +49,24 @@ extern "C" fn on_alt(_: i32) {
     let x = 0u8;
     SP.store(&x as *const u8 as u64, SeqCst);
 }
+static ASKED: AtomicI32 = AtomicI32::new(0);
+/// The flags of the stack it runs on, and the error when it asks for another.
+extern "C" fn on_alt_asks(_: i32) {
+    let mut old = StackT { sp: std::ptr::null_mut(), flags: 0, size: 0 };
+    // SAFETY: a valid place for the answer.
+    unsafe { sigaltstack(std::ptr::null(), &mut old) };
+    ASKED.store(old.flags << 8 | altstack(old.sp as usize, 8192).unwrap_or(0), SeqCst);
+}
+
+/// The error of the raw call: the C library has a least size of its own.
+fn altstack(sp: usize, size: usize) -> Option<i32> {
+    let ss = StackT { sp: sp as *mut u8, flags: 0, size };
+    let nr = if cfg!(target_arch = "aarch64") { 132 } else { 131 };
+    // SAFETY: a valid stack_t; the callers own the memory it names.
+    let r = unsafe { syscall(nr, &ss, 0i64) };
+    (r != 0).then(|| std::io::Error::last_os_error().raw_os_error().unwrap())
+}
+
 extern "C" fn on_segv(_: i32) {
     let x = 0u8;
     SP.store(&x as *const u8 as u64, SeqCst);
@@ -253,6 +271,15 @@ fn main() {
         let at = SP.load(SeqCst) as usize;
         assert!(at > low && at < low + 8192, "handler at {at:#x}, stack at {low:#x}");
         assert!(area[..8192].iter().all(|b| *b == 0x5a), "written below the alternate stack");
+
+        // MINSIGSTKSZ is the least; a handler that runs on the stack cannot replace it
+        const MIN: usize = if cfg!(target_arch = "aarch64") { 5120 } else { 2048 };
+        assert_eq!(altstack(low, MIN - 1), Some(12)); // ENOMEM
+        assert_eq!(altstack(low, MIN), None);
+        assert_eq!(altstack(low, 8192), None);
+        handle(10, on_alt_asks, 0x0800_0000); // SA_ONSTACK
+        assert_eq!(raise(10), 0);
+        assert_eq!(ASKED.load(SeqCst), 1 << 8 | 1, "SS_ONSTACK, EPERM");
 
         // execve forgets the alternate stack: its memory is gone
         let pid = fork();
