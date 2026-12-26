@@ -494,7 +494,8 @@ impl Process {
         self.sig_pending.fetch_and(!pend, Ordering::SeqCst);
         TSIG.with(|t| t.pending.fetch_and(!pend, Ordering::SeqCst));
         self.do_stop(pend.trailing_zeros() + 1);
-        true
+        // a tracer that attached while it was stopped: on to the delivery point, to tell it
+        crate::ptrace::mine().is_none()
     }
 
     pub fn stopped(&self) -> bool {
@@ -502,7 +503,7 @@ impl Process {
     }
 
     /// Parks the calling guest thread while the process is stopped.
-    fn stop_point(&self) {
+    pub(crate) fn stop_point(&self) {
         let mut s = self.stop.sig.lock().unwrap();
         // a traced thread stops in `trace_point`
         while *s != 0 && !self.zapped() && crate::ptrace::mine().is_none() {

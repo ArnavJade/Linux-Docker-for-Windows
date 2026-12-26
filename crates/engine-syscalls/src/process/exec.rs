@@ -141,7 +141,7 @@ impl Process {
                 return Err(ENOENT);
             }
             depth += 1;
-            if depth > 4 {
+            if depth > 5 {
                 return Err(ELOOP);
             }
             let line_end = data

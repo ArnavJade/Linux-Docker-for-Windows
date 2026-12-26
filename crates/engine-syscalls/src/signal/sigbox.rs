@@ -62,10 +62,14 @@ fn fatal_by_default(sig: u32) -> bool {
     !matches!(sig, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28)
 }
 
-/// Creates this process's mailbox and its listener thread (once per process).
-pub fn listen(p: &Arc<Process>) {
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    STARTED.call_once(|| {
+/// This process's mailbox and the event that rings it.
+pub(crate) struct Mail(&'static Mailbox, usize);
+
+/// Creates this process's mailbox (once per process): from now on a signal to it waits there.
+pub(crate) fn open(p: &Process) -> Option<Mail> {
+    static OPENED: std::sync::Once = std::sync::Once::new();
+    let mut mail = None;
+    OPENED.call_once(|| {
         let (sec, ev) = names(&p.hostname, p.pid);
         // SAFETY: pagefile-backed named section of one page and a named event, both
         // kept open (and the view mapped) for the life of the process.
@@ -86,6 +90,16 @@ pub fn listen(p: &Arc<Process>) {
             (&*(v.Value as *const Mailbox), e as usize)
         };
         _ = OWN.set(mb);
+        mail = Some(Mail(mb, ev));
+    });
+    mail
+}
+
+/// Starts the listener of the mailbox. Only once the process has its row in the table: what
+/// the listener does with a signal is counted there (`proctab::posts`), and a signal counted
+/// as not yet seen shows the process as running.
+pub(crate) fn serve(p: &Arc<Process>, mail: Option<Mail>) {
+    if let Some(Mail(mb, ev)) = mail {
         // Weak: an Arc here would keep the Process (and its sockets) from being
         // dropped at exit; Windows then resets unclosed sockets (peer sees RST).
         let weak = Arc::downgrade(p);
@@ -134,7 +148,7 @@ pub fn listen(p: &Arc<Process>) {
                 crate::proctab::took(posts);
             }
         });
-    });
+    }
 }
 
 /// Parent side of fork: creates the child's mailbox before the child runs and moves

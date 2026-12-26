@@ -28,6 +28,7 @@ impl Process {
         });
         let epoch = EPOCH.get();
         self.threads.fetch_add(1, Ordering::SeqCst);
+        crate::proctab::threads(self);
         self.cred.born(tid);
         // tgkill, /proc/PID/task ... know it as soon as clone returns
         self.gthreads.lock().unwrap().insert(
@@ -56,6 +57,7 @@ impl Process {
             .map_err(|_| {
                 self.gthreads.lock().unwrap().remove(&tid);
                 self.threads.fetch_sub(1, Ordering::SeqCst);
+                crate::proctab::threads(self);
                 self.cred.gone(tid);
                 EAGAIN
             })
@@ -78,6 +80,7 @@ impl Process {
         }
         self.cred.gone(TID.get());
         self.threads.fetch_sub(1, Ordering::SeqCst);
+        crate::proctab::threads(self);
     }
 
     pub(crate) fn thread_loop(self: &Arc<Self>, mut ctx: Box<ThreadCtx>) -> ThreadEnd {

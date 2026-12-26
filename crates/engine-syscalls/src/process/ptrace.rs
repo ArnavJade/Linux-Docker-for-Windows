@@ -662,10 +662,15 @@ impl Process {
                 0 => return self.trace_event_info(ctx, &l, SIGTRAP | event),
                 sig => self.trace_stop(ctx, &l, sig | event, None),
             }
-            if l.sh().mode.load(SeqCst) != LISTEN {
-                *self.stop.sig.lock().unwrap() = 0;
-                self.stop.cv.notify_all();
-                return;
+            match l.sh().mode.load(SeqCst) {
+                LISTEN => {}
+                // let go: the group stop stays, and holds the thread as any other
+                DETACH => return self.stop_point(),
+                _ => {
+                    *self.stop.sig.lock().unwrap() = 0;
+                    self.stop.cv.notify_all();
+                    return;
+                }
             }
             let mut s = self.stop.sig.lock().unwrap();
             while *s != 0 && !me.trap.load(SeqCst) && !self.zapped() {

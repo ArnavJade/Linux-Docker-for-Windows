@@ -153,6 +153,19 @@ fn execs() {
     assert_eq!(out, format!("/dev/fd/{d}/s\n"));
     sc(72, &[fd, 2, 1]).unwrap();
     assert_eq!(at(fd, "", 0x1000), 100 + ENOENT);
+    // five scripts, each the interpreter of the next, run; a sixth is one too many
+    let mut last = "/bin/true".to_string();
+    for n in 1..=6 {
+        let path = format!("/tmp/c/n{n}");
+        std::fs::write(&path, format!("#!{last}\n")).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&path, mode).unwrap();
+        let p = format!("{path}\0");
+        let run = || 100 + sc(59, &[p.as_ptr() as usize, argv.as_ptr() as usize, 0]).unwrap_err();
+        let want = if n <= 5 { 0 } else { 100 + ELOOP };
+        assert_eq!(child(run) >> 8, want, "{n} scripts");
+        last = path;
+    }
     // bad segments are found after the old program is gone
     let mut elf = vec![0u8; 256];
     elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");

@@ -211,7 +211,8 @@ impl Slot {
         if pid == 0 || pid == u32::MAX {
             return None;
         }
-        let mut i = self.info();
+        // the pid seen above: the row may be freed meanwhile, and /proc would list a 0
+        let mut i = Info { pid, ..self.info() };
         if i.state & EXITED == 0 && alive(i.winpid) {
             return Some(i);
         }
@@ -428,6 +429,19 @@ pub fn set_state(bit: u32, on: bool) {
 pub(crate) fn posted(pid: u32) {
     if let Some(s) = slot(pid) {
         s.posted.fetch_add(1, SeqCst);
+    }
+}
+
+/// A thread of this process came or went: its row says how many there are.
+pub(crate) fn threads(p: &Process) {
+    let Some(s) = my_slot() else { return };
+    loop {
+        // another thread may come or go meanwhile: the last one to store has seen it
+        let n = p.threads.load(SeqCst).max(1);
+        s.threads.store(n as u32, SeqCst);
+        if p.threads.load(SeqCst).max(1) == n {
+            return;
+        }
     }
 }
 
@@ -1061,7 +1075,7 @@ mod tests {
 
         // TIOCNOTTY: a member of the session changes nothing, its leader ends it
         let (sid, notty) = (my_slot().unwrap(), 0x5422);
-        crate::sigbox::listen(&p);
+        crate::sigbox::serve(&p, crate::sigbox::open(&p));
         let slave = {
             let master = crate::pty::Pty::create(&p.hostname).unwrap();
             put(&[0]);

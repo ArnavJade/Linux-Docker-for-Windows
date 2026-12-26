@@ -173,6 +173,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-forksig-fixture' '^forksig OK$' { & $wl run --host-elf target/fixtures/forksig alpine:3.20 }
     # zombies and S state in /proc, subreaper/orphans, CLONE_PARENT, kill permissions
     Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/procs alpine:3.20 }
+    # what /proc says of another process
+    Invoke-Expect 's3-procview-fixture' '^procview OK$' { & $wl run --host-elf target/fixtures/procview alpine:3.20 }
     # faults and signals on small stacks (Go) write nothing below the stack pointer
     Invoke-Expect 's3-gostack-fixture' '^gostack OK$' { & $wl run --host-elf target/fixtures/gostack alpine:3.20 }
     # a used-up stack still reaches the SIGSEGV handler on the alternate stack

@@ -12,6 +12,10 @@ unsafe extern "C" {
     fn syscall(n: i64, ...) -> i64;
     fn execve(p: *const u8, argv: *const *const u8, envp: *const *const u8) -> i32;
     fn signal(sig: i32, h: usize) -> usize;
+    fn pipe2(fd: *mut i32, flags: i32) -> i32;
+    fn read(fd: i32, b: *mut u8, n: usize) -> isize;
+    fn write(fd: i32, b: *const u8, n: usize) -> isize;
+    fn close(fd: i32) -> i32;
 }
 
 const TRACEME: i32 = 0;
@@ -35,6 +39,8 @@ const LISTEN: i32 = 0x4208;
 const SYSCALL_INFO: i32 = 0x420e;
 
 const WNOHANG: i32 = 1;
+const WUNTRACED: i32 = 2;
+const WCONTINUED: i32 = 8;
 const WALL: i32 = 0x4000_0000;
 const TRAP: i32 = 5;
 const STOP: i32 = 19;
@@ -237,7 +243,8 @@ fn events() {
     let mut new = vec![]; // children that have not stopped yet
     let mut early = vec![]; // children that stopped before we knew them
     let mut vforked = 0;
-    let mut ends = 0; // of the vfork child
+    // who has ended, also before its event 2 told who it is
+    let mut ended = vec![];
     loop {
         let (p, st) = wait(-1);
         if st & 0xff != 0x7f {
@@ -245,7 +252,7 @@ fn events() {
                 assert_eq!(st, 7 << 8);
                 break;
             }
-            ends += (p == vforked) as i32;
+            ended.push(p);
             continue;
         }
         let event = st >> 16;
@@ -280,12 +287,20 @@ fn events() {
     }
     assert_eq!(seen, [1, 2, 5, 3, 4, 6]);
     assert!(new.is_empty() && early.is_empty());
-    // its end is told to the tracer, and as nobody waited for it, again to init
-    if getpid() == 1 && ends < 2 {
+    // The end of the vfork child is told to the tracer. A tracer that is init as well is told
+    // again, as nobody waited for the child, if it had the first report before the parent of the
+    // child ended: two reports if it saw one before that end, else one in all. Either way one is
+    // still to come for init, and for another tracer if it has had none.
+    let ends = ended.iter().filter(|&&e| e == vforked).count();
+    // shortcut: Linux never has two before the parent's end; winlinux can
+    assert!(ends <= 2, "{ended:?}");
+    if ends == 0 || (ends == 1 && getpid() == 1) {
         assert_eq!(wait(-1), (vforked, 4 << 8));
-        ends += 1;
     }
-    assert_eq!(ends, if getpid() == 1 { 2 } else { 1 });
+    // SAFETY: a null pointer is allowed.
+    let more = unsafe { waitpid(-1, null_mut(), WALL) };
+    // SAFETY: musl's thread-local errno.
+    assert_eq!((more, unsafe { *__errno_location() }), (-1, 10), "ECHILD");
 }
 
 
@@ -380,6 +395,90 @@ fn attach() {
     // SAFETY: plain call.
     unsafe { kill(pid, 9) };
     assert_eq!(wait(pid), (pid, 9));
+}
+
+/// Waits for `f` to give something; a hang is how the engine fails here.
+#[track_caller]
+fn soon<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(std::time::Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// The next byte of a pipe that does not block, if there is one.
+fn byte(fd: i32) -> Option<u8> {
+    let mut b = 0u8;
+    // SAFETY: room for one byte.
+    (unsafe { read(fd, &mut b, 1) } == 1).then_some(b)
+}
+
+static TOLD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn tell(_: i32) {
+    // SAFETY: one byte into our own pipe.
+    unsafe { write(TOLD.load(std::sync::atomic::Ordering::SeqCst), b"u".as_ptr(), 1) };
+}
+
+/// Attaching to a process that is stopped already and sleeps in a call: the tracer is told of a
+/// stop, and after it lets go, the process is as stopped as before.
+fn stopped() {
+    for (attach, want) in [(ATTACH, STOP), (SEIZE, STOP | 128 << 8)] {
+        let mut p = [0i32; 2];
+        // SAFETY: two ints; O_NONBLOCK.
+        assert_eq!(unsafe { pipe2(p.as_mut_ptr(), 0o4000) }, 0);
+        let pid = child(|| {
+            TOLD.store(p[1], std::sync::atomic::Ordering::SeqCst);
+            // SAFETY: a handler that only writes; one byte into our own pipe; pause.
+            unsafe {
+                signal(10, tell as *const () as usize);
+                write(p[1], b"r".as_ptr(), 1);
+                loop {
+                    syscall(34);
+                }
+            }
+        });
+        let state = || {
+            let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            s.rsplit_once(") ").unwrap().1.chars().next().unwrap()
+        };
+        let report = |flags: i32| {
+            let mut st = 0;
+            // SAFETY: valid pointer.
+            let r = unsafe { waitpid(pid, &mut st, flags | WNOHANG) };
+            (r == pid).then_some(st)
+        };
+        assert_eq!(soon("ready", || byte(p[0])), b'r');
+        soon("asleep", || (state() == 'S').then_some(()));
+        // SAFETY: plain call.
+        unsafe { kill(pid, STOP) };
+        assert_eq!(soon("the stop", || report(WUNTRACED)), STOP << 8 | 0x7f);
+        pt(attach, pid, 0, 0).unwrap();
+        assert_eq!(soon("the stop for the tracer", || report(WALL)), want << 8 | 0x7f);
+        pt(DETACH, pid, 0, 0).unwrap();
+        // still stopped: the handler of a signal does not run
+        soon("stopped again", || (state() == 'T').then_some(()));
+        // SAFETY: plain call.
+        unsafe { kill(pid, 10) };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(byte(p[0]), None, "it runs though it is stopped");
+        // SAFETY: plain call.
+        unsafe { kill(pid, 18) };
+        assert_eq!(soon("continued", || report(WCONTINUED)), 0xffff);
+        assert_eq!(soon("the handler", || byte(p[0])), b'u');
+        soon("asleep again", || (state() == 'S').then_some(()));
+        // SAFETY: plain calls; our own descriptors.
+        unsafe {
+            kill(pid, 9);
+            close(p[0]);
+            close(p[1]);
+        }
+        assert_eq!(wait(pid), (pid, 9));
+    }
 }
 
 /// Breakpoints and single steps.
@@ -477,6 +576,7 @@ fn main() {
         ("signals", signals),
         ("events", events),
         ("attach", attach),
+        ("stopped", stopped),
         ("threads", threads),
         ("steps", steps),
         ("orphans", orphans),

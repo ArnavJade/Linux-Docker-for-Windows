@@ -1354,6 +1354,10 @@ pub fn virt_lookup(mount: &[u8], rest: &[Vec<u8>], pi: &ProcInfo) -> R<VNode> {
                     if !t.comm.is_empty() {
                         me.comm = t.comm.clone();
                     }
+                    // a thread's ids and capabilities are its own
+                    if let Some(p) = crate::inotify::process() {
+                        me.cred = Some(p.cred.of(t.tid));
+                    }
                 }
                 me
             };
