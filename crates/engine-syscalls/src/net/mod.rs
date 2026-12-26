@@ -888,16 +888,34 @@ impl Sock {
         self.bound.lock().unwrap().clone().unwrap_or_default()
     }
 
-    pub fn inherited(self, guest: u16, bound: Vec<u8>) -> Sock {
+    /// What says of this socket's port, to everybody, that it can be shared, that it is bound and
+    /// where. By handle: the child would open a name only later, and the parent may have closed
+    /// its socket by then (F188).
+    pub fn claims_to_bytes(&self, put_h: &dyn Fn(u64) -> u64) -> Vec<u8> {
+        let share = self.share.lock().unwrap().as_ref().map_or(0, |c| c.0);
+        let port = self.port.lock().unwrap();
+        let port = port.as_ref().map_or(&[][..], |r| &r.handles);
+        let all = std::iter::once(&share).chain(port);
+        all.map(|&h| if h != 0 { put_h(h as u64) } else { 0 })
+            .flat_map(u64::to_le_bytes)
+            .collect()
+    }
+
+    pub fn inherited(
+        self,
+        guest: u16,
+        bound: Vec<u8>,
+        claims: &[u8],
+        get_h: &dyn Fn(u64) -> u64,
+    ) -> Sock {
         *self.bound.lock().unwrap() = (!bound.is_empty()).then_some(bound);
+        let all = claims.as_chunks().0.iter().map(|&h| u64::from_le_bytes(h));
+        let mut all = all.map(|h| if h != 0 { get_h(h) as usize } else { 0 });
+        let share = all.next().filter(|&h| h != 0);
+        *self.share.lock().unwrap() = share.map(crate::bridge::Claim);
+        let handles: Vec<_> = all.filter(|&h| h != 0).collect();
         if guest != 0 {
-            // our parent still holds its registration, which says the rest
-            let raw = self.raw_name(false).unwrap_or_default();
-            let old = ip_of(&raw).and_then(|ip| {
-                let mut all = crate::ports::sides(self.ty == 2, ip, guest);
-                all.find(|s| s.1 == port_of(&raw))
-            });
-            self.register_port(guest, old.map_or(Side::Any, |s| s.0));
+            *self.port.lock().unwrap() = Some(crate::ports::Reg { guest, handles });
         }
         self
     }
@@ -1827,6 +1845,48 @@ pub fn host_dns() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As fork does it: what keeps the port is there before the child has read anything.
+    #[test]
+    fn a_child_has_the_claims_on_the_port() {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let copy = |h: u64| {
+            let mut out = std::ptr::null_mut();
+            // SAFETY: duplicates a handle of ours for ourselves.
+            unsafe {
+                let me = GetCurrentProcess();
+                DuplicateHandle(me, h as _, me, &mut out, 0, 0, DUPLICATE_SAME_ACCESS);
+            }
+            out as u64
+        };
+        let ip = std::net::Ipv4Addr::new(127, 31, 255, 248);
+        let on = |side| crate::ports::real(false, ip, 80, side);
+        let first = Sock::new(2, 1, 0).unwrap();
+        *first.share.lock().unwrap() = crate::bridge::hold("Local\\winlinux-test-share");
+        let reg = crate::ports::register(false, ip, 80, 5003, Side::Loopback4);
+        *first.port.lock().unwrap() = Some(reg);
+        let claims = first.claims_to_bytes(&copy);
+        let port = first.guest_port();
+        drop(first);
+        assert_eq!(on(Side::Loopback4), Some(5003), "nobody has read them yet");
+        let second = Sock::new(2, 1, 0).unwrap();
+        let second = second.inherited(port, Vec::new(), &claims, &|h| h);
+        assert!(second.share.lock().unwrap().is_some());
+        assert_eq!((second.guest_port(), on(Side::Loopback4)), (80, Some(5003)));
+        assert_eq!(
+            on(Side::Own),
+            None,
+            "bound to 127.0.0.1 it is not for others"
+        );
+        drop(second);
+        assert_eq!(on(Side::Loopback4), None);
+        // a socket without a port has none
+        let none = Sock::new(2, 1, 0).unwrap();
+        let claims = none.claims_to_bytes(&copy);
+        let none = none.inherited(0, Vec::new(), &claims, &|h| h);
+        assert!(none.share.lock().unwrap().is_none() && none.guest_port() == 0);
+    }
 
     #[test]
     fn sockaddr_family_translation() {

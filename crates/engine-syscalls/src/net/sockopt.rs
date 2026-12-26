@@ -25,8 +25,6 @@ const STATE: u32 = u32::MAX - 2;
 const INO: u32 = u32::MAX - 3;
 /// An ICMP socket (icmp.rs), and the address that it is connected to.
 pub(crate) const ECHO: u32 = u32::MAX - 4;
-/// The name that keeps the port open to others (`Sock::share`): whoever holds the socket holds it.
-const SHARE: u32 = u32::MAX - 5;
 const ANY: (Ipv4Addr, i32) = (Ipv4Addr::UNSPECIFIED, 0);
 const WMEM_MAX: u32 = 212_992;
 
@@ -564,24 +562,19 @@ impl Sock {
         });
         self.corked.store(cork, Relaxed);
         self.is_echo.store(opts.contains_key(&(ECHO, 0)), Relaxed);
-        if let Some(name) = opts.get(&(SHARE, 0)) {
-            *self.share.lock().unwrap() = crate::bridge::hold(&String::from_utf8_lossy(name));
-        }
         drop(opts);
         self.ask_control();
         self.queue_errors();
     }
 
-    /// accept(): Linux gives the new socket its listener's options, not its groups. The port is
-    /// the listener's to share.
+    /// accept(): Linux gives the new socket its listener's options, not its groups.
     pub(crate) fn inherit(&self, from: &Sock) {
         self.set_options(&from.options_to_bytes());
         self.conn.restore(&[crate::tcp::UP, 0, 0]);
         self.opts
             .lock()
             .unwrap()
-            .retain(|k, _| !matches!(k.0, GROUP | INO | SHARE));
-        *self.share.lock().unwrap() = None;
+            .retain(|k, _| !matches!(k.0, GROUP | INO));
     }
 
     /// bind() to `addr` (Windows side): two sockets of this machine's containers may share a
@@ -643,40 +636,7 @@ impl Sock {
             let a = self.name(false)?;
             u16::from_be_bytes([a[2], a[3]])
         };
-        let name = name(real, how);
-        *self.share.lock().unwrap() = crate::bridge::hold(&name);
-        self.keep(SHARE, 0, name.as_bytes());
+        *self.share.lock().unwrap() = crate::bridge::hold(&name(real, how));
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// That a second bind() then works shows only on Windows (fixture `net`): under Wine
-    /// `bridge::held` finds nothing.
-    #[test]
-    fn a_copy_keeps_the_port_shared() {
-        let first = Sock::new(2, 1, 0).unwrap();
-        first.setopt(1, 15, &1i32.to_le_bytes()).unwrap();
-        let mut at = vec![2, 0, 0, 0, 127, 0, 0, 1];
-        at.resize(16, 0);
-        first.bind_shared(at, crate::ports::Side::Any).unwrap();
-        let shares = |s: &Sock| {
-            let name = s.opts.lock().unwrap().get(&(SHARE, 0)).cloned();
-            (name, s.share.lock().unwrap().is_some())
-        };
-        assert!(shares(&first).0.is_some());
-        // as fork does it
-        let info = first.duplicate_for(std::process::id()).unwrap();
-        let copy = Sock::from_duplicate(&info, 1, 2).unwrap();
-        copy.set_options(&first.options_to_bytes());
-        assert_eq!(shares(&copy), shares(&first));
-        // what a listener accepts has the option, not the port
-        let accepted = Sock::new(2, 1, 0).unwrap();
-        accepted.inherit(&copy);
-        assert_eq!(accepted.flag(SOL_SOCKET, 15), 1);
-        assert_eq!(shares(&accepted), (None, false));
     }
 }

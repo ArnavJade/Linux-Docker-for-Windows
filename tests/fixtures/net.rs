@@ -307,12 +307,14 @@ fn rest_of_a_message() {
     assert_eq!(got, [b"abc", b"def"], "{case}");
 }
 
-/// The port of a listener with SO_REUSEPORT stays open to others that ask for it, also when only
-/// a child holds the listener.
+/// A port belongs to whoever holds the listener: when only a child does, from the moment of the
+/// fork on, a connection comes through, and with SO_REUSEPORT it stays open to others.
 fn child_keeps_the_port_shared() {
     let case = "SO_REUSEPORT of a listener that only a child holds";
     let l = listen_shared(2, 0).unwrap();
     let port = l.local_addr().unwrap().port();
+    let one = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = one.local_addr().unwrap();
     let (go, gone) = UnixStream::pair().unwrap();
     // SAFETY: fork/waitpid/_exit with valid arguments; the child does not unwind.
     unsafe {
@@ -320,13 +322,16 @@ fn child_keeps_the_port_shared() {
         if pid == 0 {
             _exit(!(option_of(&l, 1, 15) == 1 && take(&gone, 1, 0, 10_000).is_some()) as i32);
         }
-        drop(l);
+        // at once: the child has hardly begun to run
+        drop((l, one));
+        let called = TcpStream::connect(addr).map(drop);
         let second = listen_shared(2, port).map(drop);
         let alone = TcpListener::bind(("0.0.0.0", port)).map(drop);
         (&go).write_all(b"g").unwrap();
         let mut st = -1;
         assert_eq!(waitpid(pid, &mut st, 0), pid, "{case}");
         assert_eq!(st, 0, "{case}: the child");
+        called.unwrap_or_else(|e| panic!("a listener that only a child holds: {e}"));
         second.unwrap_or_else(|e| panic!("{case}: {e}"));
         let alone = alone.map_err(|e| e.kind());
         assert_eq!(alone, Err(ErrorKind::AddrInUse), "{case}: without the option");

@@ -109,7 +109,6 @@ seccomp::tests::rejects_bad_programs
 seccomp_profile::tests::rules_follow_arguments_and_capabilities
 seccomp_profile::tests::security_options
 seccomp_profile::tests::what_is_refused
-sockopt::tests::a_copy_keeps_the_port_shared
 spares::tests::keys_share_the_places
 sparse::tests::next_data_or_hole
 supervise::tests::program_name_is_cut_off
