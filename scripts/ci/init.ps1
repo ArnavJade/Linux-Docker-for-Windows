@@ -165,6 +165,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-locks-fixture' '^locks OK$' { & $wl run --host-elf target/fixtures/locks alpine:3.20 }
     # wait/auto-reap/pgrp selectors, signal right after fork, init survives kill -9, FIN at exit
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }
+    # blocked signals to a child that was just forked stay pending (F169)
+    Invoke-Expect 's3-forksig-fixture' '^forksig OK$' { & $wl run --host-elf target/fixtures/forksig alpine:3.20 }
     # zombies and S state in /proc, subreaper/orphans, CLONE_PARENT, kill permissions
     Invoke-Expect 's3-procs-fixture' '^procs OK$' { & $wl run --security-opt seccomp=unconfined --host-elf target/fixtures/procs alpine:3.20 }
     # faults and signals on small stacks (Go) write nothing below the stack pointer
