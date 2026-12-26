@@ -929,7 +929,7 @@ fn layers_survive_tar_and_copy_merges_into_the_image() {
         &store,
         &empty,
         &[],
-        &[(u.overlay(), root, vec![])],
+        &[(u.overlay(), root, vec![], &|_| true)],
         Perm::default(),
     )
     .unwrap();
@@ -968,7 +968,7 @@ fn layers_survive_tar_and_copy_merges_into_the_image() {
         &store,
         &image,
         &[all("made/up")],
-        &[(&image, src, all("tmp"))],
+        &[(&image, src, all("tmp"), &|_| true)],
         perm,
     )
     .unwrap();
@@ -981,7 +981,13 @@ fn layers_survive_tar_and_copy_merges_into_the_image() {
     assert_eq!(get("tmp/a"), (0o640, 5, 6));
     assert_eq!(get("made/up"), (0o755, 5, 6));
     let n = image.walk(&all("usr/lib/a")).unwrap();
-    let e = copy_layer(&store, &image, &[], &[(&image, n, all("tmp"))], perm);
+    let e = copy_layer(
+        &store,
+        &image,
+        &[],
+        &[(&image, n, all("tmp"), &|_| true)],
+        perm,
+    );
     assert!(e.unwrap_err().to_string().contains("over directory"));
     // a name moved to another image leaves the old image reachable by its id
     let rec = |id: &str| serde_json::json!({"name": "x:1", "manifest_digest": id, "config": {"os": "linux", "architecture": "amd64"}, "layers": [base]});

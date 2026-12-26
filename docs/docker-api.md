@@ -149,8 +149,7 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   cache import and export, attestations, `--build-context`, `--check`/`--call`, no platform but linux/amd64 (an error each,
   except cache and attestations, which are ignored, as are `--shm-size` and `--ulimit`). `# syntax=` is ignored. `RUN --mount`: writes into
   a bind mount end up in the layer (BuildKit drops them), a secret's mount point stays as an empty file, ssh is
-  missing. A URL in `ADD` is loaded again by every build. Errors: `RUN --security`, `ADD` of git or of xz/bzip2 archives,
-  `COPY --exclude/--parents`.
+  missing. A URL in `ADD` is loaded again by every build. Errors: `RUN --security`, `ADD` of git or of xz/bzip2 archives.
 - `docker load` needs docker's manifest.json (no plain OCI layouts). `docker import` reads plain, gzip and zstd tars.
 - Image id is the manifest digest for pulled images, the config digest (as in docker) for built ones. Blobs of deleted layers stay on disk.
   Untagging a tag a container was created from is refused (409), stricter than docker.
@@ -162,8 +161,7 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   outside its frozen job, which the broker refuses: its bind mounts fail (500). `--storage-opt` is checked per file.
 - json-file log (`logfile.rs`): one entry per line, `max-size` / `max-file` rotation, replay reads line by line.
   `compress` is accepted and does nothing; other log drivers are written as json-file. A line that arrived in two
-  reads is two entries; non-UTF-8 output is lossy. `logs --since/--until` are ignored.
-- Chunked request bodies are decoded; `Expect: 100-continue` is not handled.
+  reads is two entries; non-UTF-8 output is lossy.
 - Default pipe ACL: any program of the user can drive the daemon, with `--host` any local program and container. No auth. No swarm,
   plugins or secrets.
 - Daemon and containers must share a Windows session (`Local\` named objects).

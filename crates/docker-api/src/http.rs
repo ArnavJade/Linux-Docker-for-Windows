@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
@@ -294,6 +294,12 @@ pub fn read_req(conn: &mut dyn Duplex, buf: &mut Vec<u8>) -> io::Result<Option<R
             Ok(())
         }
     };
+    // curl waits a second for this before it sends a large body, others for good
+    if buf.is_empty()
+        && (headers.get("expect")).is_some_and(|v| v.eq_ignore_ascii_case("100-continue"))
+    {
+        conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+    }
     if headers
         .get("transfer-encoding")
         .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
@@ -456,7 +462,11 @@ pub const UPGRADE: &str = "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vn
 
 /// RFC 3339 UTC with nanoseconds (docker's format), via days-from-civil.
 pub fn rfc3339(t: SystemTime) -> String {
-    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    since_1970(t.duration_since(UNIX_EPOCH).unwrap_or_default())
+}
+
+/// The same for a time that `SystemTime` cannot hold: on Windows it counts by 100 ns.
+pub fn since_1970(d: Duration) -> String {
     let (days, rem) = ((d.as_secs() / 86400) as i64, d.as_secs() % 86400);
     let z = days + 719468;
     let era = z.div_euclid(146097);
@@ -491,5 +501,25 @@ mod tests {
         );
         assert_eq!(pct_decode("a%2Fb+c%zz", true), "a/b c%zz");
         assert_eq!(pct_decode("a+b", false), "a+b");
+    }
+    #[test]
+    fn a_client_that_asks_before_it_sends() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut s = l.accept().unwrap().0;
+        let server = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            [(); 2].map(|()| read_req(&mut s, &mut buf).unwrap().unwrap().body)
+        });
+        let head = "POST /x HTTP/1.1\r\nContent-Length: 2\r\n";
+        write!(c, "{head}Expect: 100-continue\r\n\r\n").unwrap();
+        let mut got = [0; 25];
+        c.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"HTTP/1.1 100 Continue\r\n\r\n");
+        // who did not ask, or has sent the body along, gets no such answer
+        write!(c, "ab{head}\r\ncd").unwrap();
+        assert_eq!(server.join().unwrap(), [b"ab", b"cd"]);
+        assert_eq!(c.read(&mut got).unwrap(), 0);
     }
 }

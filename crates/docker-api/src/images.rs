@@ -401,6 +401,16 @@ pub fn load(d: &Daemon, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
 
 /// Shell-style match with `*`, `?`, `[a-z]`, `[^a]` and `\` (Go's path.Match).
 pub fn glob(p: &str, s: &str) -> bool {
+    matches(p, s, false)
+}
+
+/// The same for a path, as BuildKit has it: `*` and `?` stay within a name, `**` does not,
+/// and `**/` may be nothing.
+pub fn path_glob(p: &str, s: &str) -> bool {
+    matches(p, s, true)
+}
+
+fn matches(p: &str, s: &str, path: bool) -> bool {
     /// `c` against the class behind `[`; and the pattern behind it.
     fn class(p: &[char], c: char) -> Option<(bool, &[char])> {
         let (not, mut p) = match p {
@@ -423,18 +433,24 @@ pub fn glob(p: &str, s: &str) -> bool {
             (p, first) = (r, false);
         }
     }
-    fn go(p: &[char], s: &[char]) -> bool {
+    fn go(p: &[char], s: &[char], path: bool) -> bool {
+        let go = |p: &[char], s: &[char]| go(p, s, path);
+        let name = |c: &char| !path || *c != '/';
         match (p, s) {
             ([], []) => true,
-            (['*', r @ ..], _) => go(r, s) || !s.is_empty() && go(p, &s[1..]),
-            (['?', r @ ..], [_, t @ ..]) => go(r, t),
+            (['*', '*', '/', r @ ..], _) if path => {
+                go(r, s) || (0..s.len()).any(|k| s[k] == '/' && go(r, &s[k + 1..]))
+            }
+            (['*', '*', r @ ..], _) if path => (0..=s.len()).any(|k| go(r, &s[k..])),
+            (['*', r @ ..], _) => go(r, s) || s.first().is_some_and(name) && go(p, &s[1..]),
+            (['?', r @ ..], [c, t @ ..]) if name(c) => go(r, t),
             (['[', r @ ..], [c, t @ ..]) => class(r, *c).is_some_and(|(hit, r)| hit && go(r, t)),
             (['\\', a, r @ ..] | [a, r @ ..], [c, t @ ..]) => a == c && go(r, t),
             _ => false,
         }
     }
     let chars = |s: &str| s.chars().collect::<Vec<_>>();
-    go(&chars(p), &chars(s))
+    go(&chars(p), &chars(s), path)
 }
 
 /// `k` or `k=v` against a Labels object.
@@ -453,6 +469,17 @@ mod tests {
         assert!(glob("wl*/x:?", "wltest/x:1") && !glob("a*", "ba") && glob("*", ""));
         assert!(glob("[a-c]?.t*", "bé.txt") && !glob("[^a-c]*", "b") && glob("\\*", "*"));
         assert!(!glob("[a", "a") && !glob("\\*", "x"));
+        for (p, yes, no) in [
+            ("a/*", "a/b", "a/b/c"),
+            ("a?b", "axb", "a/b"),
+            ("**/x", "x", "ax"),
+            ("**/x", "a/b/x", "a/b/x/y"),
+            ("a/**/x", "a/x", "a/bx"),
+            ("a/**", "a/b/c", "a"),
+            ("**.md", "a/b.md", "a/b.mdx"),
+        ] {
+            assert!(path_glob(p, yes) && !path_glob(p, no), "{p}");
+        }
         let l = json!({"a": "b"});
         assert!(
             has_label(&l, "a")

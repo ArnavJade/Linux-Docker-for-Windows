@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::state::Chunk;
 
@@ -173,6 +174,58 @@ impl LogFile {
     }
 }
 
+/// `logs --since` and `--until`: from and to this moment, both included. As `Chunk`'s times,
+/// which compare as text; empty = no limit.
+#[derive(Default)]
+pub struct Window {
+    since: String,
+    until: String,
+}
+
+impl Window {
+    /// Seconds since 1970 as the client sends them, with up to nine decimals. None, 0 and what
+    /// is before 1970 (since) are no limit.
+    pub fn parse(since: Option<&str>, until: Option<&str>) -> Result<Window, String> {
+        let time = |name: &str, s: Option<&str>| {
+            let s = s.unwrap_or("");
+            let bad = |why: &str| {
+                format!("invalid value for \"{name}\": invalid timestamp \"{s}\": invalid {why}")
+            };
+            let (secs, nanos) = s.split_once('.').unwrap_or((s, "0"));
+            if s.is_empty() {
+                return Ok(String::new());
+            }
+            let secs: i64 = secs.parse().map_err(|_| bad("seconds"))?;
+            if nanos.is_empty() || nanos.len() > 9 || !nanos.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad("nanoseconds"));
+            }
+            let nanos: u32 = format!("{nanos:0<9}")
+                .parse()
+                .map_err(|_| bad("nanoseconds"))?;
+            if (secs, nanos) == (0, 0) {
+                return Ok(String::new());
+            }
+            // the last second of the year 9999: a longer year would not compare as text
+            let d = Duration::new(secs.clamp(0, 253_402_300_799) as u64, nanos);
+            Ok(crate::http::since_1970(d))
+        };
+        Ok(Window {
+            since: time("since", since)?,
+            until: time("until", until)?,
+        })
+    }
+
+    pub fn has(&self, c: &Chunk) -> bool {
+        c.2 >= self.since && !self.ends_before(c)
+    }
+
+    /// Nothing after `c` is wanted, and `c` is not either: `logs -f` ends here. A container that
+    /// is silent keeps it open, as in docker.
+    pub fn ends_before(&self, c: &Chunk) -> bool {
+        !self.until.is_empty() && c.2 > self.until
+    }
+}
+
 /// The log as it was: the files (oldest first) and how much of each.
 #[derive(Default)]
 pub struct Past(Vec<(File, u64)>);
@@ -220,6 +273,36 @@ mod tests {
             json!({"max-sise": "1m"}),
         ] {
             assert!(config(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// What docker 29 answered to the same questions.
+    #[test]
+    fn since_and_until() {
+        let at = |t: &str| (1, Vec::new(), format!("2026-12-26T07:27:{t}Z"));
+        let w = |s, u| Window::parse(Some(s), Some(u)).unwrap();
+        let line = at("11.649579120");
+        // both ends belong to it
+        assert!(w("1798270031.649579120", "1798270031.649579120").has(&line));
+        assert!(!w("1798270031.649579121", "").has(&line));
+        assert!(!w("", "1798270031.649579119").has(&line));
+        assert!(w("", "1798270031.649579119").ends_before(&line));
+        // decimals, not a number of nanoseconds; none at all is the full second
+        assert!(w("1798270031.6", "").has(&line) && !w("1798270031.7", "").has(&line));
+        assert!(w("1798270031", "").has(&line) && !w("", "1798270031").has(&line));
+        for (s, u) in [("0", "0"), ("", ""), ("-5", "0"), ("0.0", "99999999999999")] {
+            assert!(w(s, u).has(&line) && !w(s, u).ends_before(&line), "{s} {u}");
+        }
+        assert!(!w("99999999999", "").has(&line));
+        for bad in [
+            "abc",
+            "1.5x",
+            "1.",
+            "1.1234567890",
+            "2026-12-26T07:27:11.6Z",
+        ] {
+            let e = Window::parse(Some(bad), None).err().unwrap();
+            assert!(e.starts_with("invalid value for \"since\": invalid timestamp"));
         }
     }
 

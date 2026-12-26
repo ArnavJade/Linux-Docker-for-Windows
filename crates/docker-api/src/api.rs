@@ -1,7 +1,7 @@
 //! Docker Engine API routes (v1.24 .. v1.45 shapes).
 use crate::http::*;
 use crate::images::{self, find_image, has_label};
-use crate::logfile::{Limits, Past};
+use crate::logfile::{Limits, Past, Window};
 use crate::state::*;
 use crate::{build, buildkit, events, exec, extra, netvol};
 use engine_syscalls::seccomp_profile::security_opts;
@@ -875,11 +875,12 @@ fn pieces(tty: bool, ch: &Chunk, ts: bool, out: &mut Vec<u8>) {
     }
 }
 
-/// The past output of the wanted streams, without its first `skip` lines, in pieces.
+/// The past output of the wanted streams in `when`, without its first `skip` lines, in pieces.
 fn replay(
     past: &Past,
     want: impl Fn(u8) -> bool,
     mut skip: usize,
+    when: &Window,
     (tty, ts): (bool, bool),
     conn: &mut Conn,
 ) -> io::Result<()> {
@@ -890,7 +891,7 @@ fn replay(
             ch.1.drain(..end.map_or(ch.1.len(), |at| at + 1));
             skip -= 1;
         }
-        if !ch.1.is_empty() {
+        if !ch.1.is_empty() && when.has(&ch) {
             pieces(tty, &ch, ts, &mut buf);
         }
         if buf.len() >= 1 << 16 {
@@ -908,10 +909,16 @@ fn logs(c: &Container, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
     }
     let (ts, tty) = (req.flag("timestamps"), c.tty());
     let follow = req.flag("follow");
+    let time = |k| req.query.get(k).map(String::as_str);
+    let when = match Window::parse(time("since"), time("until")) {
+        Ok(w) => w,
+        Err(e) => return err(400, e),
+    };
     let (old, rx) = c.subscribe(true, follow);
     let want = |s| if s == 1 { so } else { se };
     let mut skip = 0;
     if let Some(n) = req.query.get("tail").and_then(|t| t.parse::<usize>().ok()) {
+        // Of all lines, also of those that `when` leaves out.
         // shortcut: a line that arrived in two pieces counts as two.
         let lines: usize = (old.chunks().filter(|c| want(c.0)))
             .map(|c| c.1.split_inclusive(|b| *b == b'\n').count())
@@ -919,11 +926,16 @@ fn logs(c: &Container, req: &Req, conn: &mut Conn) -> io::Result<Resp> {
         skip = lines.saturating_sub(n);
     }
     stream_head(conn.as_mut(), 200, "application/vnd.docker.raw-stream")?;
-    replay(&old, want, skip, (tty, ts), conn)?;
-    if let Some(rx) = rx {
+    replay(&old, want, skip, &when, (tty, ts), conn)?;
+    if let Some(rx) = rx
+        && !old.chunks().any(|c| when.ends_before(&c))
+    {
         let mut buf = Vec::new();
         for ch in rx {
-            if !want(ch.0) {
+            if when.ends_before(&ch) {
+                break;
+            }
+            if !want(ch.0) || !when.has(&ch) {
                 continue;
             }
             buf.clear();
@@ -973,6 +985,7 @@ fn attach(c: &Arc<Container>, req: &mut Req, conn: &mut Conn) -> io::Result<Resp
         &old,
         |s| if s == 1 { so } else { se },
         0,
+        &Window::default(),
         (tty, false),
         conn,
     )?;
