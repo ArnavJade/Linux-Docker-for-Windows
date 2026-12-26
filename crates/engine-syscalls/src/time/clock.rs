@@ -55,11 +55,13 @@ pub(crate) fn clock_time(p: &Process, id: u32) -> R<std::time::Duration> {
         id if (id as i32) < 0 && id & 3 != 3 => {
             let who = !(id as i32 >> 3) as u32;
             if id & 4 == 0 {
-                // shortcut: of this process only
-                if who != 0 && who != p.pid {
-                    return Err(EINVAL);
+                if who == 0 || who == p.pid {
+                    crate::rusage::cpu_time(None)
+                } else {
+                    // of any process, and Linux asks no permission for it
+                    let other = crate::proctab::get(who).ok_or(EINVAL)?;
+                    crate::rusage::cpu_time_of(other.winpid).ok_or(EINVAL)?
                 }
-                crate::rusage::cpu_time(None)
             } else {
                 let who = if who == 0 { crate::current_tid() } else { who };
                 let g = p.gthreads.lock().unwrap();
