@@ -21,13 +21,27 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
-      - name: Build
-        run: |
-          bash scripts/ci/toolchain.sh
-          # an engine of another commit; one that a run has built comes with download-artifact (name: winlinux, run-id)
-          git fetch -q --depth 1 origin 05fd05658b86ff9e9134c8ea947fb3de3bc516e6
-          git worktree add -q old FETCH_HEAD
-          (cd old && cargo build --release -p cli-runner)
+      - name: Toolchain
+        run: bash scripts/ci/toolchain.sh
+      # engines that runs of ci have built (kept for 30 days); for another commit: git worktree add, cargo build
+      - uses: actions/download-artifact@v4 # c779441, main
+        with:
+          name: winlinux
+          path: main
+          run-id: 51846261159
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4 # 7ebdd16, F169
+        with:
+          name: winlinux
+          path: f169
+          run-id: 51908104629
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4 # f82f431, F169, F184, F188
+        with:
+          name: winlinux
+          path: new
+          run-id: 51911210191
+          github-token: ${{ github.token }}
       - name: Probe
         timeout-minutes: 30
         run: bash scripts/ci/probe.sh > probe.txt 2>&1 || true
