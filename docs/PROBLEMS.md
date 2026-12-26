@@ -24,19 +24,20 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | P7c | epoll misses the edge of a datagram on top of unread data | `unix_peers`, 1 of 14 runs under load | card, cause not measured |
 | P7d | A forked child in read() on a bound datagram socket is not ended by a signal (`bb20cbf` claims it) | probe, 4 of 4 | card: Wine only, same cause as P14 A |
 | P7e | FIONREAD counts 28 bytes too many for each further message; a non-blocking sendto() gives EAGAIN if the receiver gets no CPU for 20 ms | by reading; once in a unit test | card |
-| P8 | A wait whose timer is signalled too early spins until its deadline and sleeps through wake-ups | `epoll` under Wine, 5 of 6 runs | card: Wine only |
+| P8 | A wait whose timer is signalled too early spins until its deadline and sleeps through wake-ups | `epoll` under Wine, 5 of 6 runs | built: Wine's `server/timer.c`, and a unit test for Windows |
 | P9 | F187: a child that got a signal at its start shows as R while it sleeps | measured: 30 of 30, Linux 0 of 30 | card |
 | P10 | **a** PTRACE_ATTACH to a stopped process never reports a stop: `strace -p`, `gdb -p` hang. **b** no hardware watchpoints (EIO). **c** seccomp filters hold for all threads; no TRACE, no USER_NOTIF | a measured, 6 of 6; b LTP ptrace08 to 10 | a: card; b: later; c: no |
 | P11 | **a** Other processes see a process with threads as one with a single thread. **b** /proc may list a process 0. **c** small: script nesting off by one, `thread-self/status` shows the leader's ids, CPU clock of another process | a, c measured; b by reading | card |
+| P19 | A `syscall` right behind the headers of an ELF without section headers is not patched | `conform` under Wine (hung); its gate step on Windows never ran with this part | built (`90b734f`) |
 | P12 | LTP: connect02, epoll01, fcntl14, fork14, futex_cmp_requeue01, inotify09, ioctl_ns06, kcmp03, name_to_handle_at03, prctl10 | LTP, 10 tests | no: nothing to build |
 
 ## C. The engine under Wine: what stops its use as a test here
 
 | # | Problem | State |
 |---|---|---|
-| P13 | Memory: mapping, shadow, sysvipc, unix, overflow, rlimits, gostack, sparse, conform, futex_ops, vdso | card; open: conform's second exec, rlimits |
-| P14 | Signals and processes: arch, signals, sigstress, forksig, jobctl, ptrace, timers, children, sleeps | card; open: ptrace |
-| P15 | Network: inet and net (Wine has no SIO_TCP_INFO: measured for inet), netdiag, packet, mqueue; sockets (this kernel has no IPv6) | card |
+| P13 | Memory: mapping, shadow, sysvipc, unix, overflow, rlimits, gostack, sparse, conform, futex_ops, vdso | built (`3c01c59` to `cc87211`): 45 of 59 fixtures pass, 11 listed in `wine.txt` |
+| P14 | Signals and processes: arch, signals, sigstress, forksig, jobctl, ptrace, timers, children, sleeps | built (`3c01c59` to `cc87211`): 45 of 59 fixtures pass, 11 listed in `wine.txt` |
+| P15 | Network: inet and net (Wine has no SIO_TCP_INFO: measured for inet), netdiag, packet, mqueue; sockets (this kernel has no IPv6) | built (`3c01c59` to `cc87211`): 45 of 59 fixtures pass, 11 listed in `wine.txt` |
 
 ## D. Needs a run on Windows
 
@@ -161,3 +162,11 @@ Each goes in only after its test failed before and passes after the change, in t
 ### P12: LTP
 - epoll01, fcntl14, fork14, futex_cmp_requeue01: thousands of forks against a limit of 60 s; no wrong answer known (a guess, settled by one run with a longer limit). inotify09 needs 150 s. ioctl_ns06: user namespaces. kcmp03: after P1. name_to_handle_at03: the call is refused, as many file systems do.
   prctl10: a faulting rdtsc cannot be had from user mode. connect02: IPV6_ADDRFORM, one old CVE.
+
+### P19: system calls of an ELF without section headers
+- **Cause** (measured with `analyse()`: 0 sites; `strace` shows a raw `exit(5)`): without section headers `functions.rs` knows no functions, `e_entry` is not used, and the sweep starts in the ELF header. A zero in front of the entry swallows its first byte, and zeroes beside the call make `Judge` take it for data.
+- **Who:** hand-made programs whose code is next to the headers. Not UPX (measured in the engine: packed static, packed static-pie, and glibc's static program with its section headers cut off all run), as their calls stand among ordinary code. On Windows a raw call reaches the NT kernel.
+- **Solution** (`functions.rs`, about 60 lines): only if there are no section headers, follow the code from `e_entry`: jumps and calls to near targets, each run up to a jump, a return, a call, or what `Judge` calls odd. These runs are the known functions.
+  Not chosen: `e_entry` as evidence for all files, as it would change the plans of every program.
+- **Risk:** low; files with section headers do not come there. **Check:** unit test; `conform` part `execs`; the four programs above; `corpus.sh` as before.
+- Seen on the way: the `ptrace` fixture counts one report of init too many when the tracee ends first. Linux gives the same counts as we do (measured), so the fixture is at fault.

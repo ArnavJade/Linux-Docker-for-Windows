@@ -11,7 +11,7 @@
 > | dockerd, containerd | `docs/docker-api.md`, `docs/containerd.md` |
 > | Original design (881 KB) | `docs/archive/original-design.md`: grep, never read it whole |
 >
-> **Under 120 lines.** Change it in place; decisions (next: D193), findings (next: F192) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
+> **Under 120 lines.** Change it in place; decisions (next: D193), findings (next: F193) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
 
 ## 1. Goal
 
