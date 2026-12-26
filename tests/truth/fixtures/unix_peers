@@ -1,0 +1,10 @@
+key: 4cc4294de9a95f720d37e228eb201926491aec5e6d59fa31d344972c95272e3f
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-26
+calls: arch_prctl bind brk clock_nanosleep clone close connect epoll_create1 epoll_ctl epoll_pwait execve exit exit_group fork futex getsockopt gettid ioctl mmap mprotect munmap pipe2 poll read recvfrom rt_sigaction rt_sigprocmask sendmsg sendto set_tid_address setsockopt shutdown sigaltstack socket socketpair unlink wait4 write
+--
+full
+gone
+arrivals
+unix_peers OK

@@ -149,6 +149,8 @@ if ($Stage -ge 0) {
     $tos = if ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion').InstallationType -like 'Server*') { '-e', 'HOST_WITHOUT_TOS=1' }
     Invoke-Expect 's3-inet-fixture' '^inet OK$' { & $wl run @tos --host-elf target/fixtures/inet alpine:3.20 }
     Invoke-Expect 's3-unix-fixture' '^unix OK$' { & $wl run --host-elf target/fixtures/unix alpine:3.20 }
+    # AF_UNIX: what the two ends know of each other (full and closed datagram sockets, credentials, names, signals)
+    Invoke-Expect 's3-unix-peers-fixture' '^unix_peers OK$' { & $wl run --host-elf target/fixtures/unix_peers alpine:3.20 }
     # IP_RECVERR, ICMP for traceroute, inodes and counters in /proc/net, what `ip` asks by netlink
     Invoke-Expect 's3-netdiag-fixture' '^netdiag OK$' { & $wl run --host-elf target/fixtures/netdiag alpine:3.20 }
     # AF_PACKET as tcpdump uses it: this container's own TCP on lo and its own address
