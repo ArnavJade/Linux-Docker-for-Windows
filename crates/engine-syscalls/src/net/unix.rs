@@ -29,7 +29,7 @@ use engine_vfs::named::{CreateEventW as NamedEvent, CreateFileMappingW, CreateMu
 use engine_vfs::peer;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
@@ -118,6 +118,9 @@ struct Shared {
     want: [AtomicU32; 2],
     /// Messages sent: each is a new edge for the peer's epoll.
     sent: [AtomicU32; 2],
+    /// Bytes sent and not yet taken by the peer, of a connection: its FIONREAD. Below zero while
+    /// the peer is faster than the sender's count.
+    bytes: [AtomicI32; 2],
 }
 
 /// What a queued message costs the send buffer besides its bytes (Linux counts the skb).
@@ -210,6 +213,7 @@ impl Link {
 
     /// We took a message of `len` bytes that the peer sent.
     fn took(&self, len: usize) {
+        self.shared().bytes[self.side ^ 1].fetch_sub(len as i32, Ordering::SeqCst);
         self.left(self.less(self.side ^ 1, len));
     }
 
@@ -1071,6 +1075,28 @@ fn first_kind(h: HANDLE) -> Option<u32> {
     (pipe::peek(h, &mut hdr) >= Some(4)).then(|| u32::from_le_bytes(hdr))
 }
 
+/// Bytes of data in the message that is read next.
+fn first_payload(h: HANDLE) -> usize {
+    let mut hdr = [0u8; HDR];
+    let mut more = 0u32;
+    // SAFETY: valid pipe handle; the out-pointers are locals of the sizes given.
+    let ok = unsafe {
+        PeekNamedPipe(
+            h,
+            hdr.as_mut_ptr().cast(),
+            HDR as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut more,
+        )
+    };
+    // of an empty pipe nothing is copied, and `more` is 0
+    if ok == 0 || u32_at(&hdr, 0) != KIND_DATA {
+        return 0;
+    }
+    (more as usize).saturating_sub((u32_at(&hdr, 20) + u32_at(&hdr, 24)) as usize)
+}
+
 /// Reads one whole pipe message; None = the peer closed the pipe.
 fn read_msg(h: HANDLE, nonblock: bool) -> R<Option<Vec<u8>>> {
     if nonblock {
@@ -1760,6 +1786,7 @@ impl Unix {
         match self.put_timed(h, m, nonblock) {
             Ok(_) => {
                 l.shared().sent[side].fetch_add(1, Ordering::SeqCst);
+                l.shared().bytes[side].fetch_add(len as i32, Ordering::SeqCst);
                 Ok(())
             }
             Err(e) => {
@@ -2335,23 +2362,32 @@ impl Unix {
         }
     }
 
-    /// FIONREAD.
+    /// FIONREAD: of datagrams the first, else all.
     pub fn available(&self) -> u64 {
-        if let Ok(rx) = self.rx.try_lock()
-            && let Some(m) = &rx.pending
-        {
-            return (m.data.len() - m.off) as u64;
-        }
-        if let Some(n @ 1..) = self.rest.get().map(|r| r.locked(|k| k.left())) {
-            return n as u64;
+        // what a reader has left of a message
+        let mut left = self.rx.try_lock().map_or(0, |rx| {
+            let raw = rx.raw.as_ref().map_or(0, |m| payload(m));
+            raw + rx.pending.as_ref().map_or(0, |m| m.data.len() - m.off)
+        });
+        left += self.rest.get().map_or(0, |r| r.locked(|k| k.left()));
+        if self.ty == DGRAM && left > 0 {
+            return left as u64;
         }
         if self.ty == DGRAM && self.st.lock().unwrap().name.is_some() {
             return self.pump().map_or(0, |p| p.first_len()) as u64;
         }
-        let conn = self.st.lock().unwrap().conn.clone();
-        conn.and_then(|h| pipe::available(h.0))
-            .unwrap_or(0)
-            .saturating_sub(HDR as u32) as u64
+        let (conn, link) = {
+            let st = self.st.lock().unwrap();
+            (st.conn.clone(), st.link.clone())
+        };
+        let Some(h) = conn else { return left as u64 };
+        let more = match link {
+            Some(l) if self.ty != DGRAM => {
+                l.shared().bytes[l.side ^ 1].load(Ordering::SeqCst).max(0) as usize
+            }
+            _ => first_payload(h.0),
+        };
+        (left + more) as u64
     }
 
     pub fn name(&self, peer: bool) -> Vec<u8> {
@@ -2916,6 +2952,7 @@ mod tests {
         let h = u.st.lock().unwrap().conn.as_ref().unwrap().raw();
         let c = Unix::connected(u.ty, Handle(dup(h)), [1; 3]);
         let _ = c.rest.set(Rest::attach(section, mutex).unwrap());
+        c.st.lock().unwrap().link = u.st.lock().unwrap().link.clone();
         c
     }
 
@@ -3172,6 +3209,27 @@ mod tests {
             (is("cut"), is("cut"))
         );
         assert_eq!(get(&c, 9, 0), is("end"));
+    }
+
+    #[test]
+    fn fionread_counts_no_headers() {
+        for (ty, want) in [
+            (STREAM, [15, 13, 10]),
+            (SEQPACKET, [15, 12, 7]),
+            (DGRAM, [3, 5, 7]),
+        ] {
+            let (a, b) = Unix::pair(ty, [1; 3]).unwrap();
+            let c = copy(&b);
+            for s in ["one", "seven", "longest"] {
+                say(&a, s);
+            }
+            let mut seen = [b.available(), 0, 0];
+            for (i, room) in [2, 3].into_iter().enumerate() {
+                get(&b, if ty == STREAM { room } else { 9 }, 0).unwrap();
+                seen[i + 1] = c.available(); // the same for who has the socket too
+            }
+            assert_eq!(seen, want, "{ty}");
+        }
     }
 
     #[test]
