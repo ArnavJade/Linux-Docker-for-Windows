@@ -1,0 +1,9 @@
+key: a674e5799cd00c77d7996d8ecd49f5a7a9eb969f4da2c15059acaa7c4699d78e
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-26
+calls: arch_prctl brk clock_nanosleep execve exit_group fork kill mmap mprotect munmap poll rt_sigaction rt_sigpending rt_sigprocmask rt_sigtimedwait set_tid_address sigaltstack wait4 write
+--
+A: 0 of 400 bad, first status 0x0
+B: 0 of 80 bad, first status 0x0
+forksig OK
