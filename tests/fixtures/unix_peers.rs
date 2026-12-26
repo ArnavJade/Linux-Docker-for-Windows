@@ -407,6 +407,21 @@ fn arrivals() {
     assert_eq!((got(b), count(b, 0x541b)), (Ok(5), 0));
     shut(a);
     shut(b);
+    // a stream and SOCK_SEQPACKET count all of them, also behind one that is read in part
+    for (ty, want) in [(STREAM, [15, 13, 10]), (PACKET, [15, 12, 7]), (DGRAM, [3, 5, 7])] {
+        let [a, b] = pair(ty);
+        for m in [&b"one"[..], b"seven", b"longest"] {
+            assert_eq!(put(a, m), Ok(m.len()));
+        }
+        let mut seen = [count(b, 0x541b), 0, 0];
+        for (i, room) in [2, 3].into_iter().enumerate() {
+            _ = get(b, if ty == STREAM { room } else { 9 }, 0).unwrap();
+            seen[i + 1] = count(b, 0x541b);
+        }
+        assert_eq!(seen, want, "FIONREAD, type {ty}");
+        shut(a);
+        shut(b);
+    }
 }
 
 /// Credentials go with a message if one side wants them when it is sent, not when it is read.

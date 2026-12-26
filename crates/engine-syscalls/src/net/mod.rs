@@ -436,7 +436,7 @@ impl Sock {
     ) -> R<T> {
         let nonblock = nonblock || timeout_ms == crate::sockopt::NOWAIT;
         let limit = (timeout_ms != 0).then(|| Duration::from_millis(timeout_ms));
-        let deadline = crate::signal::deadline(limit);
+        let deadline = crate::signal::socket_deadline(limit);
         let mut pace = crate::waiter::Pace::default();
         loop {
             let epoch = self.conn.epoch.load(Ordering::SeqCst);
@@ -1357,7 +1357,8 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
             }
             let mut addr = [0u8; 128];
             let mut alen = 128i32;
-            let ns = s.block(f.nonblock(), EPOLLIN, 0, || {
+            let limit = s.rcvtimeo_ms.load(Ordering::Relaxed);
+            let ns = s.block(f.nonblock(), EPOLLIN, limit, || {
                 // a child that shares the socket may have called listen()
                 if s.conn.get() != LISTENING && s.win_get(0xffff, 2).unwrap_or(0) == 0 {
                     return Err(-EINVAL);
