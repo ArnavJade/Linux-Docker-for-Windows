@@ -309,7 +309,7 @@ impl Process {
                         }
                         Some(false) if memory::has_grown(self, addr) => continue,
                         Some(false) => (7, 2), // SIGBUS, BUS_ADRERR
-                        None => signal::fault_signal(code, access),
+                        None => signal::fault_signal(code),
                     };
                     let (si_code, si_addr) = match code {
                         // #GP: no address is known (Windows says -1 for a non-canonical one)

@@ -1047,8 +1047,9 @@ pub fn fpe_code(flags: u32) -> i32 {
     }
 }
 
-/// Windows exception code -> (Linux signal, si_code).
-pub fn fault_signal(code: u32, access: u64) -> (u32, i32) {
+/// Windows exception code -> (Linux signal, si_code). Of an access violation the caller knows
+/// whether anything is mapped there.
+pub fn fault_signal(code: u32) -> (u32, i32) {
     match code {
         0xC000_001D => (4, 2),               // ILLEGAL_INSTRUCTION -> ILL_ILLOPN
         0xC000_0096 => (11, SI_KERNEL),      // PRIV_INSTRUCTION: #GP
@@ -1061,8 +1062,7 @@ pub fn fault_signal(code: u32, access: u64) -> (u32, i32) {
         0xC000_0094 | 0xC000_0095 => (8, 1), // INT_DIVIDE_BY_ZERO / OVERFLOW -> SIGFPE
         0x8000_0003 => (5, SI_KERNEL),       // BREAKPOINT -> SIGTRAP
         0x8000_0004 => (5, 2),               // SINGLE_STEP -> TRAP_TRACE
-        0xC000_0005 if access == 8 => (11, 2), // exec fault -> SEGV_ACCERR
-        0xC000_0005 => (11, 1),              // SEGV_MAPERR (approx.)
+        0xC000_0005 => (11, 1),              // SEGV_MAPERR
         0x8000_0002 => (7, 1),               // DATATYPE_MISALIGNMENT -> SIGBUS
         _ => (11, 1),
     }
