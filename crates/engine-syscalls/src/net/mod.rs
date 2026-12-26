@@ -1258,10 +1258,11 @@ pub fn call(p: &Process, nr: u64, a: [u64; 6]) -> R<Flow> {
                 }
                 // without the others ss reads /proc/net, and what else asks does without
                 let proto = a[2] as u32;
-                if !matches!(proto, crate::netlink::ROUTE | crate::netlink::GENERIC) {
+                use crate::netlink::{GENERIC, ROUTE, UEVENT};
+                if !matches!(proto, ROUTE | GENERIC | UEVENT) {
                     return Err(EPROTONOSUPPORT);
                 }
-                let n = crate::netlink::Netlink::new(p.pid, proto);
+                let n = crate::netlink::Netlink::new(p.pid, ty & 0xf, proto);
                 let f = OpenFile::new(FileKind::Netlink(n), O_RDWR | (ty & O_NONBLOCK));
                 return ok(p.fds.lock().unwrap().insert(f, ty & O_CLOEXEC != 0)?);
             }
@@ -1590,12 +1591,20 @@ fn netlink_call(
     if matches!(nr, 45 | 47) && flags & MSG_DONTWAIT == 0 && !f.nonblock() {
         n.wait(&f.waiters)?;
     }
-    let kernel = crate::netlink::Netlink::sockaddr(0);
+    use crate::netlink::Netlink;
+    let kernel = Netlink::sockaddr(0);
+    let admin = || p.cred.lock().unwrap().cap(crate::netlink::CAP_NET_ADMIN);
+    let address = |at: u64, len: u64| Netlink::address(&copy(m, at, len.min(12) as usize)?);
+    let dest = |at: u64, len: u64| (at != 0 && len != 0).then(|| address(at, len)).transpose();
     match nr {
-        44 => ok(n.send(&copy(m, a[1], (a[2] as usize).min(1 << 20))?)?), // sendto (to the kernel)
+        44 => {
+            let data = copy(m, a[1], (a[2] as usize).min(1 << 20))?;
+            ok(n.send_to(&data, dest(a[4], a[5] as u32 as u64)?, admin())?)
+        }
         46 => {
+            let to = dest(read_val(m, a[1])?, read_val::<u32>(m, a[1] + 8)? as u64)?;
             let data = gather(p, read_val(m, a[1] + 16)?, read_val(m, a[1] + 24)?)?;
-            ok(n.send(&data)?)
+            ok(n.send_to(&data, to, admin())?)
         }
         45 => {
             // recvfrom(fd, buf, len, flags, addr, alen)
@@ -1626,29 +1635,63 @@ fn netlink_call(
             if name != 0 {
                 put_addr(p, name, msg + 8, &kernel)?;
             }
-            write_val(m, msg + 40, &0u64)?;
-            let trunc = if full > k { MSG_TRUNC } else { 0 };
-            write_val(m, msg + 48, &(trunc | cloexec_flag(flags)))?;
+            let (ctl, cap): (u64, u64) = (read_val(m, msg + 32)?, read_val(m, msg + 40)?);
+            let (c, fits) = n.control(if ctl == 0 {
+                0
+            } else {
+                cap.min(1 << 16) as usize
+            });
+            write(m, ctl, &c)?;
+            write_val(m, msg + 40, &(c.len() as u64))?;
+            let mut out = if full > k { MSG_TRUNC } else { 0 };
+            if !fits {
+                out |= crate::unix::MSG_CTRUNC;
+            }
+            write_val(m, msg + 48, &(out | cloexec_flag(flags)))?;
             ok(if flags & MSG_TRUNC != 0 { full } else { k })
         }
-        49 | 54 => ok(0), // bind (port = pid), setsockopt (buffer sizes, groups) accepted
-        51 => {
-            put_addr(p, a[1], a[2], &crate::netlink::Netlink::sockaddr(n.port))?;
+        42 => {
+            // AF_UNSPEC: back to the kernel
+            if (a[2] as i32) < 2 {
+                return Err(EINVAL);
+            }
+            let to = match read_val::<u16>(m, a[1])? {
+                0 => None,
+                _ => Some(address(a[1], a[2])?),
+            };
+            n.connect(to, admin())?;
+            ok(0)
+        }
+        49 => {
+            n.bind(address(a[1], a[2])?)?;
+            ok(0)
+        }
+        54 => {
+            if (a[4] as i32) < 0 {
+                return Err(EINVAL);
+            }
+            let val = copy(m, a[3], (a[4] as usize).min(256))?;
+            n.setopt(a[1], a[2], &val, admin())?;
+            ok(0)
+        }
+        51 | 52 => {
+            put_addr(p, a[1], a[2], &n.name(nr == 52))?;
             ok(0)
         }
         55 => {
-            // getsockopt: SO_RCVBUF/SO_SNDBUF etc. report a plain int
-            let v = match (a[1], a[2]) {
-                (1, 3) => 1,   // SO_TYPE: SOCK_DGRAM-like (SOCK_RAW = 3)
-                (1, 39) => 16, // SO_DOMAIN: AF_NETLINK
-                (1, 38) => n.proto as i32,
-                _ => 212992i32,
-            };
-            write_val(m, a[3], &{ v })?;
-            write_val(m, a[4], &4u32)?;
+            let cap: i32 = read_val(m, a[4])?;
+            if cap < 0 {
+                return Err(EINVAL);
+            }
+            let v = n.getopt(a[1], a[2])?;
+            let k = (cap as usize).min(v.len());
+            // NETLINK_LIST_MEMBERSHIPS: whole words, and how long it would be
+            let list = (a[1], a[2]) == (270, 9);
+            let k = if list { k & !3 } else { k };
+            write(m, a[3], &v[..k])?;
+            write_val(m, a[4], &(if list { v.len() } else { k } as u32))?;
             ok(0)
         }
-        52 => Err(ENOTCONN),
         _ => Err(EOPNOTSUPP),
     }
 }

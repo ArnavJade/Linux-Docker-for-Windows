@@ -1,7 +1,7 @@
-key: dc80c68c126ed94b22e1ff5a79ebd881e44cf8bf61196d65c5b96d4b2e02e65b
+key: 2b3462fa582d9689ccff3ce107c48dd2e627ad8ce529e021980e568cfa096a9f
 exit: 0
 kernel: 6.18.44-fc-v5705
 date: 2026-12-26
-calls: accept4 access arch_prctl bind brk close connect execve exit_group fcntl fork fstat getdents64 getrandom getsockname getsockopt ioctl listen mmap mprotect munmap open pipe2 poll read readlink recvfrom recvmsg rt_sigaction rt_sigprocmask select sendto set_tid_address setsockopt sigaltstack socket wait4 write
+calls: accept4 access arch_prctl bind brk close connect execve exit_group fcntl fork fstat getdents64 getpeername getpid getrandom getsockname getsockopt ioctl listen mmap mprotect munmap open pipe2 poll read readlink recvfrom recvmsg rt_sigaction rt_sigprocmask select sendto set_tid_address setsockopt sigaltstack socket wait4 write
 --
 netdiag OK
