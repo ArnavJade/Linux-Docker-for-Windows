@@ -9,9 +9,9 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | # | Problem | Seen in | State |
 |---|---|---|---|
 | P1 | `clone` with CLONE_VM but without CLONE_THREAD or CLONE_VFORK gives the child a copy of the memory | `lsan`; every program built with ASan or LSan, at its end: it hangs | card: next batch, alone |
-| P2 | Packet sockets without TPACKET_V3, PACKET_FANOUT, PACKET_TIMESTAMP, SOCK_DGRAM | `suricata`; `tcpdump -i any` | research |
+| P2 | Packet sockets without TPACKET_V3, PACKET_TIMESTAMP, PACKET_FANOUT, SOCK_DGRAM | `suricata`; `tcpdump -i any` | card: V3 and TIMESTAMP now, the rest later |
 | P3 | No io_uring | `iggy` and TigerBeetle, which have nothing to fall back on | card: can be built beside others |
-| P4 | Files that /proc and /sys lack: `sys/kernel/arch`, `cache/index*/shared_cpu_list`, `mempolicy/weighted_interleave`, `dev/block/*/queue`, `net/snmp`, `net/netstat`, smaps | `filebeat`, `openvino`, `iggy`, `tdengine` read them, 3 of the 4 go on without | research |
+| P4 | Files that /proc and /sys lack: `sys/kernel/arch`, `cache/index*`, `smaps_rollup` and fields of smaps | `filebeat`, `openvino`, `ravendb` and others read them; none is known to fail for it | card |
 | P5 | `fwait` beside a system call: 652 of 9072 calls in Plex were not patched | `plex` | built (`c93d630`) |
 
 ## B. Wrong behaviour that a program can meet
@@ -117,3 +117,17 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
   EXT_ARG. TigerBeetle adds CLOSE, CONNECT, SEND, TIMEOUT (read). No SQPOLL, no registered buffers or files, no links.
 - **Solution:** `fs/uring.rs`, 500 to 650 lines, like `fs/aio.rs`: rings in guest memory; enter runs each entry through the existing call; what is not ready waits in one helper thread per ring with a `WaitSet`; closing the ring cancels all. Features up to EXT_ARG, unknown setup flags EINVAL.
 - **Risk:** low for the default profile. With `unconfined` the 12 images would find a ring: run mariadb and mongo that way once. **Check:** fixture `uring` (probe, NOP, file, waiting RECV, multishot poll, cancel, ETIME, full ring, close with requests under way), recorded on Linux; then `iggy`.
+
+### P2: packet sockets
+- **Cause** (read; Linux measured): `net/packet.rs` answers EINVAL to PACKET_VERSION V3, which ends suricata's worker; libpcap goes back to V2. PACKET_TIMESTAMP: suricata only warns.
+- **Solution now** (packet.rs, about 110 lines): `drain()` fills the current block and closes it when it is not empty and the one before is the program's no longer; no timer. Block header 48, `tpacket3_hdr` 48, `sockaddr_ll` at +48, mac at 82 + reserve, next offset in steps of 8,
+  `tpacket_req3` 28 bytes. PACKET_TIMESTAMP is taken. Not chosen: a thread for each capture that closes blocks on time.
+- **Later:** FANOUT (without it suricata uses one thread; taken without sharing out the frames, each packet would count once per CPU); SOCK_DGRAM for `-i any`, about 50 lines with the filter's negative loads; frames of UDP and FIN, 60 lines each, FIN in every socket's close.
+- **Risk:** low, V2 shares `deliver`. **Check:** a V3 part in fixture `packet`, recorded on Linux; a unit test of the block layout; `[sweep: suricata]` on Windows, as no frames arrive under Wine.
+
+### P4: /proc and /sys
+- **a** `/proc/sys/kernel/arch` (4 lines, `proc/procfs.rs`): `x86_64` or `aarch64`. **b** `cpu*/cache/index*`, `cluster_cpus`, `die_cpus` (70 lines, `procfs.rs`): from `GetLogicalProcessorInformation`, which `topology()` calls already; openvino plans its threads by
+  `shared_cpu_list`, so wrong data would do harm. **c** `smaps_rollup` and the fields that Linux has and we lack (50 lines, `memory/mod.rs`, `vfs.rs`): procps reads PSS and USS there, Redis `AnonHugePages`. With c: `/proc/PID/net` of others.
+- **Risk:** low; CRaC reads smaps. **Check:** `what_images_open` without the "-" of those lines in `tests/kernel-files.txt`; a fixture that compares the names of the fields.
+- **Not worth it:** `/sys/block` (Linux shows the host's disks), `/sys/dev/block` (our `st_dev` has major 0, nobody asks), `weighted_interleave` (came with 6.9, we are 6.6), `cpu_capacity`, `/proc/bus/pci`. `net/snmp` and `net/netstat` exist, their counters are 0:
+  Windows counts for the whole host.
