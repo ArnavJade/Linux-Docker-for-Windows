@@ -46,8 +46,9 @@ const TIMED_OUT: u32 = 32;
 const LL: u32 = 20;
 /// Frames that wait for recvfrom hold about this much, as Linux's default buffer.
 const QUEUE: usize = 212992;
-/// A ring is at most this long.
-const RING: u64 = 256 << 20;
+/// A ring is at most this long. Linux ends where its memory does; suricata with one thread
+/// asks for 2049 blocks of 128 KiB.
+const RING: u64 = 4 << 30;
 
 pub struct Packet {
     /// The UDP socket where the frames arrive; its SOL_SOCKET options are this socket's.
