@@ -1,4 +1,4 @@
-//! /proc/<pid>/{cmdline,environ,maps,smaps,auxv,fd,fdinfo,task} and prlimit64 of another process: only that
+//! /proc/<pid>/{cmdline,environ,maps,smaps,smaps_rollup,auxv,fd,fdinfo,task} and prlimit64 of another process: only that
 //! one knows, so its mailbox listener is asked. So it is for its memory (/proc/<pid>/mem,
 //! process_vm_readv, ptrace): no process of ours opens another one to read or write there
 //! (D159), and the owner knows which pages are the guest's. The question and the answer are in a section of the one

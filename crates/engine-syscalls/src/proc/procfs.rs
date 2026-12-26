@@ -108,6 +108,9 @@ fn sysctl(key: &str, hostname: &[u8]) -> Option<String> {
             "kernel/ostype" => "Linux".into(),
             "kernel/osrelease" => OSRELEASE.into(),
             "kernel/version" => "#1 SMP PREEMPT_DYNAMIC winlinux".into(),
+            // the guest's: what uname says, for filebeat and others that ask here
+            "kernel/arch" if engine_cpu::a64::active() => "aarch64".into(),
+            "kernel/arch" => "x86_64".into(),
             "kernel/pid_max" => "4194304".into(),
             "kernel/threads-max" => "126877".into(),
             "kernel/cap_last_cap" => crate::CAP_LAST.to_string(),
@@ -208,6 +211,7 @@ const SYSCTL_KEYS: &[&str] = &[
     "kernel/ostype",
     "kernel/osrelease",
     "kernel/version",
+    "kernel/arch",
     "kernel/pid_max",
     "kernel/threads-max",
     "kernel/cap_last_cap",
@@ -359,9 +363,96 @@ fn cpu_mask(cpus: &[usize], n: usize) -> String {
     words.join(",") + "\n"
 }
 
-/// /sys but /sys/fs: CPUs, the memory node, huge pages and network interfaces, which C
-/// libraries, language runtimes and monitoring agents read.
-/// shortcut: one package and one node, no cache and no frequency directories.
+/// A cache of the processor: what a directory `cpu*/cache/index*` says about it.
+struct Cache {
+    level: u8,
+    /// In the order of Linux's directories: Data, Instruction, Unified.
+    kind: (u8, &'static str),
+    /// Bytes of the cache and of a line, and ways: 0 = not said, or fully associative.
+    size: u32,
+    line: u16,
+    ways: u8,
+    cpus: Vec<usize>,
+}
+
+/// The caches of CPUs 0..n as Windows tells them, the lowest level first; empty if it does
+/// not tell.
+fn caches(n: usize) -> Vec<Cache> {
+    use windows_sys::Win32::System::SystemInformation::*;
+    let mut all: Vec<Cache> = processors()
+        .iter()
+        .filter(|r| r.Relationship == RelationCache)
+        .filter_map(|r| {
+            // SAFETY: the Cache arm is the active one for RelationCache records.
+            let c = unsafe { r.Anonymous.Cache };
+            #[allow(non_upper_case_globals)] // Windows names them so
+            let kind = match c.Type {
+                CacheData => (0, "Data"),
+                CacheInstruction => (1, "Instruction"),
+                CacheUnified => (2, "Unified"),
+                _ => return None,
+            };
+            let cpus: Vec<usize> = (0..n.min(usize::BITS as usize))
+                .filter(|&c| r.ProcessorMask >> c & 1 != 0)
+                .collect();
+            // CACHE_FULLY_ASSOCIATIVE
+            let ways = if c.Associativity == 0xff {
+                0
+            } else {
+                c.Associativity
+            };
+            (!cpus.is_empty()).then_some(Cache {
+                level: c.Level,
+                kind,
+                size: c.Size,
+                line: c.LineSize,
+                ways,
+                cpus,
+            })
+        })
+        .collect();
+    all.sort_by_key(|c| (c.level, c.kind.0, c.cpus[0]));
+    all
+}
+
+/// The files of `cpu`'s cache directories, under `at`; `n` CPUs in all.
+fn cache_files(all: &[Cache], cpu: usize, n: usize, at: &str, add: &mut impl FnMut(String, &str)) {
+    let mine = all.iter().filter(|c| c.cpus.contains(&cpu));
+    for (index, c) in mine.enumerate() {
+        // among those of its level and type
+        let id = all
+            .iter()
+            .filter(|o| (o.level, o.kind) == (c.level, c.kind) && o.cpus[0] < c.cpus[0])
+            .count();
+        let mut file =
+            |name: &str, v: String| add(format!("{at}/index{index}/{name}"), &(v + "\n"));
+        file("level", c.level.to_string());
+        file("type", c.kind.1.into());
+        file("id", id.to_string());
+        file("shared_cpu_list", cpu_list(&c.cpus).trim_end().into());
+        file("shared_cpu_map", cpu_mask(&c.cpus, n).trim_end().into());
+        if c.size > 0 {
+            file("size", format!("{}K", c.size / 1024));
+        }
+        if c.line > 0 {
+            file("coherency_line_size", c.line.to_string());
+        }
+        if c.ways > 0 {
+            file("ways_of_associativity", c.ways.to_string());
+        }
+        if c.size > 0 && c.line > 0 && c.ways > 0 {
+            // Windows knows of no partitions of a line: then the sets follow from the size
+            file("physical_line_partition", "1".into());
+            let sets = c.size / c.line as u32 / c.ways as u32;
+            file("number_of_sets", sets.to_string());
+        }
+        add(format!("{at}/index{index}/uevent"), "");
+    }
+}
+
+/// /sys but /sys/fs: CPUs and their caches, the memory node, huge pages and network
+/// interfaces, which C libraries, language runtimes and monitoring agents read.
+/// shortcut: one package and one node, no frequency directories.
 pub fn sysfs(rest: &[&[u8]]) -> Option<VNode> {
     let key = rest
         .iter()
@@ -385,6 +476,7 @@ pub fn sysfs(rest: &[&[u8]]) -> Option<VNode> {
         add(format!("{cpu}/{k}"), v);
     }
     let core_of = topology(n).1;
+    let caches = caches(n);
     for (i, core) in core_of.iter().enumerate() {
         let twins: Vec<usize> = all
             .iter()
@@ -407,8 +499,33 @@ pub fn sysfs(rest: &[&[u8]]) -> Option<VNode> {
             ("core_siblings_list", &list),
             ("package_cpus", &mask),
             ("package_cpus_list", &list),
+            // one die in the package
+            ("die_cpus", &mask),
+            ("die_cpus_list", &list),
         ] {
             add(format!("{cpu}/cpu{i}/topology/{k}"), v);
+        }
+        // the CPUs of a cluster are those of one second-level cache
+        if let Some(l2) = caches.iter().find(|c| c.level == 2 && c.cpus.contains(&i)) {
+            add(
+                format!("{cpu}/cpu{i}/topology/cluster_cpus"),
+                &cpu_mask(&l2.cpus, n),
+            );
+            add(
+                format!("{cpu}/cpu{i}/topology/cluster_cpus_list"),
+                &cpu_list(&l2.cpus),
+            );
+        }
+        // many files: only for the CPU that is asked about
+        let own = format!("{cpu}/cpu{i}");
+        if key
+            .strip_prefix(&own)
+            .is_some_and(|k| k.is_empty() || k.starts_with('/'))
+            && caches.iter().any(|c| c.cpus.contains(&i))
+        {
+            let at = format!("{own}/cache");
+            cache_files(&caches, i, n, &at, &mut add);
+            add(format!("{at}/uevent"), "");
         }
     }
     let node = "devices/system/node";
@@ -856,16 +973,26 @@ fn cpuid(leaf: u32, sub: u32) -> [u32; 4] {
     [r.eax, r.ebx, r.ecx, r.edx]
 }
 
-/// (cores, logical-CPU -> core index, last-level cache KiB) from the Windows topology.
-fn topology(n: usize) -> (usize, Vec<usize>, u32) {
+/// Windows' records of cores and caches (of one processor group: 64 CPUs); empty on failure.
+fn processors()
+-> Vec<windows_sys::Win32::System::SystemInformation::SYSTEM_LOGICAL_PROCESSOR_INFORMATION> {
     use windows_sys::Win32::System::SystemInformation::*;
     let mut buf = vec![SYSTEM_LOGICAL_PROCESSOR_INFORMATION::default(); 256];
     let mut len = (buf.len() * size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>()) as u32;
     // SAFETY: fills up to `len` bytes of fixed-size records into our buffer.
-    if unsafe { GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut len) } == 0 {
+    let ok = unsafe { GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut len) } != 0;
+    let n = if ok { len as usize } else { 0 };
+    buf.truncate(n / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>());
+    buf
+}
+
+/// (cores, logical-CPU -> core index, last-level cache KiB) from the Windows topology.
+fn topology(n: usize) -> (usize, Vec<usize>, u32) {
+    use windows_sys::Win32::System::SystemInformation::*;
+    let buf = processors();
+    if buf.is_empty() {
         return (n, (0..n).collect(), 0);
     }
-    buf.truncate(len as usize / size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>());
     let (mut cores, mut map, mut cache) = (0, vec![0; n], (0u8, 0u32));
     for r in &buf {
         if r.Relationship == RelationProcessorCore {
@@ -1034,6 +1161,36 @@ mod tests {
             })
             .collect();
         assert!(gone.is_empty(), "missing: {gone:#?}");
+    }
+
+    #[test]
+    fn a_cache_directory_is_filled_like_linux() {
+        let cache = |kind, size, ways, cpus: &[usize]| Cache {
+            level: if kind == (2, "Unified") { 2 } else { 1 },
+            kind,
+            size,
+            line: 64,
+            ways,
+            cpus: cpus.to_vec(),
+        };
+        let all = [
+            cache((0, "Data"), 48 << 10, 12, &[0]),
+            cache((0, "Data"), 48 << 10, 12, &[1]),
+            cache((2, "Unified"), 2 << 20, 16, &[1]),
+        ];
+        let mut got = std::collections::BTreeMap::new();
+        cache_files(&all, 1, 2, "c", &mut |k, v| {
+            got.insert(k, v.to_string());
+        });
+        let is = |k: &str, v: &str| assert_eq!(got[k], format!("{v}\n"), "{k}");
+        is("c/index0/id", "1");
+        is("c/index0/type", "Data");
+        is("c/index0/size", "48K");
+        is("c/index0/number_of_sets", "64");
+        is("c/index0/shared_cpu_map", "2");
+        is("c/index1/level", "2");
+        is("c/index1/id", "0");
+        is("c/index1/number_of_sets", "2048");
     }
 
     #[test]
