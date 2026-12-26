@@ -1,5 +1,5 @@
-//! AF_PACKET SOCK_RAW as tcpdump (libpcap) uses it: bind, socket filter, TPACKET_V2 ring or
-//! recvfrom, statistics.
+//! AF_PACKET SOCK_RAW as tcpdump (libpcap) and suricata use it: bind, socket filter, a
+//! TPACKET_V2 ring, a TPACKET_V3 ring of blocks or recvfrom, statistics.
 //!
 //! No kernel here sees a frame: each one is rebuilt from the socket calls of this container's
 //! processes (tap.rs), as Linux's `lo` would show it. So a capture cannot show: what no
@@ -9,8 +9,10 @@
 //!
 //! The frames arrive as datagrams at a UDP socket on 127.0.0.1 and wait there until the
 //! program looks. shortcut: what does not fit in its buffer is lost without being counted.
-//! shortcut: SOCK_RAW only (no SOCK_DGRAM), no TPACKET_V3 (libpcap takes V2), no sendto or
-//! recvmsg, and a child after fork does not inherit the socket.
+//! shortcut: SOCK_RAW only (no SOCK_DGRAM), no TPACKET_V1, no sendto or recvmsg, and a child
+//! after fork does not inherit the socket. A V3 block is handed over when it is full, or when
+//! the program looks and has no other: the time of `tp_retire_blk_tov` is not measured, and no
+//! frame has an rxhash.
 use crate::bpf::Insn;
 use crate::net::Sock;
 use crate::tap::HEAD;
@@ -31,8 +33,16 @@ const ALL: [u8; 2] = [0, 3];
 const OUTGOING: u8 = 4;
 const HOST: u8 = 0;
 const TPACKET_V2: u32 = 1;
+const TPACKET_V3: u32 = 2;
 /// struct tpacket2_hdr, and the sockaddr_ll behind it
 const HDR: u32 = 32;
+/// struct tpacket3_hdr, and struct tpacket_block_desc before the frames of a block
+const HDR3: u32 = 48;
+const BLOCK_HDR: u32 = 48;
+/// tp_status
+const USER: u32 = 1;
+const LOSING: u32 = 4;
+const TIMED_OUT: u32 = 32;
 const LL: u32 = 20;
 /// Frames that wait for recvfrom hold about this much, as Linux's default buffer.
 const QUEUE: usize = 212992;
@@ -57,12 +67,15 @@ struct State {
     version: u32,
     reserve: u32,
     auxdata: u32,
+    timestamp: u32,
     ignore_outgoing: u32,
     ring: Option<Ring>,
     queue: VecDeque<Queued>,
     queued: usize,
     packets: u32,
     drops: u32,
+    /// How often a V3 ring was found full.
+    froze: u32,
     /// Where tap.rs knows this capture, and the cookie of its datagrams.
     tap: Option<(usize, [u8; 16])>,
 }
@@ -78,23 +91,45 @@ struct Ring {
     per_block: u32,
     slot: u32,
     frames: u32,
+    /// The slot to fill next; of a V3 ring the block.
     head: u32,
     /// Where it is mapped; 0 = nowhere.
     base: u64,
+    /// TPACKET_V3: frames fill blocks, which are handed over.
+    blocks: Option<Blocks>,
+}
+
+/// The block that a V3 ring fills.
+struct Blocks {
+    /// Where its first frame goes: behind its header and what the program keeps there.
+    first: u32,
+    /// Where the next one goes; 0: it holds none.
+    end: u32,
+    /// Where the last one is, and its time.
+    last: (u32, (u32, u32)),
+    count: u32,
+    seq: u64,
+    /// Was not free when the last frame came.
+    full: bool,
 }
 
 impl Ring {
-    /// struct tpacket_req, checked as Linux does. None: no ring (all zero).
-    fn new(req: [u32; 4], reserve: u32) -> R<Option<Ring>> {
+    /// struct tpacket_req, checked as Linux does; `private`: tp_sizeof_priv of a V3 ring.
+    /// None: no ring (all zero).
+    fn new(req: [u32; 4], reserve: u32, private: Option<u32>) -> R<Option<Ring>> {
         let [block, blocks, slot, frames] = req;
         if blocks == 0 {
             return if frames == 0 { Ok(None) } else { Err(EINVAL) };
         }
         let total = block as u64 * blocks as u64;
+        let header = if private.is_some() { HDR3 } else { HDR };
+        let least = header as u64 + LL as u64 + reserve as u64;
+        let first = private.map(|p| BLOCK_HDR as u64 + (p as u64).next_multiple_of(8));
         if block == 0
             || block % 4096 != 0
             || slot % 16 != 0
-            || (slot as u64) < HDR as u64 + LL as u64 + reserve as u64
+            || (slot as u64) < least
+            || first.is_some_and(|f| (block as u64) < f + least)
             || slot > block
             || frames as u64 != (block / slot) as u64 * blocks as u64
         {
@@ -110,6 +145,14 @@ impl Ring {
             frames,
             head: 0,
             base: 0,
+            blocks: first.map(|f| Blocks {
+                first: f as u32,
+                end: 0,
+                last: (0, (0, 0)),
+                count: 0,
+                seq: 0,
+                full: false,
+            }),
         }))
     }
 
@@ -117,23 +160,35 @@ impl Ring {
         self.frames as u64 / self.per_block as u64 * self.block as u64
     }
 
+    /// Slots, or of a V3 ring blocks: what `head` counts.
+    fn places(&self) -> u32 {
+        match self.blocks {
+            Some(_) => self.frames / self.per_block,
+            None => self.frames,
+        }
+    }
+
     fn at(&self, i: u32) -> u64 {
+        if self.blocks.is_some() {
+            return self.base + i as u64 * self.block as u64;
+        }
         self.base
             + (i / self.per_block) as u64 * self.block as u64
             + (i % self.per_block) as u64 * self.slot as u64
     }
 
-    /// The status of slot `i`, if our mapping is still there.
+    /// The status of place `i`, if our mapping is still there.
     fn status(&self, m: &GuestMemory, name: &str, i: u32) -> Option<u32> {
         let at = self.at(i);
         let ours = self.base != 0 && m.vma_at(at).is_some_and(|(_, v)| v.name == name);
-        ours.then(|| guest::read_val(m, at).ok()).flatten()
+        let word = if self.blocks.is_some() { 8 } else { 0 };
+        ours.then(|| guest::read_val(m, at + word).ok()).flatten()
     }
 }
 
-/// Where the frame starts in a slot: behind the headers, its IP header at 16 bytes.
-fn frame_at(reserve: u32) -> u32 {
-    (HDR + LL + 16).next_multiple_of(16) + reserve - 14
+/// Where the frame starts behind its `header`: the IP header at a multiple of 16 bytes.
+fn frame_at(header: u32, reserve: u32) -> u32 {
+    (header + LL + 16).next_multiple_of(16) + reserve - 14
 }
 
 /// struct sockaddr_ll of a frame that came over lo.
@@ -188,8 +243,11 @@ impl State {
             self.drops = self.drops.wrapping_add(1);
             return;
         }
+        if r.blocks.is_some() {
+            return self.append(m, name, kind, time, frame, keep);
+        }
         let at = r.at(r.head);
-        let mac = frame_at(self.reserve);
+        let mac = frame_at(HDR, self.reserve);
         let snap = keep.min(r.slot.saturating_sub(mac) as usize);
         let mut h = Vec::with_capacity((HDR + LL) as usize);
         h.extend([0; 4]); // the status comes last
@@ -212,6 +270,120 @@ impl State {
         match written {
             Ok(()) => r.head = (r.head + 1) % r.frames,
             Err(_) => self.drops = self.drops.wrapping_add(1),
+        }
+    }
+
+    /// TPACKET_V3: the frame goes behind those of the open block.
+    fn append(
+        &mut self,
+        m: &GuestMemory,
+        name: &str,
+        kind: u8,
+        time: (u32, u32),
+        frame: &[u8],
+        keep: usize,
+    ) {
+        let mac = frame_at(HDR3, self.reserve);
+        let Some((r, b)) = self
+            .ring
+            .as_ref()
+            .and_then(|r| Some((r, r.blocks.as_ref()?)))
+        else {
+            return;
+        };
+        // what is longer than a block is cut to it
+        let snap = keep.min(r.block.saturating_sub(b.first + mac) as usize);
+        let size = (mac + snap as u32).next_multiple_of(8);
+        if b.end != 0 && b.end + size >= r.block {
+            self.hand_over(m, name, 0);
+        }
+        let lost = self.drops != 0;
+        let Some(r) = &mut self.ring else { return };
+        let free = r.status(m, name, r.head) == Some(0);
+        let at = r.at(r.head);
+        let Some(b) = &mut r.blocks else { return };
+        if !free {
+            self.drops = self.drops.wrapping_add(1);
+            self.froze = self
+                .froze
+                .wrapping_add(!std::mem::replace(&mut b.full, true) as u32);
+            return;
+        }
+        let open = b.end == 0;
+        let o = if open { b.first } else { b.end };
+        let mut h = Vec::with_capacity((HDR3 + LL) as usize);
+        for v in [
+            size, // tp_next_offset; of the last one 0, see hand_over
+            time.0,
+            time.1,
+            snap as u32,
+            frame.len() as u32,
+            USER | if lost { LOSING } else { 0 },
+            mac | (mac + 14) << 16,
+        ] {
+            h.extend(v.to_le_bytes());
+        }
+        h.resize(HDR3 as usize, 0); // no rxhash, no VLAN
+        h.extend(source(kind, &frame[12..14]));
+        let written = guest::write(m, at + o as u64, &h)
+            .and_then(|()| guest::write(m, at + (o + mac) as u64, &frame[..snap]))
+            .and_then(|()| {
+                if !open {
+                    return Ok(());
+                }
+                // struct tpacket_block_desc but for what hand_over says
+                let desc = [TPACKET_V3, BLOCK_HDR, 0, 0, b.first, 0];
+                let mut d: Vec<u8> = desc.iter().flat_map(|v| v.to_le_bytes()).collect();
+                d.extend((b.seq + 1).to_le_bytes());
+                d.extend(time.0.to_le_bytes());
+                d.extend(time.1.to_le_bytes());
+                guest::write(m, at, &d)
+            });
+        if written.is_err() {
+            self.drops = self.drops.wrapping_add(1);
+            return;
+        }
+        if open {
+            (b.seq, b.count, b.full) = (b.seq + 1, 0, false);
+        }
+        (b.end, b.last, b.count) = (o + size, (o, time), b.count + 1);
+    }
+
+    /// Gives the open V3 block to the program, if it holds a frame.
+    fn hand_over(&mut self, m: &GuestMemory, name: &str, why: u32) {
+        let why = USER | why | if self.drops != 0 { LOSING } else { 0 };
+        let Some(r) = &mut self.ring else { return };
+        let (at, places) = (r.at(r.head), r.places());
+        let ours = r.status(m, name, r.head).is_some();
+        let Some(b) = r.blocks.as_mut().filter(|b| b.end != 0) else {
+            return;
+        };
+        let (o, time) = b.last;
+        let written = ours
+            && guest::write_val(m, at + o as u64, &0u32)
+                .and_then(|()| guest::write_val(m, at + 12, &b.count))
+                .and_then(|()| guest::write_val(m, at + 20, &b.end))
+                .and_then(|()| guest::write_val(m, at + 40, &[time.0, time.1]))
+                .and_then(|()| {
+                    std::sync::atomic::fence(Ordering::Release);
+                    guest::write_val(m, at + 8, &why)
+                })
+                .is_ok();
+        b.end = 0;
+        if written {
+            r.head = (r.head + 1) % places;
+        }
+    }
+
+    /// The timer of a V3 ring, which is run when the program looks: an open block is handed
+    /// over if the program has given back the one before, so that it has nothing else to read.
+    fn retire(&mut self, m: &GuestMemory, name: &str) {
+        let Some(r) = self.ring.as_ref().filter(|r| r.blocks.is_some()) else {
+            return;
+        };
+        let before = (r.head + r.places() - 1) % r.places();
+        if r.status(m, name, before) == Some(0) {
+            self.hand_over(m, name, TIMED_OUT);
         }
     }
 }
@@ -280,6 +452,7 @@ impl Packet {
                 st.arrive(&self.mem, &name, (word(16), word(20)), &d[HEAD..]);
             }
         }
+        st.retire(&self.mem, &name);
     }
 
     /// poll and epoll.
@@ -289,7 +462,7 @@ impl Packet {
         let data = match &st.ring {
             // Linux looks at the slot before the next one to fill
             Some(r) => {
-                let last = (r.head + r.frames - 1) % r.frames;
+                let last = (r.head + r.places() - 1) % r.places();
                 r.status(&self.mem, &self.name(), last)
                     .is_some_and(|s| s != 0)
             }
@@ -341,6 +514,9 @@ impl Packet {
         let start = self.mem.map_at(at, len, prot, &self.name())?;
         r.base = start;
         r.head = 0;
+        if let Some(b) = &mut r.blocks {
+            b.end = 0;
+        }
         Ok(start)
     }
 
@@ -368,11 +544,15 @@ impl Packet {
                 }
             }
             (SOL_PACKET, 5) => {
-                if st.version != TPACKET_V2 {
-                    return Err(EINVAL); // shortcut: V2 rings only
-                }
+                let private = match st.version {
+                    TPACKET_V2 => None,
+                    // struct tpacket_req3: retire_blk_tov (see `retire`), sizeof_priv and
+                    // feature_req_word, which must all be there
+                    TPACKET_V3 => Some(word(6).and_then(|_| word(5))?),
+                    _ => return Err(EINVAL), // shortcut: no V1 rings
+                };
                 let req = [word(0)?, word(1)?, word(2)?, word(3)?];
-                let ring = Ring::new(req, st.reserve)?;
+                let ring = Ring::new(req, st.reserve, private)?;
                 if let Some(old) = &st.ring {
                     let mapped = old.base != 0
                         && p.mem
@@ -393,10 +573,17 @@ impl Packet {
                     return Err(EBUSY);
                 }
                 match name {
-                    10 if v <= TPACKET_V2 => st.version = v,
+                    10 if v <= TPACKET_V3 => st.version = v,
                     12 if v <= 1 << 16 => st.reserve = v,
                     _ => return Err(EINVAL),
                 }
+            }
+            (SOL_PACKET, 17) => {
+                // PACKET_TIMESTAMP asks for a hardware clock, which lo has on no machine
+                if len != 4 {
+                    return Err(EINVAL);
+                }
+                st.timestamp = word(0)?;
             }
             (SOL_PACKET, 23) => {
                 st.ignore_outgoing = word(0)?;
@@ -437,18 +624,23 @@ impl Packet {
             (SOL_PACKET, 6) => {
                 // PACKET_STATISTICS, dropped ones included in the first; reading resets
                 self.drain(&mut st);
-                let v = [int(st.packets), int(st.drops)].concat();
-                (st.packets, st.drops) = (0, 0);
+                let mut v = [int(st.packets), int(st.drops)].concat();
+                if st.version == TPACKET_V3 {
+                    v.extend(int(st.froze)); // struct tpacket_stats_v3
+                }
+                (st.packets, st.drops, st.froze) = (0, 0, 0);
                 v
             }
             // PACKET_HDRLEN of the version asked about
             (SOL_PACKET, 11) => match guest::read_val(&p.mem, out)? {
                 TPACKET_V2 => int(HDR),
+                TPACKET_V3 => int(HDR3),
                 _ => return Err(EINVAL),
             },
             (SOL_PACKET, 8) => int(st.auxdata),
             (SOL_PACKET, 10) => int(st.version),
             (SOL_PACKET, 12) => int(st.reserve),
+            (SOL_PACKET, 17) => int(st.timestamp),
             (SOL_PACKET, 23) => int(st.ignore_outgoing),
             (SOL_SOCKET, 3) => int(3), // SO_TYPE: SOCK_RAW
             (SOL_SOCKET, 4) => int(0), // SO_ERROR
@@ -603,7 +795,7 @@ mod tests {
         }
         assert_eq!(flags, [2, 2, 0x12, 0x12]);
         assert_eq!(lengths, [74; 4]);
-        let ring = Ring::new([4096, 1, 256, 16], 4).unwrap().unwrap();
+        let ring = Ring::new([4096, 1, 256, 16], 4, None).unwrap().unwrap();
         let base = mem.map_at(At::Hint(0), 4096, 3, &k.name()).unwrap();
         {
             let mut st = k.st.lock().unwrap();
@@ -636,7 +828,7 @@ mod tests {
 
     #[test]
     fn a_ring_is_checked_like_linux() {
-        let ring = |req| Ring::new(req, 4).map(|r| r.map(|r| (r.len(), r.per_block)));
+        let ring = |req| Ring::new(req, 4, None).map(|r| r.map(|r| (r.len(), r.per_block)));
         assert_eq!(ring([131072, 16, 65616, 16]), Ok(Some((2 << 20, 1))));
         assert_eq!(ring([0, 0, 0, 0]), Ok(None));
         assert_eq!(ring([4096, 0, 64, 1]), Err(EINVAL));
@@ -644,6 +836,71 @@ mod tests {
         assert_eq!(ring([4096, 1, 48, 85]), Err(EINVAL), "no room for headers");
         assert_eq!(ring([8192, 8, 4096, 15]), Err(EINVAL));
         assert_eq!(ring([1 << 30, 8, 4096, 8 << 18]), Err(ENOMEM));
-        assert_eq!(frame_at(4), 70);
+        assert_eq!((frame_at(HDR, 4), frame_at(HDR3, 4)), (70, 86));
+        // V3: a block must hold its header, what the program keeps there and one header
+        let v3 = |block, private| Ring::new([block, 2, 4096, 2 * (block / 4096)], 4, Some(private));
+        assert_eq!(v3(4096, 4096).err(), Some(EINVAL));
+        assert_eq!(v3(4096, u32::MAX).err(), Some(EINVAL));
+        let r = v3(8192, 100).unwrap().unwrap();
+        assert_eq!((r.places(), r.blocks.unwrap().first), (2, 152));
+    }
+
+    /// The layout of TPACKET_V3 as Linux fills it (tests/fixtures/packet.rs asserts it there).
+    #[test]
+    fn a_v3_block_is_filled_like_linux() {
+        const B: u64 = 4096;
+        let mem = GuestMemory::new().unwrap();
+        let base = mem.map_at(At::Hint(0), 2 * B, 3, "ring").unwrap();
+        let ring = Ring::new([4096, 2, 2048, 4], 4, Some(100))
+            .unwrap()
+            .unwrap();
+        let mut st = State {
+            ring: Some(Ring { base, ..ring }),
+            reserve: 4,
+            ..Default::default()
+        };
+        let frame: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        let add = |st: &mut State, n, sec| st.deliver(&mem, "ring", HOST, (sec, 7), &frame[..n]);
+        let word = |at: u64| guest::read_val::<u32>(&mem, base + at).unwrap();
+        let desc = |block: u64| -> Vec<u32> { (0..12).map(|i| word(block * B + i * 4)).collect() };
+
+        // no frame, no block
+        st.retire(&mem, "ring");
+        assert_eq!(word(8), 0);
+        add(&mut st, 74, 5);
+        add(&mut st, 66, 6);
+        assert_eq!(word(8), 0, "not before the program looks");
+        st.retire(&mem, "ring");
+        // the frames: 86 + 74 and 86 + 66 bytes, on multiples of 8
+        assert_eq!(
+            desc(0),
+            [2, 48, 33, 2, 152, 152 + 160 + 152, 1, 0, 5, 7, 6, 7]
+        );
+        let header: Vec<u32> = (0..7).map(|i| word(152 + i * 4)).collect();
+        assert_eq!(header, [160, 5, 7, 74, 74, 1, 86 | 100 << 16]);
+        assert_eq!((word(152 + 160), word(152 + 48) & 0xffff), (0, 17));
+        let mut got = [0u8; 74];
+        guest::read(&mem, base + 152 + 86, &mut got).unwrap();
+        assert_eq!(got, frame[..74]);
+
+        // the second block waits while the program has the first
+        add(&mut st, 74, 8);
+        st.retire(&mem, "ring");
+        assert_eq!(word(B + 8), 0);
+        // one that fits no more closes it, and both are the program's: the frame is lost
+        add(&mut st, 5000, 9);
+        assert_eq!((word(B + 8), word(B + 12)), (1, 1));
+        assert_eq!((st.packets, st.drops, st.froze), (4, 1, 1));
+        add(&mut st, 74, 9);
+        assert_eq!((st.drops, st.froze), (2, 1));
+
+        // given back: a frame longer than a block is cut to it
+        guest::write_val(&mem, base + 8, &0u32).unwrap();
+        add(&mut st, 5000, 10);
+        assert_eq!((word(152 + 12), word(152 + 16)), (4096 - 152 - 86, 5000));
+        assert_eq!(word(152 + 20), 1 | 4, "frames were lost");
+        guest::write_val(&mem, base + B + 8, &0u32).unwrap();
+        st.retire(&mem, "ring");
+        assert_eq!((word(8), word(24)), (1 | 4 | 32, 3));
     }
 }
