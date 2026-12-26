@@ -75,7 +75,8 @@ jobs:
         run: |
           set -o pipefail
           bash scripts/ci/toolchain.sh 2>&1 | tail -3
-          powershell -NoProfile -File scripts/dev/build-fixtures.ps1 > fixtures.log 2>&1 & fixtures=$!
+          { powershell -NoProfile -File scripts/dev/build-fixtures.ps1 &&
+            powershell -NoProfile -File scripts/dev/build-fixtures.ps1 -Arch aarch64; } > fixtures.log 2>&1 & fixtures=$!
           cargo build --release -p cli-runner -p docker-api -p containerd-shim 2>&1 | tee build.log ||
             { echo "::error title=build::$(tail -c 3000 build.log | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
           wait $fixtures || { cat fixtures.log; echo "::error title=fixtures::$(tail -c 3000 fixtures.log | sed 's/%/%25/g; s/\r//g' | awk '{printf "%s%%0A", $0}')"; exit 1; }
@@ -88,7 +89,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fixtures
-          path: target/fixtures/
+          path: |
+            target/fixtures/
+            target/fixtures-arm64/
           if-no-files-found: error
           retention-days: 7
 
@@ -122,10 +125,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: fixtures
-          path: target/fixtures
+          path: target # it holds fixtures/ and fixtures-arm64/
       - name: What was built is here
         run: |
-          for f in release/winlinux.exe release/winlinux-dockerd.exe release/containerd-shim-winlinux-v1.exe fixtures/hello fixtures/hello_nopie; do
+          for f in release/winlinux.exe release/winlinux-dockerd.exe release/containerd-shim-winlinux-v1.exe fixtures/hello fixtures/hello_nopie fixtures-arm64/hello; do
             test -s target/$f || { echo "::error title=artifact::no target/$f"; exit 1; }
           done
       - name: Toolchain

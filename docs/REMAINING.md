@@ -168,10 +168,11 @@ the `mov eax` before it. Programs that compare their own code with their file se
 ## 8. linux/arm64 images (S6-02): DONE, interpreter and JIT (D146, D153)
 
 Left, by use: speed (native division, FP and SIMD in `a64/jit.rs`; guests that are JITs themselves lose all compiled code at each IC IVAU: drop only what lies on the page);
-`--platform` in the containerd shim; ptrace; FP16; about 20 fixtures with x86 numbers.
+`--platform` in the containerd shim; ptrace; FP16; about 20 fixtures with x86 numbers; `sigaltstack` refuses only stacks below 2048 bytes (`signal/mod.rs`), arm64's
+MINSIGSTKSZ is 5120 (from memory of the kernel's header, not checked, and no fixture asks).
 
-**Gap in the tests (seen 2026-12-25):** `tests/truth/fixtures-arm64` holds what real arm64 Linux answers to 16 fixtures, but no step runs them on our engine: the gate has
-only `s6-arm64-uname` and `s6-arm64-fork-pipe` (`init.ps1`). `build-fixtures.ps1 -Arch aarch64` builds them. Until they run on Windows, do not call arm64 compared with Linux.
+**Compared with Linux by the gate:** each of the 16 fixtures in `tests/truth/fixtures-arm64` is a step `s6-arm64-NAME-fixture` (`init.ps1`, level 1 and 2), and `s3-arch-fixture`
+is the x86-64 step of `arch`. The steps are new and have not run on Windows yet: until they are green, do not call arm64 compared with Linux.
 
 ## 9. Memory and CPU correctness
 

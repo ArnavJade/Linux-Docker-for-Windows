@@ -11,7 +11,7 @@
   Verbose output goes to .harness/logs/; only summaries are printed.
   GATE_ONLY=REGEX: besides the builds only the steps whose names match, and the pulls.
   GATE_LEVEL=1: without what level 0 has shown (fmt, clippy, unit tests) and without dockerd, unless GATE_DOCKER=1.
-  GATE_PREBUILT=1: target/release and target/fixtures are there already.
+  GATE_PREBUILT=1: target/release, target/fixtures and target/fixtures-arm64 are there already.
   With GATE_KEEP_GOING=1 (the "ci" workflow) a failed step does not end the run: all of
   them are listed at the end, which is red all the same.
 #>
@@ -113,6 +113,7 @@ Invoke-Step 'fmt' { cargo fmt --all --check }
 Invoke-Step 'clippy' { cargo clippy --workspace --all-targets -- -D warnings }
 Invoke-Step 'linux-truth' { python scripts/ci/truth.py check } # is what the fixtures say of Linux true?
 Invoke-Step 'build-fixtures' { powershell -NoProfile -File scripts/dev/build-fixtures.ps1 }
+if ($Stage -ge 6) { Invoke-Step 'build-fixtures-arm64' { powershell -NoProfile -File scripts/dev/build-fixtures.ps1 -Arch aarch64 } }
 Invoke-Step 'unit-tests' { cargo test --workspace --no-fail-fast }
 
 if ($Stage -ge 0) {
@@ -171,6 +172,8 @@ if ($Stage -ge 0) {
     # a used-up stack still reaches the SIGSEGV handler on the alternate stack
     Invoke-Expect 's3-overflow-fixture' '^overflow OK$' { & $wl run --host-elf target/fixtures/overflow alpine:3.20 }
     Invoke-Expect 's3-vdso-fixture' '^vdso OK$' { & $wl run --host-elf target/fixtures/vdso alpine:3.20 }
+    # what differs between x86-64 and arm64 at the system call border; s6 has it for arm64
+    Invoke-Expect 's3-arch-fixture' '^arch OK$' { & $wl run --security-opt seccomp=unconfined --tmpfs /q:size=1m --host-elf target/fixtures/arch alpine:3.20 }
     # a GS base of the program's own, and the page that Windows keeps for itself (userland.rs)
     Invoke-Expect 's3-gs-fixture' '^gs OK$' { & $wl run --host-elf target/fixtures/gs alpine:3.20 }
     # terabytes at fixed places, as programs built with a sanitizer have them (mem.rs, ensure_most)
@@ -516,6 +519,14 @@ if ($Stage -ge 6) {
   Invoke-Step 'pull-alpine-arm64' { & $wl pull --platform linux/arm64 alpine:3.20 }
   Invoke-Expect 's6-arm64-uname' '^aarch64$' { & $wl run --platform linux/arm64 alpine:3.20 uname -m }
   Invoke-Expect 's6-arm64-fork-pipe' '^9$' { & $wl run --platform linux/arm64 alpine:3.20 sh -c 'for i in $(seq 9); do (echo $i | sort) & done | wc -l' }
+  # every fixture whose answer from real arm64 Linux is stored (tests/truth/fixtures-arm64)
+  $want = @{ signals = 7; threads = 5 }; $opt = @{ inet = $tos; tmpfs = '--tmpfs', '/q:size=1m' }
+  foreach ($f in (Get-ChildItem tests/truth/fixtures-arm64).Name) {
+    $o = @($opt[$f] | Where-Object { $_ })
+    $pat = if ($f -eq 'hello') { '^sum=4999950000$' } else { "^$f OK$" }
+    # the exit code must be the fixture's own
+    Invoke-Expect "s6-arm64-$f-fixture" $pat { & $wl run --platform linux/arm64 @o --host-elf target/fixtures-arm64/$f alpine:3.20; $global:LASTEXITCODE = [int]($LASTEXITCODE -ne [int]$want[$f]) }
+  }
 }
 if ($script:failed) { Write-Host "$($script:failed.Count) failed: $($script:failed)"; exit 1 }
 Write-Host $(if ($Shard) { "shard $Shard ok" } else { 'ALL GREEN' })
