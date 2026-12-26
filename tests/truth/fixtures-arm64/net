@@ -1,7 +1,7 @@
-key: b9c712c1e034ddf969f2eea7d04f74919403d48f8f4a1c5276b68347971f5b2c
+key: ba9f74e1e7d2c9ef0afb12c25d7ceec66e4c913d83a53fc911758f628c314340
 exit: 0
 kernel: 7.0.0-1020-azure
-date: 2026-12-26
+date: 2026-12-25
 calls: accept accept4 bind brk clock_nanosleep clone close connect execve exit exit_group fcntl fstat futex getpeername getsockname getsockopt gettid getuid ioctl listen lseek mmap mprotect munmap openat pipe2 ppoll read recvfrom recvmsg rt_sigaction rt_sigprocmask sendmsg sendto set_tid_address setsockopt shutdown sigaltstack socket socketpair wait4 write
 --
 net OK

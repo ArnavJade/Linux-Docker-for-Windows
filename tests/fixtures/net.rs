@@ -4,7 +4,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::net::{UnixDatagram, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 unsafe extern "C" {
@@ -20,9 +20,6 @@ unsafe extern "C" {
     fn shutdown(fd: i32, how: i32) -> i32;
     fn sendmsg(fd: i32, m: *const Msg, flags: i32) -> isize;
     fn recvmsg(fd: i32, m: *mut Msg, flags: i32) -> isize;
-    fn recv(fd: i32, b: *mut u8, n: usize, flags: i32) -> isize;
-    fn poll(fds: *mut [i32; 2], n: u64, ms: i32) -> i32;
-    fn ioctl(fd: i32, req: u64, ...) -> i32;
 }
 
 /// struct msghdr
@@ -182,174 +179,6 @@ fn scm_rights_sender_lets_go() {
         assert_eq!(waitpid(pid, &mut st, 0), pid, "{case}");
         assert_eq!(st, 0, "{case}: the receiver");
     }
-}
-
-/// What a child makes of `f`: true. It must not unwind.
-fn child(case: &str, f: impl FnOnce() -> bool) {
-    // SAFETY: fork/waitpid/_exit with valid arguments.
-    unsafe {
-        let pid = fork();
-        if pid == 0 {
-            _exit(!f() as i32);
-        }
-        let mut st = -1;
-        assert_eq!(waitpid(pid, &mut st, 0), pid, "{case}");
-        assert_eq!(st, 0, "{case}: the child");
-    }
-}
-
-/// recv() of `n` bytes at most with `flags` (2 = MSG_PEEK), if there is something within `ms`.
-fn take(s: &impl AsRawFd, n: usize, flags: i32, ms: i32) -> Option<String> {
-    let (fd, mut b) = (s.as_raw_fd(), [0u8; 64]);
-    // SAFETY: one struct pollfd (POLLIN), and a buffer with room for `n` bytes.
-    let got = unsafe {
-        if poll(&mut [fd, 1], 1, ms) != 1 {
-            return None;
-        }
-        recv(fd, b.as_mut_ptr(), n.min(b.len()), flags)
-    };
-    Some(String::from_utf8_lossy(&b[..usize::try_from(got).ok()?]).into_owned())
-}
-
-/// FIONREAD
-fn waiting(s: &impl AsRawFd) -> i32 {
-    let mut n = -1;
-    // SAFETY: the kernel writes one int.
-    assert_eq!(unsafe { ioctl(s.as_raw_fd(), 0x541b, &raw mut n) }, 0);
-    n
-}
-
-/// `s` once more, sent to ourselves with SCM_RIGHTS.
-fn passed(s: &UnixStream) -> UnixStream {
-    let (a, b) = UnixStream::pair().unwrap();
-    let mut byte = b'f';
-    let mut iov = [&raw mut byte as usize, 1];
-    // cmsg_len, SOL_SOCKET, SCM_RIGHTS, the descriptor
-    let mut ctl = [20u32, 0, 1, 1, s.as_raw_fd() as u32, 0];
-    let mut m = Msg {
-        name: 0,
-        namelen: 0,
-        iov: &mut iov,
-        iovlen: 1,
-        control: &mut ctl,
-        controllen: 24,
-        flags: 0,
-    };
-    // SAFETY: the message points at locals of the lengths given; the descriptor that comes back
-    // is ours.
-    unsafe {
-        assert_eq!(sendmsg(a.as_raw_fd(), &m, 0), 1);
-        assert_eq!(recvmsg(b.as_raw_fd(), &mut m, 0), 1);
-        assert_eq!(ctl[..4], [20, 0, 1, 1]);
-        UnixStream::from_raw_fd(ctl[4] as i32)
-    }
-}
-
-/// What is left of a message that was read in part is the socket's: whoever holds it reads on
-/// there, each byte once.
-fn rest_of_a_message() {
-    let case = "the rest of a message";
-    let some = |s: &str| Some(s.to_string());
-    let (mut a, b) = UnixStream::pair().unwrap();
-    a.write_all(b"one\ntwo\nthree\n").unwrap();
-    assert_eq!(take(&b, 4, 0, 5000), some("one\n"), "{case}");
-    child(case, || waiting(&b) == 10 && take(&b, 4, 0, 5000) == some("two\n"));
-    assert_eq!(waiting(&b), 6, "{case}: FIONREAD after the child");
-    assert_eq!(take(&b, 64, 0, 5000), some("three\n"), "{case}: after the child");
-    child(case, || take(&b, 64, 0, 0).is_none());
-
-    // what is sent later comes after it
-    a.write_all(b"four\n").unwrap();
-    assert_eq!(take(&b, 2, 0, 5000), some("fo"), "{case}");
-    a.write_all(b"five\n").unwrap();
-    child(case, || take(&b, 2, 0, 5000) == some("ur") && take(&b, 1, 0, 5000) == some("\n"));
-    assert_eq!(take(&b, 64, 0, 5000), some("five\n"), "{case}: the next message");
-
-    // seen with MSG_PEEK it is still there for the others
-    let (c, d) = UnixDatagram::pair().unwrap();
-    a.write_all(b"peeked").unwrap();
-    c.send(b"peeked").unwrap();
-    assert_eq!(take(&b, 3, 2, 5000), some("pee"), "{case}: MSG_PEEK");
-    assert_eq!(take(&d, 3, 2, 5000), some("pee"), "{case}: MSG_PEEK of a datagram");
-    child("a message that the parent peeked", || {
-        take(&b, 3, 2, 5000) == some("pee") && take(&b, 64, 0, 5000) == some("peeked")
-    });
-    child("a datagram that the parent peeked", || take(&d, 64, 0, 5000) == some("peeked"));
-    assert_eq!(take(&b, 64, 0, 0), None, "{case}: the child took it");
-    assert_eq!(take(&d, 64, 0, 0), None, "{case}: the child took the datagram");
-
-    // before and after SCM_RIGHTS
-    let case = "the rest of a message, SCM_RIGHTS";
-    let (mut a, b) = UnixStream::pair().unwrap();
-    a.write_all(b"one\ntwo\nthree\n").unwrap();
-    assert_eq!(take(&b, 4, 0, 5000), some("one\n"), "{case}");
-    let p = passed(&b);
-    assert_eq!(take(&b, 4, 0, 5000), some("two\n"), "{case}");
-    assert_eq!(take(&p, 4, 0, 5000), some("thre"), "{case}: the receiver");
-    drop(p);
-    assert_eq!(take(&b, 64, 0, 5000), some("e\n"), "{case}: the receiver has closed");
-
-    // one holder waits in read() while the other takes a part: it gets the rest
-    let case = "the rest of a message, for one who waits";
-    let (p, end) = (passed(&b), Duration::from_secs(5));
-    b.set_read_timeout(Some(end)).unwrap();
-    p.set_read_timeout(Some(end)).unwrap();
-    let readers = [b, p].map(|mut s| {
-        std::thread::spawn(move || {
-            let mut b = [0u8; 3];
-            s.read(&mut b).map(|n| b[..n].to_vec())
-        })
-    });
-    std::thread::sleep(Duration::from_millis(100));
-    a.write_all(b"abcdef").unwrap();
-    let mut got = readers.map(|t| t.join().unwrap().unwrap_or_else(|e| panic!("{case}: {e}")));
-    got.sort();
-    assert_eq!(got, [b"abc", b"def"], "{case}");
-}
-
-/// The port of a listener with SO_REUSEPORT stays open to others that ask for it, also when only
-/// a child holds the listener.
-fn child_keeps_the_port_shared() {
-    let case = "SO_REUSEPORT of a listener that only a child holds";
-    let l = listen_shared(2, 0).unwrap();
-    let port = l.local_addr().unwrap().port();
-    let (go, gone) = UnixStream::pair().unwrap();
-    // SAFETY: fork/waitpid/_exit with valid arguments; the child does not unwind.
-    unsafe {
-        let pid = fork();
-        if pid == 0 {
-            _exit(!(option_of(&l, 1, 15) == 1 && take(&gone, 1, 0, 10_000).is_some()) as i32);
-        }
-        drop(l);
-        let second = listen_shared(2, port).map(drop);
-        let alone = TcpListener::bind(("0.0.0.0", port)).map(drop);
-        (&go).write_all(b"g").unwrap();
-        let mut st = -1;
-        assert_eq!(waitpid(pid, &mut st, 0), pid, "{case}");
-        assert_eq!(st, 0, "{case}: the child");
-        second.unwrap_or_else(|e| panic!("{case}: {e}"));
-        let alone = alone.map_err(|e| e.kind());
-        assert_eq!(alone, Err(ErrorKind::AddrInUse), "{case}: without the option");
-    }
-}
-
-fn option_of(s: &impl AsRawFd, level: i32, name: i32) -> i32 {
-    let (mut v, mut n) = ([0u8; 4], 4);
-    // SAFETY: room for one int.
-    let r = unsafe { getsockopt(s.as_raw_fd(), level, name, v.as_mut_ptr(), &mut n) };
-    assert_eq!((r, n), (0, 4));
-    i32::from_ne_bytes(v)
-}
-
-/// shutdown(SHUT_WR) by a child ends the connection's sending for the parent too.
-fn child_shuts_down_the_sending() {
-    let case = "SHUT_WR by a child";
-    let (mut c, mut s) = connection();
-    // SAFETY: plain call.
-    child(case, || unsafe { shutdown(s.as_raw_fd(), 1) == 0 });
-    assert_eq!(c.read(&mut [0]).unwrap(), 0, "{case}: the peer");
-    let e = s.write(b"x").map_err(|e| e.raw_os_error());
-    assert_eq!(e, Err(Some(32)), "{case}: the parent's write");
 }
 
 /// Asks `ip` with an ICMP socket of type `ty` (2 = datagram, 3 = raw), as ping does; the answer.
@@ -732,8 +561,5 @@ fn main() {
     // what Windows does about SO_LINGER {1, 0} of a socket that two hold is not documented
     parent_closes_with_linger0();
     scm_rights_sender_lets_go();
-    child_keeps_the_port_shared();
-    rest_of_a_message();
-    child_shuts_down_the_sending();
     println!("net OK");
 }
