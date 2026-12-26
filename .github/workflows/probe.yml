@@ -30,6 +30,13 @@ jobs:
           path: old
           run-id: 51846261159
           github-token: ${{ github.token }}
+      # the one of 7ebdd16 (F169)
+      - uses: actions/download-artifact@v4
+        with:
+          name: winlinux
+          path: new
+          run-id: 51908104629
+          github-token: ${{ github.token }}
       - name: Probe
         timeout-minutes: 30
         run: bash scripts/ci/probe.sh > probe.txt 2>&1 || true

@@ -3096,3 +3096,19 @@ Found by it: the arm64 fixtures never run on our engine (`REMAINING.md` §8), an
 * **F186** `run_fixtures.rs` ran seven guest programs in one host process. The engine is bound to the first for good (`inotify::bind`), and since F180 `/proc/self/cmdline` asks the bound process: ENOENT in `sys_basic`. In a container each guest process has its own host process,
   so no image is concerned (`s3-procs-fixture` reads its cmdline). Now the test starts itself for each fixture, and runs all of them also after one that fails. The engine is unchanged between `c779441` and `c829b60`; run 51848816310: `unit-tests` green.
 * Why it came so late: level 1 leaves out `unit-tests`, and under Wine this test always fails. Written into PIPELINE §6.
+
+### Batch 2 of step 6 (picked 2026-12-26 06:00 UTC): F169, F184, F188, the arm64 fixtures, the 35 images of `7b0abb8`
+
+Batch 1 went into `main` as `87ea9a2` with the user's consent. Batch 2:
+
+* **The 35 images** marked FAIL since `7b0abb8`, at `87ea9a2`: runs 51905974689 (20) and 51906721490 (15), **35 of 35 pass**. No image test has a FAIL as its last result now. No cause to fix there.
+* **Measured before anything was changed:** probe 51907420647 ran the new checks on the engine of `main` (taken from an earlier run, 5 minutes in all). `forksig`: 34 to 54 of 400 children lose a signal that is ignored by default, 9 to 14 of 80 are ended by one they block;
+  `net`: the rest of a message and the port of a shared listener fail 2 of 2. SHUT_WR by a child reaches the parent (Winsock does it), so nothing to do there.
+* **F169** As its card of 2026-12-25 said, and wider: a blocked signal that is set to SIG_IGN was dropped too, and every signal without a handler ended the child, real-time ones too. The window is all of `Process::run` before `guest_loop`; 8 to 18 % of children that get a signal at once hit it.
+  Change: `announce_main` enters the main thread before the mailbox is served.
+* **F184** Wider than noted: MSG_PEEK took the whole message from the other holders as well, for datagrams too, and SCM_RIGHTS loses the rest as fork does. Copying the rest at the fork is wrong: both would read it.
+* **F188** SO_REUSEPORT is not forgotten by the child (`opts` travels), but the named mutex that says "this port may be shared" was only held by the process that set the option. When that one closes, nobody else can bind the port.
+* **Not built:** what one holder of a socket does with SHUT_RD, with shutdown() of a listener, SO_LINGER, timeouts or O_NONBLOCK does not reach the other holders (Linux keeps it on the socket; confirmed there). No recorded image and no program we know of needs it. Unix connections do share their shutdown.
+* **F187** (found by reading, **open**) A child that got a signal while it started is shown as R in `/proc/PID/stat` when it sleeps, until its next signal: the listener empties the mailbox before `proctab::register`, `posts()` answers 0 and `taken` never reaches `posted`. Change: `sigbox::listen` after `register`;
+  first look at who waits for the mailbox meanwhile (`procask`, ptrace attach, the shim). Check: fork, signal at once with a handler, the parent waits for S.
+* `accept` on a unix socket does not set `st.peer`, so `getpeername` may miss the name of a client that is bound (by reading only).
