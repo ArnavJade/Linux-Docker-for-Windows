@@ -1,1 +1,12 @@
 # Fixtures that fail in the engine under Wine (scripts/ci/truth.py engine), with what Wine lacks. A line: NAME REASON
+f/gostack as overflow: no supervisor to take the faults, so Windows writes its record of them below the stack pointer of the guest
+f/inet no SIO_TCP_INFO, which tells us who closed a connection first (TIME_WAIT)
+f/net a UDP socket for an adapter's address is bound to 0.0.0.0 with SO_BINDTODEVICE, so 127.0.0.1 with the same port is refused
+f/netdiag SIO_UDP_CONNRESET is a stub: no error arrives for a datagram to a closed port
+f/overflow no private namespaces, so no sandbox, and without its supervisor a fault on a used-up stack does not reach the handler on the other one
+f/rlimits ProcessCycleTime gives 0, so the CPU time of a process stays 0 and no SIGXCPU comes
+f/sleeps the server waits in whole milliseconds, rounded up: waits end up to 1 ms late, the fixture allows 0.15
+f/sockets not Wine: the kernel of this container has no IPv6 (errno 97)
+f/sparse FSCTL_SET_SPARSE is ignored: the empty part of a file counts as used
+f/timers no CPU clocks (QueryThreadCycleTime, ProcessCycleTime give 0): timers for CPU time never fire
+f/vdso as timers: clocks 2 and 3 stay 0
