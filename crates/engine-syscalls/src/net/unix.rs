@@ -426,7 +426,7 @@ fn reset_unaccepted(h: &Handle) {
     if let Ok(Some(m)) = read_msg(h.0, true)
         && m.len() >= HDR
         && u32_at(&m, 0) == KIND_HELLO
-        && let Some(l) = Link::open(String::from_utf8_lossy(&m[HDR..]).into_owned(), 1)
+        && let Some(l) = Link::open(client_hello(&m).1, 1)
     {
         l.end(false).fetch_or(UNREAD, Ordering::SeqCst);
     }
@@ -508,7 +508,14 @@ impl Drop for Unix {
             }
             pump.discard();
         }
-        // The last close with unread data resets the peer (ECONNRESET).
+        // The last close with unread data resets the peer (ECONNRESET). The hello of a server
+        // that a client never read from is none, and may hide some; nor is the word of the
+        // peer's shutdown.
+        let st = self.st.get_mut().unwrap();
+        let conn = st.conn.as_ref().filter(|h| Arc::strong_count(h) == 1);
+        if let Some(h) = conn.map(|h| h.0).filter(|h| last_handle(*h)) {
+            self.drain_hello(&mut self.rx.lock().unwrap(), h);
+        }
         let (st, rx) = (self.st.get_mut().unwrap(), self.rx.get_mut().unwrap());
         if let (Some(h), Some(l)) = (&st.conn, &st.link)
             && Arc::strong_count(h) == 1
@@ -517,7 +524,7 @@ impl Drop for Unix {
             let unread = rx.pending.is_some()
                 || rx.raw.is_some()
                 || self.rest.get().is_some_and(|r| !r.is_empty())
-                || pipe::available(h.0).is_some_and(|n| n > 0) && !control_first(h.0);
+                || first_kind(h.0) == Some(KIND_DATA);
             if unread {
                 l.end(false).fetch_or(UNREAD, Ordering::SeqCst);
             } else {
@@ -999,6 +1006,12 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap())
 }
 
+/// A client's hello: the name it is bound to, and that of its `Link`.
+fn client_hello(m: &[u8]) -> (Vec<u8>, String) {
+    let (from, link) = m[HDR..].split_at((u32_at(m, 20) as usize).min(m.len() - HDR));
+    (from.to_vec(), String::from_utf8_lossy(link).into_owned())
+}
+
 /// Bytes of data in a message.
 fn payload(m: &[u8]) -> usize {
     m.len() - (HDR + u32_at(m, 20) as usize + u32_at(m, 24) as usize).min(m.len())
@@ -1006,8 +1019,12 @@ fn payload(m: &[u8]) -> usize {
 
 /// The next message carries no data (a hello or a wake).
 fn control_first(h: HANDLE) -> bool {
+    matches!(first_kind(h), Some(KIND_HELLO | KIND_WAKE))
+}
+
+fn first_kind(h: HANDLE) -> Option<u32> {
     let mut hdr = [0u8; 4];
-    pipe::peek(h, &mut hdr) >= Some(4) && matches!(u32::from_le_bytes(hdr), KIND_HELLO | KIND_WAKE)
+    (pipe::peek(h, &mut hdr) >= Some(4)).then(|| u32::from_le_bytes(hdr))
 }
 
 /// Reads one whole pipe message; None = the peer closed the pipe.
@@ -1334,15 +1351,22 @@ impl Unix {
 
     /// connect() to the socket that serves the pipe `name`.
     fn join(&self, name: String, addr: &[u8], me: Cred, nonblock: bool) -> R<()> {
-        if self.st.lock().unwrap().conn.is_some() && self.ty != DGRAM {
-            return Err(EISCONN);
-        }
+        let local = {
+            let st = self.st.lock().unwrap();
+            if st.backlog.is_some() {
+                return Err(EINVAL);
+            }
+            if st.conn.is_some() && self.ty != DGRAM {
+                return Err(EISCONN);
+            }
+            st.local.clone()
+        };
         let h = open_server(&name, nonblock, self.deadline(1))?;
         let mut link = None;
         if self.ty != DGRAM {
             let name = link_name();
             link = Link::open(name.clone(), 0);
-            pipe::write(h.0, &frame(KIND_HELLO, me, &[], &[], name.as_bytes()))?;
+            pipe::write(h.0, &frame(KIND_HELLO, me, &local, &[], name.as_bytes()))?;
         }
         if let Some(l) = &link {
             l.passcred(self.passcred());
@@ -1401,7 +1425,9 @@ impl Unix {
             Ok(Some(m)) if m.len() >= HDR && u32_at(&m, 0) == KIND_HELLO => {
                 let mut st = self.st.lock().unwrap();
                 st.peer_cred = Some([u32_at(&m, 8), u32_at(&m, 12), u32_at(&m, 16)]);
-                st.link = Link::open(String::from_utf8_lossy(&m[HDR..]).into_owned(), 1);
+                let (from, link) = client_hello(&m);
+                st.peer = from;
+                st.link = Link::open(link, 1);
             }
             Ok(m) => self.rx.lock().unwrap().raw = m,
             Err(_) => {}
@@ -2907,6 +2933,33 @@ mod tests {
     fn post_as(u: &Unix, name: &str, s: &[u8], nonblock: bool) -> R<()> {
         let m = |_: Option<&Arc<Link>>| frame(KIND_DATA, [1; 3], &[], &[], s);
         u.post(&pipe_name(name), s.len(), &m, BUF_MAX as usize, nonblock)
+    }
+
+    #[test]
+    fn a_client_that_never_read_resets_its_server() {
+        for (unread, shut) in [(true, false), (false, false), (false, true), (true, true)] {
+            let (a, b) = Unix::pair(STREAM, [1; 3]).unwrap();
+            // what accept() sends first
+            let h = a.st.lock().unwrap().conn.clone().unwrap();
+            pipe::write(h.0, &frame(KIND_HELLO, [1; 3], &[], &[], &[])).unwrap();
+            if unread {
+                say(&a, "unread");
+            }
+            if shut {
+                a.shutdown(1).unwrap();
+            }
+            drop(b);
+            let want = if unread { Err(ECONNRESET) } else { is("") };
+            assert_eq!((get(&a, 9, 0), get(&a, 9, 0)), (want, is("")));
+        }
+    }
+
+    #[test]
+    fn a_hello_names_the_client() {
+        for from in [&b""[..], b"\0client"] {
+            let m = frame(KIND_HELLO, [1; 3], from, &[], b"link");
+            assert_eq!(client_hello(&m), (from.to_vec(), "link".to_string()));
+        }
     }
 
     #[test]

@@ -1,6 +1,7 @@
 // What the two ends of an AF_UNIX socket know of each other. Datagram sockets with a name: a full
 // receiver stops its senders, its close and shutdown reach them at once, an edge for each message.
-// Credentials as they were asked for when a message was sent.
+// Credentials as they were asked for when a message was sent. The names of both ends of an accepted
+// connection, and its reset.
 // Run with `winlinux run --host-elf target/fixtures/unix_peers alpine:3.20`.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
@@ -475,12 +476,73 @@ fn credentials() {
     }
 }
 
+/// What an accepted connection knows of its client.
+fn accepted() {
+    let name = |peer: bool, fd: i32| {
+        let (mut a, mut n) = ([0u8; 110], 110u32);
+        // SAFETY: room for a sockaddr_un.
+        let r = unsafe {
+            if peer {
+                getpeername(fd, a.as_mut_ptr(), &mut n)
+            } else {
+                getsockname(fd, a.as_mut_ptr(), &mut n)
+            }
+        };
+        assert_eq!(r, 0, "name: {}", errno());
+        a[..n as usize].to_vec()
+    };
+    for ty in [STREAM, PACKET] {
+        let l = bound(ty, "\0peers-l");
+        // SAFETY: our fd.
+        assert_eq!(unsafe { listen(l, 5) }, 0);
+        for who in ["\0peers-client", "/tmp/peers-client", ""] {
+            let c = if who.is_empty() { new(ty) } else { bound(ty, who) };
+            let want = if who.is_empty() { vec![1, 0] } else { addr(who).0 };
+            assert_eq!(conn(c, "\0peers-l"), Ok(0));
+            let (mut a, mut n) = ([0u8; 110], 110u32);
+            // SAFETY: room for a sockaddr_un.
+            let s = unsafe { accept(l, a.as_mut_ptr(), &mut n) };
+            assert!(s >= 0);
+            assert_eq!(a[..n as usize], want, "accept, type {ty}");
+            assert_eq!(name(true, s), want, "getpeername of the server, type {ty}");
+            assert_eq!(name(false, s), addr("\0peers-l").0);
+            assert_eq!(name(true, c), addr("\0peers-l").0);
+            assert_eq!(name(false, c), want);
+            assert_eq!(conn(c, "\0peers-l"), Err(EISCONN));
+            // a client that never read resets the server
+            assert_eq!(put(s, b"unread"), Ok(6));
+            shut(c);
+            assert_eq!(get(s, 9, 0).map(|r| r.0), Err(ECONNRESET), "type {ty}");
+            assert_eq!(get(s, 9, 0).map(|r| r.0), Ok(0));
+            shut(s);
+            // and one that had nothing to read does not, not even the end
+            for end in [false, true] {
+                let c = new(ty);
+                assert_eq!(conn(c, "\0peers-l"), Ok(0));
+                // SAFETY: no address wanted; our fd.
+                let s = unsafe {
+                    let s = accept(l, std::ptr::null_mut(), std::ptr::null_mut());
+                    assert!(!end || shutdown(s, 1) == 0);
+                    s
+                };
+                shut(c);
+                assert_eq!(get(s, 9, 0).map(|r| r.0), Ok(0), "type {ty}, end {end}");
+                shut(s);
+            }
+        }
+        std::fs::remove_file("/tmp/peers-client").unwrap();
+        assert_eq!(conn(l, "\0peers-l"), Err(EINVAL), "a listener connects to nobody");
+        shut(l);
+    }
+}
+
 fn main() {
     for (name, f) in [
         ("full", full as fn()),
         ("gone", gone),
         ("arrivals", arrivals),
         ("credentials", credentials),
+        ("accepted", accepted),
     ] {
         f();
         println!("{name}");
