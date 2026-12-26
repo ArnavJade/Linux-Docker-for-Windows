@@ -172,8 +172,10 @@ fn map_file(
     ) {
         return Err(ENODEV);
     }
-    if let FileKind::Packet(k) = &f.kind {
-        return k.map(at, len, prot, off);
+    match &f.kind {
+        FileKind::Packet(k) => return k.map(at, len, prot, off),
+        FileKind::Uring(u) => return u.map(p, at, len, prot, off),
+        _ => {}
     }
     let name = String::from_utf8_lossy(&p.file_path(f)).into_owned();
     // Code of a read-only file has its system calls rewritten, so it is a private copy.

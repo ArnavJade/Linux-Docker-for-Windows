@@ -98,6 +98,8 @@ pub enum FileKind {
     Packet(Box<crate::packet::Packet>),
     /// POSIX message queue (mqueue.rs).
     Mq(crate::mqueue::Mq),
+    /// io_uring (uring.rs).
+    Uring(crate::uring::Uring),
     /// One end of a software pseudo-terminal (pty.rs).
     Pty(crate::pty::Pty),
 }
@@ -234,7 +236,7 @@ impl OpenFile {
         matches!(self.acc(), O_WRONLY | O_RDWR) && !self.is_path()
     }
     pub fn nonblock(&self) -> bool {
-        self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0
+        self.flags.load(Ordering::Relaxed) & O_NONBLOCK != 0 || crate::uring::at_once()
     }
 
     /// Positional read (`off` = None uses and advances the file position).
@@ -382,7 +384,9 @@ impl OpenFile {
                 buf[..n].copy_from_slice(&left[..n]);
                 n
             }
-            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) => return Err(EINVAL),
+            FileKind::Epoll(_) | FileKind::Socket(_) | FileKind::PidFd(_) | FileKind::Uring(_) => {
+                return Err(EINVAL);
+            }
             FileKind::Dir { .. } => return Err(EISDIR),
         };
         if let (None, Some(p)) = (off, pos.as_deref_mut()) {
@@ -507,6 +511,7 @@ impl OpenFile {
             | FileKind::PidFd(_)
             | FileKind::Inotify(_)
             | FileKind::Mq(_)
+            | FileKind::Uring(_)
             | FileKind::SignalFd(_) => return Err(EINVAL),
             FileKind::Dev(Dev::Full) => return Err(ENOSPC),
             FileKind::Dev(_) => buf.len(),

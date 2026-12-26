@@ -169,6 +169,8 @@ pub mod tty;
 mod udp;
 #[path = "net/unix.rs"]
 pub mod unix;
+#[path = "fs/uring.rs"]
+pub mod uring;
 #[path = "fs/vfs.rs"]
 pub mod vfs;
 #[path = "process/wait.rs"]
