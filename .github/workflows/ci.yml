@@ -256,7 +256,7 @@ jobs:
           NAMES: ${{ needs.build.outputs.names }}
           TRACE: ${{ needs.build.outputs.trace }} # compare all of them with Linux
           SHARD: ${{ matrix.shard }}/${{ needs.build.outputs.of }}
-        run: CLEAN=1 bash scripts/ci/sweep.sh -j 2 $NAMES
+        run: bash scripts/ci/sweep-watch.sh 18 $NAMES
       - name: Report
         if: always()
         run: bash scripts/ci/sweep-report.sh .harness/logs
