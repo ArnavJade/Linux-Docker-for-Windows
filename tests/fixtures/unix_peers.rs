@@ -1,7 +1,7 @@
 // What the two ends of an AF_UNIX socket know of each other. Datagram sockets with a name: a full
 // receiver stops its senders, its close and shutdown reach them at once, an edge for each message.
 // Credentials as they were asked for when a message was sent. The names of both ends of an accepted
-// connection, and its reset.
+// connection, and its reset. Signals end a read().
 // Run with `winlinux run --host-elf target/fixtures/unix_peers alpine:3.20`.
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
@@ -536,6 +536,62 @@ fn accepted() {
     }
 }
 
+static RANG: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn ring(_: i32) {
+    RANG.fetch_add(1, SeqCst);
+}
+
+/// A signal ends a read() of a socket, with SO_RCVTIMEO and without, and kills who waits there.
+fn interrupted() {
+    let mut act = [0u64; 19];
+    act[0] = ring as extern "C" fn(i32) as usize as u64; // no SA_RESTART
+    // SAFETY: a struct sigaction of musl, zero but for its handler.
+    assert_eq!(unsafe { sigaction(14, &act, std::ptr::null_mut()) }, 0);
+    let named = || {
+        let fd = bound(DGRAM, "\0peers-read");
+        [fd, fd]
+    };
+    let kinds: [&dyn Fn() -> [i32; 2]; 4] =
+        [&|| pair(STREAM), &|| pair(DGRAM), &|| pair(PACKET), &named];
+    for (i, make) in kinds.into_iter().enumerate() {
+        for timeout in [0i64, 5] {
+            let [a, b] = make();
+            let tv: Vec<u8> = [timeout, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            set(a, 20, &tv);
+            let before = RANG.load(SeqCst);
+            // in a child: its only thread gets the signal
+            let pid = child(|| {
+                let start = Instant::now();
+                let mut x = [0u8; 4];
+                // SAFETY: a struct itimerval of 100 ms, once; room for four bytes.
+                let r = unsafe {
+                    setitimer(0, &[0, 0, 0, 100_000], std::ptr::null_mut());
+                    res(read(a, x.as_mut_ptr().cast(), 4))
+                };
+                r == Err(EINTR)
+                    && RANG.load(SeqCst) == before + 1
+                    && start.elapsed() < Duration::from_secs(4)
+            });
+            assert_eq!(ended(pid), 0, "kind {i}, SO_RCVTIMEO {timeout}");
+            let pid = child(|| {
+                let mut x = [0u8; 4];
+                // SAFETY: room for four bytes.
+                unsafe { read(a, x.as_mut_ptr().cast(), 4) };
+                false
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            // SAFETY: our child.
+            assert_eq!(unsafe { kill(pid, 15) }, 0);
+            assert_eq!(ended(pid), 15, "kind {i}, SO_RCVTIMEO {timeout}: killed");
+            shut(a);
+            if b != a {
+                shut(b);
+            }
+        }
+    }
+}
+
 fn main() {
     for (name, f) in [
         ("full", full as fn()),
@@ -543,6 +599,7 @@ fn main() {
         ("arrivals", arrivals),
         ("credentials", credentials),
         ("accepted", accepted),
+        ("interrupted", interrupted),
     ] {
         f();
         println!("{name}");

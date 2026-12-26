@@ -1475,9 +1475,8 @@ impl Unix {
     /// When a blocking receive (0) or send (1) gives up.
     fn deadline(&self, which: usize) -> Option<Instant> {
         let us = self.timeo[which].load(Ordering::Relaxed);
-        Instant::now()
-            .checked_add(Duration::from_micros(us))
-            .filter(|_| us != 0 && !self.nowait(which))
+        let limit = Duration::from_micros(us);
+        crate::signal::deadline((us != 0 && !self.nowait(which)).then_some(limit))
     }
 
     /// A negative SO_RCVTIMEO (0) / SO_SNDTIMEO (1): as if O_NONBLOCK.
@@ -1758,7 +1757,7 @@ impl Unix {
                 rx.raw.take()
             } else if self.ty == DGRAM && self.st.lock().unwrap().name.is_some() {
                 let pump = self.pump().ok_or(EINVAL)?;
-                let intr = || p.is_some_and(|p| p.signal_pending()) || self.over().0;
+                let intr = || crate::signal::interrupted() || self.over().0;
                 match pump.pop(nonblock || self.over().0, None, &intr) {
                     Ok(Item::Dgram(m)) => Some(m),
                     Ok(Item::Conn(_)) => continue,
@@ -1777,7 +1776,7 @@ impl Unix {
                                 if nonblock {
                                     return Err(EAGAIN);
                                 }
-                                if p.is_some_and(|p| p.signal_pending()) {
+                                if crate::signal::interrupted() {
                                     return Err(EINTR);
                                 }
                                 let look = Instant::now() + Duration::from_millis(50);
@@ -1899,7 +1898,7 @@ impl Unix {
                 Err(EAGAIN) if !nonblock => {}
                 Err(e) => return Err(e),
             }
-            match self.wait_input(p, rx, by, Some(rest)) {
+            match self.wait_input(rx, by, Some(rest)) {
                 Err(_) if out.n > 0 => return Ok(()),
                 r => r?,
             }
@@ -1996,7 +1995,7 @@ impl Unix {
         loop {
             if by.is_some()
                 && (out.n == 0 || waitall)
-                && let Err(e) = self.wait_input(p, rx, by, None)
+                && let Err(e) = self.wait_input(rx, by, None)
             {
                 return if out.n > 0 { Ok(false) } else { Err(e) };
             }
@@ -2058,13 +2057,7 @@ impl Unix {
 
     /// Waits until there is something to read, also in `rest`, or `by` (SO_RCVTIMEO) has passed:
     /// EAGAIN.
-    fn wait_input(
-        &self,
-        p: Option<&Process>,
-        rx: &mut Rx,
-        by: Option<Instant>,
-        rest: Option<&Rest>,
-    ) -> R<()> {
+    fn wait_input(&self, rx: &mut Rx, by: Option<Instant>, rest: Option<&Rest>) -> R<()> {
         loop {
             if rx.pending.is_some() || rx.raw.is_some() || rx.eof || self.over().0 {
                 return Ok(());
@@ -2095,9 +2088,7 @@ impl Unix {
                 }
                 set.within(LOOK); // nothing announces a rest that is left from now on
             }
-            if p.is_some_and(|p| p.signal_pending())
-                || rest.is_some() && crate::signal::interrupted()
-            {
+            if crate::signal::interrupted() {
                 return Err(EINTR);
             }
             if by.is_some_and(|t| Instant::now() >= t) {
@@ -3146,6 +3137,35 @@ mod tests {
         say(&a, "4567");
         assert_eq!(all.join().unwrap().0, "23456");
         assert_eq!(get(&b, 9, 0), is("7"));
+    }
+
+    #[test]
+    fn a_signal_ends_a_read() {
+        for i in 0..5 {
+            for timeout in [0i64, 5] {
+                // the last: a connected datagram socket whose peer is gone
+                let (a, b) = match i {
+                    0 => (Unix::new(DGRAM, [1; 3]), named("read")),
+                    i => Unix::pair([STREAM, DGRAM, SEQPACKET, DGRAM][i - 1], [1; 3]).unwrap(),
+                };
+                let a = (i != 4).then_some(a);
+                let tv: Vec<u8> = [timeout, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+                b.setopt(1, 20, &tv).unwrap();
+                let (tell, told) = std::sync::mpsc::channel();
+                let t = std::thread::spawn(move || {
+                    tell.send(crate::signal::thread_sig()).unwrap();
+                    let start = Instant::now();
+                    let r = b.recv(None, &mut [0; 9], 0, false).map(|r| r.n);
+                    (r, start.elapsed() < Duration::from_secs(4))
+                });
+                let sig = told.recv().unwrap();
+                std::thread::sleep(Duration::from_millis(20));
+                sig.pending.fetch_or(1 << 14, Ordering::SeqCst);
+                sig.wake.set();
+                assert_eq!(t.join().unwrap(), (Err(EINTR), true), "{i}, {timeout}");
+                drop(a);
+            }
+        }
     }
 
     #[test]

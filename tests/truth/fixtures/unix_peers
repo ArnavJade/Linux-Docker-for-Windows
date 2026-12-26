@@ -1,12 +1,13 @@
-key: 928838efcb8dda04c48f907b3d15cd09bdc7efbecbd6dfb936e9490ae3b4afb8
+key: 5689fd90619bfabf631de7fb75d4f202457d15b3add769c1f5fefc1eee9cd73b
 exit: 0
 kernel: 6.18.44-fc-v5705
 date: 2026-12-26
-calls: accept arch_prctl bind brk clock_nanosleep clone close connect epoll_create1 epoll_ctl epoll_pwait execve exit exit_group fork futex getpeername getpid getsockname getsockopt gettid ioctl listen mmap mprotect munmap pipe2 poll read recvfrom recvmsg rt_sigaction rt_sigprocmask sendmsg sendto set_tid_address setsockopt shutdown sigaltstack socket socketpair unlink wait4 write
+calls: accept arch_prctl bind brk clock_nanosleep clone close connect epoll_create1 epoll_ctl epoll_pwait execve exit exit_group fork futex getpeername getpid getsockname getsockopt gettid ioctl kill listen mmap mprotect munmap pipe2 poll read recvfrom recvmsg rt_sigaction rt_sigprocmask rt_sigreturn sendmsg sendto set_tid_address setitimer setsockopt shutdown sigaltstack socket socketpair unlink wait4 write
 --
 full
 gone
 arrivals
 credentials
 accepted
+interrupted
 unix_peers OK
