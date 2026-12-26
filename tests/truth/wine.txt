@@ -1,0 +1,1 @@
+# Fixtures that fail in the engine under Wine (scripts/ci/truth.py engine), with what Wine lacks. A line: NAME REASON
