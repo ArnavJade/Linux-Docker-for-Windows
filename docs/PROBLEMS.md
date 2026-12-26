@@ -46,6 +46,14 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | P17 | Batch 3: everything built since `9bec4a8` (unix sockets, netlink, TCP_CORK, credentials in /proc, Plex, dockerd), 14 new images, arm64 truth of pty, signals, jobctl |
 | P18 | Two questions to Windows: does draining a socket before its close save the answer; who may bind `[::]:P` twice |
 
+## Order of building (chosen 2026-12-26)
+
+1. **Now, side by side, no shared files:** the Wine patch (P8, P13, P14, P15); unix sockets (P7a, b, c, e, then P6 once Linux is recorded); packet sockets V3 and /proc, /sys (P2, P4).
+2. **Then:** io_uring (P3), and what the cards of P9 to P12 give.
+3. **Alone, in a batch of its own:** CLONE_VM (P1), because it changes fork, wait and exit for every program.
+
+Each goes in only after its test failed before and passes after the change, in the engine under Wine where that can run it.
+
 ## Cards
 
 ### P15: network fixtures under Wine
