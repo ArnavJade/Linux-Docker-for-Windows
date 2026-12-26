@@ -3138,3 +3138,6 @@ Batch 1 went into `main` as `87ea9a2` with the user's consent. Batch 2:
 * **D194** io_uring (`fs/uring.rs`) carries out each entry with the engine's own system call; the rings are a section. Docker's default profile refuses it, so only containers with another profile see it. Limits: head of the file.
 * **F193** (P9, F187) The mailbox was read before the process had its row in the table, so the count of signals seen never caught up. The mailbox opens first, its listener starts after the row.
 * A lost half hour: an agent hunted a hang (P19) that another branch had fixed already. Rule: a merged fix is told to each agent whose tests it touches, and they merge it.
+* **Batch 3, first run on Windows** (51971465259, `e54a845`): gate ALL GREEN; gradle, gorace, ravendb, sshd, erldist, firefox, vsftpd, iggy, filebeat pass; suricata fails (P21); ten images without a result (P22).
+* **D195** New images are run in the engine under Wine before they go to Windows: `suricata`'s fault showed there in 12 seconds, and `openvino`'s test proved wrong. What fails there and not on Windows is a gap of Wine (P15).
+* **D196** `scripts/ci/sweep-watch.sh` runs the sweep: it writes to a file and never waits for a process that does not end.

@@ -10,7 +10,8 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 |---|---|---|---|
 | P1 | `clone` with CLONE_VM but without CLONE_THREAD or CLONE_VFORK gives the child a copy of the memory | `lsan`; every program built with ASan or LSan, at its end: it hangs | card: next batch, alone |
 | P2 | Packet sockets without TPACKET_V3, PACKET_TIMESTAMP, PACKET_FANOUT, SOCK_DGRAM | `suricata`; `tcpdump -i any` | V3 and TIMESTAMP built (`20a35f5`), `suricata` needs Windows; the rest later |
-| P3 | No io_uring | `iggy` and TigerBeetle, which have nothing to fall back on | built (`302ff1e`): `iggy` runs in the engine under Wine, 5 of 5; needs Windows. TigerBeetle not run |
+| P21 | A capture ring above 256 MiB is refused | `suricata` (run 51971465259) | built; needs Windows |
+| P3 | No io_uring | `iggy` and TigerBeetle, which have nothing to fall back on | built (`302ff1e`): `iggy` passes on Windows (run 51971465259). TigerBeetle not run |
 | P4 | Files that /proc and /sys lack: `sys/kernel/arch`, `cache/index*`, `smaps_rollup` and fields of smaps | `filebeat`, `openvino`, `ravendb` and others read them; none is known to fail for it | built (`0270b00`, `48448da`, `4e0aafb`) |
 | P5 | `fwait` beside a system call: 652 of 9072 calls in Plex were not patched | `plex` | built (`c93d630`) |
 
@@ -46,6 +47,8 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 |---|---|
 | P16 | Batches 2 and 3: the full run, due from 2026-12-26 20:51 UTC |
 | P17 | Batch 3: everything built since `9bec4a8` (unix sockets, netlink, TCP_CORK, credentials in /proc, Plex, dockerd, io_uring, P9 to P11), 14 new images; the arm64 truth is recorded |
+| P22 | Half of the images of run 51971465259 have no result: the machine did not end the step in 45 minutes | **cause not known**; the next run measures it (`sweep-watch.sh`) |
+| P23 | `openvino` compares with 0.001 what new Intel processors calculate in bf16 | a fault of the test: Linux itself gives 129 of 200 here. Corrected, recorded again |
 | P18 | Two questions to Windows: does draining a socket before its close save the answer; who may bind `[::]:P` twice |
 
 ## Order of building (chosen 2026-12-26)
@@ -63,6 +66,7 @@ Each goes in only after its test failed before and passes after the change, in t
   (measured: no `/proc/net/if_inet6`). No `eth0`: Wine's `GetAdaptersAddresses` fails without `/proc/net/ipv6_route` (measured; one change in its `nsiproxy.sys/ip.c` gave the adapters).
   `net`: Wine's server turns a UDP bind to an adapter's address into one to every address (its `server/sock.c`, `bind_to_interface`: read, not measured to be line 670). `netdiag`: `SIO_UDP_CONNRESET` is a stub in Wine (read).
   `packet` (no frames) and `mqueue` (a count of 0 instead of 1, once a hang): **not known**.
+- **Images, found 2026-12-26:** under `--network bridge` every UDP answer seems to come from the gateway, 172.30.0.1 (`knot` fails here, passes with `--network host`; `s3-net-bridge` passes on Windows). Wine 9 has no TCP_KEEPIDLE (ENOPROTOOPT), on which `tdengine` gives up; dozens of recorded images set it, and `pihole`, `gitea`, `mssql` pass on Windows with it.
 - **On Windows:** all six pass in the gate of `f82f431`, so the engine is not at fault as far as is known.
 - **Solution:** take the `nsiproxy` change into `scripts/dev/wine-fs.patch`; list the others in `tests/truth/wine.txt` with these reasons. No change of the engine.
 - **Risk:** none for the product. **Check:** `ip a` in Alpine under Wine shows `eth0`. **Verdict:** build with P13 and P14, whose changes touch the same patch file.
@@ -163,6 +167,17 @@ Each goes in only after its test failed before and passes after the change, in t
 ### P12: LTP
 - epoll01, fcntl14, fork14, futex_cmp_requeue01: thousands of forks against a limit of 60 s; no wrong answer known (a guess, settled by one run with a longer limit). inotify09 needs 150 s. ioctl_ns06: user namespaces. kcmp03: after P1. name_to_handle_at03: the call is refused, as many file systems do.
   prctl10: a faulting rdtsc cannot be had from user mode. connect02: IPV6_ADDRFORM, one old CVE.
+
+### P21: a capture ring above 256 MiB
+- **Cause** (measured in the engine under Wine): `net/packet.rs` ended a ring at 256 MiB, a number of ours. We have no PACKET_FANOUT, so suricata takes one thread, whose ring has 2049 blocks of 128 KiB: one block too many. On Linux it has several threads with 513 blocks each.
+- **Who:** captures only. **Solution:** the limit is 4 GiB; Linux has none but its memory. The ring takes memory only when it is mapped. **Check:** suricata says "Engine started" under Wine (before: "failed to allocate RX Ring"); its alerts only on Windows, as Wine has no frames.
+- **Not built:** PACKET_FANOUT; suricata and others go on without it.
+
+### P22: a machine that does not end
+- **Known:** `images (1)` held tsan, scylla, mono, pihole, openmpi, makepkg, openvino, plex, kubo, dragonfly. Neither the 25 minutes of the step nor the 40 of the job ended it; GitHub gave it up after exactly 45 and the log was lost. The other half, the gate and all earlier runs ended in minutes.
+  So the runner was there and waited, most likely for a process that Windows could not end or that held the step's output (a guess).
+- **Not the cause as far as Wine can show:** nine of the ten run here (openmpi, tsan, scylla, mono, openvino, plex, kubo, dragonfly pass; makepkg goes on, but its 2066 forks take minutes), none takes more than 2 GB of commit. `pihole` was not run.
+- **Next** (measure, do not guess): `scripts/ci/sweep-watch.sh` ends the sweep after 18 minutes whatever happens, names the images without a result, and says what the processes left wait for and which cannot be ended. The next run has the same images.
 
 ### P20: an orphan's end is told before its parent's
 - **Cause** (measured by its effect; the order is read, not proven to be the cause): `child_ended` in `process/fork.rs` moves the orphans (`proctab::orphan`, `adopt`) before it sets `ch.code`, so init can reap them while the parent does not count as ended yet.

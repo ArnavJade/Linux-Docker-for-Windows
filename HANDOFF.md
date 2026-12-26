@@ -116,5 +116,5 @@ A test that changes between two runs of the same code is a finding, not noise (F
 ## 9. Next steps
 
 `docs/PIPELINE.md` §5, the step marked **next**. The user had batch 3 merged into `main` before its run on Windows (D193): until a full run is green, go back to `87ea9a2` for a known good state.
-**`docs/PROBLEMS.md`** lists every open problem with its cause card and state. No code for a problem without a complete card. Next: level 1 with `suricata plex filebeat openvino dragonfly kubo vsftpd iggy`,
-then `knot factorio yjit tdengine vncdesktop`, a card for each failure, then the full run. `lsan` (P1) comes after that, alone.
+**`docs/PROBLEMS.md`** lists every open problem with its cause card and state. No code for a problem without a complete card. Its first run on Windows (51971465259): gate green, 9 of 10 images pass, `suricata` is fixed since (P21), and
+one machine with ten images never ended (**P22, cause not known**: read `sweep-NAME.why` of the next run). Then `factorio yjit` with the full run. `lsan` (P1) and P20 come after that, alone.
