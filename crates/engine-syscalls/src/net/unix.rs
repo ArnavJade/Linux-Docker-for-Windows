@@ -573,15 +573,17 @@ struct Pump {
     stop: AtomicBool,
     /// Set with `stop`: ends the wait for a client.
     stop_ev: Handle,
-    /// Ends the readers of `clients`: later than the pump, or a sender whose way ended would
-    /// still find the instance that waits, and lose its message there.
+    /// Ends the readers of `clients`: once none waits for a sender any more, or one whose way
+    /// ended would still find an instance, and lose its message there.
     end_ev: Handle,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The instance the next client gets (a stream listener's), or 0. Changed under `q`
     /// whenever the handle may go away.
     waiting: AtomicU64,
-    /// A datagram socket's connected instances, while their readers run. Locked after `q`.
+    /// A datagram socket's instances, while their threads run. Locked after `q`.
     clients: Mutex<Vec<u64>>,
+    /// Those of them that wait for a sender. Changed under `q`.
+    free: AtomicU32,
     /// Datagrams that came: each is a new edge for epoll. Changed under `q`.
     came: AtomicU32,
     /// `St::own`.
@@ -703,7 +705,7 @@ impl Pump {
         self.w.notify();
     }
 
-    /// `own` = a datagram socket's link with its senders.
+    /// `first` = a listener's first instance, `own` = a datagram socket's link with its senders.
     fn start(
         name: String,
         dgram: bool,
@@ -725,17 +727,26 @@ impl Pump {
             thread: Default::default(),
             waiting: waiting.into(),
             clients: Default::default(),
+            free: 0.into(),
             came: AtomicU32::new(0),
             own,
         });
         if let Some(c) = &pump.conns {
             c.serve(1);
         }
+        if dgram {
+            // a sender must get through as soon as we have looked for its message (F50), and
+            // the next one before the thread of the first gets to run
+            for _ in 0..2 {
+                pump.clone().await_sender(&name);
+            }
+            return pump;
+        }
         let pm = pump.clone();
         let thread = std::thread::spawn(move || {
             let mut next = first;
             while !pm.stop.load(Ordering::Relaxed) {
-                if !dgram && next.is_none() {
+                if next.is_none() {
                     // Like a listen backlog: Linux holds `backlog` + 1 unaccepted connections.
                     let q = pm.q.lock().unwrap();
                     if pm.queued(&q) > backlog && !pm.stop.load(Ordering::Relaxed) {
@@ -761,29 +772,19 @@ impl Pump {
                     pm.waiting.store(0, Ordering::SeqCst);
                     continue;
                 }
-                if dgram {
-                    let pr = pm.clone();
-                    {
-                        let _q = pm.q.lock().unwrap();
-                        pm.clients.lock().unwrap().push(h.raw());
-                        pm.waiting.store(0, Ordering::SeqCst);
-                    }
-                    std::thread::spawn(move || pr.receive(h));
-                } else {
-                    let mut q = pm.q.lock().unwrap();
-                    match &pm.conns {
-                        Some(c) => c.push(h),
-                        None => q.push_back(Item::Conn(h)),
-                    }
-                    // the next instance right away: a client must not find them all taken
-                    if pm.queued(&q) <= backlog {
-                        next = instance(&name, false).ok();
-                    }
-                    pm.waiting
-                        .store(next.as_ref().map_or(0, Handle::raw), Ordering::SeqCst);
-                    drop(q);
-                    pm.w.notify();
+                let mut q = pm.q.lock().unwrap();
+                match &pm.conns {
+                    Some(c) => c.push(h),
+                    None => q.push_back(Item::Conn(h)),
                 }
+                // the next instance right away: a client must not find them all taken
+                if pm.queued(&q) <= backlog {
+                    next = instance(&name, false).ok();
+                }
+                pm.waiting
+                    .store(next.as_ref().map_or(0, Handle::raw), Ordering::SeqCst);
+                drop(q);
+                pm.w.notify();
             }
             {
                 let _q = pm.q.lock().unwrap();
@@ -801,14 +802,57 @@ impl Pump {
         pump
     }
 
+    /// One more instance for a sender that comes, with a thread of its own.
+    fn await_sender(self: Arc<Self>, name: &str) {
+        let first = self.free_instance(name);
+        let name = name.to_string();
+        std::thread::spawn(move || {
+            let mut h = first;
+            while h.is_none() && !self.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+                h = self.free_instance(&name);
+            }
+            let Some(h) = h else { return };
+            // true also if one came before the stop: its message is taken then
+            let came = connect_wait(&h, &self.stop_ev);
+            if !self.stop.load(Ordering::Relaxed) {
+                self.clone().await_sender(&name);
+            }
+            {
+                let _q = self.q.lock().unwrap();
+                self.free.fetch_sub(1, Ordering::SeqCst);
+                self.cv.notify_all();
+            }
+            if came {
+                self.receive(&h);
+            }
+            let _q = self.q.lock().unwrap();
+            self.clients.lock().unwrap().retain(|&c| c != h.raw());
+            drop(h); // under the lock: `discard` returns when no sender gets through any more
+            self.cv.notify_all();
+        });
+    }
+
+    /// None after `stop`, or if Windows gives none.
+    fn free_instance(&self, name: &str) -> Option<Handle> {
+        let _q = self.q.lock().unwrap();
+        if self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let h = instance(name, false).ok()?;
+        self.clients.lock().unwrap().push(h.raw());
+        self.free.fetch_add(1, Ordering::SeqCst);
+        Some(h)
+    }
+
     /// Queues the datagrams of one sender.
-    fn receive(&self, h: Handle) {
+    fn receive(&self, h: &Handle) {
         loop {
             match pipe::available(h.0) {
                 None => break,
                 // wait without taking: `on_the_way` must see the datagram until it is queued
                 Some(0) => {
-                    if !message_wait(&h, &self.end_ev) {
+                    if !message_wait(h, &self.end_ev) {
                         break;
                     }
                 }
@@ -826,18 +870,18 @@ impl Pump {
                 }
             }
         }
-        let _q = self.q.lock().unwrap();
-        self.clients.lock().unwrap().retain(|&c| c != h.raw());
-        drop(h); // under the lock: `discard` returns when no sender gets through any more
-        self.cv.notify_all();
     }
 
-    /// The last close, after `stop` and the end of the pump's thread: senders find nobody from
-    /// now on, and the files in what nobody received are closed.
+    /// The last close, after `stop`: senders find nobody from now on, and the files in what
+    /// nobody received are closed.
+    /// shortcut: not those of a message that is sent while this runs.
     fn discard(&self) {
+        let mut q = self.q.lock().unwrap();
+        while self.free.load(Ordering::SeqCst) != 0 {
+            q = self.cv.wait(q).unwrap();
+        }
         // SAFETY: our event.
         unsafe { SetEvent(self.end_ev.0) };
-        let mut q = self.q.lock().unwrap();
         while !self.clients.lock().unwrap().is_empty() {
             q = self.cv.wait(q).unwrap();
         }
@@ -1280,8 +1324,7 @@ impl Unix {
                 l.passcred(self.passcred());
                 l.took_all();
             }
-            let first = instance(&name, false).ok();
-            st.pump = Some(Pump::start(name, true, 0, first, st.own.clone()));
+            st.pump = Some(Pump::start(name, true, 0, None, st.own.clone()));
         }
     }
 
@@ -1335,10 +1378,8 @@ impl Unix {
             if !dgram && st.backlog.is_none() {
                 return None;
             }
-            // a sender must get through as soon as we have looked for its message (F50)
-            let first = dgram.then(|| instance(&name, false).ok()).flatten();
             let backlog = st.backlog.unwrap_or(0);
-            st.pump = Some(Pump::start(name, dgram, backlog, first, st.own.clone()));
+            st.pump = Some(Pump::start(name, dgram, backlog, None, st.own.clone()));
         }
         st.pump.clone()
     }
@@ -3035,6 +3076,27 @@ mod tests {
             both.sort();
             assert_eq!(both, ["3", "4"]);
         }
+    }
+
+    #[test]
+    fn a_close_right_after_bind_takes_what_was_sent() {
+        let left = (0..200).filter(|_| {
+            let (b, a) = (named("soon"), joined("soon"));
+            say(&a, "x");
+            drop(b);
+            let far = a.st.lock().unwrap().far.clone();
+            far.unwrap().queued() != 0
+        });
+        assert_eq!(left.count(), 0, "messages that close() did not see");
+    }
+
+    #[test]
+    fn two_senders_get_through_before_a_thread_runs() {
+        let late = (0..200).filter(|_| {
+            let (_b, _a) = (named("two-now"), joined("two-now"));
+            open_client(&pipe_name("two-now")).is_err()
+        });
+        assert_eq!(late.count(), 0, "second senders that found no instance");
     }
 
     #[test]
