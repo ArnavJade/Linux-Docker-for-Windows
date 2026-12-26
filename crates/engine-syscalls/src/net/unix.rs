@@ -3151,6 +3151,50 @@ mod tests {
         }
     }
 
+    /// EPOLLET: a message that comes after epoll has read the counter and before it waits.
+    #[test]
+    fn an_edge_between_look_and_wait_is_seen() {
+        let file = |name| OpenFile::new(FileKind::Unix(named(name)), 0);
+        let (b, other) = (file("look"), file("look2"));
+        let a = joined("look");
+        let [FileKind::Unix(u), FileKind::Unix(o)] = [&b.kind, &other.kind] else {
+            unreachable!()
+        };
+        let ep = crate::events::Epoll::default();
+        // epoll asks them in this order once it has reported `other` as the last, and stands
+        // still there while we have its queue
+        ep.insert(1, &b, 1 | 1 << 31, 1);
+        ep.insert(2, &other, 1 | 1 << 31, 2);
+        say(&a, "1");
+        say(&joined("look2"), "1");
+        assert_eq!(ep.collect(9, None), [(1, 1), (1, 2)]);
+        let held = o.pump().unwrap();
+        let q = held.q.lock().unwrap();
+        std::thread::scope(|s| {
+            let t = s.spawn(|| {
+                let mut set = WaitSet::default();
+                let first = ep.collect(9, Some(&mut set));
+                let start = Instant::now();
+                if first.is_empty() {
+                    set.wait(Some(start + Duration::from_secs(1)));
+                }
+                (first, start.elapsed() < Duration::from_millis(500))
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            say(&a, "2");
+            while u.arrivals() < 2 {
+                std::thread::yield_now();
+            }
+            drop(q);
+            assert_eq!(
+                t.join().unwrap(),
+                (vec![], true),
+                "it waits as if none had come"
+            );
+        });
+        assert_eq!(ep.collect(9, None), [(1, 1)]);
+    }
+
     #[test]
     fn a_rest_is_read_once_by_whoever_holds_the_socket() {
         let (a, b) = Unix::pair(STREAM, [1; 3]).unwrap();

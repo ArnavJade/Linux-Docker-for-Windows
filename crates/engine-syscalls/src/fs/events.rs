@@ -163,6 +163,10 @@ impl Epoll {
                         match &f.kind {
                             FileKind::Pipe(h) => h.arm_writes(i.seen[0], set),
                             FileKind::EventFd(e) => e.arm_writes(i.seen[0], f, set),
+                            // one that came since `seen` was read has woken nobody
+                            FileKind::Unix(_) if edges_of(f)[0] != i.seen[0] => {
+                                set.within(Duration::ZERO)
+                            }
                             _ => {}
                         }
                     }
