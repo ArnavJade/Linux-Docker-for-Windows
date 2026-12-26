@@ -211,7 +211,8 @@ impl Slot {
         if pid == 0 || pid == u32::MAX {
             return None;
         }
-        let mut i = self.info();
+        // the pid seen above: the row may be freed meanwhile, and /proc would list a 0
+        let mut i = Info { pid, ..self.info() };
         if i.state & EXITED == 0 && alive(i.winpid) {
             return Some(i);
         }
