@@ -489,6 +489,29 @@ fn corked() {
     }
 }
 
+/// Options of every socket, though they mean something to one type only.
+fn booleans() {
+    for (domain, ty) in [(2, 1), (2, 2), (10, 1), (10, 2)] {
+        // SAFETY: a new socket, closed below.
+        let fd = unsafe { socket(domain, ty, 0) };
+        if domain == 10 && fd < 0 {
+            continue; // no IPv6 here
+        }
+        // SO_DONTROUTE, SO_BROADCAST, SO_KEEPALIVE, SO_OOBINLINE
+        for name in [5, 6, 9, 10] {
+            for v in [1, 0, 7] {
+                set(fd, 1, name, v);
+                let (mut got, mut n) = (-1, 4);
+                // SAFETY: an int and its length.
+                assert_eq!(unsafe { getsockopt(fd, 1, name, &mut got, &mut n) }, 0);
+                assert_eq!((got, n), ((v != 0) as i32, 4), "{domain} {ty}: {name}");
+            }
+        }
+        // SAFETY: our own descriptor.
+        unsafe { close(fd) };
+    }
+}
+
 /// Docker mounts /proc/sys and /sys read-only, and access() tells so: who asks first leaves the
 /// settings alone.
 fn read_only() {
@@ -512,6 +535,7 @@ fn read_only() {
 fn main() {
     corked();
     read_only();
+    booleans();
     error_queue();
     error_queue_v6();
     raw_icmp();

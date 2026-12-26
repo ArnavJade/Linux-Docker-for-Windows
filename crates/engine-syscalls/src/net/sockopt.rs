@@ -355,7 +355,11 @@ impl Sock {
         if let Some((w, n)) = Sock::winsock(level, name) {
             let r = self.win_set(w, n, &v.to_le_bytes());
             // hints: Windows takes fewer values, and on an IPv6 socket nothing for IPv4
-            if !matches!((level, name), (IP, 1) | (IPV6, 67)) && (level != IP || !self.is_v6()) {
+            let hint = matches!((level, name), (IP, 1) | (IPV6, 67));
+            // Windows has SO_BROADCAST for datagrams only and SO_KEEPALIVE for streams only;
+            // Linux remembers them for both, where they do nothing
+            let unused = level == SOL_SOCKET && r == Err(ENOPROTOOPT);
+            if !hint && !unused && (level != IP || !self.is_v6()) {
                 r?;
             }
         }
