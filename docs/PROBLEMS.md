@@ -18,12 +18,12 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 
 | # | Problem | Seen in | State |
 |---|---|---|---|
-| P6 | SA_RESTART restarts a call that has SO_RCVTIMEO with a fresh limit; Linux gives EINTR | by reading | card, Linux's side not recorded yet |
-| P7a | A descriptor in a unix datagram that nobody read stays open after the receiver's close, until the sender ends | `unix_peers`; probe 14 of 200 | card |
-| P7b | Datagrams of two senders change places | `unix_peers`; probe 18 of 200 | card |
-| P7c | epoll misses the edge of a datagram on top of unread data | `unix_peers`, 1 of 14 runs under load | card, cause not measured |
-| P7d | A forked child in read() on a bound datagram socket is not ended by a signal (`bb20cbf` claims it) | probe, 4 of 4 | card: Wine only, same cause as P14 A |
-| P7e | FIONREAD counts 28 bytes too many for each further message; a non-blocking sendto() gives EAGAIN if the receiver gets no CPU for 20 ms | by reading; once in a unit test | card |
+| P6 | SA_RESTART restarts a call that has SO_RCVTIMEO with a fresh limit; Linux gives EINTR | by reading | built (`78b10b5`), with accept() on inet that ignored SO_RCVTIMEO |
+| P7a | A descriptor in a unix datagram that nobody read stays open after the receiver's close, until the sender ends | `unix_peers`; probe 14 of 200 | built (`693cd35`): 22 of 200 before, 0 after |
+| P7b | Datagrams of two senders change places | `unix_peers`; probe 18 of 200 | built (`a38e1b3`): 16 of 200 before, 0 after |
+| P7c | epoll misses the edge of a datagram on top of unread data | `unix_peers`, 1 of 14 runs under load | built (`8093158`); cause confirmed by its unit test, 7 of 10 before, 0 of 200 after |
+| P7d | A forked child in read() on a bound datagram socket is not ended by a signal (`bb20cbf` claims it) | probe, 4 of 4 | no fault of ours: same cause as P14 A, 30 of 30 with the corrected Wine |
+| P7e | FIONREAD counts 28 bytes too many for each further message; a non-blocking sendto() gives EAGAIN if the receiver gets no CPU for 20 ms | by reading; once in a unit test | built (`693cd35`, `213edc5`) |
 | P8 | A wait whose timer is signalled too early spins until its deadline and sleeps through wake-ups | `epoll` under Wine, 5 of 6 runs | built: Wine's `server/timer.c`, and a unit test for Windows |
 | P9 | F187: a child that got a signal at its start shows as R while it sleeps | measured: 30 of 30, Linux 0 of 30 | card |
 | P10 | **a** PTRACE_ATTACH to a stopped process never reports a stop: `strace -p`, `gdb -p` hang. **b** no hardware watchpoints (EIO). **c** seccomp filters hold for all threads; no TRACE, no USER_NOTIF | a measured, 6 of 6; b LTP ptrace08 to 10 | a: card; b: later; c: no |
