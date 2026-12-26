@@ -23,7 +23,7 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 
 - `main` holds all work up to 2026-12-26: batches 1, 2 and 3 of step 6. **Only batch 1 (`87ea9a2`) has passed a full run**, 51846261159 (`c779441`, 2026-12-25 20:51 UTC): LTP **919** of the 967 tests that pass on Linux, containerd,
   dockerd, 20 images and the gate; only `unit-tests` was red, a fault of that test (F186), and is green since `c829b60` with the same engine (run 51848816310). The user agreed to the merge on that ground.
-  Batch 2 (F169, F184, F188): gate green at `f82f431` (run 51911210191). Batch 3 (`docs/PROBLEMS.md`): tested here under Wine only. The next full run is due from 2026-12-26 20:51 UTC, for both.
+  Batch 2 (F169, F184, F188): gate green at `f82f431` (run 51911210191). Batch 3 (`docs/PROBLEMS.md`): level 1 green at `1181442` (run 51980904449); its last fix (P21) is not in `main` yet. The next full run is due from 2026-12-26 20:51 UTC, for both.
 - Images: count them in `tests/status.tsv`. gVisor: 11,090 cases passed at `6de103a`, 859 failed; not run since. A pass from before `34d314a` (memory layout, D172) says little about the present engine.
 - Branches: work happens on one `claude/...` branch and goes into `main`. `s12`, `s14`, `wip/*` and the older `claude/*` branches hold nothing that `main` lacks.
 
@@ -116,5 +116,5 @@ A test that changes between two runs of the same code is a finding, not noise (F
 ## 9. Next steps
 
 `docs/PIPELINE.md` §5, the step marked **next**. The user had batch 3 merged into `main` before its run on Windows (D193): until a full run is green, go back to `87ea9a2` for a known good state.
-**`docs/PROBLEMS.md`** lists every open problem with its cause card and state. No code for a problem without a complete card. Its first run on Windows (51971465259): gate green, 9 of 10 images pass, `suricata` is fixed since (P21), and
-one machine with ten images never ended (**P22, cause not known**: read `sweep-NAME.why` of the next run). Then `factorio yjit` with the full run. `lsan` (P1) and P20 come after that, alone.
+**`docs/PROBLEMS.md`** lists every open problem with its cause card and state. No code for a problem without a complete card. Second run on Windows (51980904449, `1181442`): gate green,
+20 of 20 images pass. In the first one a machine with ten images never ended (**P22, cause not known**, did not come again). Next: the full run `[level: 2] [sweep: factorio yjit]`, then merge into `main` with `[skip ci]`. `lsan` (P1) and P20 come after that, alone.

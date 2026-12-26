@@ -9,8 +9,8 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | # | Problem | Seen in | State |
 |---|---|---|---|
 | P1 | `clone` with CLONE_VM but without CLONE_THREAD or CLONE_VFORK gives the child a copy of the memory | `lsan`; every program built with ASan or LSan, at its end: it hangs | card: next batch, alone |
-| P2 | Packet sockets without TPACKET_V3, PACKET_TIMESTAMP, PACKET_FANOUT, SOCK_DGRAM | `suricata`; `tcpdump -i any` | V3 and TIMESTAMP built (`20a35f5`), `suricata` needs Windows; the rest later |
-| P21 | A capture ring above 256 MiB is refused | `suricata` (run 51971465259) | built; needs Windows |
+| P2 | Packet sockets without TPACKET_V3, PACKET_TIMESTAMP, PACKET_FANOUT, SOCK_DGRAM | `suricata`; `tcpdump -i any` | V3, TIMESTAMP and larger rings built: `suricata` passes on Windows (run 51980904449); the rest later |
+| P21 | A capture ring above 256 MiB is refused | `suricata` (run 51971465259) | built; `suricata` passes on Windows (run 51980904449) |
 | P3 | No io_uring | `iggy` and TigerBeetle, which have nothing to fall back on | built (`302ff1e`): `iggy` passes on Windows (run 51971465259). TigerBeetle not run |
 | P4 | Files that /proc and /sys lack: `sys/kernel/arch`, `cache/index*`, `smaps_rollup` and fields of smaps | `filebeat`, `openvino`, `ravendb` and others read them; none is known to fail for it | built (`0270b00`, `48448da`, `4e0aafb`) |
 | P5 | `fwait` beside a system call: 652 of 9072 calls in Plex were not patched | `plex` | built (`c93d630`) |
@@ -47,7 +47,7 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 |---|---|
 | P16 | Batches 2 and 3: the full run, due from 2026-12-26 20:51 UTC |
 | P17 | Batch 3: everything built since `9bec4a8` (unix sockets, netlink, TCP_CORK, credentials in /proc, Plex, dockerd, io_uring, P9 to P11), 14 new images; the arm64 truth is recorded |
-| P22 | Half of the images of run 51971465259 have no result: the machine did not end the step in 45 minutes | **cause not known**; the next run measures it (`sweep-watch.sh`) |
+| P22 | Half of the images of run 51971465259 have no result: the machine did not end the step in 45 minutes | **cause not known**, did not come again in run 51980904449 with the same ten images; `sweep-watch.sh` reports it if it does |
 | P23 | `openvino` compares with 0.001 what new Intel processors calculate in bf16 | a fault of the test: Linux itself gives 129 of 200 here. Corrected, recorded again |
 | P18 | Two questions to Windows: does draining a socket before its close save the answer; who may bind `[::]:P` twice |
 
@@ -177,7 +177,7 @@ Each goes in only after its test failed before and passes after the change, in t
 - **Known:** `images (1)` held tsan, scylla, mono, pihole, openmpi, makepkg, openvino, plex, kubo, dragonfly. Neither the 25 minutes of the step nor the 40 of the job ended it; GitHub gave it up after exactly 45 and the log was lost. The other half, the gate and all earlier runs ended in minutes.
   So the runner was there and waited, most likely for a process that Windows could not end or that held the step's output (a guess).
 - **Not the cause as far as Wine can show:** nine of the ten run here (openmpi, tsan, scylla, mono, openvino, plex, kubo, dragonfly pass; makepkg goes on, but its 2066 forks take minutes), none takes more than 2 GB of commit. `pihole` was not run.
-- **Next** (measure, do not guess): `scripts/ci/sweep-watch.sh` ends the sweep after 18 minutes whatever happens, names the images without a result, and says what the processes left wait for and which cannot be ended. The next run has the same images.
+- **Next** (measure, do not guess): `scripts/ci/sweep-watch.sh` ends the sweep after 18 minutes whatever happens, names the images without a result, and says what the processes left wait for and which cannot be ended. Run 51980904449 had the same ten images: all pass, in 3 minutes. So it is rare, or it was GitHub's machine; one good run does not tell.
 
 ### P20: an orphan's end is told before its parent's
 - **Cause** (measured by its effect; the order is read, not proven to be the cause): `child_ended` in `process/fork.rs` moves the orphans (`proctab::orphan`, `adopt`) before it sets `ch.code`, so init can reap them while the parent does not count as ended yet.
