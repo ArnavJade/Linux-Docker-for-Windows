@@ -550,6 +550,13 @@ pub fn fork(
     pidfd: u64,
 ) -> R<u32> {
     crate::rlimit::check_nproc(p)?;
+    if crate::task::fits(p, flags) {
+        let ch = crate::task::start(p, ctx, flags, newsp, (ptid, ctid, tls))?;
+        let pid = ch.pid;
+        let told = give_pidfd(p, flags, pid, pidfd);
+        watch_child(p, ch);
+        return told.map(|_| pid);
+    }
     let (mut ch, w) = new_child(p)
         .inspect_err(|e| eprintln!("winlinux: fork: {e}"))
         .map_err(|_| EAGAIN)?;
@@ -599,20 +606,11 @@ pub fn fork(
     }
     // Insert before watching, so an instant exit (auto-reap) finds its entry.
     if sibling.is_none() {
-        p.children.m.lock().unwrap().insert(pid, ch.clone());
+        p.children.add(ch.clone());
     }
-    if flags & CLONE_PIDFD != 0 {
-        // CLONE_PIDFD: a close-on-exec pidfd for the child, stored at `pidfd`.
-        let fd = crate::pidfd::PidFd::open(p, pid).and_then(|pf| {
-            p.fds
-                .lock()
-                .unwrap()
-                .insert(OpenFile::new(FileKind::PidFd(pf), O_RDWR), true)
-        });
-        if let Err(e) = fd.and_then(|fd| crate::guest::write_val(&p.mem, pidfd, &fd)) {
-            watch_child(p, ch);
-            return Err(e);
-        }
+    if let Err(e) = give_pidfd(p, flags, pid, pidfd) {
+        watch_child(p, ch);
+        return Err(e);
     }
     match sibling {
         None => watch_child(p, ch),
@@ -623,6 +621,17 @@ pub fn fork(
         vfork_wait(p, pid);
     }
     Ok(pid)
+}
+
+/// CLONE_PIDFD: a close-on-exec pidfd for the child, stored at `at`.
+fn give_pidfd(p: &Process, flags: u64, pid: u32, at: u64) -> R<()> {
+    if flags & CLONE_PIDFD == 0 {
+        return Ok(());
+    }
+    let pf = crate::pidfd::PidFd::open(p, pid)?;
+    let f = OpenFile::new(FileKind::PidFd(pf), O_RDWR);
+    let fd = p.fds.lock().unwrap().insert(f, true)?;
+    crate::guest::write_val(&p.mem, at, &fd)
 }
 
 /// CLONE_VFORK: the parent goes on once the child has exec'd or ended.
@@ -1531,6 +1540,19 @@ pub struct Child {
 }
 
 impl Child {
+    /// A task of `p` (task.rs), whose end sets the event `h`.
+    pub(crate) fn task(p: &Process, pid: u32, h: Owned, exit_sig: u32) -> Child {
+        Child {
+            pid,
+            h,
+            code: Default::default(),
+            pgid: crate::proctab::my_ids(p).0.into(),
+            job_seen: Default::default(),
+            exit_sig,
+            by: crate::current_tid(),
+        }
+    }
+
     /// wait's __WCLONE, __WALL and __WNOTHREAD: a child whose end is not told by SIGCHLD
     /// (until it calls execve) is only for a wait that asks for it.
     fn eligible(&self, opts: u64) -> bool {
@@ -1567,6 +1589,22 @@ impl Children {
 
     pub fn get(&self, pid: u32) -> Option<Arc<Child>> {
         self.m.lock().unwrap().get(&pid).cloned()
+    }
+
+    pub(crate) fn add(&self, ch: Arc<Child>) {
+        self.m.lock().unwrap().insert(ch.pid, ch);
+    }
+
+    /// The task `pid` could not be started.
+    pub(crate) fn drop_task(&self, pid: u32) {
+        self.m.lock().unwrap().remove(&pid);
+    }
+
+    /// The tasks among them.
+    pub(crate) fn tasks(&self) -> Vec<Arc<Child>> {
+        let m = self.m.lock().unwrap();
+        let task = |c: &&Arc<Child>| crate::proctab::is_task(c.pid);
+        m.values().filter(task).cloned().collect()
     }
 }
 
@@ -1641,7 +1679,7 @@ pub fn wait(
             }
             ending |= hit && exited && ch.dead();
             if hit
-                && !crate::ptrace::is_tracee(ch.pid)
+                && !crate::ptrace::is_tracee(p, ch.pid)
                 && jobs & 0xa != 0
                 && ch.code.get().is_none()
                 && let Some(i) = crate::proctab::get(ch.pid)
@@ -1666,7 +1704,7 @@ pub fn wait(
                     crate::rusage::reaped(ch.h.0);
                     crate::proctab::free(pid);
                 }
-                crate::ptrace::forget(pid);
+                crate::ptrace::forget(p, pid);
             }
             return Ok((pid, wait_status(code)));
         }
@@ -1708,6 +1746,9 @@ fn watch_child(p: &Arc<Process>, ch: Arc<Child>) {
                 WaitForSingleObject(ch.h.0, INFINITE);
                 GetExitCodeProcess(ch.h.0, &mut code);
             }
+            if crate::proctab::is_task(ch.pid) {
+                code = crate::proctab::get(ch.pid).map_or(0, |i| i.status);
+            }
             if let Some(p) = weak.upgrade() {
                 child_ended(&p, &ch, code);
             }
@@ -1734,7 +1775,9 @@ fn child_ended(p: &Arc<Process>, ch: &Child, code: u32) {
         let a = p.sig.lock().unwrap().actions[crate::signal::SIGCHLD as usize];
         ch.exit_sig == crate::signal::SIGCHLD && (a.handler == 1 || a.flags & SA_NOCLDWAIT != 0)
     };
-    crate::futex_shared::died(&p.hostname, winpid);
+    if winpid != std::process::id() {
+        crate::futex_shared::died(&p.hostname, winpid); // a task leaves the threads of its parent
+    }
     crate::sysvipc::gone(p, ch.pid);
     {
         let mut m = p.children.m.lock().unwrap();

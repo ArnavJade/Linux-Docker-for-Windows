@@ -340,8 +340,8 @@ fn watch_tracer(p: &Arc<Process>, tracer: u32) {
     if WATCHED.swap(tracer, SeqCst) == tracer {
         return;
     }
-    let Some(i) = proctab::get(tracer) else {
-        return;
+    let Some(i) = proctab::get(tracer).filter(|i| i.winpid != std::process::id()) else {
+        return; // gone, or a task of ours: `let_go`
     };
     let Some(h) = peer::open(i.winpid, peer::WAIT) else {
         return;
@@ -711,7 +711,7 @@ fn parse_info(b: &[u8; 128]) -> SigInfo {
 
 // ---- the tracer ----
 
-struct Tracee {
+pub struct Tracee {
     link: Link,
     tgid: u32,
     /// Its process.
@@ -739,7 +739,8 @@ impl Drop for Tracee {
     }
 }
 
-static TRACEES: Mutex<BTreeMap<u32, Arc<Tracee>>> = Mutex::new(BTreeMap::new());
+/// By tid.
+pub type Tracees = Mutex<BTreeMap<u32, Arc<Tracee>>>;
 
 /// Thread `tid`, whose section is `link`, is ours to trace.
 fn take(p: &Arc<Process>, tid: u32, link: Link) -> R<()> {
@@ -749,13 +750,13 @@ fn take(p: &Arc<Process>, tid: u32, link: Link) -> R<()> {
     let proc = proc.into_raw() as usize;
     let t = Arc::new(Tracee { link, tgid, proc });
     let first = {
-        let mut all = TRACEES.lock().unwrap();
+        let mut all = p.tracees.lock().unwrap();
         let first = !all.values().any(|o| o.tgid == tgid);
         all.insert(tid, t.clone());
         first
     };
-    if first && p.children.get(tgid).is_none() {
-        // nobody else tells us when it ends
+    if first && i.winpid != std::process::id() && p.children.get(tgid).is_none() {
+        // nobody else tells us when it ends (the parent of a task ends with it)
         let weak = Arc::downgrade(p);
         std::thread::spawn(move || {
             // SAFETY: `t` keeps the handle open.
@@ -776,19 +777,35 @@ fn take(p: &Arc<Process>, tid: u32, link: Link) -> R<()> {
 pub fn adopt(p: &Arc<Process>) {
     static ONE: Mutex<()> = Mutex::new(()); // whoever comes second finds them taken
     let _one = ONE.lock().unwrap();
-    for tid in crate::sigbox::take_traced() {
+    for tid in crate::sigbox::take_traced(p) {
         if let Some(l) = Link::open(&p.hostname, tid, false) {
             _ = take(p, tid, l);
         }
     }
 }
 
-pub fn is_tracee(tid: u32) -> bool {
-    TRACEES.lock().unwrap().contains_key(&tid)
+pub fn is_tracee(p: &Process, tid: u32) -> bool {
+    p.tracees.lock().unwrap().contains_key(&tid)
 }
 
-pub fn forget(tid: u32) {
-    TRACEES.lock().unwrap().remove(&tid);
+pub fn forget(p: &Process, tid: u32) {
+    p.tracees.lock().unwrap().remove(&tid);
+}
+
+/// The task `t` ends: what it traces goes on, or ends with PTRACE_O_EXITKILL.
+pub fn let_go(t: &Process) {
+    let all = std::mem::take(&mut *t.tracees.lock().unwrap());
+    for x in all.values() {
+        let l = &x.link;
+        if l.sh().tracer.load(SeqCst) != t.pid {
+            continue;
+        }
+        if l.option(O_EXITKILL) {
+            _ = crate::sigsend::kill(t, x.tgid as i32, SIGKILL as u64);
+        }
+        l.sh().tracer.store(0, SeqCst);
+        l.go(DETACH, 0);
+    }
 }
 
 /// What a wait for the threads that `hit` accepts (tid, tgid) has to tell: (tid, status).
@@ -800,7 +817,7 @@ pub fn news(
     keep: bool,
     exited: bool,
 ) -> Result<(u32, i32), bool> {
-    let mut all = TRACEES.lock().unwrap();
+    let mut all = p.tracees.lock().unwrap();
     let mut any = false;
     let mut gone = Vec::new();
     let mut found = None;
@@ -850,7 +867,7 @@ pub fn news(
 /// The ends of other threads of process `tgid` have yet to be told of: they come first.
 pub fn threads_left(p: &Process, tgid: u32) -> bool {
     let ours = |t: &Tracee| t.link.sh().tracer.load(SeqCst) == p.pid;
-    (TRACEES.lock().unwrap().iter()).any(|(tid, t)| t.tgid == tgid && *tid != tgid && ours(t))
+    (p.tracees.lock().unwrap().iter()).any(|(tid, t)| t.tgid == tgid && *tid != tgid && ours(t))
 }
 
 /// ptrace(request, pid, addr, data).
@@ -863,7 +880,7 @@ pub fn call(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
         0 => {
             // Nobody traces a process that has threads already. ClickHouse asks to learn
             // whether a debugger is why its code is not that of the file: we changed it.
-            if p.threads.load(SeqCst) > 1 {
+            if p.threads.load(SeqCst) > 1 || proctab::is_task(p.pid) {
                 return Err(EPERM);
             }
             if mine().is_some() {
@@ -903,7 +920,8 @@ pub fn call(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
                 })
                 .filter(|i| !i.zombie())
                 .ok_or(ESRCH)?;
-            if !crate::procself::may_access(p, &i) {
+            // shortcut: nobody traces a task
+            if !crate::procself::may_access(p, &i) || proctab::is_task(i.pid) {
                 return Err(EPERM);
             }
             let l = Link::open(&p.hostname, tid, true).ok_or(ENOMEM)?;
@@ -911,13 +929,13 @@ pub fn call(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
                 return Err(EPERM);
             }
             take(p, tid, l)?;
-            let t = TRACEES.lock().unwrap().get(&tid).cloned().ok_or(ESRCH)?;
+            let t = p.tracees.lock().unwrap().get(&tid).cloned().ok_or(ESRCH)?;
             crate::sigbox::attach(&p.hostname, i.pid, tid)?;
             let end = Instant::now() + Duration::from_secs(5);
             while t.link.sh().ready.load(SeqCst) == 0 && t.dead().is_none() {
                 if Instant::now() > end {
                     t.link.sh().tracer.store(0, SeqCst);
-                    forget(tid);
+                    forget(p, tid);
                     return Err(ESRCH);
                 }
                 std::thread::sleep(Duration::from_micros(200));
@@ -926,7 +944,7 @@ pub fn call(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
         }
         _ => {}
     }
-    let t = TRACEES.lock().unwrap().get(&tid).cloned().ok_or(ESRCH)?;
+    let t = p.tracees.lock().unwrap().get(&tid).cloned().ok_or(ESRCH)?;
     let l = &t.link;
     let sh = l.sh();
     if sh.tracer.load(SeqCst) != p.pid || t.dead().is_some() {
@@ -985,7 +1003,7 @@ pub fn call(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
             }
             if req == DETACH {
                 sh.tracer.store(0, SeqCst);
-                forget(tid);
+                forget(p, tid);
             }
             l.go(req, data as u32);
         }

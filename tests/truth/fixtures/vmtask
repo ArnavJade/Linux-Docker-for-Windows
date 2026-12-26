@@ -1,0 +1,12 @@
+key: 6ed5528664608b65cf5ce98494851c60d0656033abd42086a10d3c004b8c6c38
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-26
+calls: arch_prctl brk chdir clone close dup2 execve exit exit_group fcntl fork getcwd getpid gettid ioctl kill mmap mprotect munmap nanosleep open pause pidfd_send_signal pipe2 poll read rt_sigaction rt_sigprocmask rt_sigreturn sched_yield set_tid_address sigaltstack umask wait4 write
+--
+ends
+flags
+processes
+lsan 0
+lsan 1
+vmtask OK

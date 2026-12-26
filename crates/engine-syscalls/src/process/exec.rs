@@ -302,6 +302,7 @@ impl Process {
     /// return EINTR), is kicked out of guest code, and ends at its next loop turn
     /// without running guest code or touching guest memory.
     fn zap_other_threads(&self) {
+        crate::task::end_all(self);
         let ep = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         EPOCH.set(ep);
         let me = TID.get();

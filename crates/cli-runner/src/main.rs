@@ -307,10 +307,13 @@ fn add_volumes(p: &mut Process, vols: &[String], seed: bool) -> Result<(), Strin
             p.ensure_dir(&comps, 0o755)
                 .map_err(|e| format!("{v}: mkdir: errno {e}"))?;
         }
+        // nothing shares it before the program runs
+        let ov = &mut std::sync::Arc::get_mut(&mut p.vfs)
+            .ok_or("mounts come before the start")?
+            .ov;
         match m {
-            Mount::Host(m, _) => p.vfs.ov.add_mount(m),
+            Mount::Host(m, _) => ov.add_mount(m),
             Mount::Volume(at, vol, ro) => {
-                let ov = &mut p.vfs.ov;
                 let err = |e| format!("{v}: errno {e}");
                 if seed && vol.is_empty_volume().map_err(err)? {
                     // the supervisor lets us write to an empty one, also with `ro`

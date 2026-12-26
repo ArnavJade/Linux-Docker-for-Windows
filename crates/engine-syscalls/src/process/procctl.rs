@@ -36,6 +36,21 @@ impl Default for Attrs {
     }
 }
 
+impl Attrs {
+    pub(crate) fn copy(&self) -> Attrs {
+        Attrs {
+            dumpable: self.dumpable.load(SeqCst).into(),
+            persona: self.persona.load(SeqCst).into(),
+            slack: [
+                self.slack[0].load(SeqCst).into(),
+                self.slack[0].load(SeqCst).into(),
+            ],
+            no_thp: self.no_thp.load(SeqCst).into(),
+            auxv: self.auxv.load(SeqCst).into(),
+        }
+    }
+}
+
 /// PR_SET_PDEATHSIG: a thread waits for the parent process to exit, then sends
 /// the signal to ourselves through our own mailbox (same path as kill()).
 /// shortcut: Linux fires when the parent *thread* that forked us exits; we
@@ -46,6 +61,9 @@ fn watch_parent_death(p: &Arc<Process>) {
     let Some(parent) = crate::proctab::get(crate::proctab::ppid(p)) else {
         return;
     };
+    if crate::proctab::is_task(p.pid) {
+        return; // it ends with its parent anyway
+    }
     let Some(h) = peer::open(parent.winpid, peer::WAIT) else {
         return; // already gone: Linux does not signal retroactively
     };

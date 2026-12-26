@@ -175,9 +175,9 @@ pub fn set_host(h: &[u8]) {
     let _ = HOST.set(String::from_utf8_lossy(h).into_owned());
 }
 
-/// This process, once it runs.
+/// This process, once it runs; for a thread of a task (task.rs) that one.
 pub(crate) fn process() -> Option<Arc<Process>> {
-    PROC.get()?.upgrade()
+    crate::task::mine().or_else(|| PROC.get()?.upgrade())
 }
 
 /// Called when a process starts running: from now on its mutations publish events.

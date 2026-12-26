@@ -60,6 +60,14 @@ pub struct Guard<'a> {
 }
 
 impl Creds {
+    /// Those of a process of one thread.
+    pub(crate) fn new(all: Cred, leader: u32) -> Creds {
+        let c = Creds::default();
+        c.set_leader(leader);
+        c.s.lock().unwrap().all = all;
+        c
+    }
+
     fn tid(&self) -> u32 {
         match current_tid() {
             0 => self.leader.load(Relaxed), // a thread of the engine

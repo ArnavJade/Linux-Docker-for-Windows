@@ -49,7 +49,7 @@ impl Process {
 
     /// The process is about to end with `e`: its row becomes a zombie that knows why, and
     /// its children go to their new parent.
-    fn ending(&self, mut e: Exit) -> Exit {
+    pub(crate) fn ending(&self, mut e: Exit) -> Exit {
         self.robust_exit();
         // the other threads end with this one; their locks may be shared with other processes
         let others: Vec<_> = match self.gthreads.try_lock() {

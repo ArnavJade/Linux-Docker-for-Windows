@@ -117,4 +117,4 @@ A test that changes between two runs of the same code is a finding, not noise (F
 
 `docs/PIPELINE.md` §5, the step marked **next**. The user had batch 3 merged into `main` before its run on Windows (D193): until a full run is green, go back to `87ea9a2` for a known good state.
 **`docs/PROBLEMS.md`** lists every open problem with its cause card and state. No code for a problem without a complete card. Second run on Windows (51980904449, `1181442`): gate green,
-20 of 20 images pass. In the first one a machine with ten images never ended (**P22, cause not known**, did not come again). Next: the full run `[level: 2] [sweep: factorio yjit]`, then merge into `main` with `[skip ci]`. `lsan` (P1) and P20 come after that, alone.
+20 of 20 images pass. In the first one a machine with ten images never ended (**P22, cause not known**, did not come again). Next: the full run `[level: 2] [sweep: factorio yjit]`, then merge into `main` with `[skip ci]`. `lsan` (P1) is built on the branch `clonevm` and passes under Wine; it merges after that run and needs its own on Windows. P20 is open.

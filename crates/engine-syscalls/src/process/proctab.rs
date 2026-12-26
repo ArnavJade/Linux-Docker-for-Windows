@@ -141,6 +141,27 @@ struct Table {
     mine: AtomicU32,
 }
 
+thread_local! {
+    /// The row of the task that this thread acts for (task.rs), else MAX.
+    static TASK: std::cell::Cell<u32> = const { std::cell::Cell::new(u32::MAX) };
+}
+
+impl Table {
+    /// The row of the process that the calling thread belongs to.
+    fn mine(&self) -> usize {
+        match TASK.get() {
+            u32::MAX => self.mine.load(SeqCst) as usize,
+            i => i as usize,
+        }
+    }
+}
+
+/// The calling thread acts for the task `pid`.
+pub(crate) fn be(pid: u32) {
+    let row = |t: &Table| t.slots.iter().position(|s| s.pid.load(SeqCst) == pid);
+    TASK.set(table().and_then(row).map_or(u32::MAX, |i| i as u32));
+}
+
 static TABLE: OnceLock<Option<Table>> = OnceLock::new();
 
 fn table() -> Option<&'static Table> {
@@ -341,6 +362,17 @@ pub fn register_sibling(p: &Process, pid: u32, parent: u32) {
     set_bit(pid, ORPHAN);
 }
 
+/// The parent makes the row of its task `t` before that runs.
+pub(crate) fn register_task(p: &Process, t: &Process) {
+    let Some(tab) = table() else { return };
+    claim(tab, t, std::process::id(), t.pid, p.pid, my_ids(p));
+}
+
+/// `pid` is that of a task (task.rs): no Windows process has it as number.
+pub fn is_task(pid: u32) -> bool {
+    pid > 1_000_000 && !pid.is_multiple_of(4)
+}
+
 /// A thread id that no other thread of the container has. Process ids are multiples of 4,
 /// these are not.
 pub fn new_tid() -> u32 {
@@ -515,7 +547,7 @@ fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): 
             s.sid.store(sid, SeqCst);
             s.start_ns
                 .store(crate::timer::mono().as_nanos() as u64, SeqCst);
-            if winpid == me {
+            if winpid == me && !is_task(pid) {
                 t.mine.store(i as u32, SeqCst);
             }
             fill(s, p);
@@ -530,13 +562,13 @@ fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): 
 
 fn my_slot() -> Option<&'static Slot> {
     let t = table()?;
-    t.slots.get(t.mine.load(SeqCst) as usize)
+    t.slots.get(t.mine())
 }
 
 /// Refreshes comm/cmdline/ids/threads of this process's row (exec, prctl, setuid).
 pub fn update(p: &Process) {
     if let Some(t) = table() {
-        let i = t.mine.load(SeqCst) as usize;
+        let i = t.mine();
         if i < SLOTS {
             fill(&t.slots[i], p);
             fill_extra(&t.extra[i], p);
@@ -551,7 +583,7 @@ pub fn creds(p: &Process) {
     };
     let c = p.cred.leader();
     fill_ids(s, &c);
-    let e = &t.extra[t.mine.load(SeqCst) as usize];
+    let e = &t.extra[t.mine()];
     let at = EXTRA[..CRED].iter().sum();
     let n = put_bytes(&e.bytes[at..at + EXTRA[CRED]], &c.save());
     e.len[CRED].store(n as u32, SeqCst);
@@ -559,7 +591,7 @@ pub fn creds(p: &Process) {
 
 fn my_sigs() -> Option<&'static [AtomicU64; 3]> {
     let t = table()?;
-    Some(&t.extra.get(t.mine.load(SeqCst) as usize)?.sigs)
+    Some(&t.extra.get(t.mine())?.sigs)
 }
 
 /// The calling thread blocks the signals `mask` now.

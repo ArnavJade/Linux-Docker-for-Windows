@@ -10,14 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
-/// clone(CLONE_THREAD|CLONE_VM|...): new guest thread sharing everything.
-fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
-    use crate::fork::*;
-    const CLONE_CHILD_CLEARTID: u64 = 0x200000;
-    let (flags, newsp, ptid, ctid, tls) = (a[0], a[1], a[2], a[3], a[4]);
-    check_flags(p, flags, tls)?;
-    crate::rlimit::check_nproc(p)?;
-    let tid = crate::proctab::new_tid();
+/// What a new thread starts with that the thread with `ctx` makes.
+pub(crate) fn child_ctx(ctx: &ThreadCtx, flags: u64, newsp: u64, tls: u64) -> Box<ThreadCtx> {
+    use crate::fork::CLONE_SETTLS;
     let mut c = ThreadCtx::new();
     c.regs = ctx.regs.clone();
     c.regs.rax = 0;
@@ -33,6 +28,21 @@ fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
         let tls = (flags & CLONE_SETTLS != 0).then_some(tls);
         engine_cpu::a64::State::new(a.regs.for_child(newsp, tls))
     });
+    c
+}
+
+/// clone(CLONE_THREAD|CLONE_VM|...): new guest thread sharing everything.
+fn clone_thread(p: &Arc<Process>, ctx: &ThreadCtx, a: [u64; 6]) -> R<u32> {
+    use crate::fork::*;
+    const CLONE_CHILD_CLEARTID: u64 = 0x200000;
+    let (flags, newsp, ptid, ctid, tls) = (a[0], a[1], a[2], a[3], a[4]);
+    check_flags(p, flags, tls)?;
+    crate::rlimit::check_nproc(p)?;
+    if crate::proctab::is_task(p.pid) {
+        return Err(EAGAIN); // see task.rs
+    }
+    let tid = crate::proctab::new_tid();
+    let c = child_ctx(ctx, flags, newsp, tls);
     if flags & CLONE_PARENT_SETTID != 0 {
         write_val(&p.mem, ptid, &tid)?;
     }
@@ -146,6 +156,9 @@ pub(crate) fn sys_vfork(p: &Arc<Process>, ctx: &ThreadCtx) -> R<Flow> {
 
 /// execve (59), execveat (322)
 pub(crate) fn sys_execve(p: &Arc<Process>, nr: u64, a: [u64; 6]) -> R<Flow> {
+    if crate::proctab::is_task(p.pid) {
+        return Err(EAGAIN); // it would replace the parent's program too (task.rs)
+    }
     let m = &p.mem;
     let (dirfd, pathp, argv, envp, flags) = if nr == 59 {
         (AT_FDCWD, a[0], a[1], a[2], 0)

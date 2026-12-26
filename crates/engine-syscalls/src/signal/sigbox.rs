@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Memory::*;
 use windows_sys::Win32::System::Threading::*;
 
 #[repr(C)]
-struct Mailbox {
+pub struct Mailbox {
     pending: AtomicU64,
     from: [AtomicU32; 65],
     /// si_code (SI_USER 0, queued ones negative); positive for SIGCHLD job-control
@@ -42,7 +42,6 @@ const PT_TRACED: u32 = 1 << 30;
 const PT_ATTACH: u32 = 2 << 30;
 /// PTRACE_INTERRUPT for the owner's thread.
 const PT_INTERRUPT: u32 = 3 << 30;
-static OWN: std::sync::OnceLock<&'static Mailbox> = std::sync::OnceLock::new();
 const _: () = assert!(size_of::<Mailbox>() <= 4096);
 
 fn wide(s: String) -> Vec<u16> {
@@ -62,52 +61,75 @@ fn fatal_by_default(sig: u32) -> bool {
     !matches!(sig, 17 | 18 | 19 | 20 | 21 | 22 | 23 | 28)
 }
 
-/// This process's mailbox and the event that rings it.
-pub(crate) struct Mail(&'static Mailbox, usize);
+/// This process's mailbox, the event that rings it, and the section it is in.
+pub(crate) struct Mail(&'static Mailbox, usize, usize);
 
 /// Creates this process's mailbox (once per process): from now on a signal to it waits there.
 pub(crate) fn open(p: &Process) -> Option<Mail> {
-    static OPENED: std::sync::Once = std::sync::Once::new();
-    let mut mail = None;
-    OPENED.call_once(|| {
-        let (sec, ev) = names(&p.hostname, p.pid);
-        // SAFETY: pagefile-backed named section of one page and a named event, both
-        // kept open (and the view mapped) for the life of the process.
-        let (mb, ev) = unsafe {
-            let h = CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE,
-                0,
-                4096,
-                sec.as_ptr(),
-            );
-            let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
-            let e = CreateEventW(std::ptr::null(), 0, 0, ev.as_ptr());
-            if h.is_null() || v.Value.is_null() || e.is_null() {
-                return;
-            }
-            (&*(v.Value as *const Mailbox), e as usize)
-        };
-        _ = OWN.set(mb);
-        mail = Some(Mail(mb, ev));
-    });
-    mail
+    let (sec, ev) = names(&p.hostname, p.pid);
+    // SAFETY: pagefile-backed named section of one page and a named event, both
+    // kept open (and the view mapped) until the listener of `serve` ends.
+    let mail = unsafe {
+        let h = CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            4096,
+            sec.as_ptr(),
+        );
+        let v = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 4096);
+        let e = CreateEventW(std::ptr::null(), 0, 0, ev.as_ptr());
+        if h.is_null() || v.Value.is_null() || e.is_null() {
+            return None;
+        }
+        Mail(&*(v.Value as *const Mailbox), e as usize, h as usize)
+    };
+    p.mail.set(mail.0).ok()?;
+    Some(mail)
+}
+
+/// The listener of a mailbox.
+pub(crate) type Listener = Option<std::thread::JoinHandle<()>>;
+
+/// The mailbox of the task `t`, which has ended, is gone when this returns: whoever reaps the
+/// task finds nobody to signal any more.
+pub(crate) fn hang_up(t: &Process, listener: Listener) {
+    _ = ring_pid(&t.hostname, t.pid, |_| ());
+    if let Some(l) = listener {
+        _ = l.join();
+    }
 }
 
 /// Starts the listener of the mailbox. Only once the process has its row in the table: what
 /// the listener does with a signal is counted there (`proctab::posts`), and a signal counted
 /// as not yet seen shows the process as running.
-pub(crate) fn serve(p: &Arc<Process>, mail: Option<Mail>) {
-    if let Some(Mail(mb, ev)) = mail {
+pub(crate) fn serve(p: &Arc<Process>, mail: Option<Mail>) -> Listener {
+    mail.map(|Mail(mb, ev, sec)| {
         // Weak: an Arc here would keep the Process (and its sockets) from being
         // dropped at exit; Windows then resets unclosed sockets (peer sees RST).
         let weak = Arc::downgrade(p);
+        let task = crate::proctab::is_task(p.pid);
         std::thread::spawn(move || {
+            if task {
+                crate::task::be(&weak);
+            }
             loop {
-                // SAFETY: event handle owned by this process for its whole life.
+                // SAFETY: event handle owned by this process until this thread ends.
                 unsafe { WaitForSingleObject(ev as HANDLE, INFINITE) };
                 let Some(p) = weak.upgrade() else { return };
+                if task && p.threads.load(Ordering::SeqCst) == 0 {
+                    // SAFETY: made by `open`. Only the thread of the task looks into `p.mail`,
+                    // and that is past its last call.
+                    unsafe {
+                        UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                            Value: std::ptr::from_ref(mb) as _,
+                        });
+                        CloseHandle(ev as _);
+                        CloseHandle(sec as _);
+                    }
+                    return;
+                }
                 if mb.queue_fired.swap(0, Ordering::SeqCst) != 0 {
                     crate::mqueue::fired();
                 }
@@ -147,8 +169,8 @@ pub(crate) fn serve(p: &Arc<Process>, mail: Option<Mail>) {
                 }
                 crate::proctab::took(posts);
             }
-        });
-    }
+        })
+    })
 }
 
 /// Parent side of fork: creates the child's mailbox before the child runs and moves
@@ -180,6 +202,14 @@ pub fn precreate(p: &Process, pid: u32, child_h: usize) {
 
 fn receive(p: &Arc<Process>, info: SigInfo) {
     let sig = info.signo as u32;
+    let task = crate::proctab::is_task(p.pid);
+    if sig == signal::SIGKILL && task {
+        // only its thread ends, at the next look for signals
+        *p.stop.sig.lock().unwrap() = 0;
+        p.stop.cv.notify_all();
+        p.raise(info);
+        return;
+    }
     if sig == signal::SIGKILL {
         p.exit_now(Exit::Signal(sig as i32));
     }
@@ -203,7 +233,7 @@ fn receive(p: &Arc<Process>, info: SigInfo) {
         return;
     }
     p.raise(info);
-    if !dfl || !fatal_by_default(sig) || p.blocked_everywhere(sig) {
+    if task || !dfl || !fatal_by_default(sig) || p.blocked_everywhere(sig) {
         return;
     }
     // A thread at a syscall boundary or in an interruptible wait delivers it and
@@ -259,7 +289,7 @@ pub fn post_info(host: &[u8], pid: u32, info: SigInfo) -> R<()> {
             return Err(ESRCH);
         }
         // opened before it hears of its end: gone afterwards, it was there and is killed
-        let kill = sig == signal::SIGKILL && pid != 1;
+        let kill = sig == signal::SIGKILL && pid != 1 && !crate::proctab::is_task(pid);
         let victim = kill.then(|| peer::open(pid, peer::END | peer::WAIT));
         let r = if sig == 0 || pid == 1 && (sig == signal::SIGKILL || sig == signal::SIGSTOP) {
             Ok(()) // Linux: init ignores SIGKILL/SIGSTOP from inside its pid namespace
@@ -364,8 +394,10 @@ pub fn traced(host: &[u8], tracer: u32, tid: u32) {
 }
 
 /// The threads of `traced` that were not taken yet.
-pub fn take_traced() -> Vec<u32> {
-    let Some(mb) = OWN.get() else { return vec![] };
+pub fn take_traced(p: &Process) -> Vec<u32> {
+    let Some(mb) = p.mail.get() else {
+        return vec![];
+    };
     let take = |t: &AtomicU32| {
         let v = t.load(Ordering::SeqCst);
         if v & PT_INTERRUPT != PT_TRACED {

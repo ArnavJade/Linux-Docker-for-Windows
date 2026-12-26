@@ -8,7 +8,7 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 
 | # | Problem | Seen in | State |
 |---|---|---|---|
-| P1 | `clone` with CLONE_VM but without CLONE_THREAD or CLONE_VFORK gives the child a copy of the memory | `lsan`; every program built with ASan or LSan, at its end: it hangs | card: next batch, alone |
+| P1 | `clone` with CLONE_VM but without CLONE_THREAD or CLONE_VFORK gives the child a copy of the memory | `lsan`; every program built with ASan or LSan, at its end: it hangs | built on the branch `clonevm`: `lsan` passes under Wine; needs a run on Windows |
 | P2 | Packet sockets without TPACKET_V3, PACKET_TIMESTAMP, PACKET_FANOUT, SOCK_DGRAM | `suricata`; `tcpdump -i any` | V3, TIMESTAMP and larger rings built: `suricata` passes on Windows (run 51980904449); the rest later |
 | P21 | A capture ring above 256 MiB is refused | `suricata` (run 51971465259) | built; `suricata` passes on Windows (run 51980904449) |
 | P3 | No io_uring | `iggy` and TigerBeetle, which have nothing to fall back on | built (`302ff1e`): `iggy` passes on Windows (run 51971465259). TigerBeetle not run |
@@ -122,8 +122,11 @@ Each goes in only after its test failed before and passes after the change, in t
 - **Solution:** a second `Process` in the same Windows process, run by a thread, only for CLONE_VM, CLONE_FS and CLONE_FILES together (250 to 300 lines: new `process/task.rs`; `lib.rs`, `clone.rs`, `fork.rs`, `run.rs`, `ptrace.rs`, `sigbox.rs`, `proctab.rs`).
   Shared: `mem`, and as `Arc` `fds`, `cwd`, `root`, `umask`, `futex`, `vfs`. Its own: pid, signals, children, credentials. execve in it is refused. Not chosen: private memory as sections shown in two processes, over 1000 lines in the riskiest code.
 - **To change on the way:** `ptrace::news` drops tracees of another tracer; `tell()` posts to a mailbox that the task has not; `watch_tracer` waits for our own process; `ppid` and `my_ids` read the process's own row; `child_ended` calls `futex_shared::died` with our own winpid;
-  the task's end must not go through `exit_now`, its child handle becomes an event, CHILD_CLEARTID is written.
-- **Risk:** high (fork, wait and exit of everybody): alone in its batch, after P7 to P14. **Check:** fixture `vmtask` with Linux's list above and 4 threads that are attached to; then image `lsan`: `12726 byte(s) leaked in 3 allocation(s)`.
+  the task's end must not go through `exit_now`, its child handle becomes an event, CHILD_CLEARTID is written. Found before the code was written: SIGKILL to the task (`post_info` ends the Windows process with the number of the pid, `receive` ends ours);
+  a fault or an unhandled signal of the task must end only the task; `claim` takes the row of the last one made for the process's own; `pidfd` works with the event; `/proc/self` and `inotify::process()` mean the task; an execve of the parent ends its tasks first.
+- **Not done, refused with EAGAIN:** in the task execve, threads and tasks of its own. A traced program without CLONE_UNTRACED, CLONE_PARENT and other flags get a copy as before. The task ends with its parent. rlimits, seccomp and rusage are the parent's.
+- **Built** (`process/task.rs`): under Wine `vmtask` 14 of 14 runs; `lsan` as on Linux; 17 more programs with ASan and LSan (clean, five checks in a row, leak in a fork child, before and after exec, static runtime, as PID 1) give Linux's output line for line.
+- **Risk:** high (fork, wait and exit of everybody): alone in its batch, after P7 to P14. **Check:** fixture `vmtask` (Linux: 20 of 20 runs) with the list above, 4 threads that are attached to, ends by code, signal and fault, pidfd, CLONE_SIGHAND, fork in the task; then image `lsan`: `12726 byte(s) leaked in 3 allocation(s)`.
 
 ### P3: io_uring
 - **Cause:** not built. EPERM under Docker's profile, as on Linux, else ENOSYS. 13 recorded images ask for it, 12 are refused on Linux too and go on. Without it do not run: `iggy`, TigerBeetle, both with `seccomp=unconfined` only.

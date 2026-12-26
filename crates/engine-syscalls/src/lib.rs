@@ -157,6 +157,8 @@ pub mod sysvipc;
 pub mod sysvshm;
 #[path = "net/tap.rs"]
 mod tap;
+#[path = "process/task.rs"]
+mod task;
 #[path = "net/tcp.rs"]
 mod tcp;
 #[path = "time/timer.rs"]
@@ -219,35 +221,41 @@ impl Signals {
 pub struct Process {
     pub mem: Arc<GuestMemory>,
     pub cpu: Box<dyn CpuBackend>,
-    pub vfs: Vfs,
-    pub fds: Mutex<FdTable>,
-    pub cwd: Mutex<Comps>,
+    // `Arc`: a task (task.rs) shares these with its parent
+    pub vfs: Arc<Vfs>,
+    pub fds: Arc<Mutex<FdTable>>,
+    pub cwd: Arc<Mutex<Comps>>,
     /// chroot(2) directory (canonical; empty = the container's root).
-    pub root: Mutex<Comps>,
+    pub root: Arc<Mutex<Comps>>,
     pub exe: Mutex<Vec<u8>>,
     pub cmdline: Mutex<Vec<u8>>,
     pub comm: Mutex<Vec<u8>>,
     /// The envp of the last execve, NUL-separated (/proc/self/environ).
     pub environ: Mutex<Vec<u8>>,
-    pub umask: AtomicU32,
+    pub umask: Arc<AtomicU32>,
     /// Credentials. shortcut: tracked and reported only; file permission checks are
     /// not enforced (every process acts as root on the overlay).
     pub cred: cred::Creds,
-    pub sig: Mutex<Signals>,
+    pub sig: Arc<Mutex<Signals>>,
     pub hostname: Vec<u8>,
     /// prctl(PR_SET_PDEATHSIG) signal (0 = none); not inherited by fork.
     pub pdeathsig: std::sync::atomic::AtomicU32,
     pub strace: bool,
     pub start: std::time::Instant,
-    /// Linux pid: 1 for the container's init, else the Windows pid of this process.
+    /// Linux pid: 1 for the container's init, a number of `new_tid` for a task, else the
+    /// Windows pid of this process.
     pub pid: u32,
     pub ppid: u32,
     pub children: fork::Children,
+    /// The threads that this process traces.
+    pub tracees: ptrace::Tracees,
+    /// Where signals from other processes arrive.
+    pub mail: std::sync::OnceLock<&'static sigbox::Mailbox>,
     /// Opaque strings a forked child needs to re-mount the same rootfs (set by the CLI).
     pub mount_args: Vec<String>,
     /// Memory that is to be given back to the parent.
     pub loan: Mutex<Option<fork::Loan>>,
-    pub futex: futex::Futexes,
+    pub futex: Arc<futex::Futexes>,
     /// Live guest threads.
     pub threads: AtomicUsize,
     /// Ends the whole host process when a non-main thread (or main with others
@@ -329,19 +337,19 @@ impl Process {
         Ok(Process {
             mem: Arc::new(GuestMemory::new()?),
             cpu: Box::new(NativeRewriterBackend),
-            vfs: Vfs { ov },
-            fds: Mutex::new(fds),
-            cwd: Mutex::new(Vec::new()),
-            root: Mutex::new(Vec::new()),
+            vfs: Arc::new(Vfs { ov }),
+            fds: Arc::new(Mutex::new(fds)),
+            cwd: Default::default(),
+            root: Default::default(),
             exe: Mutex::new(Vec::new()),
             cmdline: Mutex::new(Vec::new()),
             comm: Mutex::new(Vec::new()),
             environ: Mutex::new(Vec::new()),
-            umask: AtomicU32::new(0o022),
+            umask: Arc::new(AtomicU32::new(0o022)),
             cred: Default::default(),
-            sig: Mutex::new(Signals {
+            sig: Arc::new(Mutex::new(Signals {
                 actions: [KSigaction::default(); 65],
-            }),
+            })),
             hostname: hostname.as_bytes().to_vec(),
             pdeathsig: Default::default(),
             strace,
@@ -349,6 +357,8 @@ impl Process {
             pid: 1,
             ppid: 0,
             children: Default::default(),
+            tracees: Default::default(),
+            mail: Default::default(),
             mount_args: Vec::new(),
             loan: Default::default(),
             futex: Default::default(),

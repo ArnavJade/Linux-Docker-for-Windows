@@ -76,7 +76,7 @@ pub(crate) fn sys_waitid(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
         if cpid != 0 {
             let (code, st) = if status == 0xffff {
                 (6i32, 18) // CLD_CONTINUED by SIGCONT
-            } else if status & 0xff == 0x7f && crate::ptrace::is_tracee(cpid) {
+            } else if status & 0xff == 0x7f && crate::ptrace::is_tracee(p, cpid) {
                 (4, status >> 8) // CLD_TRAPPED
             } else if status & 0xff == 0x7f {
                 (5, (status >> 8) & 0xff) // CLD_STOPPED

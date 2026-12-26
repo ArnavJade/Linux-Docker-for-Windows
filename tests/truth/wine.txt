@@ -1,4 +1,5 @@
 # Fixtures that fail in the engine under Wine (scripts/ci/truth.py engine), with what Wine lacks. A line: NAME REASON
+f/conform as timers: the timer on the CPU time of a thread never fires
 f/gostack as overflow: no supervisor to take the faults, so Windows writes its record of them below the stack pointer of the guest
 f/inet no SIO_TCP_INFO, which tells us who closed a connection first (TIME_WAIT)
 f/net a UDP socket for an adapter's address is bound to 0.0.0.0 with SO_BINDTODEVICE, so 127.0.0.1 with the same port is refused
