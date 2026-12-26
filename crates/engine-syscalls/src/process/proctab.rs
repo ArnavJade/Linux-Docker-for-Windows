@@ -431,6 +431,19 @@ pub(crate) fn posted(pid: u32) {
     }
 }
 
+/// A thread of this process came or went: its row says how many there are.
+pub(crate) fn threads(p: &Process) {
+    let Some(s) = my_slot() else { return };
+    loop {
+        // another thread may come or go meanwhile: the last one to store has seen it
+        let n = p.threads.load(SeqCst).max(1);
+        s.threads.store(n as u32, SeqCst);
+        if p.threads.load(SeqCst).max(1) == n {
+            return;
+        }
+    }
+}
+
 /// How many signals were posted to this process; read before its mailbox is emptied.
 pub(crate) fn posts() -> u32 {
     my_slot().map_or(0, |s| s.posted.load(SeqCst))
