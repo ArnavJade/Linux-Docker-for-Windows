@@ -77,13 +77,17 @@ const COREDUMP0: u32 = 0x33;
 const _: () = assert!(size_of::<Slot>() == 512);
 
 /// What the slot has no room for, in an array of its own: exe, cwd, root, limits
-/// (`rlimit::save`), environ. shortcut: each is cut at its size here.
-const EXTRA: [usize; 5] = [512, 512, 256, 256, 4096];
+/// (`rlimit::save`), environ, credentials (`Cred::save`). shortcut: each is cut at its size here.
+const EXTRA: [usize; 6] = [512, 512, 256, 256, 4096, 256];
+/// The credentials' place in it.
+const CRED: usize = 5;
 
 #[repr(C)]
 struct Extra {
-    len: [AtomicU32; 5],
-    bytes: [AtomicU8; 512 + 512 + 256 + 256 + 4096],
+    /// See `Info::sigs`.
+    sigs: [AtomicU64; 3],
+    len: [AtomicU32; 6],
+    bytes: [AtomicU8; 512 + 512 + 256 + 256 + 4096 + 256],
 }
 
 /// Another process's /proc/<pid> data.
@@ -120,11 +124,11 @@ pub struct Info {
     pub ioprio: u32,
     pub oom: i32,
     pub coredump: u32,
-    /// Full credentials: only known for the calling process.
+    /// Full credentials: of the calling process, and of another one after `whole`.
     pub cred: Option<crate::Cred>,
     /// A thread's process, for its own files in task/; 0 = this is a process.
     pub tgid: u32,
-    /// Blocked, ignored and caught signals: only known for the calling process.
+    /// Blocked (by the main thread), ignored and caught signals: known as `cred` is.
     pub sigs: [u64; 3],
 }
 
@@ -502,6 +506,8 @@ fn claim(t: &Table, p: &Process, winpid: u32, pid: u32, ppid: u32, (pgid, sid): 
             }
             fill(s, p);
             fill_extra(&t.extra[i], p);
+            // the caller is the process's first thread, or makes it
+            t.extra[i].sigs[0].store(crate::signal::mask(), SeqCst);
             s.pid.store(pid, SeqCst); // published last
             return;
         }
@@ -524,7 +530,48 @@ pub fn update(p: &Process) {
     }
 }
 
+/// `update` for a change of nothing but credentials.
+pub fn creds(p: &Process) {
+    let Some((t, s)) = table().zip(my_slot()) else {
+        return;
+    };
+    let c = p.cred.leader();
+    fill_ids(s, &c);
+    let e = &t.extra[t.mine.load(SeqCst) as usize];
+    let at = EXTRA[..CRED].iter().sum();
+    let n = put_bytes(&e.bytes[at..at + EXTRA[CRED]], &c.save());
+    e.len[CRED].store(n as u32, SeqCst);
+}
+
+fn my_sigs() -> Option<&'static [AtomicU64; 3]> {
+    let t = table()?;
+    Some(&t.extra.get(t.mine.load(SeqCst) as usize)?.sigs)
+}
+
+/// The calling thread blocks the signals `mask` now.
+pub fn blocks(mask: u64) {
+    if my_slot().is_some_and(|s| s.pid.load(SeqCst) == crate::current_tid())
+        && let Some(s) = my_sigs()
+    {
+        s[0].store(mask, SeqCst);
+    }
+}
+
+/// The process's handlers are `s` now; for a caller that holds their lock.
+pub fn handles(s: &crate::Signals) {
+    if let Some(to) = my_sigs() {
+        put_handlers(to, s);
+    }
+}
+
+fn put_handlers(to: &[AtomicU64; 3], s: &crate::Signals) {
+    let [ignored, caught] = s.shown();
+    to[1].store(ignored, SeqCst);
+    to[2].store(caught, SeqCst);
+}
+
 fn fill_extra(e: &Extra, p: &Process) {
+    put_handlers(&e.sigs, &p.sig.lock().unwrap());
     let path = |c: &crate::Comps| crate::vfs::join(c);
     let fields = [
         p.exe.lock().unwrap().clone(),
@@ -532,6 +579,7 @@ fn fill_extra(e: &Extra, p: &Process) {
         path(&p.root.lock().unwrap()),
         crate::rlimit::save(),
         p.environ.lock().unwrap().clone(),
+        p.cred.leader().save(),
     ];
     let mut at = 0;
     for ((len, size), v) in e.len.iter().zip(EXTRA).zip(fields) {
@@ -540,17 +588,30 @@ fn fill_extra(e: &Extra, p: &Process) {
     }
 }
 
-/// The paths, limits and environment of process `pid`.
-pub fn files(pid: u32) -> Option<Files> {
+fn extra(pid: u32) -> Option<&'static Extra> {
     let t = table()?;
     let i = t.slots.iter().position(|s| s.pid.load(SeqCst) == pid)?;
-    let (e, mut at) = (&t.extra[i], 0);
-    let [exe, cwd, root, limits, environ] = std::array::from_fn(|k| {
-        let n = (e.len[k].load(SeqCst) as usize).min(EXTRA[k]);
-        let v = e.bytes[at..at + n].iter().map(|b| b.load(SeqCst)).collect();
-        at += EXTRA[k];
-        v
-    });
+    Some(&t.extra[i])
+}
+
+impl Extra {
+    fn field(&self, k: usize) -> Vec<u8> {
+        let at: usize = EXTRA[..k].iter().sum();
+        let n = (self.len[k].load(SeqCst) as usize).min(EXTRA[k]);
+        let b = &self.bytes[at..at + n];
+        b.iter().map(|b| b.load(SeqCst)).collect()
+    }
+}
+
+/// The credentials of process `pid`.
+pub fn cred_of(pid: u32) -> Option<crate::Cred> {
+    Some(crate::Cred::load(&extra(pid)?.field(CRED)))
+}
+
+/// The paths, limits and environment of process `pid`.
+pub fn files(pid: u32) -> Option<Files> {
+    let e = extra(pid)?;
+    let [exe, cwd, root, limits, environ] = std::array::from_fn(|k| e.field(k));
     Some(Files {
         exe,
         cwd,
@@ -560,12 +621,16 @@ pub fn files(pid: u32) -> Option<Files> {
     })
 }
 
-fn fill(s: &Slot, p: &Process) {
-    let c = p.cred.leader();
+fn fill_ids(s: &Slot, c: &crate::Cred) {
     s.uid.store(c.uid[1], SeqCst);
     s.ruid.store(c.uid[0], SeqCst);
     s.suid.store(c.uid[2], SeqCst);
     s.gid.store(c.gid[1], SeqCst);
+}
+
+fn fill(s: &Slot, p: &Process) {
+    let c = p.cred.leader();
+    fill_ids(s, &c);
     s.threads
         .store(p.threads.load(SeqCst).max(1) as u32, SeqCst);
     let comm = p.comm.lock().unwrap().clone();
@@ -610,6 +675,15 @@ pub fn set_job(kind: u32, sig: u32) {
 }
 
 impl Info {
+    /// With what `status` shows of another process besides its row.
+    pub fn whole(mut self) -> Info {
+        if let Some(e) = extra(self.pid) {
+            self.cred = Some(crate::Cred::load(&e.field(CRED)));
+            self.sigs = std::array::from_fn(|k| e.sigs[k].load(SeqCst));
+        }
+        self
+    }
+
     pub fn stopped(&self) -> bool {
         self.job >> 8 & 0xff == JOB_STOPPED
     }
@@ -697,14 +771,60 @@ pub fn my_ids(p: &Process) -> (u32, u32) {
 /// No member of this process's group has a parent in another group of the same session,
 /// so nobody could continue it: Linux ignores SIGTSTP/SIGTTIN/SIGTTOU there.
 pub fn pgrp_orphaned(p: &Process) -> bool {
-    let (pgid, sid) = my_ids(p);
-    let all = list();
-    let minder = |ppid| {
-        all.iter()
-            .any(|i| i.pid == ppid && i.pgid != pgid && i.sid == sid)
+    orphaned(&list(), my_ids(p).0, 0)
+}
+
+/// The same for group `pgid` among `all`, without the ending process `dead`.
+fn orphaned(all: &[Info], pgid: u32, dead: u32) -> bool {
+    let minds = |m: &Info, i: &Info| m.pid == i.ppid && m.pgid != pgid && m.sid == i.sid;
+    let left = |i: &&Info| i.pid != dead && !i.zombie();
+    !(all.iter().filter(left)).any(|i| i.pgid == pgid && all.iter().any(|m| minds(m, i)))
+}
+
+/// The groups that the end of process `dead` may orphan: its own if its parent is in another one
+/// of the session, and those of its children. To ask before `orphan`.
+pub fn minded(dead: u32) -> Vec<u32> {
+    let Some(t) = table() else { return Vec::new() };
+    // most containers never have a stopped process, and `list` asks Windows about each one
+    let stopped = |s: &Slot| s.job.load(SeqCst) >> 8 & 0xff == JOB_STOPPED;
+    match t.slots.iter().any(stopped) {
+        true => minded_by(&list(), dead),
+        false => Vec::new(),
+    }
+}
+
+fn minded_by(all: &[Info], dead: u32) -> Vec<u32> {
+    let Some(me) = all.iter().find(|i| i.pid == dead) else {
+        return Vec::new();
     };
-    !all.iter()
-        .any(|i| i.pgid == pgid && !i.zombie() && minder(i.ppid))
+    let beside = |i: &&Info| i.pgid != me.pgid && i.sid == me.sid;
+    let mut groups: Vec<_> = (all.iter().filter(beside))
+        .filter_map(|i| match i {
+            i if i.pid == me.ppid => Some(me.pgid),
+            i if i.ppid == dead => Some(i.pgid),
+            _ => None,
+        })
+        .collect();
+    groups.sort_unstable();
+    groups.dedup();
+    groups
+}
+
+/// The other members of those `groups` that are orphaned now that `dead` ends and have a stopped
+/// member: nobody is left to continue it, so they get SIGHUP and SIGCONT.
+pub fn abandoned(groups: Vec<u32>, dead: u32) -> Vec<u32> {
+    match groups[..] {
+        [] => groups,
+        _ => abandoned_of(&list(), &groups, dead),
+    }
+}
+
+fn abandoned_of(all: &[Info], groups: &[u32], dead: u32) -> Vec<u32> {
+    let of = |g: u32| (all.iter()).filter(move |i| i.pgid == g && i.pid != dead && !i.zombie());
+    (groups.iter())
+        .filter(|&&g| of(g).any(Info::stopped) && orphaned(all, g, dead))
+        .flat_map(|&g| of(g).map(|i| i.pid))
+        .collect()
 }
 
 /// setpgid(pid, pgid) after the caller checked permissions.
@@ -775,19 +895,8 @@ pub fn statm(i: &Info, vsize: u64) -> String {
 pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
     let (rss, vsize) = mem(i, vsize);
     let (_, peak, commit) = crate::rusage::mem_of(i.winpid);
-    // others: caps implied by the euid (Docker's set for root, none otherwise)
-    let c = i.cred.clone().unwrap_or_else(|| {
-        let mut c = crate::Cred::default();
-        if i.uid != 0 {
-            (c.caps.eff, c.caps.perm) = (0, 0);
-        }
-        c
-    });
-    let k = c.caps;
-    let (u, g) = match &i.cred {
-        Some(c) => (c.uid, c.gid),
-        None => ([i.uid; 3], [i.gid; 3]),
-    };
+    let c = i.cred.clone().unwrap_or_default();
+    let (k, u, g) = (c.caps, c.uid, c.gid);
     let groups: String = c.groups.iter().map(|g| format!("{g} ")).collect();
     let kb = |b: u64| b / 1024;
     // another process: its published bits (the caller's own `state` is its thread's)
@@ -818,11 +927,11 @@ pub fn status(i: &Info, vsize: u64, locked: u64) -> String {
         u[0],
         u[1],
         u[2],
-        u[1],
+        c.fs_id(false),
         g[0],
         g[1],
         g[2],
-        g[1],
+        c.fs_id(true),
         kb(vsize.max(peak)),
         kb(vsize),
         kb(locked),
@@ -879,5 +988,170 @@ mod tests {
         let s = super::stat_line(&i, 4096);
         assert!(s.starts_with("7 (sh) R 1 7 1 "));
         assert_eq!(s.split_whitespace().count(), 52);
+    }
+
+    /// The real table, mailbox and pty of one process, and rows of others made by hand. One test
+    /// for all: a process has one row for good.
+    #[test]
+    fn what_others_see() {
+        use super::*;
+        use crate::signal::{SIGCONT, bit, set_mask};
+        use engine_abi::errno::ENOTTY;
+        use std::sync::Arc;
+        const HUP: usize = 1;
+        const USR1: usize = 10;
+        const USR2: usize = 12;
+        const CONT: usize = SIGCONT as usize;
+        let host = format!("others-{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("winlinux-test-{host}"));
+        let new = || {
+            let store = engine_vfs::Store::new(&dir).unwrap();
+            // never opened: no file is asked for
+            let layer = engine_vfs::layer::Layer::open_later(&dir.join("none"));
+            let ov = engine_vfs::Overlay::new(store, layer, Vec::new());
+            Process::new(ov, &host, false).unwrap()
+        };
+        let p = Arc::new(new());
+        crate::TID.set(p.pid);
+        let seen = |pid| get(pid).unwrap().whole();
+
+        // what it has when it begins, and a child that has not run yet
+        set_mask(bit(USR1 as u32));
+        p.sig.lock().unwrap().actions[USR2].handler = 1;
+        register(&p);
+        register_child(&p, 4242);
+        for pid in [p.pid, 4242] {
+            assert_eq!(seen(pid).sigs, [bit(10), bit(12), 0], "{pid}");
+            assert_eq!(seen(pid).cred.unwrap().caps, p.cred.leader().caps, "{pid}");
+        }
+
+        // every call that changes it
+        let at = p.mem.map(0, 4096, 3, false, false, "").unwrap();
+        let put = |v: &[u32]| {
+            crate::guest::write(
+                &p.mem,
+                at,
+                &v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let act = |sig: usize, handler: u32| {
+            put(&[handler, 0, 0, 0, 0, 0, 0, 0]);
+            let a = [sig as u64, at, 0, 8, 0, 0];
+            crate::sigcalls::sys_rt_sigaction(&p, a).unwrap();
+        };
+        act(USR2, 0);
+        act(HUP, 0x1000);
+        act(CONT, 0x1000);
+        set_mask(0);
+        let caught = bit(HUP as u32) | bit(SIGCONT);
+        assert_eq!(seen(p.pid).sigs, [0, 0, caught]);
+        put(&[7, 8]);
+        crate::cred::sys_setgroups(&p, [2, at, 0, 0, 0, 0]).unwrap();
+        crate::cred::sys_setfsuid(&p, 122, [5, 0, 0, 0, 0, 0]).unwrap();
+        crate::procctl::sys_prctl(&p, [24, 10, 0, 0, 0, 0]).unwrap(); // PR_CAPBSET_DROP
+        put(&[0x2008_0522, 0, 1 << 5, 1 << 5 | 1 << 10, 0, 0, 0, 0]);
+        crate::cred::sys_capget(&p, 126, [at, at + 8, 0, 0, 0, 0]).unwrap();
+        let c = seen(p.pid).cred.unwrap();
+        assert_eq!((c.groups, c.fs[0], c.uid), (vec![7, 8], Some(5), [0; 3]));
+        assert_eq!((c.caps.eff, c.caps.perm), (1 << 5, 1 << 5 | 1 << 10));
+        assert_eq!(c.caps.bnd & 1 << 10, 0);
+        let text = status(&seen(p.pid), 0, 0);
+        assert!(text.contains("\nUid:\t0\t0\t0\t5\n"), "{text}");
+
+        // TIOCNOTTY: a member of the session changes nothing, its leader ends it
+        let (sid, notty) = (my_slot().unwrap(), 0x5422);
+        crate::sigbox::listen(&p);
+        let slave = {
+            let master = crate::pty::Pty::create(&p.hostname).unwrap();
+            put(&[0]);
+            assert_eq!(crate::pty::ioctl(&p, &master, 0x4004_5431, at), Some(Ok(0))); // unlocked
+            let give_up = |t| crate::pty::ioctl(&p, t, notty, 0).unwrap();
+            let slave = crate::pty::open_slave(&p, 1, false).unwrap();
+            assert_eq!(crate::pty::ctty_of(&p.hostname, 1), Some(1));
+            assert_eq!(give_up(&master), Err(ENOTTY));
+            let other = crate::pty::Pty::attach(&p.hostname, 1, false, false).unwrap();
+            sid.sid.store(77, SeqCst); // another session
+            assert_eq!(give_up(&other), Err(ENOTTY));
+            sid.sid.store(1, SeqCst);
+            let mut member = new();
+            member.pid = 60;
+            assert_eq!(crate::pty::ioctl(&member, &other, notty, 0), Some(Ok(0)));
+            assert_eq!(crate::pty::ctty_of(&p.hostname, 1), Some(1));
+            assert_eq!(p.pending_set(), 0);
+            assert_eq!(give_up(&slave), Ok(0));
+            assert_eq!(crate::pty::ctty_of(&p.hostname, 1), None);
+            for _ in 0..200 {
+                if p.pending_set() == caught {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(p.pending_set(), caught, "SIGHUP and SIGCONT");
+            slave
+        };
+        drop(slave);
+
+        // a shell and its job, whose second process is stopped, in a session of their own
+        let me = std::process::id();
+        let t = table().unwrap();
+        let mine = t.mine.load(SeqCst);
+        for (pid, ppid, pgid) in [(50, 1, 50), (51, 50, 51), (52, 51, 51)] {
+            claim(t, &p, me, pid, ppid, (pgid, 50));
+        }
+        t.mine.store(mine, SeqCst);
+        assert!(minded(50).is_empty(), "nothing is stopped");
+        slot(52).unwrap().job.store(JOB_STOPPED << 8 | 19, SeqCst);
+        let groups = minded(51);
+        assert_eq!(orphan(51), Some(1));
+        assert_eq!(abandoned(groups, 51), [52]);
+
+        drop(p);
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_end_abandons_stopped_groups() {
+        use super::{JOB_STOPPED, abandoned_of, minded_by};
+        // (pid, parent, group, session, stopped)
+        let row = |(pid, ppid, pgid, sid, stop): (u32, u32, u32, u32, bool)| super::Info {
+            pid,
+            ppid,
+            pgid,
+            sid,
+            job: if stop { JOB_STOPPED << 8 } else { 0 },
+            ..Default::default()
+        };
+        // a shell (10) of its own session with a job (11), which has a stopped member (12)
+        let before = [
+            (1, 0, 1, 1, false),
+            (10, 1, 10, 10, false),
+            (11, 10, 11, 10, false),
+            (12, 11, 11, 10, true),
+        ];
+        let all = before.map(row);
+        assert_eq!(minded_by(&all, 10), [11]);
+        assert_eq!(minded_by(&all, 11), [11]);
+        assert!(minded_by(&all, 12).is_empty());
+        // the job's first process ends: 12 goes to init, in another session
+        let mut after = before;
+        after[3].1 = 1;
+        assert_eq!(abandoned_of(&after.map(row), &[11], 11), [12]);
+        after[3].4 = false; // not stopped
+        assert!(abandoned_of(&after.map(row), &[11], 11).is_empty());
+        // the shell ends
+        let mut after = before;
+        after[2].1 = 1;
+        assert_eq!(abandoned_of(&after.map(row), &[11], 10), [11, 12]);
+        // another process of the job still has the shell for a parent
+        let mut after = before.to_vec();
+        after[3].1 = 1;
+        after.push((13, 10, 11, 10, false));
+        let all: Vec<_> = after.into_iter().map(row).collect();
+        assert!(abandoned_of(&all, &[11], 11).is_empty());
+        // the session of init itself: whoever loses the shell still has init
+        let mut after = before.map(|r| (r.0, r.1, r.2, 1, r.4));
+        after[2].1 = 1;
+        assert!(abandoned_of(&after.map(row), &[11], 10).is_empty());
     }
 }

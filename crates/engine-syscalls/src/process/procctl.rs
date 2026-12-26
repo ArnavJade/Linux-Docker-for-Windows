@@ -120,11 +120,14 @@ pub(crate) fn sys_prctl(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
         }
         23 if a[1] <= CAP_LAST => ok((p.cred.lock().unwrap().caps.bnd >> a[1]) & 1),
         24 if a[1] <= CAP_LAST => {
-            let k = &mut p.cred.lock().unwrap().caps;
-            if k.eff & CAP_SETPCAP == 0 {
-                return Err(EPERM);
+            {
+                let k = &mut p.cred.lock().unwrap().caps;
+                if k.eff & CAP_SETPCAP == 0 {
+                    return Err(EPERM);
+                }
+                k.bnd &= !(1 << a[1]);
             }
-            k.bnd &= !(1 << a[1]);
+            crate::proctab::creds(p);
             ok(0)
         }
         38 if a[1] == 1 && a[2..5] == [0; 3] => {
@@ -184,20 +187,23 @@ pub(crate) fn sys_prctl(p: &Arc<Process>, a: [u64; 6]) -> R<Flow> {
         42 if a[1..5] == [0; 4] => ok(p.attrs.no_thp.load(SeqCst) as u64),
         // PR_CAP_AMBIENT: IS_SET, RAISE, LOWER, CLEAR_ALL
         47 => {
-            let k = &mut p.cred.lock().unwrap().caps;
-            let one = 1u64.checked_shl(a[2] as u32).unwrap_or(0);
-            match a[1] {
-                1..=3 if a[2] > CAP_LAST || a[3] != 0 || a[4] != 0 => return Err(EINVAL),
-                4 if a[2..5] != [0; 3] => return Err(EINVAL),
-                1 => return ok((k.amb & one != 0) as u64),
-                2 if k.perm & k.inh & one == 0 || k.sec & SEC_NO_AMBIENT_RAISE != 0 => {
-                    return Err(EPERM);
+            {
+                let k = &mut p.cred.lock().unwrap().caps;
+                let one = 1u64.checked_shl(a[2] as u32).unwrap_or(0);
+                match a[1] {
+                    1..=3 if a[2] > CAP_LAST || a[3] != 0 || a[4] != 0 => return Err(EINVAL),
+                    4 if a[2..5] != [0; 3] => return Err(EINVAL),
+                    1 => return ok((k.amb & one != 0) as u64),
+                    2 if k.perm & k.inh & one == 0 || k.sec & SEC_NO_AMBIENT_RAISE != 0 => {
+                        return Err(EPERM);
+                    }
+                    2 => k.amb |= one,
+                    3 => k.amb &= !one,
+                    4 => k.amb = 0,
+                    _ => return Err(EINVAL),
                 }
-                2 => k.amb |= one,
-                3 => k.amb &= !one,
-                4 => k.amb = 0,
-                _ => return Err(EINVAL),
             }
+            crate::proctab::creds(p);
             ok(0)
         }
         _ => Err(EINVAL),

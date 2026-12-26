@@ -29,16 +29,8 @@ impl Process {
                 (t.tid, t)
             })
             .collect();
-        // bit N-1 of each: signal N is ignored, has a handler
-        let mut sigs = [0u64; 3];
-        for (n, a) in self.sig.lock().unwrap().actions.iter().enumerate().skip(1) {
-            match a.handler {
-                0 => {}
-                1 => sigs[1] |= 1 << (n - 1),
-                _ => sigs[2] |= 1 << (n - 1),
-            }
-        }
-        sigs[0] = tids.get(&self.pid).map_or(0, |t| t.blocked);
+        let [ignored, caught] = self.sig.lock().unwrap().shown();
+        let blocked = tids.get(&self.pid).map_or(0, |t| t.blocked);
         let c = self.cred.leader();
         let me = crate::proctab::Info {
             pid: self.pid,
@@ -55,7 +47,7 @@ impl Process {
             job: 0, // a stopped process cannot read its own /proc
             state: tids.get(&self.pid).map_or(0, |t| t.state),
             cred: Some(c.clone()),
-            sigs,
+            sigs: [blocked, ignored, caught],
             ..row
         };
         ProcInfo {

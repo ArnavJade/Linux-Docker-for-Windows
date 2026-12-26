@@ -2,7 +2,8 @@
 // WUNTRACED/WCONTINUED and waitid WSTOPPED/WCONTINUED report each event once;
 // SIGCHLD carries CLD_STOPPED/CLD_CONTINUED (none with SA_NOCLDSTOP); SIGTERM sent
 // while stopped waits for SIGCONT; a SIGTSTP handler runs instead of stopping; a
-// read() interrupted by a stop resumes without EINTR. Prints "jobctl OK".
+// read() interrupted by a stop resumes without EINTR; a stopped job that nobody can
+// continue any more is hung up. Prints "jobctl OK".
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
@@ -25,6 +26,10 @@ unsafe extern "C" {
     fn read(fd: i32, b: *mut std::ffi::c_void, n: usize) -> isize;
     fn write(fd: i32, b: *const std::ffi::c_void, n: usize) -> isize;
     fn mmap(a: usize, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u64;
+    fn setsid() -> i32;
+    fn raise(sig: i32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn poll(p: *mut [i32; 2], n: u64, ms: i32) -> i32;
     fn _exit(c: i32) -> !;
 }
 
@@ -226,11 +231,56 @@ fn tstp_handler_and_read_restart() {
     assert_eq!((r, st), (pid, 42 << 8), "read restart + SIGTSTP handler (status {st:#x})");
 }
 
+/// A stopped job that has nobody left to continue it gets SIGHUP and SIGCONT: here the shell ends,
+/// or the job's own first process does.
+fn abandoned() {
+    // whoever still has the pipe lives
+    let ended = |r: i32| {
+        let mut p = [[r, 1]]; // POLLIN
+        let mut b = 0u8;
+        // SAFETY: one pollfd and one byte.
+        unsafe { poll(p.as_mut_ptr(), 1, 5000) == 1 && read(r, (&raw mut b).cast(), 1) == 0 }
+    };
+    for shell_first in [true, false] {
+        let mut fds = [0i32; 2];
+        // SAFETY: valid array of 2.
+        assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+        let shell = spawn(|| {
+            // SAFETY: plain calls.
+            unsafe { setsid() };
+            let job = spawn(|| {
+                // SAFETY: plain calls.
+                unsafe { setpgid(0, 0) };
+                if shell_first {
+                    // SAFETY: plain call.
+                    unsafe { raise(SIGSTOP) };
+                    return 1;
+                }
+                let second = spawn(|| {
+                    // SAFETY: plain call.
+                    unsafe { raise(SIGSTOP) };
+                    1
+                });
+                (wait(second, WUNTRACED) != (second, SIGSTOP << 8 | 0x7f)) as i32
+            });
+            let want = if shell_first { SIGSTOP << 8 | 0x7f } else { 0 };
+            (wait(job, WUNTRACED) != (job, want)) as i32
+        });
+        // SAFETY: closing our end.
+        unsafe { close(fds[1]) };
+        assert_eq!(wait(shell, 0), (shell, 0));
+        assert!(ended(fds[0]), "a stopped job was left behind (shell first: {shell_first})");
+        // SAFETY: closing our end.
+        unsafe { close(fds[0]) };
+    }
+}
+
 fn main() {
     set(SIGCHLD, on_chld as *const () as usize, 4); // SA_SIGINFO
     stop_cont_threads();
     nocldstop();
     set(SIGCHLD, 0, 0);
     tstp_handler_and_read_restart();
+    abandoned();
     println!("jobctl OK");
 }

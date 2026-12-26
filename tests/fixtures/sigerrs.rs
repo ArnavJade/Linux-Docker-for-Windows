@@ -1,7 +1,7 @@
 // Signal edge cases: the core-dump bit of the wait status, SA_RESETHAND keeps the flags,
 // a handler frame that cannot be written turns into SIGSEGV, argument checks of
 // sigaltstack / rt_sigaction / rt_sigprocmask / pidfd_send_signal / rt_sigqueueinfo,
-// the payload and sender uid of a queued signal, trapno, err and cr2 of a fault,
+// the payload and sender uid of a queued signal, trapno, err, cr2 and si_code of a fault,
 // and the address behind a system call. Prints "sigerrs OK".
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
 
@@ -196,6 +196,37 @@ fn fault_words() {
     set(8, 0, 0);
 }
 
+/// Exits with the si_code.
+extern "C" fn on_segv(_: i32, si: *const i32, _: *const u8) {
+    // SAFETY: the kernel's siginfo_t; the process ends here.
+    unsafe {
+        syscall(231, *si.add(2) as i64);
+    }
+}
+
+/// SEGV_MAPERR (1) where nothing is mapped, SEGV_ACCERR (2) where the protection is in the way.
+fn fault_codes() {
+    // SAFETY: two fresh pages of our own, the second one is given back; each child dies of its
+    // one access.
+    unsafe {
+        let p = mmap(0, 8192, 1, 0x22, -1, 0);
+        assert_eq!(syscall(11, p.add(4096), 4096i64), 0);
+        for (at, code) in [(p, 2), (p.add(4096), 1)] {
+            let write = || at.write_volatile(1);
+            let run = || std::mem::transmute::<*mut u8, extern "C" fn()>(at)();
+            for access in [&write as &dyn Fn(), &run] {
+                let st = status_of(|| {
+                    set(11, on_segv as *const () as usize, SA_SIGINFO);
+                    access();
+                    99
+                });
+                assert_eq!(st, code << 8, "{at:p}: {st:#x}");
+            }
+        }
+        assert_eq!(syscall(11, p, 4096i64), 0);
+    }
+}
+
 /// The handler sees where the program goes on behind its system call, in the code of the program
 /// (our patch may cover that place), and from there it goes on.
 fn interrupted_at() {
@@ -307,6 +338,7 @@ fn main() {
     unwritable_stack();
     argument_checks();
     fault_words();
+    fault_codes();
     interrupted_at();
     queued();
     println!("sigerrs OK");

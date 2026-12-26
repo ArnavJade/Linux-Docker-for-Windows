@@ -233,6 +233,7 @@ pub fn mask() -> u64 {
 pub fn set_mask(m: u64) {
     let m = m & !(bit(SIGKILL) | bit(SIGSTOP));
     TSIG.with(|t| t.mask.store(m, Ordering::SeqCst));
+    crate::proctab::blocks(m);
 }
 
 /// This thread's signal state (registered in `Process::gthreads`).
@@ -796,6 +797,7 @@ impl Process {
             let a = s.actions[sig as usize];
             if a.handler > 1 && a.flags & SA_RESETHAND != 0 {
                 s.actions[sig as usize].handler = 0; // flags and mask stay
+                crate::proctab::handles(&s);
             }
             a
         };
@@ -981,10 +983,10 @@ pub fn wants_watch(sig: usize, a: &KSigaction) -> bool {
         && !engine_cpu::a64::active()
 }
 
-/// sigaltstack(ss, old_ss).
-pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
+/// sigaltstack(ss, old_ss), called with the stack pointer at `now`.
+pub fn sigaltstack(p: &Process, ss: u64, old: u64, now: u64) -> R<()> {
     let (sp, size, flags) = ALTSTACK.get();
-    let on = flags != SS_DISABLE && rsp > sp && rsp <= sp + size;
+    let on = flags != SS_DISABLE && now > sp && now <= sp + size;
     if old != 0 {
         let o: [u64; 3] = [
             sp,
@@ -1006,7 +1008,14 @@ pub fn sigaltstack(p: &Process, ss: u64, old: u64, rsp: u64) -> R<()> {
         if fl & SS_DISABLE != 0 {
             ALTSTACK.set((0, 0, SS_DISABLE));
         } else {
-            if n[2] < 2048 {
+            // MINSIGSTKSZ; x86-64 has no other for a larger register state unless it is booted
+            // with strict_sas_size
+            let min = if engine_cpu::a64::active() {
+                5120
+            } else {
+                2048
+            };
+            if n[2] < min {
                 return Err(ENOMEM);
             }
             ALTSTACK.set((n[0], n[2], 0));
@@ -1045,8 +1054,9 @@ pub fn fpe_code(flags: u32) -> i32 {
     }
 }
 
-/// Windows exception code -> (Linux signal, si_code).
-pub fn fault_signal(code: u32, access: u64) -> (u32, i32) {
+/// Windows exception code -> (Linux signal, si_code). Of an access violation the caller knows
+/// whether anything is mapped there.
+pub fn fault_signal(code: u32) -> (u32, i32) {
     match code {
         0xC000_001D => (4, 2),               // ILLEGAL_INSTRUCTION -> ILL_ILLOPN
         0xC000_0096 => (11, SI_KERNEL),      // PRIV_INSTRUCTION: #GP
@@ -1059,8 +1069,7 @@ pub fn fault_signal(code: u32, access: u64) -> (u32, i32) {
         0xC000_0094 | 0xC000_0095 => (8, 1), // INT_DIVIDE_BY_ZERO / OVERFLOW -> SIGFPE
         0x8000_0003 => (5, SI_KERNEL),       // BREAKPOINT -> SIGTRAP
         0x8000_0004 => (5, 2),               // SINGLE_STEP -> TRAP_TRACE
-        0xC000_0005 if access == 8 => (11, 2), // exec fault -> SEGV_ACCERR
-        0xC000_0005 => (11, 1),              // SEGV_MAPERR (approx.)
+        0xC000_0005 => (11, 1),              // SEGV_MAPERR
         0x8000_0002 => (7, 1),               // DATATYPE_MISALIGNMENT -> SIGBUS
         _ => (11, 1),
     }

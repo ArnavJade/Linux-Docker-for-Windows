@@ -1,7 +1,7 @@
-key: e1a0cbc26428d23dc073440f69ccded7bf5fecd124db600dbeb8f30630db0a74
+key: 1028682f0cf95a756844da39d9c72e89e266b19d9f8d888724547f43369c280e
 exit: 0
 kernel: 6.18.44-fc-v5705
-date: 2026-12-25
+date: 2026-12-26
 calls: accept4 adjtimex arch_prctl bind brk capget capset chmod clock_nanosleep clock_settime clone clone3 close connect copy_file_range dup2 epoll_create1 epoll_ctl epoll_wait eventfd2 execve execveat exit exit_group fcntl fgetxattr fork fstat futex get_mempolicy getcwd getdents64 getgid getpid getppid getrandom getresgid getrlimit getsockname gettid gettimeofday getuid ioctl kcmp keyctl kill listen lseek lstat mkdir mknod mmap mprotect msgctl msgget msgrcv msgsnd munmap open openat personality pidfd_getfd pidfd_open pipe pipe2 poll ppoll prctl pread64 preadv process_vm_readv process_vm_writev pselect6 pwrite64 read readlink recvfrom remap_file_pages rt_sigaction rt_sigpending rt_sigprocmask rt_sigqueueinfo rt_sigreturn rt_sigtimedwait sched_getaffinity sched_yield select sendto set_mempolicy set_tid_address setdomainname setfsgid setfsuid setgid sethostname setns setregid setresuid setreuid setsockopt settimeofday setuid setxattr sigaltstack socket stat symlink timer_create timer_delete timer_gettime timer_settime timerfd_create timerfd_settime uname unlink unshare wait4 waitid write writev
 --
 opens
