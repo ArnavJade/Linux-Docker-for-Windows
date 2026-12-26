@@ -238,6 +238,14 @@ impl Overlay {
         if t.1.ro { Err(EROFS) } else { Ok(Some(t)) }
     }
 
+    /// Does `comps` lie on a host mount or volume that is read-only?
+    pub fn read_only(&self, comps: &[Vec<u8>]) -> bool {
+        match self.mount_of(comps) {
+            Some((m, _)) => m.ro,
+            None => self.deepest_vol(comps).is_some_and(|(_, v, _)| v.ro),
+        }
+    }
+
     fn vol_node(&self, n: &Node) -> Option<(usize, &Vol)> {
         let k = (n.layer != HOST).then(|| (n.layer / VOL).checked_sub(1))??;
         Some((k, &self.vols[k]))

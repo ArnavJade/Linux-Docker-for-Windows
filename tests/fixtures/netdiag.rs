@@ -1,7 +1,7 @@
 // What diagnostic programs ask about the network: refused datagrams in the error queue
 // (IP_RECVERR, as tracepath) and at a raw ICMP socket (traceroute), socket inode numbers and
 // counters in /proc/net, /sys/class/net/*/statistics, /proc/zoneinfo, netlink requests of `ip`,
-// and what a socket that is corked sends by itself. Prints "netdiag OK".
+// what a socket that is corked sends by itself, and what access() says of /proc/sys and /sys. Prints "netdiag OK".
 // Run with `winlinux run --host-elf target/fixtures/netdiag alpine:3.20`.
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn poll(p: *mut [i16; 4], n: u64, ms: i32) -> i32;
     fn select(n: i32, r: *mut u64, w: *mut u64, e: *mut u64, t: *mut [i64; 2]) -> i32;
     fn fork() -> i32;
+    fn access(path: *const u8, mode: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn _exit(code: i32) -> !;
     fn __errno_location() -> *mut i32;
@@ -41,6 +42,7 @@ const ENOENT: i32 = 2;
 const EAGAIN: i32 = 11;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
+const EROFS: i32 = 30;
 const EPROTONOSUPPORT: i32 = 93;
 const ESOCKTNOSUPPORT: i32 = 94;
 const ECONNREFUSED: i32 = 111;
@@ -487,8 +489,29 @@ fn corked() {
     }
 }
 
+/// Docker mounts /proc/sys and /sys read-only, and access() tells so: who asks first leaves the
+/// settings alone.
+fn read_only() {
+    let ask = |path: &[u8], mode| {
+        // SAFETY: a path that ends in 0.
+        match unsafe { access(path.as_ptr(), mode) } {
+            0 => 0,
+            _ => errno(),
+        }
+    };
+    for path in [&b"/proc/sys/net/ipv4/ip_local_port_range\0"[..], b"/sys\0", b"/sys/class/net\0"] {
+        let name = String::from_utf8_lossy(path);
+        assert_eq!((ask(path, 4), ask(path, 2), ask(path, 6)), (0, EROFS, EROFS), "{name}");
+    }
+    // the mount does not matter to a device, nor to what lies elsewhere
+    for path in [&b"/dev/null\0"[..], b"/tmp\0", b"/proc/self/comm\0"] {
+        assert_eq!(ask(path, 2), 0, "{}", String::from_utf8_lossy(path));
+    }
+}
+
 fn main() {
     corked();
+    read_only();
     error_queue();
     error_queue_v6();
     raw_icmp();
