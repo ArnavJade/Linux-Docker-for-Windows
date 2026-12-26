@@ -34,7 +34,7 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 
 | # | Problem | State |
 |---|---|---|
-| P13 | Memory: mapping, shadow, sysvipc, unix, overflow, rlimits, gostack, sparse, conform, futex_ops, vdso | research |
+| P13 | Memory: mapping, shadow, sysvipc, unix, overflow, rlimits, gostack, sparse, conform, futex_ops, vdso | card; open: conform's second exec, rlimits |
 | P14 | Signals and processes: arch, signals, sigstress, forksig, jobctl, ptrace, timers, children, sleeps | research |
 | P15 | Network: inet and net (Wine has no SIO_TCP_INFO: measured for inet), netdiag, packet, mqueue; sockets (this kernel has no IPv6) | card |
 
@@ -71,3 +71,14 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
   Risk low. Check: a unit test that sends between the two steps; it settles the cause too.
 - **e:** count the payload in `Link` for FIONREAD; keep one spare pipe instance for senders (with a). Risk low. Check: 3 messages, then FIONREAD; the unit test under load.
 - **Not built:** the limit of 11 waiting datagrams, EPERM for a sender to a socket that is connected to another (no program known). A child that holds a socket it never read serves its name only from its first use: touches fork, goes alone.
+
+### P13: memory fixtures under Wine (nothing found that is the engine's fault; they pass on Windows)
+- **W1** (shadow, sysvipc, unix): Wine keeps a byte for each reserved 4 KiB page, so our 16 TiB of reservations hold 4 GB (measured). Solution: no table for ranges that are all zero (its `virtual.c`, about 60 lines). Risk medium, it is the lookup of VirtualQuery.
+- **W2** (mapping): Wine wants 64 KiB steps from NtMapViewOfSectionEx with MEM_REPLACE_PLACEHOLDER too (measured). Solution: pages, 1 line.
+- **W3** (conform): a fault without a usable stack ends in exit code 0 (measured). Solution: end the process with the exception's code, about 7 lines.
+- **S1** (sysvipc, gostack's hang): after a signal the thread stays in the handler's path (measured); belongs to P14.
+- **vdso**, perhaps **rlimits**: ProcessCycleTime gives 0 in Wine (read). Solution: the CPU clocks at the TSC's rate, about 20 lines. Settled by printing clocks 2 and 3 once.
+- **gostack, overflow:** no private namespaces in Wine, so no sandbox, and `watch_faults` does nothing without it (read; the stub is measured). **sockets:** no IPv6 here (measured). **sparse:** FSCTL_SET_SPARSE does nothing in Wine (read).
+  Solution for all four: a line in `tests/truth/wine.txt`. **conform@profile:** `truth.py engine` gives the program a wrong name (measured); 1 line.
+- **Not known:** conform hangs after a second exec of an ELF without sections. Settled by `strace -f` on the hung child: a raw exit(5) means that its `syscall` was not patched, which would be ours.
+- **Who else:** no product code changes. **Check:** `wine.sh setup` from nothing, then all fixtures once. State: W1 to W3 are written and tried (shadow, unix, mapping pass), not in the repository.
