@@ -21,9 +21,9 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 
 ## 2. State
 
-- `main` holds steps 1 to 4 of the pipeline; its last full run (`a4668cb`, 2026-12-25 18:48 UTC) is green: gate (157 steps), containerd, dockerd, 20 images, LTP **918** of the 967 tests that pass on Linux.
-- The work branch `claude/gracious-cray-cde6gv` has F170, F173 to F183 and F185 (batch 1), not merged yet. Full run 51846261159 (`c779441`, 2026-12-25 20:51 UTC): LTP 919, containerd, dockerd, 20 images
-  and all of the gate but `unit-tests`, a fault of that test, not of the engine; green since `c829b60` with the same engine (run 51848816310). To do: merge into `main` with `[skip ci]` once the user agrees. Next full run: from 2026-12-26 20:51 UTC.
+- `main` holds steps 1 to 4 of the pipeline and batch 1 of step 6 (F170, F173 to F183, F185). Its full run is 51846261159 (`c779441`, 2026-12-25 20:51 UTC): LTP **919** of the 967 tests that pass on Linux, containerd,
+  dockerd, 20 images and the gate; only `unit-tests` was red, a fault of that test (F186), and is green since `c829b60` with the same engine (run 51848816310). The user agreed to the merge on that ground.
+  The next full run is due from 2026-12-26 20:51 UTC.
 - Images: count them in `tests/status.tsv`. gVisor: 11,090 cases passed at `6de103a`, 859 failed; not run since. A pass from before `34d314a` (memory layout, D172) says little about the present engine.
 - Branches: work happens on one `claude/...` branch and goes into `main`. `s12`, `s14`, `wip/*` and the older `claude/*` branches hold nothing that `main` lacks.
 
@@ -116,4 +116,4 @@ A test that changes between two runs of the same code is a finding, not noise (F
 
 ## 9. Next steps
 
-`docs/PIPELINE.md` §5, the step marked **next**. First the merge of §2; then batch 2: run the 35 images that failed at `7b0abb8`, and pick its causes from what still fails, F184 and F169.
+`docs/PIPELINE.md` §5, the step marked **next**. Batch 2 of step 6: run the 35 images that failed at `7b0abb8`, and pick its causes from what still fails, F184 and F169.
