@@ -18,8 +18,12 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 
 | # | Problem | Seen in | State |
 |---|---|---|---|
-| P6 | SA_RESTART restarts a call that has SO_RCVTIMEO with a fresh limit; Linux gives EINTR | by reading | research |
-| P7 | A descriptor in a unix datagram that nobody read stays open for a moment after the receiver's close | `unix_peers`, 1 of 2 runs | research |
+| P6 | SA_RESTART restarts a call that has SO_RCVTIMEO with a fresh limit; Linux gives EINTR | by reading | card, Linux's side not recorded yet |
+| P7a | A descriptor in a unix datagram that nobody read stays open after the receiver's close, until the sender ends | `unix_peers`; probe 14 of 200 | card |
+| P7b | Datagrams of two senders change places | `unix_peers`; probe 18 of 200 | card |
+| P7c | epoll misses the edge of a datagram on top of unread data | `unix_peers`, 1 of 14 runs under load | card, cause not measured |
+| P7d | A forked child in read() on a bound datagram socket is not ended by a signal (`bb20cbf` claims it) | probe, 4 of 4 | research |
+| P7e | FIONREAD counts 28 bytes too many for each further message; a non-blocking sendto() gives EAGAIN if the receiver gets no CPU for 20 ms | by reading; once in a unit test | card |
 | P8 | A wait whose timer is signalled too early spins until its deadline and sleeps through wake-ups | `epoll` under Wine, 5 of 6 runs | research |
 | P9 | F187: a child that got a signal at its start shows as R while it sleeps | by reading | research |
 | P10 | seccomp filters hold for all threads; no TRACE, no USER_NOTIF; ptrace tracers per process | gVisor 7 + 25, LTP ptrace08 to 10 | research |
@@ -52,3 +56,18 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 - **On Windows:** all six pass in the gate of `f82f431`, so the engine is not at fault as far as is known.
 - **Solution:** take the `nsiproxy` change into `scripts/dev/wine-fs.patch`; list the others in `tests/truth/wine.txt` with these reasons. No change of the engine.
 - **Risk:** none for the product. **Check:** `ip a` in Alpine under Wine shows `eth0`. **Verdict:** build with P13 and P14, whose changes touch the same patch file.
+
+### P6: SA_RESTART with SO_RCVTIMEO or SO_SNDTIMEO
+- **Cause** (read): `set_restart` (`signal/mod.rs`) knows only the number of the call; Linux does not restart where a limit is set (signal(7)). Who: read, recv, accept, send on unix and inet sockets, in programs with periodic signals.
+- **Solution:** a mark per thread "this wait had a socket's limit", cleared in `begin_call`, set by `Unix::deadline` (`net/unix.rs`) and `Sock::block` (`net/mod.rs`), read in `set_restart`. Not for every deadline: a tty read with VTIME must restart.
+- **Risk:** low to medium. **Check:** a fixture with a repeating SA_RESTART timer on recv, send, accept (unix, inet), connect and a tty read, recorded on Linux first.
+
+### P7: datagrams to a named unix socket (all `net/unix.rs`, one worker; seen under Wine, in our own code)
+- **a, cause** (read, fits 14 of 200; a plain pipe 0 of 200): `Pump::start` loops `while !stop`; if close() comes before the thread runs first, the first pipe instance goes with the message in it and `discard` never sees it. **Solution:** take that instance before
+  the loop may stop. Risk low. Check: bind, send a file, close at once, 200 times.
+- **b, cause** (read, fits 18 of 200): each sender has its own pipe and reader thread, and whichever runs first queues first. **Solution:** a send time in the header; the receiver empties all senders' pipes under the queue's lock and sorts. Risk medium: every datagram
+  goes through it. Check: two senders in turn, 200 times. Matters to log and notify sockets.
+- **c, cause** (read, not measured): `Epoll::collect` (`fs/events.rs`) reads the edge counter, then registers; what comes in between is told to nobody. Pipes and eventfds look again (`arm_writes`), unix sockets do not. **Solution:** the same look, about 2 lines.
+  Risk low. Check: a unit test that sends between the two steps; it settles the cause too.
+- **e:** count the payload in `Link` for FIONREAD; keep one spare pipe instance for senders (with a). Risk low. Check: 3 messages, then FIONREAD; the unit test under load.
+- **Not built:** the limit of 11 waiting datagrams, EPERM for a sender to a socket that is connected to another (no program known). A child that holds a socket it never read serves its name only from its first use: touches fork, goes alone.
