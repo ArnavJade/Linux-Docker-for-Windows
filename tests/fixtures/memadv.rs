@@ -1,6 +1,7 @@
 // Memory-syscall semantics fixture: madvise (DONTNEED zeroes anon pages without
 // needing PROT_WRITE, re-reads private file pages, keeps shared contents, EINVAL /
-// ENOMEM), mprotect(PROT_EXEC) on data, mincore, mlock*, msync.
+// ENOMEM), mprotect(PROT_EXEC) on data, mincore, mlock*, msync, and what /proc says of the
+// memory (smaps, smaps_rollup, for this process and another).
 // Prints "memadv OK" (exit 0).
 use std::ffi::c_char;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -32,6 +33,13 @@ unsafe extern "C" {
     fn access(path: *const c_char, mode: i32) -> i32;
     fn msync(addr: *mut u8, len: usize, flags: i32) -> i32;
     fn syscall(nr: i64, ...) -> i64;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    fn pipe(fds: *mut i32) -> i32;
+    fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
+    fn write(fd: i32, buf: *const u8, n: usize) -> isize;
+    fn getpid() -> i32;
+    fn _exit(code: i32) -> !;
     fn __errno_location() -> *mut i32;
 }
 
@@ -265,11 +273,123 @@ fn brk_growth() {
     }
 }
 
+/// The names of a part of smaps and their numbers in kB.
+fn kib(part: &str) -> Vec<(&str, u64)> {
+    part.lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let name = w.next()?.strip_suffix(':')?;
+            // ProtectionKey is only there on processors that have keys
+            (name != "ProtectionKey").then(|| (name, w.next().and_then(|n| n.parse().ok()).unwrap_or(0)))
+        })
+        .collect()
+}
+
+const SMAPS: &str = "Size KernelPageSize MMUPageSize Rss Pss Pss_Dirty Shared_Clean Shared_Dirty Private_Clean \
+    Private_Dirty Referenced Anonymous KSM LazyFree AnonHugePages ShmemPmdMapped FilePmdMapped Shared_Hugetlb \
+    Private_Hugetlb Swap SwapPss Locked THPeligible VmFlags";
+const ROLLUP: &str = "Rss Pss Pss_Dirty Pss_Anon Pss_File Pss_Shmem Shared_Clean Shared_Dirty Private_Clean \
+    Private_Dirty Referenced Anonymous KSM LazyFree AnonHugePages ShmemPmdMapped FilePmdMapped Shared_Hugetlb \
+    Private_Hugetlb Swap SwapPss Locked";
+
+/// smaps and smaps_rollup of a process: Linux's lines, and sums that fit. Its rollup.
+fn memory_of(who: &str) -> std::collections::HashMap<String, u64> {
+    let text = |f: &str| std::fs::read_to_string(format!("/proc/{who}/{f}")).unwrap();
+    let smaps = text("smaps");
+    let mut parts = 0;
+    // each mapping: its line, as in maps, and then the numbers
+    for part in smaps.split_inclusive("VmFlags:") {
+        let names: Vec<&str> = kib(part).iter().map(|n| n.0).filter(|&n| n != "VmFlags").collect();
+        if !names.is_empty() {
+            assert_eq!(names.join(" ") + " VmFlags", SMAPS, "{who}");
+            parts += 1;
+        }
+    }
+    assert!(parts > 3 && smaps.contains("[stack]"), "{who}: {parts}");
+
+    let rollup = text("smaps_rollup");
+    let (head, rest) = rollup.split_once('\n').unwrap();
+    assert!(head.contains(" ---p 00000000 00:00 0 ") && head.ends_with(" [rollup]"), "{head}");
+    let lines = kib(rest);
+    assert_eq!(lines.iter().map(|n| n.0).collect::<Vec<_>>().join(" "), ROLLUP, "{who}");
+    let n: std::collections::HashMap<String, u64> = lines.iter().map(|&(k, v)| (k.into(), v)).collect();
+    let of = |names: &[&str]| names.iter().map(|k| n[*k]).sum::<u64>();
+    assert_eq!(of(&["Rss"]), of(&["Shared_Clean", "Shared_Dirty", "Private_Clean", "Private_Dirty"]), "{rollup}");
+    assert!(n["Pss"] > 0 && n["Pss"] <= n["Rss"], "{rollup}");
+    assert!(of(&["Pss_Anon", "Pss_File", "Pss_Shmem"]).abs_diff(n["Pss"]) <= 3, "{rollup}");
+    n
+}
+
+/// What ps, redis and monitoring agents read of a process; every process shows the network
+/// of the container; filebeat asks /proc/sys for the machine.
+fn proc_files() {
+    let before = memory_of("self");
+    let dirt = map(4 << 20, PROT_RW, MAP_PRIVATE | MAP_ANON, -1);
+    fill(dirt, 4 << 20, 1);
+    let after = memory_of("self");
+    for k in ["Rss", "Private_Dirty", "Anonymous"] {
+        assert!(after[k] >= before[k] + 3900, "{k}: {} then {}", before[k], after[k]);
+    }
+    // SAFETY: the mapping above, not used afterwards.
+    assert_eq!(unsafe { munmap(dirt, 4 << 20) }, 0);
+
+    let (mut go, mut status, me) = ([0; 2], 0, unsafe { getpid() });
+    // SAFETY: room for two descriptors; the children only use what is theirs and leave.
+    unsafe {
+        assert_eq!(pipe(go.as_mut_ptr()), 0);
+        let child = fork();
+        if child == 0 {
+            let mut b = 0;
+            read(go[0], &mut b, 1);
+            _exit(0);
+        }
+        memory_of(&child.to_string());
+        let listed: Vec<String> = std::fs::read_dir(format!("/proc/{child}"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        for f in ["smaps", "smaps_rollup", "net"] {
+            assert!(listed.iter().any(|l| l == f), "{f}: {listed:?}");
+        }
+        let net = |who: &str, f: &str| std::fs::read_to_string(format!("/proc/{who}/net/{f}")).unwrap();
+        for f in ["dev", "tcp", "unix", "snmp"] {
+            let theirs = net(&child.to_string(), f);
+            assert_eq!(theirs.lines().next(), net("self", f).lines().next(), "{f}");
+        }
+        assert!(net(&child.to_string(), "dev").contains(" lo:"));
+        // another user sees the network, not the memory
+        let stranger = fork();
+        if stranger == 0 {
+            // setresuid to an unprivileged id
+            let ok = syscall(117, 1000i64, 1000i64, 1000i64) == 0
+                && std::fs::read(format!("/proc/{me}/net/dev")).is_ok()
+                && ["smaps", "smaps_rollup"].iter().all(|f| {
+                    let r = std::fs::read(format!("/proc/{me}/{f}"));
+                    r.err().and_then(|e| e.raw_os_error()) == Some(13)
+                });
+            _exit(!ok as i32);
+        }
+        assert_eq!((waitpid(stranger, &mut status, 0), status), (stranger, 0), "another user");
+        assert_eq!(write(go[1], &1, 1), 1);
+        assert_eq!((waitpid(child, &mut status, 0), status), (child, 0));
+        close(go[0]);
+        close(go[1]);
+    }
+
+    // struct utsname: the fifth of six names of 65 bytes
+    let mut name = [0u8; 390];
+    // SAFETY: uname fills it.
+    assert_eq!(unsafe { syscall(63, name.as_mut_ptr()) }, 0);
+    let machine = name[260..].split(|&b| b == 0).next().unwrap();
+    assert_eq!(std::fs::read("/proc/sys/kernel/arch").unwrap(), [machine, b"\n"].concat());
+}
+
 fn main() {
     brk_growth();
     madvise_checks();
     mprotect_checks();
     mincore_mlock_msync_checks();
+    proc_files();
     unmap_race_checks();
     println!("memadv OK");
 }
