@@ -9,6 +9,7 @@
 /proc/sys/fs/aio-max-nr
 /proc/sys/fs/aio-nr
 /proc/sys/fs/file-nr
+/proc/sys/fs/pipe-max-size
 /proc/sys/kernel/cap_last_cap
 /proc/sys/kernel/hostname
 /proc/sys/kernel/ngroups_max
@@ -28,6 +29,7 @@
 /proc/sys/vm/max_map_count
 /proc/sys/vm/min_free_kbytes
 /proc/sys/vm/mmap_min_addr
+/proc/sys/vm/nr_hugepages
 /proc/sys/vm/overcommit_memory
 /proc/sys/vm/zone_reclaim_mode
 /proc/timer_list
@@ -43,6 +45,7 @@
 /sys/devices/system/cpu/cpu0/topology
 /sys/devices/system/cpu/cpu0/topology/core_cpus
 /sys/devices/system/cpu/cpu0/topology/core_id
+/sys/devices/system/cpu/cpu0/topology/die_id
 /sys/devices/system/cpu/cpu0/topology/package_cpus
 /sys/devices/system/cpu/cpu0/topology/physical_package_id
 /sys/devices/system/cpu/isolated
@@ -52,6 +55,7 @@
 /sys/devices/system/cpu/present
 /sys/devices/system/node
 /sys/devices/system/node/node0
+/sys/devices/system/node/node0/cpulist
 /sys/devices/system/node/node0/cpumap
 /sys/devices/system/node/node0/hugepages
 /sys/devices/system/node/node0/hugepages/hugepages-2048kB/nr_hugepages
@@ -69,11 +73,13 @@
 -/proc/bus/pci/devices
 -/proc/fs
 -/proc/irq
+-/proc/sys/kernel/arch
 -/sys/devices/system/cpu/cpu0/cache/index0/coherency_line_size
 -/sys/devices/system/cpu/cpu0/cache/index0/id
 -/sys/devices/system/cpu/cpu0/cache/index0/level
 -/sys/devices/system/cpu/cpu0/cache/index0/number_of_sets
 -/sys/devices/system/cpu/cpu0/cache/index0/physical_line_partition
+-/sys/devices/system/cpu/cpu0/cache/index0/shared_cpu_list
 -/sys/devices/system/cpu/cpu0/cache/index0/shared_cpu_map
 -/sys/devices/system/cpu/cpu0/cache/index0/size
 -/sys/devices/system/cpu/cpu0/cache/index0/type
@@ -87,6 +93,7 @@
 -/sys/devices/system/cpu/cpu0/cache/index2/level
 -/sys/devices/system/cpu/cpu0/cache/index2/number_of_sets
 -/sys/devices/system/cpu/cpu0/cache/index2/physical_line_partition
+-/sys/devices/system/cpu/cpu0/cache/index2/shared_cpu_list
 -/sys/devices/system/cpu/cpu0/cache/index2/shared_cpu_map
 -/sys/devices/system/cpu/cpu0/cache/index2/size
 -/sys/devices/system/cpu/cpu0/cache/index2/type
@@ -95,6 +102,7 @@
 -/sys/devices/system/cpu/cpu0/cache/index3/level
 -/sys/devices/system/cpu/cpu0/cache/index3/number_of_sets
 -/sys/devices/system/cpu/cpu0/cache/index3/physical_line_partition
+-/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_list
 -/sys/devices/system/cpu/cpu0/cache/index3/shared_cpu_map
 -/sys/devices/system/cpu/cpu0/cache/index3/size
 -/sys/devices/system/cpu/cpu0/cache/index3/type
@@ -103,3 +111,4 @@
 -/sys/devices/system/cpu/cpu0/topology/die_cpus
 -/sys/devices/system/node/node0/cpu0
 -/sys/firmware
+-/sys/kernel/mm/mempolicy/weighted_interleave
