@@ -17,9 +17,10 @@
 // HANDLEs are opaque kernel values typed as pointers; they are never dereferenced.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 use crate::pipe::{self, Handle};
+use crate::rest::{Kept, Rest};
 use crate::sockopt::NOWAIT;
 use crate::vfs::{FileKind, OpenFile, Target};
-use crate::waiter::{WaitSet, Waiters};
+use crate::waiter::{LOOK, WaitSet, Waiters};
 use crate::{Process, R};
 use engine_abi::errno::*;
 use engine_abi::flags::*;
@@ -450,6 +451,8 @@ pub struct Unix {
     st: Mutex<St>,
     /// Serializes readers and holds a partly read (stream) or peeked message.
     rx: Mutex<Rx>,
+    /// Holds that message instead once the connection was handed on (fork, SCM_RIGHTS).
+    rest: OnceLock<Rest>,
     passcred: AtomicBool,
     /// SO_RCVTIMEO and SO_SNDTIMEO in microseconds; 0 = none, or `sockopt::NOWAIT`.
     timeo: [AtomicU64; 2],
@@ -475,6 +478,7 @@ impl Drop for Unix {
         {
             let unread = rx.pending.is_some()
                 || rx.raw.is_some()
+                || self.rest.get().is_some_and(|r| !r.is_empty())
                 || pipe::available(h.0).is_some_and(|n| n > 0) && !control_first(h.0);
             if unread {
                 l.end(false).fetch_or(UNREAD, Ordering::SeqCst);
@@ -1013,6 +1017,7 @@ impl Unix {
             passcred: AtomicBool::new(false),
             timeo: Default::default(),
             me: Mutex::new(me),
+            rest: OnceLock::new(),
         }
     }
 
@@ -1583,36 +1588,179 @@ impl Unix {
     /// recv: fills `buf`; returns (bytes, full message length, fds, sender addr, cred).
     pub fn recv(&self, p: Option<&Process>, buf: &mut [u8], flags: u32, nonblock: bool) -> R<Recv> {
         let nonblock = nonblock || flags & MSG_DONTWAIT != 0 || self.nowait(0);
+        let by = self.deadline(0).filter(|_| !nonblock);
         let mut rx = self.rx.lock().unwrap();
         let mut out = Recv::default();
-        let waitall = flags & MSG_WAITALL != 0 && !nonblock;
-        let by = self.deadline(0).filter(|_| !nonblock);
+        if let Some(rest) = self.rest.get() {
+            self.recv_shared(rest, p, &mut rx, buf, flags, nonblock, by, &mut out)?;
+        } else {
+            // shortcut: who waits here since before another thread forked sees only the pipe. It
+            // is first in line there; the child can get the message behind it before our rest is
+            // in its place
+            let r = self.gather(p, &mut rx, buf, flags, nonblock, by, &mut out);
+            drop(rx);
+            self.share_rest();
+            r?;
+        }
+        if self.ty == STREAM {
+            out.full = out.n; // a stream has no message that could be truncated
+        }
+        Ok(out)
+    }
+
+    /// `recv` of a connection that was handed on: takes what is there under the lock of `rest`,
+    /// and waits without it.
+    #[allow(clippy::too_many_arguments)]
+    fn recv_shared(
+        &self,
+        rest: &Rest,
+        p: Option<&Process>,
+        rx: &mut Rx,
+        buf: &mut [u8],
+        flags: u32,
+        nonblock: bool,
+        by: Option<Instant>,
+        out: &mut Recv,
+    ) -> R<()> {
         loop {
-            if let Some(by) = by
+            let r = rest.locked(|k| {
+                if self.take_rest(k, rx, buf, flags, out) {
+                    return Ok(false);
+                }
+                let r = self.gather(p, rx, buf, flags, true, None, out);
+                self.put_rest(k, rx);
+                r
+            });
+            match r {
+                Ok(true) if flags & MSG_WAITALL != 0 && !nonblock => {}
+                Ok(_) => return Ok(()),
+                Err(_) if out.n > 0 => return Ok(()),
+                // a datagram socket after our own shutdown
+                Err(EAGAIN) if !nonblock && self.over().0 => return Ok(()),
+                Err(EAGAIN) if !nonblock => {}
+                Err(e) => return Err(e),
+            }
+            match self.wait_input(p, rx, by, Some(rest)) {
+                Err(_) if out.n > 0 => return Ok(()),
+                r => r?,
+            }
+        }
+    }
+
+    /// Reads from what a holder of the socket left of a message; true: that is all for now.
+    fn take_rest(
+        &self,
+        k: &mut Kept,
+        rx: &mut Rx,
+        buf: &mut [u8],
+        flags: u32,
+        out: &mut Recv,
+    ) -> bool {
+        // a message that only we have came first
+        if k.is_empty() || rx.pending.is_some() {
+            return false;
+        }
+        let ((cred, flagged), left) = (k.cred(), k.left());
+        if self.ty != STREAM {
+            let mut data = vec![0; left];
+            k.copy(&mut data);
+            k.skip(left);
+            rx.pending = Some(Msg {
+                data,
+                off: 0,
+                fds: Vec::new(),
+                from: k.from(),
+                cred,
+                flagged,
+            });
+            return false;
+        }
+        if out.n > 0 && self.passcred() && cred != out.cred {
+            return true;
+        }
+        let n = left.min(buf.len() - out.n);
+        k.copy(&mut buf[out.n..out.n + n]);
+        out.n += n;
+        (out.from, out.cred) = (k.from(), cred);
+        if flags & MSG_PEEK != 0 {
+            return true;
+        }
+        k.skip(n);
+        out.n == buf.len()
+    }
+
+    /// Puts what we have left of a message where the other holders find it.
+    /// shortcut: one with descriptors that was looked at (MSG_PEEK) stays with us.
+    fn put_rest(&self, k: &mut Kept, rx: &mut Rx) {
+        if let Some(m) = rx.pending.take_if(|m| m.fds.is_empty())
+            && !k.put(&m.data[m.off..], &m.from, (m.cred, m.flagged))
+        {
+            rx.pending = Some(m);
+        }
+    }
+
+    /// Once there is a place for it. A reader has the lock of `rx`: it does this when it is done.
+    fn share_rest(&self) {
+        if let Some(rest) = self.rest.get()
+            && let Ok(mut rx) = self.rx.try_lock()
+            && rx.pending.is_some()
+        {
+            rest.locked(|k| self.put_rest(k, &mut rx));
+        }
+    }
+
+    /// Another process or description is about to get this connection too: from now on what is
+    /// left of a message is everybody's.
+    fn hand_on(&self) -> [u64; 2] {
+        if self.rest.get().is_none()
+            && self.st.lock().unwrap().conn.is_some()
+            && let Some(r) = Rest::new()
+        {
+            let _ = self.rest.set(r);
+        }
+        self.share_rest();
+        self.rest.get().map_or([0; 2], Rest::handles)
+    }
+
+    /// Fills `buf` from `out.n` on; true: it would go on if there was more.
+    #[allow(clippy::too_many_arguments)]
+    fn gather(
+        &self,
+        p: Option<&Process>,
+        rx: &mut Rx,
+        buf: &mut [u8],
+        flags: u32,
+        nonblock: bool,
+        by: Option<Instant>,
+        out: &mut Recv,
+    ) -> R<bool> {
+        let waitall = flags & MSG_WAITALL != 0 && !nonblock;
+        loop {
+            if by.is_some()
                 && (out.n == 0 || waitall)
-                && let Err(e) = self.wait_input(p, &mut rx, by)
+                && let Err(e) = self.wait_input(p, rx, by, None)
             {
-                return if out.n > 0 { Ok(out) } else { Err(e) };
+                return if out.n > 0 { Ok(false) } else { Err(e) };
             }
             if rx.eof {
                 return if self.reset(true) {
                     Err(ECONNRESET)
                 } else {
-                    Ok(out)
+                    Ok(false)
                 };
             }
             let mut m = match rx.pending.take() {
                 Some(m) => m,
                 // after the first bytes only WAITALL waits for more
-                None => match self.next(p, &mut rx, nonblock || (out.n > 0 && !waitall)) {
+                None => match self.next(p, rx, nonblock || (out.n > 0 && !waitall)) {
                     Ok(Some(m)) => m,
                     Ok(None) => {
                         if self.ty == STREAM {
                             rx.eof = true;
                         }
-                        return Ok(out);
+                        return Ok(false);
                     }
-                    Err(EAGAIN | EINTR) if out.n > 0 => return Ok(out),
+                    Err(EAGAIN | EINTR) if out.n > 0 => return Ok(true),
                     Err(e) => return Err(e),
                 },
             };
@@ -1634,7 +1782,7 @@ impl Unix {
                 if self.ty == STREAM {
                     out.full = out.n;
                 }
-                return Ok(out);
+                return Ok(false);
             }
             out.fds.append(&mut m.fds);
             out.n += n;
@@ -1647,14 +1795,18 @@ impl Unix {
                 break;
             }
         }
-        if self.ty == STREAM {
-            out.full = out.n; // a stream has no message that could be truncated
-        }
-        Ok(out)
+        Ok(false)
     }
 
-    /// Waits until there is something to read or `by` (SO_RCVTIMEO) has passed: EAGAIN.
-    fn wait_input(&self, p: Option<&Process>, rx: &mut Rx, by: Instant) -> R<()> {
+    /// Waits until there is something to read, also in `rest`, or `by` (SO_RCVTIMEO) has passed:
+    /// EAGAIN.
+    fn wait_input(
+        &self,
+        p: Option<&Process>,
+        rx: &mut Rx,
+        by: Option<Instant>,
+        rest: Option<&Rest>,
+    ) -> R<()> {
         loop {
             if rx.pending.is_some() || rx.raw.is_some() || rx.eof || self.over().0 {
                 return Ok(());
@@ -1677,13 +1829,23 @@ impl Unix {
                     _ => return Ok(()),
                 }
             }
-            if p.is_some_and(|p| p.signal_pending()) {
+            // after the look into the pipe: whoever took a message from there has the lock until
+            // its rest is in place
+            if let Some(rest) = rest {
+                if !rest.is_empty() {
+                    return Ok(());
+                }
+                set.within(LOOK); // nothing announces a rest that is left from now on
+            }
+            if p.is_some_and(|p| p.signal_pending())
+                || rest.is_some() && crate::signal::interrupted()
+            {
                 return Err(EINTR);
             }
-            if Instant::now() >= by {
+            if by.is_some_and(|t| Instant::now() >= t) {
                 return Err(EAGAIN);
             }
-            set.wait(Some(by));
+            set.wait(by);
         }
     }
 
@@ -1733,6 +1895,13 @@ impl Unix {
     /// (the lock of `rx`) may do that. Another process with this socket can still be faster:
     /// then we get the message behind the hello, and keep it for `next`.
     fn drain_hello(&self, rx: &mut Rx, h: HANDLE) {
+        match self.rest.get() {
+            Some(rest) => rest.locked(|_| self.drain(rx, h)),
+            None => self.drain(rx, h),
+        }
+    }
+
+    fn drain(&self, rx: &mut Rx, h: HANDLE) {
         while rx.raw.is_none() && control_first(h) {
             match read_msg(h, true) {
                 Ok(Some(m)) if m.len() >= HDR && u32_at(&m, 0) == KIND_HELLO => {
@@ -1778,6 +1947,11 @@ impl Unix {
                 // the event wakes one of those who wait
                 set.within(Duration::from_millis(10));
             }
+        }
+        if let Some(rest) = self.rest.get() {
+            // see `wait_input`
+            let now = input && !rest.is_empty();
+            set.within(if now { Duration::ZERO } else { LOOK });
         }
         if let Some(h) = conn {
             // unread data would end a wait for the hangup alone at once, every time
@@ -1847,6 +2021,10 @@ impl Unix {
         } else if self.ty != DGRAM {
             r |= 0x10; // never connected
         }
+        // after the look into the pipe, see `wait_input`
+        if events & 1 & !r != 0 && self.rest.get().is_some_and(|rest| !rest.is_empty()) {
+            r |= 1;
+        }
         if rcv {
             r |= events & (1 | 0x2000);
         }
@@ -1874,6 +2052,9 @@ impl Unix {
             && let Some(m) = &rx.pending
         {
             return (m.data.len() - m.off) as u64;
+        }
+        if let Some(n @ 1..) = self.rest.get().map(|r| r.locked(|k| k.left())) {
+            return n as u64;
         }
         let conn = self.st.lock().unwrap().conn.clone();
         conn.and_then(|h| pipe::available(h.0))
@@ -2062,16 +2243,24 @@ impl Unix {
         {
             m.cred = NO_CRED;
         }
+        if let Some(rest) = self.rest.get() {
+            rest.locked(|k| {
+                if !k.cred().1 {
+                    k.set_cred(NO_CRED);
+                }
+            });
+        }
     }
 
     pub fn passcred(&self) -> bool {
         self.passcred.load(Ordering::Relaxed)
     }
 
-    /// For fork / SCM_RIGHTS (see `fork::encode_file`). Pending received data and
-    /// the pump are per process and do not travel.
+    /// For fork / SCM_RIGHTS (see `fork::encode_file`). The pump is per process and does not
+    /// travel.
     pub fn to_bytes(&self, put_h: &dyn Fn(u64) -> u64) -> Vec<u8> {
         self.ino(); // the copy must have the same
+        let rest = self.hand_on();
         let st = self.st.lock().unwrap();
         let mut o = Vec::new();
         let mut put = |b: &[u8]| {
@@ -2112,6 +2301,9 @@ impl Unix {
         // keeps the queue, and so the word that somebody listens, until the other one serves it
         let queue = st.pump.as_ref().and_then(|p| p.conns.as_ref());
         put(&queue.map_or(0, |q| put_h(q._map.raw())).to_le_bytes());
+        for h in rest {
+            put(&if h != 0 { put_h(h) } else { 0 }.to_le_bytes());
+        }
         o
     }
 
@@ -2137,11 +2329,21 @@ impl Unix {
             mut opts,
             token,
             queue,
+            section,
+            mutex,
         ] = parts[..]
         else {
             return None;
         };
         let u = Unix::new(u32::from_le_bytes(ty.try_into().ok()?), cred_of(p));
+        let [section, mutex] =
+            [section, mutex].map(|b| match b.try_into().map(u64::from_le_bytes) {
+                Ok(h @ 1..) => get_h(h) as HANDLE,
+                _ => std::ptr::null_mut(),
+            });
+        if let Some(r) = Rest::attach(section, mutex) {
+            let _ = u.rest.set(r);
+        }
         {
             let mut st = u.st.lock().unwrap();
             st.local = local.to_vec();
@@ -2415,4 +2617,160 @@ pub fn socket(p: &Process, ty: u32) -> R<Arc<OpenFile>> {
     };
     let u = Unix::new(base, cred_of(p));
     Ok(OpenFile::new(FileKind::Unix(u), O_RDWR | (ty & O_NONBLOCK)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dup(h: u64) -> HANDLE {
+        let mut out = std::ptr::null_mut();
+        // SAFETY: duplicates our own handle into ourselves.
+        unsafe {
+            let me = GetCurrentProcess();
+            DuplicateHandle(me, h as HANDLE, me, &mut out, 0, 0, DUPLICATE_SAME_ACCESS)
+        };
+        out
+    }
+
+    /// The same connection as a fork child has it.
+    fn copy(u: &Unix) -> Unix {
+        let [section, mutex] = u.hand_on().map(dup);
+        let h = u.st.lock().unwrap().conn.as_ref().unwrap().raw();
+        let c = Unix::connected(u.ty, Handle(dup(h)), [1; 3]);
+        let _ = c.rest.set(Rest::attach(section, mutex).unwrap());
+        c
+    }
+
+    fn get(u: &Unix, room: usize, flags: u32) -> R<String> {
+        let mut b = vec![0; room];
+        let n = u.recv(None, &mut b, flags | MSG_DONTWAIT, false)?.n;
+        Ok(String::from_utf8_lossy(&b[..n]).into_owned())
+    }
+
+    fn say(u: &Unix, s: &str) {
+        u.send(None, s.as_bytes(), &[], None, true).unwrap();
+    }
+
+    fn is(s: &str) -> R<String> {
+        Ok(s.to_string())
+    }
+
+    #[test]
+    fn a_rest_is_read_once_by_whoever_holds_the_socket() {
+        let (a, b) = Unix::pair(STREAM, [1; 3]).unwrap();
+        say(&a, "one two three");
+        assert_eq!(get(&b, 4, 0), is("one "));
+        assert!(b.rest.get().is_none(), "not handed on yet");
+        let c = copy(&b);
+        // it left the process that had it
+        assert!(b.rx.lock().unwrap().pending.is_none());
+        assert_eq!((b.available(), c.available()), (9, 9));
+        assert_eq!((b.poll(1), c.poll(1)), (1, 1));
+        assert_eq!(get(&c, 2, MSG_PEEK), is("tw"));
+        assert_eq!(get(&c, 4, 0), is("two "));
+        assert_eq!(get(&b, 2, 0), is("th"));
+        say(&a, " four");
+        // up to the end of what is there, over the end of a message
+        assert_eq!(get(&c, 5, 0), is("ree f"));
+        assert_eq!(get(&b, 9, 0), is("our"));
+        assert_eq!((b.poll(1), c.poll(1)), (0, 0));
+        assert_eq!((get(&b, 9, 0), get(&c, 9, 0)), (Err(EAGAIN), Err(EAGAIN)));
+        // once more to another one, while the first has a rest again; longer than a page
+        let long = "x".repeat(100_000);
+        say(&a, &long);
+        assert_eq!(get(&c, 1, 0), is("x"));
+        let d = copy(&c);
+        drop(c);
+        assert_eq!(get(&d, 99_998, 0).unwrap().len(), 99_998);
+        drop(d);
+        assert_eq!(get(&b, 9, 0), is("x"));
+    }
+
+    #[test]
+    fn a_peeked_message_is_there_for_the_others() {
+        for ty in [STREAM, SEQPACKET, DGRAM] {
+            let (a, b) = Unix::pair(ty, [1; 3]).unwrap();
+            say(&a, "first");
+            say(&a, "second");
+            assert_eq!(get(&b, 3, MSG_PEEK), is("fir"));
+            let c = copy(&b);
+            assert_eq!(get(&c, 3, MSG_PEEK), is("fir"));
+            assert_eq!(get(&b, 5, MSG_PEEK), is("first"));
+            assert_eq!(get(&b, 5, 0), is("first"), "type {ty}");
+            assert_eq!(get(&c, 9, 0), is("second"), "type {ty}");
+            assert_eq!(get(&b, 9, 0), Err(EAGAIN));
+        }
+        // an empty datagram is one too; what does not fit is lost with its message
+        let (a, b) = Unix::pair(DGRAM, [1; 3]).unwrap();
+        for s in ["", "cut off", "end"] {
+            say(&a, s);
+        }
+        let c = copy(&b);
+        assert_eq!(get(&b, 9, MSG_PEEK), is(""));
+        assert_eq!((c.poll(1), get(&c, 9, 0)), (1, is("")));
+        assert_eq!(
+            (get(&c, 3, MSG_PEEK), get(&b, 3, 0)),
+            (is("cut"), is("cut"))
+        );
+        assert_eq!(get(&c, 9, 0), is("end"));
+    }
+
+    #[test]
+    fn who_waits_gets_the_rest() {
+        let (a, b) = Unix::pair(STREAM, [1; 3]).unwrap();
+        let c = copy(&b);
+        let wait = |u: Unix, room: usize, flags: u32| {
+            std::thread::spawn(move || {
+                let mut b = vec![0; room];
+                let n = u.recv(None, &mut b, flags, false).unwrap().n;
+                b.truncate(n);
+                (String::from_utf8(b).unwrap(), u)
+            })
+        };
+        let two = [wait(b, 3, 0), wait(c, 3, 0)];
+        std::thread::sleep(Duration::from_millis(50));
+        say(&a, "abcdef");
+        let [(x, b), (y, c)] = two.map(|t| t.join().unwrap());
+        assert!([&x[..], &y].contains(&"abc") && [&x[..], &y].contains(&"def"));
+        // MSG_WAITALL goes on over messages, whoever began the first
+        say(&a, "123");
+        assert_eq!(get(&b, 1, 0), is("1"));
+        let all = wait(c, 5, MSG_WAITALL);
+        std::thread::sleep(Duration::from_millis(50));
+        say(&a, "4567");
+        assert_eq!(all.join().unwrap().0, "23456");
+        assert_eq!(get(&b, 9, 0), is("7"));
+    }
+
+    /// Credentials go with the rest, and a reader that waited before the socket was handed on
+    /// leaves its rest to the others too.
+    #[test]
+    fn a_rest_keeps_its_sender() {
+        let (a, b) = Unix::pair(STREAM, [1; 3]).unwrap();
+        let me = [7, 8, 9];
+        a.send_as(None, Some(me), b"sent", &[], None, true).unwrap();
+        a.send_as(None, Some([1; 3]), b"other", &[], None, true)
+            .unwrap();
+        let c = copy(&b);
+        b.set_passcred(true);
+        c.set_passcred(true);
+        assert_eq!(get(&b, 2, 0), is("se"));
+        let mut buf = [0; 9];
+        let r = c.recv(None, &mut buf, MSG_DONTWAIT, false).unwrap();
+        assert_eq!((r.n, r.cred), (2, me)); // not put together with the next sender's
+        assert_eq!(get(&b, 9, 0), is("other"));
+
+        let (a, b) = Unix::pair(STREAM, [1; 3]).unwrap();
+        let u = Arc::new(b);
+        let t = std::thread::spawn({
+            let u = u.clone();
+            move || u.recv(None, &mut [0; 2], 0, false).unwrap().n
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let c = copy(&u);
+        say(&a, "abcd");
+        assert_eq!(t.join().unwrap(), 2);
+        assert_eq!(get(&c, 9, 0), is("cd"));
+    }
 }

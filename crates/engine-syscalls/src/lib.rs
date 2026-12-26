@@ -108,6 +108,8 @@ pub mod ptrace;
 pub mod pty;
 #[path = "fs/relay.rs"]
 pub mod relay;
+#[path = "net/rest.rs"]
+mod rest;
 #[path = "ipc/ring.rs"]
 pub mod ring;
 #[path = "process/rlimit.rs"]
