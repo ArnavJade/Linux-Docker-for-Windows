@@ -9,9 +9,9 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | # | Problem | Seen in | State |
 |---|---|---|---|
 | P1 | `clone` with CLONE_VM but without CLONE_THREAD or CLONE_VFORK gives the child a copy of the memory | `lsan`; every program built with ASan or LSan, at its end: it hangs | card: next batch, alone |
-| P2 | Packet sockets without TPACKET_V3, PACKET_TIMESTAMP, PACKET_FANOUT, SOCK_DGRAM | `suricata`; `tcpdump -i any` | card: V3 and TIMESTAMP now, the rest later |
+| P2 | Packet sockets without TPACKET_V3, PACKET_TIMESTAMP, PACKET_FANOUT, SOCK_DGRAM | `suricata`; `tcpdump -i any` | V3 and TIMESTAMP built (`20a35f5`), `suricata` needs Windows; the rest later |
 | P3 | No io_uring | `iggy` and TigerBeetle, which have nothing to fall back on | card: can be built beside others |
-| P4 | Files that /proc and /sys lack: `sys/kernel/arch`, `cache/index*`, `smaps_rollup` and fields of smaps | `filebeat`, `openvino`, `ravendb` and others read them; none is known to fail for it | card |
+| P4 | Files that /proc and /sys lack: `sys/kernel/arch`, `cache/index*`, `smaps_rollup` and fields of smaps | `filebeat`, `openvino`, `ravendb` and others read them; none is known to fail for it | built (`0270b00`, `48448da`, `4e0aafb`) |
 | P5 | `fwait` beside a system call: 652 of 9072 calls in Plex were not patched | `plex` | built (`c93d630`) |
 
 ## B. Wrong behaviour that a program can meet
