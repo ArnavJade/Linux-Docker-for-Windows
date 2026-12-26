@@ -8,9 +8,9 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 
 | # | Problem | Seen in | State |
 |---|---|---|---|
-| P1 | `clone` with CLONE_VM but without CLONE_THREAD or CLONE_VFORK gives the child a copy of the memory | `lsan`; programs built with ASan or LSan at their end | research |
+| P1 | `clone` with CLONE_VM but without CLONE_THREAD or CLONE_VFORK gives the child a copy of the memory | `lsan`; every program built with ASan or LSan, at its end: it hangs | card: next batch, alone |
 | P2 | Packet sockets without TPACKET_V3, PACKET_FANOUT, PACKET_TIMESTAMP, SOCK_DGRAM | `suricata`; `tcpdump -i any` | research |
-| P3 | No io_uring | `iggy`, which has nothing to fall back on | research |
+| P3 | No io_uring | `iggy` and TigerBeetle, which have nothing to fall back on | card: can be built beside others |
 | P4 | Files that /proc and /sys lack: `sys/kernel/arch`, `cache/index*/shared_cpu_list`, `mempolicy/weighted_interleave`, `dev/block/*/queue`, `net/snmp`, `net/netstat`, smaps | `filebeat`, `openvino`, `iggy`, `tdengine` read them, 3 of the 4 go on without | research |
 | P5 | `fwait` beside a system call: 652 of 9072 calls in Plex were not patched | `plex` | built (`c93d630`) |
 
@@ -100,3 +100,20 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 - **E** (sleeps): Wine's server rounds to whole milliseconds (read). A line in `wine.txt`.
 - **Also:** `cpu_tests` and `mem_tests` crash now and then under the stock Wine that `cross.sh test` uses (seen: 1 of 6). After A they should run in the patched one.
 - **Risk:** none for the product. **Check:** `wine.sh setup` from nothing, then all fixtures and unit tests.
+
+### P1: clone with CLONE_VM, without CLONE_THREAD and CLONE_VFORK
+- **Cause** (read; Linux measured with flags 0x800700): `sys_clone` gives it to `fork()`, a new process with a copy. LSan's task takes a lock in shared memory that the parent holds, and the parent waits for `done` there: both hang. On Linux the task has its own pid and signal
+  handlers, shares memory, descriptors and cwd, may PTRACE_ATTACH its parent, and only wait4 with `__WALL` sees its end.
+- **Who:** ASan and LSan programs that end normally (leak check is the default), gperftools' heap checker; no fallback. Not affected (read): breakpad, Chromium's `credentials.cc`, glibc's posix_spawn. QEMU's linux-user refuses it with EINVAL, gVisor shares one memory manager.
+- **Solution:** a second `Process` in the same Windows process, run by a thread, only for CLONE_VM, CLONE_FS and CLONE_FILES together (250 to 300 lines: new `process/task.rs`; `lib.rs`, `clone.rs`, `fork.rs`, `run.rs`, `ptrace.rs`, `sigbox.rs`, `proctab.rs`).
+  Shared: `mem`, and as `Arc` `fds`, `cwd`, `root`, `umask`, `futex`, `vfs`. Its own: pid, signals, children, credentials. execve in it is refused. Not chosen: private memory as sections shown in two processes, over 1000 lines in the riskiest code.
+- **To change on the way:** `ptrace::news` drops tracees of another tracer; `tell()` posts to a mailbox that the task has not; `watch_tracer` waits for our own process; `ppid` and `my_ids` read the process's own row; `child_ended` calls `futex_shared::died` with our own winpid;
+  the task's end must not go through `exit_now`, its child handle becomes an event, CHILD_CLEARTID is written.
+- **Risk:** high (fork, wait and exit of everybody): alone in its batch, after P7 to P14. **Check:** fixture `vmtask` with Linux's list above and 4 threads that are attached to; then image `lsan`: `12726 byte(s) leaked in 3 allocation(s)`.
+
+### P3: io_uring
+- **Cause:** not built. EPERM under Docker's profile, as on Linux, else ENOSYS. 13 recorded images ask for it, 12 are refused on Linux too and go on. Without it do not run: `iggy`, TigerBeetle, both with `seccomp=unconfined` only.
+- **iggy uses** (measured, 2396 requests): setup flags 0x300 and a second ring for REGISTER_PROBE; READ, WRITE, WRITEV, RECV, RECVMSG, SENDMSG, FSYNC, OPENAT, STATX, MKDIRAT, RENAMEAT, UNLINKAT, LINKAT, ACCEPT, POLL_ADD (multishot, on an eventfd), ASYNC_CANCEL; enter with GETEVENTS and
+  EXT_ARG. TigerBeetle adds CLOSE, CONNECT, SEND, TIMEOUT (read). No SQPOLL, no registered buffers or files, no links.
+- **Solution:** `fs/uring.rs`, 500 to 650 lines, like `fs/aio.rs`: rings in guest memory; enter runs each entry through the existing call; what is not ready waits in one helper thread per ring with a `WaitSet`; closing the ring cancels all. Features up to EXT_ARG, unknown setup flags EINVAL.
+- **Risk:** low for the default profile. With `unconfined` the 12 images would find a ring: run mariadb and mongo that way once. **Check:** fixture `uring` (probe, NOP, file, waiting RECV, multishot poll, cancel, ETIME, full ring, close with requests under way), recorded on Linux; then `iggy`.
