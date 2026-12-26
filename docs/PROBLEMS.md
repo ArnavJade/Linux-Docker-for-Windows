@@ -25,9 +25,9 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | P7d | A forked child in read() on a bound datagram socket is not ended by a signal (`bb20cbf` claims it) | probe, 4 of 4 | no fault of ours: same cause as P14 A, 30 of 30 with the corrected Wine |
 | P7e | FIONREAD counts 28 bytes too many for each further message; a non-blocking sendto() gives EAGAIN if the receiver gets no CPU for 20 ms | by reading; once in a unit test | built (`693cd35`, `213edc5`) |
 | P8 | A wait whose timer is signalled too early spins until its deadline and sleeps through wake-ups | `epoll` under Wine, 5 of 6 runs | built: Wine's `server/timer.c`, and a unit test for Windows |
-| P9 | F187: a child that got a signal at its start shows as R while it sleeps | measured: 30 of 30, Linux 0 of 30 | card |
-| P10 | **a** PTRACE_ATTACH to a stopped process never reports a stop: `strace -p`, `gdb -p` hang. **b** no hardware watchpoints (EIO). **c** seccomp filters hold for all threads; no TRACE, no USER_NOTIF | a measured, 6 of 6; b LTP ptrace08 to 10 | a: card; b: later; c: no |
-| P11 | **a** Other processes see a process with threads as one with a single thread. **b** /proc may list a process 0. **c** small: script nesting off by one, `thread-self/status` shows the leader's ids, CPU clock of another process | a, c measured; b by reading | card |
+| P9 | F187: a child that got a signal at its start shows as R while it sleeps | measured: 30 of 30, Linux 0 of 30 | built (`b20734a`); fixture `procview` |
+| P10 | **a** PTRACE_ATTACH to a stopped process never reports a stop: `strace -p`, `gdb -p` hang. **b** no hardware watchpoints (EIO). **c** seccomp filters hold for all threads; no TRACE, no USER_NOTIF | a measured, 6 of 6; b LTP ptrace08 to 10 | a: built (`4b2ba8e`); b: later; c: no |
+| P11 | **a** Other processes see a process with threads as one with a single thread. **b** /proc may list a process 0. **c** small: script nesting off by one, `thread-self/status` shows the leader's ids, CPU clock of another process | a, c measured; b by reading | built (`dee1d80`, `e104012`, `2239963`, `b284522`, `d3773aa`); that the CPU clock runs is shown only on Windows (`timers`) |
 | P19 | A `syscall` right behind the headers of an ELF without section headers is not patched | `conform` under Wine (hung); its gate step on Windows never ran with this part | built (`90b734f`) |
 | P12 | LTP: connect02, epoll01, fcntl14, fork14, futex_cmp_requeue01, inotify09, ioctl_ns06, kcmp03, name_to_handle_at03, prctl10 | LTP, 10 tests | no: nothing to build |
 
@@ -43,8 +43,8 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 
 | # | What |
 |---|---|
-| P16 | Batch 2: its full run, due from 2026-12-26 20:51 UTC |
-| P17 | Batch 3: everything built since `9bec4a8` (unix sockets, netlink, TCP_CORK, credentials in /proc, Plex, dockerd), 14 new images, arm64 truth of pty, signals, jobctl |
+| P16 | Batches 2 and 3: the full run, due from 2026-12-26 20:51 UTC |
+| P17 | Batch 3: everything built since `9bec4a8` (unix sockets, netlink, TCP_CORK, credentials in /proc, Plex, dockerd, io_uring, P9 to P11), 14 new images; the arm64 truth is recorded |
 | P18 | Two questions to Windows: does draining a socket before its close save the answer; who may bind `[::]:P` twice |
 
 ## Order of building (chosen 2026-12-26)

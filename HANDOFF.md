@@ -21,9 +21,9 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 
 ## 2. State
 
-- `main` holds steps 1 to 4 of the pipeline and batch 1 of step 6 (F170, F173 to F183, F185). Its full run is 51846261159 (`c779441`, 2026-12-25 20:51 UTC): LTP **919** of the 967 tests that pass on Linux, containerd,
+- `main` holds all work up to 2026-12-26: batches 1, 2 and 3 of step 6. **Only batch 1 (`87ea9a2`) has passed a full run**, 51846261159 (`c779441`, 2026-12-25 20:51 UTC): LTP **919** of the 967 tests that pass on Linux, containerd,
   dockerd, 20 images and the gate; only `unit-tests` was red, a fault of that test (F186), and is green since `c829b60` with the same engine (run 51848816310). The user agreed to the merge on that ground.
-  The next full run is due from 2026-12-26 20:51 UTC. **Batch 2 is on the work branch and not in `main`** (engine: F169, F184, F188; tests: the arm64 fixtures). Gate green at `f82f431` (run 51911210191). It waits for the full run.
+  Batch 2 (F169, F184, F188): gate green at `f82f431` (run 51911210191). Batch 3 (`docs/PROBLEMS.md`): tested here under Wine only. The next full run is due from 2026-12-26 20:51 UTC, for both.
 - Images: count them in `tests/status.tsv`. gVisor: 11,090 cases passed at `6de103a`, 859 failed; not run since. A pass from before `34d314a` (memory layout, D172) says little about the present engine.
 - Branches: work happens on one `claude/...` branch and goes into `main`. `s12`, `s14`, `wip/*` and the older `claude/*` branches hold nothing that `main` lacks.
 
@@ -87,7 +87,7 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 - **Images that fail:** `tests/status.tsv`. The core set passes, `crac`, `rspamd`, `tcpdump` and `freeradius` too since 2026-12-25. No test has a FAIL as its last result (the 35 of `7b0abb8` pass), but most results are of older engines. SQL Server answers a query; CLR, Agent and load were not tried.
 - **Where hard failures come from:** the bytes of a `syscall` in data (F134, F161, F164). An unexplained crash, or a call that returns 0xC0000005: look at `plan.rs`, `judge.rs`, `mem/jit.rs` first, and run `scripts/dev/corpus.sh IMAGE`.
   A program with addresses of its own: `ARENA_BASE`, `PROGRAMS`, `ensure_most` in `mem.rs` (D172).
-- **Open faults, found by reading:** F187 (a child that got a signal at its start shows as R in /proc while it sleeps; card in the archive, batch 2). `s3-redis-bgsave` waits a fixed 1.5 s for the disk, as `s3-postgres` did (F168).
+- `s3-redis-bgsave` waits a fixed 1.5 s for the disk, as `s3-postgres` did (F168).
 - **LTP, 14 left:** setns/clone of namespaces, ptrace08 to 10, epoll01, inotify09 (hang; timerfd_settime02, a race test, passed once), fork14 and fcntl14 (slow), futex_cmp_requeue01, kcmp03, prctl10, name_to_handle_at03, connect02 [5].
 - **gVisor:** ports bound twice, `/proc`, ptrace and seccomp per thread, keys, multicast, tty jobs, aio's ring; ACLs (D163), IP_RECVERR (D180) and packet sockets (F183) were built after its last run [5, 10].
 - **Security: do not run images you do not trust** (D120 to D123): a container reaches the host's loopback and LAN, can fill the disk without `--storage-opt size=`, can hold mutexes that all containers share, and can cross bridge networks (D127) [1].
@@ -115,5 +115,6 @@ A test that changes between two runs of the same code is a finding, not noise (F
 
 ## 9. Next steps
 
-`docs/PIPELINE.md` §5, the step marked **next**. Batch 2 of step 6 is done but for its full run: `[level: 2]` on the work branch (from 2026-12-26 20:51 UTC). Green: merge into `main` with `[skip ci]`.
-Batch 3 is being built: **`docs/PROBLEMS.md`** lists every open problem with its cause card, state and the order of building. No code for a problem without a complete card. Nothing of batch 3 has run on Windows.
+`docs/PIPELINE.md` §5, the step marked **next**. The user had batch 3 merged into `main` before its run on Windows (D193): until a full run is green, go back to `87ea9a2` for a known good state.
+**`docs/PROBLEMS.md`** lists every open problem with its cause card and state. No code for a problem without a complete card. Next: level 1 with `suricata plex filebeat openvino dragonfly kubo vsftpd iggy`,
+then `knot factorio yjit tdengine vncdesktop`, a card for each failure, then the full run. `lsan` (P1) comes after that, alone.
