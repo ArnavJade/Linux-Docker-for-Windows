@@ -10,7 +10,7 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 |---|---|---|---|
 | P1 | `clone` with CLONE_VM but without CLONE_THREAD or CLONE_VFORK gives the child a copy of the memory | `lsan`; every program built with ASan or LSan, at its end: it hangs | card: next batch, alone |
 | P2 | Packet sockets without TPACKET_V3, PACKET_TIMESTAMP, PACKET_FANOUT, SOCK_DGRAM | `suricata`; `tcpdump -i any` | V3 and TIMESTAMP built (`20a35f5`), `suricata` needs Windows; the rest later |
-| P3 | No io_uring | `iggy` and TigerBeetle, which have nothing to fall back on | card: can be built beside others |
+| P3 | No io_uring | `iggy` and TigerBeetle, which have nothing to fall back on | built (`302ff1e`): `iggy` runs in the engine under Wine, 5 of 5; needs Windows. TigerBeetle not run |
 | P4 | Files that /proc and /sys lack: `sys/kernel/arch`, `cache/index*`, `smaps_rollup` and fields of smaps | `filebeat`, `openvino`, `ravendb` and others read them; none is known to fail for it | built (`0270b00`, `48448da`, `4e0aafb`) |
 | P5 | `fwait` beside a system call: 652 of 9072 calls in Plex were not patched | `plex` | built (`c93d630`) |
 
@@ -124,7 +124,7 @@ Each goes in only after its test failed before and passes after the change, in t
 - **Cause:** not built. EPERM under Docker's profile, as on Linux, else ENOSYS. 13 recorded images ask for it, 12 are refused on Linux too and go on. Without it do not run: `iggy`, TigerBeetle, both with `seccomp=unconfined` only.
 - **iggy uses** (measured, 2396 requests): setup flags 0x300 and a second ring for REGISTER_PROBE; READ, WRITE, WRITEV, RECV, RECVMSG, SENDMSG, FSYNC, OPENAT, STATX, MKDIRAT, RENAMEAT, UNLINKAT, LINKAT, ACCEPT, POLL_ADD (multishot, on an eventfd), ASYNC_CANCEL; enter with GETEVENTS and
   EXT_ARG. TigerBeetle adds CLOSE, CONNECT, SEND, TIMEOUT (read). No SQPOLL, no registered buffers or files, no links.
-- **Solution:** `fs/uring.rs`, 500 to 650 lines, like `fs/aio.rs`: rings in guest memory; enter runs each entry through the existing call; what is not ready waits in one helper thread per ring with a `WaitSet`; closing the ring cancels all. Features up to EXT_ARG, unknown setup flags EINVAL.
+- **Solution:** `fs/uring.rs` (built, 833 lines): rings in a section that the descriptor maps; enter runs each entry through the existing call; what is not ready waits in one helper thread per ring with a `WaitSet`; closing the ring cancels all. Features up to EXT_ARG, unknown setup flags EINVAL.
 - **Risk:** low for the default profile. With `unconfined` the 12 images would find a ring: run mariadb and mongo that way once. **Check:** fixture `uring` (probe, NOP, file, waiting RECV, multishot poll, cancel, ETIME, full ring, close with requests under way), recorded on Linux; then `iggy`.
 
 ### P2: packet sockets
