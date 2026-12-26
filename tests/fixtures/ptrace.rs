@@ -243,7 +243,8 @@ fn events() {
     let mut new = vec![]; // children that have not stopped yet
     let mut early = vec![]; // children that stopped before we knew them
     let mut vforked = 0;
-    let mut ends = 0; // of the vfork child
+    // who has ended, also before its event 2 told who it is
+    let mut ended = vec![];
     loop {
         let (p, st) = wait(-1);
         if st & 0xff != 0x7f {
@@ -251,7 +252,7 @@ fn events() {
                 assert_eq!(st, 7 << 8);
                 break;
             }
-            ends += (p == vforked) as i32;
+            ended.push(p);
             continue;
         }
         let event = st >> 16;
@@ -286,12 +287,20 @@ fn events() {
     }
     assert_eq!(seen, [1, 2, 5, 3, 4, 6]);
     assert!(new.is_empty() && early.is_empty());
-    // its end is told to the tracer, and as nobody waited for it, again to init
-    if getpid() == 1 && ends < 2 {
+    // The end of the vfork child is told to the tracer. A tracer that is init as well is told
+    // again, as nobody waited for the child, if it had the first report before the parent of the
+    // child ended: two reports if it saw one before that end, else one in all. Either way one is
+    // still to come for init, and for another tracer if it has had none.
+    let ends = ended.iter().filter(|&&e| e == vforked).count();
+    // shortcut: Linux never has two before the parent's end; winlinux can
+    assert!(ends <= 2, "{ended:?}");
+    if ends == 0 || (ends == 1 && getpid() == 1) {
         assert_eq!(wait(-1), (vforked, 4 << 8));
-        ends += 1;
     }
-    assert_eq!(ends, if getpid() == 1 { 2 } else { 1 });
+    // SAFETY: a null pointer is allowed.
+    let more = unsafe { waitpid(-1, null_mut(), WALL) };
+    // SAFETY: musl's thread-local errno.
+    assert_eq!((more, unsafe { *__errno_location() }), (-1, 10), "ECHILD");
 }
 
 
