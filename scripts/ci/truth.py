@@ -217,10 +217,12 @@ def engine(suite, wanted):
         docker, path, args, want, code = how(name)
         args = args and [path, *args]
         src, short = name.split("@")[0], suite.replace("fixtures", "f") + "/" + name
+        exe = "/".join([out_dir, *name.split("@")[1:], src])  # it lies in the container under the name of its file
+        os.makedirs(os.path.dirname(exe), exist_ok=True)
         flags = text("tests/fixtures/rustc.flags").split()
-        subprocess.run(["rustc", "--target", target(suite), *flags, f"tests/fixtures/{src}.rs", "-o", f"{out_dir}/{name}"],
+        subprocess.run(["rustc", "--target", target(suite), *flags, f"tests/fixtures/{src}.rs", "-o", exe],
                        check=True, env={**os.environ, "RUSTUP_TOOLCHAIN": rust()})
-        elf = "Z:" + os.path.abspath(f"{out_dir}/{name}").replace("/", "\\")
+        elf = "Z:" + os.path.abspath(exe).replace("/", "\\")
         cmd = ["scripts/dev/wine.sh", "run", *docker, *(["--platform", "linux/arm64"] if arm else []),
                "--host-elf", elf, "localhost:5055/alpine:3.20", *args]
         start = datetime.datetime.now()

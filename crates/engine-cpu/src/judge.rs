@@ -17,7 +17,7 @@ const BEFORE: u64 = 5;
 const AFTER: u8 = 3;
 
 /// Compilers do not write this into programs.
-fn odd(i: &Instruction) -> bool {
+pub(crate) fn odd(i: &Instruction) -> bool {
     use Mnemonic as M;
     match i.mnemonic() {
         M::Hlt => return false, // musl's abort

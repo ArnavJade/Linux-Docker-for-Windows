@@ -163,6 +163,10 @@ impl Epoll {
                         match &f.kind {
                             FileKind::Pipe(h) => h.arm_writes(i.seen[0], set),
                             FileKind::EventFd(e) => e.arm_writes(i.seen[0], f, set),
+                            // one that came since `seen` was read has woken nobody
+                            FileKind::Unix(_) if edges_of(f)[0] != i.seen[0] => {
+                                set.within(Duration::ZERO)
+                            }
                             _ => {}
                         }
                     }
@@ -187,6 +191,7 @@ pub(crate) fn edges_of(f: &OpenFile) -> [u32; 2] {
     match &f.kind {
         FileKind::Pipe(h) => h.edges(),
         FileKind::EventFd(e) => [e.writes(), f.edges()[1]],
+        FileKind::Uring(u) => [u.tail(), 0],
         FileKind::Unix(u) => [f.edges()[0].wrapping_add(u.arrivals()), f.edges()[1]],
         _ => f.edges(),
     }
@@ -319,9 +324,10 @@ pub fn readiness_all<'a>(
                             ev & EPOLLIN
                         };
                     }
-                    FileKind::EventFd(_) | FileKind::TimerFd(_) | FileKind::Netlink(_) => {
-                        set.on(&f.waiters)
-                    }
+                    FileKind::EventFd(_)
+                    | FileKind::TimerFd(_)
+                    | FileKind::Netlink(_)
+                    | FileKind::Uring(_) => set.on(&f.waiters),
                     FileKind::Unix(u) => {
                         set.on(&f.waiters);
                         u.watch(set);
@@ -359,6 +365,7 @@ pub fn arm(f: &Arc<OpenFile>, want: u32, set: &mut WaitSet) {
         FileKind::TimerFd(_)
         | FileKind::PidFd(_)
         | FileKind::Netlink(_)
+        | FileKind::Uring(_)
         | FileKind::Epoll(_)
         | FileKind::Mq(_)
         | FileKind::SignalFd(_) => {} // signals wake every thread they may concern
@@ -403,6 +410,7 @@ pub fn readiness(f: &OpenFile, events: u32) -> u32 {
                 0
             }
         }
+        FileKind::Uring(u) if !u.readable() => events & EPOLLOUT,
         FileKind::PidFd(pf) => {
             if pf.exited() {
                 events & EPOLLIN

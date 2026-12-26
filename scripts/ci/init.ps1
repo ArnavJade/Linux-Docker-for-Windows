@@ -164,6 +164,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-sleeps-fixture' '^sleeps OK$' { & $wl run --host-elf target/fixtures/sleeps alpine:3.20 }
     Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
     Invoke-Expect 's3-restart-fixture' '^restart OK$' { & $wl run --host-elf target/fixtures/restart alpine:3.20 }
+    # SA_RESTART does not restart a socket call with SO_RCVTIMEO or SO_SNDTIMEO
+    Invoke-Expect 's3-socktimeo-fixture' '^socktimeo OK$' { & $wl run --host-elf target/fixtures/socktimeo alpine:3.20 }
     Invoke-Expect 's3-locks-fixture' '^locks OK$' { & $wl run --host-elf target/fixtures/locks alpine:3.20 }
     # wait/auto-reap/pgrp selectors, signal right after fork, init survives kill -9, FIN at exit
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }
@@ -228,6 +230,8 @@ if ($Stage -ge 0) {
     # POSIX message queues (A15) and Linux AIO (A14)
     Invoke-Expect 's3-mqueue-fixture' '^mqueue OK$' { & $wl run --host-elf target/fixtures/mqueue alpine:3.20 }
     Invoke-Expect 's3-aio-fixture' '^aio OK$' { & $wl run --host-elf target/fixtures/aio alpine:3.20 }
+    # io_uring, which Docker's own seccomp profile refuses (P3)
+    Invoke-Expect 's3-uring-fixture' '^uring OK$' { & $wl run --security-opt seccomp=unconfined --tmpfs /q:size=1m --host-elf target/fixtures/uring alpine:3.20 }
     Invoke-Expect 's3-pipes-fixture' '^pipes OK$' { & $wl run --host-elf target/fixtures/pipes alpine:3.20 }
     Invoke-Expect 's3-python-pidfd' '^True 1 1 7$' { & $wl run python:3.12-slim python3 -c 'import os,select,time; p=os.fork(); (time.sleep(0.3), os._exit(7)) if p==0 else None; fd=os.pidfd_open(p); q=select.poll(); q.register(fd,select.POLLIN); a=q.poll(0); b=q.poll(10000); r=os.waitid(os.P_PIDFD,fd,os.WEXITED); print(a==[], len(b), r.si_code, r.si_status)' }
     Invoke-Expect 's3-stop-term-cont' '^T-alive-143$' { & $wl run alpine:3.20 sh -c 'sleep 5 & p=$!; sleep 0.3; kill -STOP $p; sleep 0.3; read x y s z < /proc/$p/stat; kill -TERM $p; sleep 0.3; kill -0 $p && a=alive; kill -CONT $p; wait $p; echo $s-$a-$?' }

@@ -8,6 +8,11 @@ use std::sync::Arc;
 
 impl Process {
     pub(crate) fn fd(&self, fd: u64) -> R<Arc<OpenFile>> {
+        if fd as i32 == crate::uring::HELD
+            && let Some(f) = crate::uring::held()
+        {
+            return Ok(f);
+        }
         self.fds.lock().unwrap().get(fd as i32)
     }
 

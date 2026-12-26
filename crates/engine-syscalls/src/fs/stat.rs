@@ -62,6 +62,7 @@ impl Process {
             | FileKind::TimerFd(_)
             | FileKind::PidFd(_)
             | FileKind::Inotify(_)
+            | FileKind::Uring(_)
             | FileKind::SignalFd(_) => {
                 let mut s = virt_stat(&self.file_path(f), &VNode::File(Vec::new()));
                 s.st_mode = 0o600;

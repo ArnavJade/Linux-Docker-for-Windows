@@ -3132,4 +3132,5 @@ Batch 1 went into `main` as `87ea9a2` with the user's consent. Batch 2:
 * **F190** Our Wine patch was wrong and looked like three faults of the engine (lost signals, a child that hangs in read(), hangs of `arch` and `sigstress`): it asked for Wine's TEB while FS was the guest's, and Wine ended the thread. Lesson: a tool of our own is the first suspect.
 * **F191** Wine leaves an auto-reset waitable timer signalled when it is set again, Windows does not (Microsoft, Waitable Timer Objects). A wait then ends at once. Our code is right.
 * The first cards for unix datagrams were merged before their fixture had run in the engine; it then showed four faults of the same file (P7). Rule: merge after the test has passed in the engine.
-
+* **F192** In a file without section headers no function is known, and a `syscall` right behind the headers was not patched (P19): hand-made programs only; UPX and stripped programs ran before, too. `functions.rs` follows such a file from `e_entry` now. Found because the engine runs under Wine: there the raw call
+  reached Linux and ended one thread, so the parent waited for ever. On Windows it would have reached the NT kernel.

@@ -29,8 +29,8 @@ use engine_vfs::named::{CreateEventW as NamedEvent, CreateFileMappingW, CreateMu
 use engine_vfs::peer;
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -46,7 +46,7 @@ pub const STREAM: u32 = 1;
 pub const DGRAM: u32 = 2;
 const RAW: u32 = 3;
 pub const SEQPACKET: u32 = 5;
-const HDR: usize = 28;
+const HDR: usize = 36;
 const KIND_DATA: u32 = 0;
 const KIND_HELLO: u32 = 1;
 const KIND_EOF: u32 = 2;
@@ -118,6 +118,9 @@ struct Shared {
     want: [AtomicU32; 2],
     /// Messages sent: each is a new edge for the peer's epoll.
     sent: [AtomicU32; 2],
+    /// Bytes sent and not yet taken by the peer, of a connection: its FIONREAD. Below zero while
+    /// the peer is faster than the sender's count.
+    bytes: [AtomicI32; 2],
 }
 
 /// What a queued message costs the send buffer besides its bytes (Linux counts the skb).
@@ -210,6 +213,7 @@ impl Link {
 
     /// We took a message of `len` bytes that the peer sent.
     fn took(&self, len: usize) {
+        self.shared().bytes[self.side ^ 1].fetch_sub(len as i32, Ordering::SeqCst);
         self.left(self.less(self.side ^ 1, len));
     }
 
@@ -573,15 +577,17 @@ struct Pump {
     stop: AtomicBool,
     /// Set with `stop`: ends the wait for a client.
     stop_ev: Handle,
-    /// Ends the readers of `clients`: later than the pump, or a sender whose way ended would
-    /// still find the instance that waits, and lose its message there.
+    /// Ends the readers of `clients`: once none waits for a sender any more, or one whose way
+    /// ended would still find an instance, and lose its message there.
     end_ev: Handle,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The instance the next client gets (a stream listener's), or 0. Changed under `q`
     /// whenever the handle may go away.
     waiting: AtomicU64,
-    /// A datagram socket's connected instances, while their readers run. Locked after `q`.
+    /// A datagram socket's instances, while their threads run. Locked after `q`.
     clients: Mutex<Vec<u64>>,
+    /// Those of them that wait for a sender. Changed under `q`.
+    free: AtomicU32,
     /// Datagrams that came: each is a new edge for epoll. Changed under `q`.
     came: AtomicU32,
     /// `St::own`.
@@ -703,7 +709,7 @@ impl Pump {
         self.w.notify();
     }
 
-    /// `own` = a datagram socket's link with its senders.
+    /// `first` = a listener's first instance, `own` = a datagram socket's link with its senders.
     fn start(
         name: String,
         dgram: bool,
@@ -725,17 +731,26 @@ impl Pump {
             thread: Default::default(),
             waiting: waiting.into(),
             clients: Default::default(),
+            free: 0.into(),
             came: AtomicU32::new(0),
             own,
         });
         if let Some(c) = &pump.conns {
             c.serve(1);
         }
+        if dgram {
+            // a sender must get through as soon as we have looked for its message (F50), and
+            // the next one before the thread of the first gets to run
+            for _ in 0..2 {
+                pump.clone().await_sender(&name);
+            }
+            return pump;
+        }
         let pm = pump.clone();
         let thread = std::thread::spawn(move || {
             let mut next = first;
             while !pm.stop.load(Ordering::Relaxed) {
-                if !dgram && next.is_none() {
+                if next.is_none() {
                     // Like a listen backlog: Linux holds `backlog` + 1 unaccepted connections.
                     let q = pm.q.lock().unwrap();
                     if pm.queued(&q) > backlog && !pm.stop.load(Ordering::Relaxed) {
@@ -761,29 +776,19 @@ impl Pump {
                     pm.waiting.store(0, Ordering::SeqCst);
                     continue;
                 }
-                if dgram {
-                    let pr = pm.clone();
-                    {
-                        let _q = pm.q.lock().unwrap();
-                        pm.clients.lock().unwrap().push(h.raw());
-                        pm.waiting.store(0, Ordering::SeqCst);
-                    }
-                    std::thread::spawn(move || pr.receive(h));
-                } else {
-                    let mut q = pm.q.lock().unwrap();
-                    match &pm.conns {
-                        Some(c) => c.push(h),
-                        None => q.push_back(Item::Conn(h)),
-                    }
-                    // the next instance right away: a client must not find them all taken
-                    if pm.queued(&q) <= backlog {
-                        next = instance(&name, false).ok();
-                    }
-                    pm.waiting
-                        .store(next.as_ref().map_or(0, Handle::raw), Ordering::SeqCst);
-                    drop(q);
-                    pm.w.notify();
+                let mut q = pm.q.lock().unwrap();
+                match &pm.conns {
+                    Some(c) => c.push(h),
+                    None => q.push_back(Item::Conn(h)),
                 }
+                // the next instance right away: a client must not find them all taken
+                if pm.queued(&q) <= backlog {
+                    next = instance(&name, false).ok();
+                }
+                pm.waiting
+                    .store(next.as_ref().map_or(0, Handle::raw), Ordering::SeqCst);
+                drop(q);
+                pm.w.notify();
             }
             {
                 let _q = pm.q.lock().unwrap();
@@ -801,43 +806,116 @@ impl Pump {
         pump
     }
 
+    /// One more instance for a sender that comes, with a thread of its own.
+    fn await_sender(self: Arc<Self>, name: &str) {
+        let first = self.free_instance(name);
+        let name = name.to_string();
+        std::thread::spawn(move || {
+            let mut h = first;
+            while h.is_none() && !self.stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+                h = self.free_instance(&name);
+            }
+            let Some(h) = h else { return };
+            // true also if one came before the stop: its message is taken then
+            let came = connect_wait(&h, &self.stop_ev);
+            if !self.stop.load(Ordering::Relaxed) {
+                self.clone().await_sender(&name);
+            }
+            {
+                let _q = self.q.lock().unwrap();
+                self.free.fetch_sub(1, Ordering::SeqCst);
+                self.cv.notify_all();
+            }
+            if came {
+                self.receive(&h);
+            }
+            let _q = self.q.lock().unwrap();
+            self.clients.lock().unwrap().retain(|&c| c != h.raw());
+            drop(h); // under the lock: `discard` returns when no sender gets through any more
+            self.cv.notify_all();
+        });
+    }
+
+    /// None after `stop`, or if Windows gives none.
+    fn free_instance(&self, name: &str) -> Option<Handle> {
+        let _q = self.q.lock().unwrap();
+        if self.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let h = instance(name, false).ok()?;
+        self.clients.lock().unwrap().push(h.raw());
+        self.free.fetch_add(1, Ordering::SeqCst);
+        Some(h)
+    }
+
     /// Queues the datagrams of one sender.
-    fn receive(&self, h: Handle) {
+    fn receive(&self, h: &Handle) {
         loop {
             match pipe::available(h.0) {
                 None => break,
-                // wait without taking: `on_the_way` must see the datagram until it is queued
+                // wait without taking: only who has the queue takes, see `look`
                 Some(0) => {
-                    if !message_wait(&h, &self.end_ev) {
+                    if !message_wait(h, &self.end_ev) {
                         break;
                     }
                 }
                 Some(_) => {
-                    let mut q = self.q.lock().unwrap();
-                    let Ok(Some(m)) = read_msg(h.0, false) else {
+                    if !self.take(h.0, &mut self.q.lock().unwrap()) {
                         break;
-                    };
-                    if m.len() >= HDR && u32_at(&m, 0) == KIND_DATA {
-                        q.push_back(Item::Dgram(m));
-                        self.came.fetch_add(1, Ordering::SeqCst);
-                        drop(q);
-                        self.w.notify();
                     }
+                    self.w.notify();
                 }
             }
         }
-        let _q = self.q.lock().unwrap();
-        self.clients.lock().unwrap().retain(|&c| c != h.raw());
-        drop(h); // under the lock: `discard` returns when no sender gets through any more
-        self.cv.notify_all();
     }
 
-    /// The last close, after `stop` and the end of the pump's thread: senders find nobody from
-    /// now on, and the files in what nobody received are closed.
+    /// Moves the datagrams that are in the pipe `h` to the queue; false if it is broken.
+    fn take(&self, h: HANDLE, q: &mut VecDeque<Item>) -> bool {
+        while pipe::available(h) > Some(0) {
+            let m = match read_msg(h, true) {
+                Ok(Some(m)) => m,
+                Err(EAGAIN) => break,
+                _ => return false,
+            };
+            if m.len() >= HDR && u32_at(&m, 0) == KIND_DATA {
+                let before = |i: &Item| matches!(i, Item::Dgram(o) if sent_at(o) <= sent_at(&m));
+                q.insert(q.partition_point(before), Item::Dgram(m));
+                self.came.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        true
+    }
+
+    /// The queue, with all datagrams that have been sent by now, in that order: each sender
+    /// has a pipe of its own, whose thread may not have run yet.
+    fn look(&self) -> MutexGuard<'_, VecDeque<Item>> {
+        let mut q = self.q.lock().unwrap();
+        let clients = self.clients.lock().unwrap();
+        let mut seen = q.len();
+        loop {
+            for &c in clients.iter() {
+                self.take(c as HANDLE, &mut q);
+            }
+            if q.len() == seen {
+                return q;
+            }
+            // one that is older than these can have come where we had looked already
+            seen = q.len();
+            self.w.notify();
+        }
+    }
+
+    /// The last close, after `stop`: senders find nobody from now on, and the files in what
+    /// nobody received are closed.
+    /// shortcut: not those of a message that is sent while this runs.
     fn discard(&self) {
+        let mut q = self.q.lock().unwrap();
+        while self.free.load(Ordering::SeqCst) != 0 {
+            q = self.cv.wait(q).unwrap();
+        }
         // SAFETY: our event.
         unsafe { SetEvent(self.end_ev.0) };
-        let mut q = self.q.lock().unwrap();
         while !self.clients.lock().unwrap().is_empty() {
             q = self.cv.wait(q).unwrap();
         }
@@ -863,38 +941,29 @@ impl Pump {
         q.len() + self.conns.as_ref().map_or(0, Queue::len)
     }
 
-    /// A connect() or sendto() has returned, but its connection or datagram is not queued yet.
+    /// A connect() has returned, but its connection is not queued yet.
     fn on_the_way(&self, q: &VecDeque<Item>) -> bool {
-        let there = |h: u64| h != 0 && pipe::available(h as HANDLE).is_some_and(|n| n > 0);
-        self.queued(q) == 0
-            && (there(self.waiting.load(Ordering::SeqCst))
-                || self.clients.lock().unwrap().iter().any(|&c| there(c)))
+        let h = self.waiting.load(Ordering::SeqCst);
+        self.queued(q) == 0 && h != 0 && pipe::available(h as HANDLE) > Some(0)
     }
 
     /// Something to accept or receive.
     fn ready(&self) -> bool {
-        let q = self.q.lock().unwrap();
+        let q = self.look();
         self.queued(&q) > 0 || self.on_the_way(&q)
     }
 
-    /// `came`, with the one that `ready` sees before it is queued.
+    /// How many datagrams have come.
     fn arrivals(&self) -> u32 {
-        let q = self.q.lock().unwrap();
-        let came = self.came.load(Ordering::SeqCst);
-        came.wrapping_add(self.on_the_way(&q) as u32)
+        let _q = self.look();
+        self.came.load(Ordering::SeqCst)
     }
 
-    /// Bytes of the first datagram, waiting for one that is on its way.
+    /// Bytes of the first datagram.
     fn first_len(&self) -> usize {
-        loop {
-            let q = self.q.lock().unwrap();
-            match q.front() {
-                Some(Item::Dgram(m)) => return payload(m),
-                _ if !self.on_the_way(&q) => return 0,
-                _ => {}
-            }
-            drop(q);
-            std::thread::sleep(Duration::from_millis(1));
+        match self.look().front() {
+            Some(Item::Dgram(m)) => payload(m),
+            _ => 0,
         }
     }
 
@@ -903,15 +972,14 @@ impl Pump {
     fn pop(&self, nonblock: bool, by: Option<Instant>, intr: &dyn Fn() -> bool) -> R<Item> {
         let _reg = self.w.join();
         loop {
-            let coming = {
-                let mut q = self.q.lock().unwrap();
+            {
+                let mut q = self.look();
                 let conn = || self.conns.as_ref().and_then(Queue::pop).map(Item::Conn);
                 if let Some(it) = q.pop_front().or_else(conn) {
                     self.cv.notify_all();
                     return Ok(it);
                 }
-                let coming = self.on_the_way(&q);
-                if !coming {
+                if !self.on_the_way(&q) {
                     if let Some(l) = &self.own {
                         l.took_all();
                     }
@@ -919,10 +987,8 @@ impl Pump {
                         return Err(EAGAIN);
                     }
                 }
-                coming
-            };
-            // a datagram that was sent before our shutdown is still read
-            if !(coming && self.conns.is_none()) && intr() {
+            }
+            if intr() {
                 return Err(EINTR);
             }
             if by.is_some_and(|t| Instant::now() >= t) {
@@ -1012,6 +1078,11 @@ fn client_hello(m: &[u8]) -> (Vec<u8>, String) {
     (from.to_vec(), String::from_utf8_lossy(link).into_owned())
 }
 
+/// When a message was sent, for the order among those of several senders.
+fn sent_at(m: &[u8]) -> u64 {
+    u64::from_le_bytes(m[HDR - 8..HDR].try_into().unwrap())
+}
+
 /// Bytes of data in a message.
 fn payload(m: &[u8]) -> usize {
     m.len() - (HDR + u32_at(m, 20) as usize + u32_at(m, 24) as usize).min(m.len())
@@ -1025,6 +1096,28 @@ fn control_first(h: HANDLE) -> bool {
 fn first_kind(h: HANDLE) -> Option<u32> {
     let mut hdr = [0u8; 4];
     (pipe::peek(h, &mut hdr) >= Some(4)).then(|| u32::from_le_bytes(hdr))
+}
+
+/// Bytes of data in the message that is read next.
+fn first_payload(h: HANDLE) -> usize {
+    let mut hdr = [0u8; HDR];
+    let mut more = 0u32;
+    // SAFETY: valid pipe handle; the out-pointers are locals of the sizes given.
+    let ok = unsafe {
+        PeekNamedPipe(
+            h,
+            hdr.as_mut_ptr().cast(),
+            HDR as u32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut more,
+        )
+    };
+    // of an empty pipe nothing is copied, and `more` is 0
+    if ok == 0 || u32_at(&hdr, 0) != KIND_DATA {
+        return 0;
+    }
+    (more as usize).saturating_sub((u32_at(&hdr, 20) + u32_at(&hdr, 24)) as usize)
 }
 
 /// Reads one whole pipe message; None = the peer closed the pipe.
@@ -1106,6 +1199,7 @@ fn frame(kind: u32, cred: Cred, from: &[u8], fds: &[u8], data: &[u8]) -> Vec<u8>
     ] {
         m.extend_from_slice(&v.to_le_bytes());
     }
+    m.extend_from_slice(&engine_cpu::vdso::monotonic().to_le_bytes());
     m.extend_from_slice(from);
     m.extend_from_slice(fds);
     m.extend_from_slice(data);
@@ -1280,8 +1374,7 @@ impl Unix {
                 l.passcred(self.passcred());
                 l.took_all();
             }
-            let first = instance(&name, false).ok();
-            st.pump = Some(Pump::start(name, true, 0, first, st.own.clone()));
+            st.pump = Some(Pump::start(name, true, 0, None, st.own.clone()));
         }
     }
 
@@ -1335,10 +1428,8 @@ impl Unix {
             if !dgram && st.backlog.is_none() {
                 return None;
             }
-            // a sender must get through as soon as we have looked for its message (F50)
-            let first = dgram.then(|| instance(&name, false).ok()).flatten();
             let backlog = st.backlog.unwrap_or(0);
-            st.pump = Some(Pump::start(name, dgram, backlog, first, st.own.clone()));
+            st.pump = Some(Pump::start(name, dgram, backlog, None, st.own.clone()));
         }
         st.pump.clone()
     }
@@ -1476,7 +1567,7 @@ impl Unix {
     fn deadline(&self, which: usize) -> Option<Instant> {
         let us = self.timeo[which].load(Ordering::Relaxed);
         let limit = Duration::from_micros(us);
-        crate::signal::deadline((us != 0 && !self.nowait(which)).then_some(limit))
+        crate::signal::socket_deadline((us != 0 && !self.nowait(which)).then_some(limit))
     }
 
     /// A negative SO_RCVTIMEO (0) / SO_SNDTIMEO (1): as if O_NONBLOCK.
@@ -1719,6 +1810,7 @@ impl Unix {
         match self.put_timed(h, m, nonblock) {
             Ok(_) => {
                 l.shared().sent[side].fetch_add(1, Ordering::SeqCst);
+                l.shared().bytes[side].fetch_add(len as i32, Ordering::SeqCst);
                 Ok(())
             }
             Err(e) => {
@@ -2294,23 +2386,32 @@ impl Unix {
         }
     }
 
-    /// FIONREAD.
+    /// FIONREAD: of datagrams the first, else all.
     pub fn available(&self) -> u64 {
-        if let Ok(rx) = self.rx.try_lock()
-            && let Some(m) = &rx.pending
-        {
-            return (m.data.len() - m.off) as u64;
-        }
-        if let Some(n @ 1..) = self.rest.get().map(|r| r.locked(|k| k.left())) {
-            return n as u64;
+        // what a reader has left of a message
+        let mut left = self.rx.try_lock().map_or(0, |rx| {
+            let raw = rx.raw.as_ref().map_or(0, |m| payload(m));
+            raw + rx.pending.as_ref().map_or(0, |m| m.data.len() - m.off)
+        });
+        left += self.rest.get().map_or(0, |r| r.locked(|k| k.left()));
+        if self.ty == DGRAM && left > 0 {
+            return left as u64;
         }
         if self.ty == DGRAM && self.st.lock().unwrap().name.is_some() {
             return self.pump().map_or(0, |p| p.first_len()) as u64;
         }
-        let conn = self.st.lock().unwrap().conn.clone();
-        conn.and_then(|h| pipe::available(h.0))
-            .unwrap_or(0)
-            .saturating_sub(HDR as u32) as u64
+        let (conn, link) = {
+            let st = self.st.lock().unwrap();
+            (st.conn.clone(), st.link.clone())
+        };
+        let Some(h) = conn else { return left as u64 };
+        let more = match link {
+            Some(l) if self.ty != DGRAM => {
+                l.shared().bytes[l.side ^ 1].load(Ordering::SeqCst).max(0) as usize
+            }
+            _ => first_payload(h.0),
+        };
+        (left + more) as u64
     }
 
     pub fn name(&self, peer: bool) -> Vec<u8> {
@@ -2875,6 +2976,7 @@ mod tests {
         let h = u.st.lock().unwrap().conn.as_ref().unwrap().raw();
         let c = Unix::connected(u.ty, Handle(dup(h)), [1; 3]);
         let _ = c.rest.set(Rest::attach(section, mutex).unwrap());
+        c.st.lock().unwrap().link = u.st.lock().unwrap().link.clone();
         c
     }
 
@@ -3007,8 +3109,7 @@ mod tests {
             (post(&c, "end", b"8"), try_say(&a, b"9")),
             (Err(EPIPE), Err(EPIPE))
         );
-        let mut left = [get(&b, 9, 0).unwrap(), get(&b, 9, 0).unwrap()];
-        left.sort();
+        let left = [get(&b, 9, 0).unwrap(), get(&b, 9, 0).unwrap()];
         assert_eq!(left, ["6", "7"]);
         drop(b);
         assert_eq!(post(&c, "end", b"0"), Err(ECONNREFUSED));
@@ -3031,10 +3132,44 @@ mod tests {
             assert_eq!(child.poll(1), 0);
             drop(b);
             assert_eq!((try_say(&a, b"3"), post(&c, "two", b"4")), (Ok(1), Ok(())));
-            let mut both = [get(&child, 9, 0).unwrap(), get(&child, 9, 0).unwrap()];
-            both.sort();
+            let both = [get(&child, 9, 0).unwrap(), get(&child, 9, 0).unwrap()];
             assert_eq!(both, ["3", "4"]);
         }
+    }
+
+    #[test]
+    fn a_close_right_after_bind_takes_what_was_sent() {
+        let left = (0..200).filter(|_| {
+            let (b, a) = (named("soon"), joined("soon"));
+            say(&a, "x");
+            drop(b);
+            let far = a.st.lock().unwrap().far.clone();
+            far.unwrap().queued() != 0
+        });
+        assert_eq!(left.count(), 0, "messages that close() did not see");
+    }
+
+    #[test]
+    fn two_senders_get_through_before_a_thread_runs() {
+        let late = (0..200).filter(|_| {
+            let (_b, _a) = (named("two-now"), joined("two-now"));
+            open_client(&pipe_name("two-now")).is_err()
+        });
+        assert_eq!(late.count(), 0, "second senders that found no instance");
+    }
+
+    #[test]
+    fn datagrams_are_read_in_the_order_they_were_sent() {
+        let c = Unix::new(DGRAM, [1; 3]);
+        let wrong = (0..200).filter(|_| {
+            let (b, a) = (named("turns"), joined("turns"));
+            say(&a, "1");
+            post(&c, "turns", b"2").unwrap();
+            say(&a, "3");
+            post(&c, "turns", b"4").unwrap();
+            [(); 4].map(|_| get(&b, 9, 0).unwrap()) != ["1", "2", "3", "4"]
+        });
+        assert_eq!(wrong.count(), 0, "rounds with two that changed places");
     }
 
     #[test]
@@ -3043,13 +3178,52 @@ mod tests {
         for i in 0..50 {
             assert_eq!((b.arrivals(), b.poll(1)), (i, (i > 0) as u32));
             say(&a, "x");
-            // at once, but for one behind another that is still on its way
-            let mut seen = b.arrivals();
-            while seen == i && i > 0 {
-                seen = b.arrivals();
-            }
-            assert_eq!(seen, i + 1);
+            assert_eq!(b.arrivals(), i + 1);
         }
+    }
+
+    /// EPOLLET: a message that comes after epoll has read the counter and before it waits.
+    #[test]
+    fn an_edge_between_look_and_wait_is_seen() {
+        let file = |name| OpenFile::new(FileKind::Unix(named(name)), 0);
+        let (b, other) = (file("look"), file("look2"));
+        let a = joined("look");
+        let [FileKind::Unix(u), FileKind::Unix(o)] = [&b.kind, &other.kind] else {
+            unreachable!()
+        };
+        let ep = crate::events::Epoll::default();
+        // epoll asks them in this order once it has reported `other` as the last, and stands
+        // still there while we have its queue
+        ep.insert(1, &b, 1 | 1 << 31, 1);
+        ep.insert(2, &other, 1 | 1 << 31, 2);
+        say(&a, "1");
+        say(&joined("look2"), "1");
+        assert_eq!(ep.collect(9, None), [(1, 1), (1, 2)]);
+        let held = o.pump().unwrap();
+        let q = held.q.lock().unwrap();
+        std::thread::scope(|s| {
+            let t = s.spawn(|| {
+                let mut set = WaitSet::default();
+                let first = ep.collect(9, Some(&mut set));
+                let start = Instant::now();
+                if first.is_empty() {
+                    set.wait(Some(start + Duration::from_secs(1)));
+                }
+                (first, start.elapsed() < Duration::from_millis(500))
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            say(&a, "2");
+            while u.arrivals() < 2 {
+                std::thread::yield_now();
+            }
+            drop(q);
+            assert_eq!(
+                t.join().unwrap(),
+                (vec![], true),
+                "it waits as if none had come"
+            );
+        });
+        assert_eq!(ep.collect(9, None), [(1, 1)]);
     }
 
     #[test]
@@ -3110,6 +3284,27 @@ mod tests {
             (is("cut"), is("cut"))
         );
         assert_eq!(get(&c, 9, 0), is("end"));
+    }
+
+    #[test]
+    fn fionread_counts_no_headers() {
+        for (ty, want) in [
+            (STREAM, [15, 13, 10]),
+            (SEQPACKET, [15, 12, 7]),
+            (DGRAM, [3, 5, 7]),
+        ] {
+            let (a, b) = Unix::pair(ty, [1; 3]).unwrap();
+            let c = copy(&b);
+            for s in ["one", "seven", "longest"] {
+                say(&a, s);
+            }
+            let mut seen = [b.available(), 0, 0];
+            for (i, room) in [2, 3].into_iter().enumerate() {
+                get(&b, if ty == STREAM { room } else { 9 }, 0).unwrap();
+                seen[i + 1] = c.available(); // the same for who has the socket too
+            }
+            assert_eq!(seen, want, "{ty}");
+        }
     }
 
     #[test]

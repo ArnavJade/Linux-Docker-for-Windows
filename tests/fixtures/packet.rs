@@ -1,6 +1,6 @@
 // Packet sockets as tcpdump uses them: AF_PACKET SOCK_RAW on `lo` sees the frames of this
-// container's own TCP connections, through recvfrom and through a TPACKET_V2 ring with a socket
-// filter. Prints "packet OK". Run with `winlinux run --network bridge --host-elf
+// container's own TCP connections, through recvfrom, through a TPACKET_V2 ring with a socket
+// filter and through a TPACKET_V3 ring of blocks, as suricata reads it. Prints "packet OK". Run with `winlinux run --network bridge --host-elf
 // target/fixtures/packet alpine:3.20`; PACKET_LO_ONLY=1 where there is no eth0 (the host's network).
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -43,6 +43,7 @@ const STATISTICS: i32 = 6;
 const VERSION: i32 = 10;
 const HDRLEN: i32 = 11;
 const RESERVE: i32 = 12;
+const TIMESTAMP: i32 = 17;
 const ATTACH: i32 = 26;
 
 fn errno() -> i32 {
@@ -449,6 +450,182 @@ fn with_a_ring() {
     unsafe { close(r) };
 }
 
+const BLOCKS: usize = 8;
+/// What a block keeps for the program, and where the first frame lies behind it.
+const PRIV: u32 = 100;
+const FIRST: usize = 48 + 104;
+/// TP_STATUS_USER, TP_STATUS_BLK_TMO
+const USER: u32 = 1;
+const TIMED_OUT: u32 = 32;
+
+/// struct tpacket_req3
+fn request3(block_size: u32, blocks: u32, frame_size: u32, frames: u32, retire: u32, private: u32) -> Vec<u8> {
+    // the last: TP_FT_REQ_FILL_RXHASH
+    [block_size, blocks, frame_size, frames, retire, private, 1].iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// PACKET_STATISTICS of a V3 ring: packets, drops and how often the ring was full.
+fn statistics3(fd: i32) -> [u32; 3] {
+    let (mut v, mut n) = ([0u8; 12], 12u32);
+    // SAFETY: a struct tpacket_stats_v3 and its length.
+    let r = unsafe { getsockopt(fd, SOL_PACKET, STATISTICS, v.as_mut_ptr(), &mut n) };
+    assert_eq!((r, n), (0, 12), "{}", errno());
+    [0, 4, 8].map(|i| u32::from_le_bytes(v[i..i + 4].try_into().unwrap()))
+}
+
+/// A block that was handed to the program: its status and the frames in it, each with the
+/// length it had on the wire and the length that was kept.
+struct Block {
+    status: u32,
+    seq: u64,
+    frames: Vec<(usize, usize, Option<Frame>)>,
+}
+
+/// The next block, if it is the program's: read, checked and given back.
+fn block(ring: *mut u8, head: &mut usize) -> Option<Block> {
+    // SAFETY: the mapped ring; a block and what its headers name lie inside it.
+    unsafe {
+        let at = ring.add(*head * BLOCK);
+        let word = |o: usize| (at.add(o) as *const u32).read_volatile();
+        let status = word(8);
+        if status & USER == 0 {
+            return None;
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        // version, offset to the private part; offset to the first frame, length of the block
+        assert_eq!((word(0), word(4), word(16)), (2, 48, FIRST as u32));
+        let (count, len) = (word(12), word(20) as usize);
+        let seq = (at.add(24) as *const u64).read_volatile();
+        assert!(word(32) > 1_600_000_000 && word(40) >= word(32), "time of the block");
+        let (mut frames, mut o) = (Vec::new(), FIRST);
+        for i in 0..count {
+            let half = |at: usize| (word(at & !3) >> (8 * (at & 2))) as u16 as usize;
+            let next = word(o) as usize;
+            let (snap, wire) = (word(o + 12) as usize, word(o + 16) as usize);
+            let (mac, net) = (half(o + 24), half(o + 26));
+            assert_eq!((mac, net, word(o + 20) & USER), (86, 100, USER));
+            assert!(word(o + 4) >= word(32) - 1, "time of the frame");
+            let size = (mac + snap).next_multiple_of(8);
+            assert_eq!(next, if i + 1 < count { size } else { 0 }, "{i} of {count}");
+            let from = std::slice::from_raw_parts(at.add(o + 48), 20);
+            let data = std::slice::from_raw_parts(at.add(o + mac), snap);
+            frames.push((wire, snap, (snap == wire).then(|| frame(data, from)).flatten()));
+            o += size;
+        }
+        assert!(count == 0 || o == len, "{o} {len}");
+        (at.add(8) as *mut u32).write_volatile(0);
+        *head = (*head + 1) % BLOCKS;
+        Some(Block { status, seq, frames })
+    }
+}
+
+/// All blocks until none comes for a while, waiting as a program does.
+fn blocks(fd: i32, ring: *mut u8, head: &mut usize) -> Vec<Block> {
+    let mut out = Vec::new();
+    loop {
+        match block(ring, head) {
+            Some(b) => out.push(b),
+            None if ready(fd, 300) == 0 => return out,
+            None => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+    }
+}
+
+fn frames(blocks: Vec<Block>) -> Vec<Frame> {
+    blocks.into_iter().flat_map(|b| b.frames).filter_map(|f| f.2).collect()
+}
+
+fn with_a_v3_ring() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let me = Ipv4Addr::LOCALHOST;
+    let r = packet(0);
+    assert_eq!(int(r, SOL_PACKET, HDRLEN, 2), 48);
+    assert_eq!(set(r, SOL_PACKET, VERSION, &3i32.to_le_bytes()), Err(EINVAL));
+    set(r, SOL_PACKET, VERSION, &2i32.to_le_bytes()).unwrap();
+    assert_eq!(int(r, SOL_PACKET, VERSION, 0), 2);
+    // SOF_TIMESTAMPING_RAW_HARDWARE: lo has no such clock, the time is the software's
+    set(r, SOL_PACKET, TIMESTAMP, &64i32.to_le_bytes()).unwrap();
+    assert_eq!(int(r, SOL_PACKET, TIMESTAMP, 0), 64);
+    assert_eq!(set(r, SOL_PACKET, TIMESTAMP, &[64, 0]), Err(EINVAL));
+    set(r, SOL_PACKET, RESERVE, &4i32.to_le_bytes()).unwrap();
+    bound(r, ALL);
+    attach(r, &filter(port, 0x40000)).unwrap();
+
+    let ring_of = |v: Vec<u8>| set(r, SOL_PACKET, RX_RING, &v);
+    let (size, count) = (BLOCK as u32, BLOCKS as u32);
+    assert_eq!(ring_of(request(size, count, SLOT as u32, SLOTS as u32)), Err(EINVAL), "too short");
+    assert_eq!(ring_of(request3(size, count, SLOT as u32, SLOTS as u32, 60, size)), Err(EINVAL), "no room");
+    ring_of(request3(size, count, SLOT as u32, SLOTS as u32, 60, PRIV)).unwrap();
+    assert_eq!(set(r, SOL_PACKET, VERSION, &1i32.to_le_bytes()), Err(EBUSY));
+    // SAFETY: a new mapping of the socket, unmapped below.
+    let ring = unsafe { mmap(std::ptr::null_mut(), BLOCKS * BLOCK, 3, 1, r, 0) };
+    assert!(ring as isize != -1, "mmap: {}", errno());
+    let mut head = 0;
+    // a block without frames is not handed over, however long it waits
+    assert_eq!(ready(r, 200), 0);
+    assert!(block(ring, &mut head).is_none());
+
+    // a block that does not fill up is handed over after its time
+    let (c, s, _) = talk(&l, me);
+    assert_eq!(ready(r, 1000), 1);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let got = blocks(r, ring, &mut head);
+    for (i, b) in got.iter().enumerate() {
+        assert_eq!((b.status, b.seq), (USER | TIMED_OUT, i as u64 + 1));
+    }
+    check(&frames(got), 2, me, (me, port));
+    assert_eq!(ready(r, 0), 0);
+    assert_eq!(statistics3(r), [10, 0, 0]);
+    drop((c, s));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    blocks(r, ring, &mut head);
+
+    // one that fills up is handed over at once
+    let (mut c, mut s, _) = talk(&l, me);
+    let mut b = vec![0u8; 10000];
+    for _ in 0..10 {
+        c.write_all(&b[..1000]).unwrap();
+        s.read_exact(&mut b[..1000]).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let got = blocks(r, ring, &mut head);
+    assert!(got.iter().any(|b| b.status == USER), "none was full");
+    assert_eq!(frames(got).iter().filter(|f| f.data.len() == 1000).count(), 20);
+    // what is longer than a block is cut to it
+    c.write_all(&b).unwrap();
+    s.read_exact(&mut b).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let got = blocks(r, ring, &mut head);
+    let long: Vec<_> = got.iter().flat_map(|b| &b.frames).filter(|f| f.0 > BLOCK).map(|f| (f.0, f.1)).collect();
+    assert_eq!(long, [(10066, BLOCK - FIRST - 86); 2]);
+
+    // a full ring drops and counts, and goes on when blocks are given back
+    statistics3(r);
+    for _ in 0..60 {
+        c.write_all(&b[..1000]).unwrap();
+        s.read_exact(&mut b[..1000]).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(ready(r, 1000), 1);
+    let [packets, drops, froze] = statistics3(r);
+    assert!(packets >= 240 && drops >= 100 && froze >= 1, "{packets} {drops} {froze}");
+    let got = blocks(r, ring, &mut head);
+    assert!(got.len() >= BLOCKS - 1, "{}", got.len());
+    c.write_all(b"xyz").unwrap();
+    s.read_exact(&mut b[..3]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(frames(blocks(r, ring, &mut head)).iter().any(|f| f.data == b"xyz"));
+
+    let none = request3(0, 0, 0, 0, 0, 0);
+    assert_eq!(ring_of(none.clone()), Err(EBUSY), "while mapped");
+    // SAFETY: the mapping above, not used afterwards.
+    assert_eq!(unsafe { munmap(ring, BLOCKS * BLOCK) }, 0);
+    ring_of(none).unwrap();
+    // SAFETY: our own descriptor.
+    unsafe { close(r) };
+}
+
 /// The container's own address: its traffic goes over lo with that address at both ends.
 fn own_address() {
     let p = packet(ALL);
@@ -467,6 +644,7 @@ fn main() {
     the_socket();
     without_a_ring();
     with_a_ring();
+    with_a_v3_ring();
     if std::env::var_os("PACKET_LO_ONLY").is_none() {
         own_address();
     }

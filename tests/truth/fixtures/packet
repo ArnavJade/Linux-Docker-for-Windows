@@ -1,7 +1,7 @@
-key: ab85d802dae31a83e6ca2f87ec3b28e7542b83a507b7b2c028ee66802b8f9ad8
+key: dc1422dcd3f06e0071e56e5a3ee7e094441ce93dcb6de12e78547deb35826287
 exit: 0
 kernel: 6.18.44-fc-v5705
-date: 2026-12-25
+date: 2026-12-26
 calls: accept4 arch_prctl bind brk clock_nanosleep close connect execve exit_group getpeername getsockname getsockopt ioctl listen mmap mprotect munmap poll recvfrom rt_sigaction rt_sigprocmask sendto set_tid_address setsockopt sigaltstack socket write
 --
 packet OK
