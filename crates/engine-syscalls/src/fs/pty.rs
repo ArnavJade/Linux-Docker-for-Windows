@@ -1097,7 +1097,7 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
             }
             TIOCGSID => {
                 let sid = t.lock().sid;
-                if sid == 0 {
+                if sid == 0 || !t.master && sid != crate::proctab::my_ids(p).1 {
                     return Err(ENOTTY);
                 }
                 write_val(m, arg, &(sid as i32))?
@@ -1115,12 +1115,19 @@ pub fn ioctl(p: &Process, t: &Pty, req: u32, arg: u64) -> Option<R<u64>> {
                 s.fg = pgid;
             }
             TIOCNOTTY => {
-                let mut s = t.lock();
-                if s.sid != crate::proctab::my_ids(p).1 {
+                let (sid, mut s) = (crate::proctab::my_ids(p).1, t.lock());
+                if t.master || s.sid != sid {
                     return Err(ENOTTY);
                 }
-                s.sid = 0;
-                s.fg = 0;
+                // shortcut: another process than the leader gives up the terminal for itself
+                // only; it still finds /dev/tty here
+                if sid == p.pid {
+                    let fg = std::mem::take(&mut s.fg);
+                    s.sid = 0;
+                    drop(s);
+                    signal_pgrp(&t.host, fg, 1); // SIGHUP
+                    signal_pgrp(&t.host, fg, 18); // SIGCONT
+                }
             }
             TCFLSH => {
                 let mut s = t.lock();
