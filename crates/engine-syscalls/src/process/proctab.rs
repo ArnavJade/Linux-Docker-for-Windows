@@ -990,6 +990,126 @@ mod tests {
         assert_eq!(s.split_whitespace().count(), 52);
     }
 
+    /// The real table, mailbox and pty of one process, and rows of others made by hand. One test
+    /// for all: a process has one row for good.
+    #[test]
+    fn what_others_see() {
+        use super::*;
+        use crate::signal::{SIGCONT, bit, set_mask};
+        use engine_abi::errno::ENOTTY;
+        use std::sync::Arc;
+        const HUP: usize = 1;
+        const USR1: usize = 10;
+        const USR2: usize = 12;
+        const CONT: usize = SIGCONT as usize;
+        let host = format!("others-{}", std::process::id());
+        let dir = std::env::temp_dir().join(format!("winlinux-test-{host}"));
+        let new = || {
+            let store = engine_vfs::Store::new(&dir).unwrap();
+            // never opened: no file is asked for
+            let layer = engine_vfs::layer::Layer::open_later(&dir.join("none"));
+            let ov = engine_vfs::Overlay::new(store, layer, Vec::new());
+            Process::new(ov, &host, false).unwrap()
+        };
+        let p = Arc::new(new());
+        crate::TID.set(p.pid);
+        let seen = |pid| get(pid).unwrap().whole();
+
+        // what it has when it begins, and a child that has not run yet
+        set_mask(bit(USR1 as u32));
+        p.sig.lock().unwrap().actions[USR2].handler = 1;
+        register(&p);
+        register_child(&p, 4242);
+        for pid in [p.pid, 4242] {
+            assert_eq!(seen(pid).sigs, [bit(10), bit(12), 0], "{pid}");
+            assert_eq!(seen(pid).cred.unwrap().caps, p.cred.leader().caps, "{pid}");
+        }
+
+        // every call that changes it
+        let at = p.mem.map(0, 4096, 3, false, false, "").unwrap();
+        let put = |v: &[u32]| {
+            crate::guest::write(
+                &p.mem,
+                at,
+                &v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let act = |sig: usize, handler: u32| {
+            put(&[handler, 0, 0, 0, 0, 0, 0, 0]);
+            let a = [sig as u64, at, 0, 8, 0, 0];
+            crate::sigcalls::sys_rt_sigaction(&p, a).unwrap();
+        };
+        act(USR2, 0);
+        act(HUP, 0x1000);
+        act(CONT, 0x1000);
+        set_mask(0);
+        let caught = bit(HUP as u32) | bit(SIGCONT);
+        assert_eq!(seen(p.pid).sigs, [0, 0, caught]);
+        put(&[7, 8]);
+        crate::cred::sys_setgroups(&p, [2, at, 0, 0, 0, 0]).unwrap();
+        crate::cred::sys_setfsuid(&p, 122, [5, 0, 0, 0, 0, 0]).unwrap();
+        crate::procctl::sys_prctl(&p, [24, 10, 0, 0, 0, 0]).unwrap(); // PR_CAPBSET_DROP
+        put(&[0x2008_0522, 0, 1 << 5, 1 << 5 | 1 << 10, 0, 0, 0, 0]);
+        crate::cred::sys_capget(&p, 126, [at, at + 8, 0, 0, 0, 0]).unwrap();
+        let c = seen(p.pid).cred.unwrap();
+        assert_eq!((c.groups, c.fs[0], c.uid), (vec![7, 8], Some(5), [0; 3]));
+        assert_eq!((c.caps.eff, c.caps.perm), (1 << 5, 1 << 5 | 1 << 10));
+        assert_eq!(c.caps.bnd & 1 << 10, 0);
+        let text = status(&seen(p.pid), 0, 0);
+        assert!(text.contains("\nUid:\t0\t0\t0\t5\n"), "{text}");
+
+        // TIOCNOTTY: a member of the session changes nothing, its leader ends it
+        let (sid, notty) = (my_slot().unwrap(), 0x5422);
+        crate::sigbox::listen(&p);
+        let slave = {
+            let master = crate::pty::Pty::create(&p.hostname).unwrap();
+            put(&[0]);
+            assert_eq!(crate::pty::ioctl(&p, &master, 0x4004_5431, at), Some(Ok(0))); // unlocked
+            let give_up = |t| crate::pty::ioctl(&p, t, notty, 0).unwrap();
+            let slave = crate::pty::open_slave(&p, 1, false).unwrap();
+            assert_eq!(crate::pty::ctty_of(&p.hostname, 1), Some(1));
+            assert_eq!(give_up(&master), Err(ENOTTY));
+            let other = crate::pty::Pty::attach(&p.hostname, 1, false, false).unwrap();
+            sid.sid.store(77, SeqCst); // another session
+            assert_eq!(give_up(&other), Err(ENOTTY));
+            sid.sid.store(1, SeqCst);
+            let mut member = new();
+            member.pid = 60;
+            assert_eq!(crate::pty::ioctl(&member, &other, notty, 0), Some(Ok(0)));
+            assert_eq!(crate::pty::ctty_of(&p.hostname, 1), Some(1));
+            assert_eq!(p.pending_set(), 0);
+            assert_eq!(give_up(&slave), Ok(0));
+            assert_eq!(crate::pty::ctty_of(&p.hostname, 1), None);
+            for _ in 0..200 {
+                if p.pending_set() == caught {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert_eq!(p.pending_set(), caught, "SIGHUP and SIGCONT");
+            slave
+        };
+        drop(slave);
+
+        // a shell and its job, whose second process is stopped, in a session of their own
+        let me = std::process::id();
+        let t = table().unwrap();
+        let mine = t.mine.load(SeqCst);
+        for (pid, ppid, pgid) in [(50, 1, 50), (51, 50, 51), (52, 51, 51)] {
+            claim(t, &p, me, pid, ppid, (pgid, 50));
+        }
+        t.mine.store(mine, SeqCst);
+        assert!(minded(50).is_empty(), "nothing is stopped");
+        slot(52).unwrap().job.store(JOB_STOPPED << 8 | 19, SeqCst);
+        let groups = minded(51);
+        assert_eq!(orphan(51), Some(1));
+        assert_eq!(abandoned(groups, 51), [52]);
+
+        drop(p);
+        _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_end_abandons_stopped_groups() {
         use super::{JOB_STOPPED, abandoned_of, minded_by};
