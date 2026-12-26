@@ -27,6 +27,10 @@ def plan(message, event, ref, level="", names="", since=lambda: affected.ALL, fi
             level = "2" if ref == "refs/heads/main" else "0" if gate or sweep else "1"
     elif not level:
         level = "0" if sweep else "2"
+    try:  # a `]` ends the tag: a set of letters cannot be used
+        re.compile(gate)
+    except re.error as e:
+        sys.exit(f"[gate: {gate}]: {e}")
     level = int(level)
     if level not in (0, 1, 2):
         sys.exit(f"no level {level}")
@@ -71,7 +75,7 @@ def test():
     assert plan("x [level: 2]", "push", b)["ltp"] == "true"
     assert plan("", "workflow_dispatch", b, "", "nginx")["level"] == 0 and plan("", "workflow_dispatch", b)["level"] == 2
     assert plan("x", "push", b, files=["crates/docker-api/src/api.rs"])["gate_docker"] == "true"
-    for bad in ("[sweep: nginx nosuch]", "[level: 3]", "[sweep: " + " ".join(sorted(t for t in affected.status())[:21]) + "]"):
+    for bad in ("[sweep: nginx nosuch]", "[gate: ^(unit-tests$|s[34]-)]", "[level: 3]", "[sweep: " + " ".join(sorted(t for t in affected.status())[:21]) + "]"):
         try:
             plan(bad, "push", b)
         except SystemExit:
