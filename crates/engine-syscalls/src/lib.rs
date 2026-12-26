@@ -17,6 +17,8 @@ pub mod cgroup;
 mod clock;
 #[path = "process/clone.rs"]
 mod clone;
+#[path = "net/cork.rs"]
+mod cork;
 #[path = "process/cred.rs"]
 mod cred;
 #[path = "net/dest.rs"]

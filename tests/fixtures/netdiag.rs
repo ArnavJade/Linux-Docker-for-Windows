@@ -1,12 +1,14 @@
 // What diagnostic programs ask about the network: refused datagrams in the error queue
 // (IP_RECVERR, as tracepath) and at a raw ICMP socket (traceroute), socket inode numbers and
-// counters in /proc/net, /sys/class/net/*/statistics, /proc/zoneinfo, and netlink requests of
-// `ip`. Prints "netdiag OK". Run with `winlinux run --host-elf target/fixtures/netdiag alpine:3.20`.
+// counters in /proc/net, /sys/class/net/*/statistics, /proc/zoneinfo, netlink requests of `ip`,
+// what a socket that is corked sends by itself, and what access() says of /proc/sys and /sys. Prints "netdiag OK".
+// Run with `winlinux run --host-elf target/fixtures/netdiag alpine:3.20`.
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
+use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     fn socket(d: i32, t: i32, p: i32) -> i32;
@@ -19,6 +21,11 @@ unsafe extern "C" {
     fn poll(p: *mut [i16; 4], n: u64, ms: i32) -> i32;
     fn select(n: i32, r: *mut u64, w: *mut u64, e: *mut u64, t: *mut [i64; 2]) -> i32;
     fn fork() -> i32;
+    fn bind(fd: i32, a: *const u32, len: u32) -> i32;
+    fn connect(fd: i32, a: *const u32, len: u32) -> i32;
+    fn getsockname(fd: i32, a: *mut u32, len: *mut u32) -> i32;
+    fn getpeername(fd: i32, a: *mut u32, len: *mut u32) -> i32;
+    fn access(path: *const u8, mode: i32) -> i32;
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn _exit(code: i32) -> !;
     fn __errno_location() -> *mut i32;
@@ -35,10 +42,13 @@ struct Msg {
     flags: i32,
 }
 
+const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
 const EAGAIN: i32 = 11;
 const ENODEV: i32 = 19;
 const EINVAL: i32 = 22;
+const EROFS: i32 = 30;
+const ENOPROTOOPT: i32 = 92;
 const EPROTONOSUPPORT: i32 = 93;
 const ESOCKTNOSUPPORT: i32 = 94;
 const ECONNREFUSED: i32 = 111;
@@ -460,12 +470,189 @@ fn netlink() {
     assert_eq!(bad(1, 0), (-1, ESOCKTNOSUPPORT));
 }
 
+/// The socket itself, as libnl, libudev and libusb use it: names, options, groups, a time limit.
+fn netlink_socket() {
+    const NL: i32 = 270;
+    let me = std::process::id();
+    let is = |r: i32| if r == 0 { 0 } else { errno() };
+    let new = |ty, proto| {
+        // SAFETY: no pointers.
+        let fd = unsafe { socket(16, ty, proto) };
+        assert!(fd >= 0, "netlink {proto}: {}", errno());
+        fd
+    };
+    // struct sockaddr_nl: family, port, groups
+    let addr = |port: u32, groups: u32| [16u32, port, groups];
+    // SAFETY (all of these): valid buffers and their lengths.
+    let bound = |fd, port, groups| is(unsafe { bind(fd, addr(port, groups).as_ptr(), 12) });
+    let to = |fd, port, groups| is(unsafe { connect(fd, addr(port, groups).as_ptr(), 12) });
+    let name = |fd, peer: bool| {
+        let (mut a, mut n) = ([0u32; 4], 16u32);
+        let f = if peer { getpeername } else { getsockname };
+        assert_eq!(unsafe { f(fd, a.as_mut_ptr(), &mut n) }, 0, "{}", errno());
+        assert_eq!((n, a[0]), (12, 16));
+        (a[1], a[2])
+    };
+    let get = |fd, level, name, room: u32| {
+        let (mut v, mut n) = ([0i32; 4], room);
+        assert_eq!(unsafe { getsockopt(fd, level, name, v.as_mut_ptr(), &mut n) }, 0, "{name}");
+        (v, n)
+    };
+    let refused = |fd, level, name, v: i32| is(unsafe { setsockopt(fd, level, name, &v, 4) });
+
+    let fd = new(2, 0);
+    assert_eq!((name(fd, false), name(fd, true)), ((0, 0), (0, 0)), "not bound yet");
+    assert_eq!((get(fd, 1, 3, 4).0[0], get(fd, 1, 38, 4).0[0]), (2, 0), "SO_TYPE, SO_PROTOCOL");
+    assert_eq!(to(fd, 0, 0), 0);
+    assert_eq!((name(fd, false), name(fd, true)), ((me, 0), (0, 0)), "connect() binds");
+    assert_eq!((bound(fd, 0, 0), bound(fd, me + 1, 0), bound(fd, me, 1)), (EINVAL, EINVAL, 0));
+    assert_eq!(name(fd, false), (me, 1));
+    assert_eq!((to(fd, me + 1, 0), to(fd, 0, 1)), (EPERM, EPERM), "only the kernel");
+    unsafe {
+        assert_eq!((connect(fd, [0u32; 3].as_ptr(), 12), connect(fd, [2u32; 3].as_ptr(), 12)), (0, -1));
+        assert_eq!(errno(), EINVAL);
+        close(fd);
+    }
+
+    let fd = new(3, 0);
+    assert_eq!((bound(fd, 4242, 1), name(fd, false)), (0, (4242, 1)));
+    // groups: NETLINK_ADD_MEMBERSHIP, _DROP_MEMBERSHIP, _LIST_MEMBERSHIPS
+    assert_eq!(get(fd, NL, 9, 16), ([1, 0, 0, 0], 8));
+    assert_eq!((refused(fd, NL, 1, 0), refused(fd, NL, 1, 999)), (EINVAL, EINVAL));
+    set(fd, NL, 1, 5);
+    set(fd, NL, 1, 33);
+    assert_eq!((name(fd, false), get(fd, NL, 9, 16)), ((4242, 0x11), ([0x11, 1, 0, 0], 8)));
+    assert_eq!(get(fd, NL, 9, 6), ([0x11, 0, 0, 0], 8), "whole words, and the length it needs");
+    for group in [1, 5, 33, 2] {
+        set(fd, NL, 2, group);
+    }
+    assert_eq!(name(fd, false), (4242, 0));
+    // NETLINK_CAP_ACK, _EXT_ACK, _GET_STRICT_CHK; SO_PASSCRED; nonsense
+    for (level, name) in [(NL, 10), (NL, 11), (NL, 12), (1, 16)] {
+        set(fd, level, name, 7);
+        assert_eq!(get(fd, level, name, 4), ([1, 0, 0, 0], 4), "{level} {name}");
+        set(fd, level, name, 0);
+        assert_eq!(get(fd, level, name, 4).0[0], 0);
+    }
+    assert_eq!(refused(fd, NL, 77, 1), ENOPROTOOPT);
+
+    // SO_PASSCRED and NETLINK_PKTINFO: the kernel says that it was the kernel
+    set(fd, 1, 16, 1);
+    set(fd, NL, 3, 1);
+    let mut ask = vec![17u8, 0, 0, 0, 18, 0, 1, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    ask[0] = ask.len() as u8;
+    let (mut data, mut ctl) = (vec![0u8; 65536], [0u8; 64]);
+    let mut iov = (data.as_mut_ptr(), data.len());
+    let mut m = Msg {
+        name: std::ptr::null_mut(),
+        namelen: 0,
+        iov: &mut iov,
+        iovlen: 1,
+        ctl: ctl.as_mut_ptr(),
+        ctllen: ctl.len(),
+        flags: 0,
+    };
+    unsafe {
+        assert_eq!(send(fd, ask.as_ptr(), ask.len(), 0), ask.len() as isize);
+        assert!(recvmsg(fd, &mut m, 0) > 0);
+    }
+    let word = |at: usize| i32::from_le_bytes(ctl[at..at + 4].try_into().unwrap());
+    assert_eq!((m.ctllen, m.flags), (24 + 32, 0));
+    assert_eq!([0, 8, 12, 16].map(word), [20, NL, 3, 0], "in no group");
+    assert_eq!([24, 32, 36, 40, 44, 48].map(word), [28, 1, 2, 0, 0, 0], "pid, uid, gid");
+    unsafe { close(fd) };
+
+    // NETLINK_KOBJECT_UEVENT: nothing comes in a container; SO_RCVTIMEO ends the wait
+    let fd = new(3, 15);
+    assert_eq!((bound(fd, 0, 1), name(fd, false)), (0, (me, 1)));
+    let limit = [0i64, 100_000];
+    unsafe {
+        assert_eq!(setsockopt(fd, 1, 20, limit.as_ptr().cast(), 16), 0);
+        let t = Instant::now();
+        assert_eq!((recv(fd, data.as_mut_ptr(), 100, 0), errno()), (-1, EAGAIN));
+        assert!(t.elapsed() >= Duration::from_millis(90), "{:?}", t.elapsed());
+        close(fd);
+    }
+}
+
+/// Data that MSG_MORE or TCP_CORK holds back goes out after 200 ms, whatever the sender does.
+fn corked() {
+    const MORE: i32 = 0x8000;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    for (how, flags) in [("TCP_CORK", 0), ("MSG_MORE", MORE)] {
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut a = l.accept().unwrap().0;
+        a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        if flags == 0 {
+            set(c.as_raw_fd(), 6, 3, 1);
+        }
+        for round in 0..2 {
+            let (t, mut b) = (Instant::now(), [0u8; 16]);
+            for part in [&b"one "[..], b"two"] {
+                // SAFETY: a valid buffer.
+                let n = unsafe { send(c.as_raw_fd(), part.as_ptr(), part.len(), flags) };
+                assert_eq!(n, part.len() as isize);
+            }
+            let n = a.read(&mut b).unwrap_or_else(|e| panic!("{how}, round {round}: {e}"));
+            assert_eq!(&b[..n], b"one two", "{how}");
+            assert!(t.elapsed() > Duration::from_millis(100), "{how} held nothing back");
+        }
+    }
+}
+
+/// Options of every socket, though they mean something to one type only.
+fn booleans() {
+    for (domain, ty) in [(2, 1), (2, 2), (10, 1), (10, 2)] {
+        // SAFETY: a new socket, closed below.
+        let fd = unsafe { socket(domain, ty, 0) };
+        if domain == 10 && fd < 0 {
+            continue; // no IPv6 here
+        }
+        // SO_DONTROUTE, SO_BROADCAST, SO_KEEPALIVE, SO_OOBINLINE
+        for name in [5, 6, 9, 10] {
+            for v in [1, 0, 7] {
+                set(fd, 1, name, v);
+                let (mut got, mut n) = (-1, 4);
+                // SAFETY: an int and its length.
+                assert_eq!(unsafe { getsockopt(fd, 1, name, &mut got, &mut n) }, 0);
+                assert_eq!((got, n), ((v != 0) as i32, 4), "{domain} {ty}: {name}");
+            }
+        }
+        // SAFETY: our own descriptor.
+        unsafe { close(fd) };
+    }
+}
+
+/// Docker mounts /proc/sys and /sys read-only, and access() tells so: who asks first leaves the
+/// settings alone.
+fn read_only() {
+    let ask = |path: &[u8], mode| {
+        // SAFETY: a path that ends in 0.
+        match unsafe { access(path.as_ptr(), mode) } {
+            0 => 0,
+            _ => errno(),
+        }
+    };
+    for path in [&b"/proc/sys/net/ipv4/ip_local_port_range\0"[..], b"/sys\0", b"/sys/class/net\0"] {
+        let name = String::from_utf8_lossy(path);
+        assert_eq!((ask(path, 4), ask(path, 2), ask(path, 6)), (0, EROFS, EROFS), "{name}");
+    }
+    // the mount does not matter to a device, nor to what lies elsewhere
+    for path in [&b"/dev/null\0"[..], b"/tmp\0", b"/proc/self/comm\0"] {
+        assert_eq!(ask(path, 2), 0, "{}", String::from_utf8_lossy(path));
+    }
+}
+
 fn main() {
+    corked();
+    read_only();
+    booleans();
     error_queue();
     error_queue_v6();
     raw_icmp();
     inodes();
     counters();
     netlink();
+    netlink_socket();
     println!("netdiag OK");
 }

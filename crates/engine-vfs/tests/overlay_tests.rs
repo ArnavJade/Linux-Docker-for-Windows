@@ -867,6 +867,11 @@ fn volumes_are_linux_filesystems() {
     assert_eq!(o.remove(&ro, b"file", false), Err(EROFS));
     assert_eq!(o.copy_up(&comps("empty/ro/file")).unwrap_err(), EROFS);
     assert_eq!(o.set_meta(&ro, |_| ()).unwrap_err(), EROFS);
+    let locked = ["empty", "empty/ro", "empty/ro/file", "data", "data/sub"];
+    assert_eq!(
+        locked.map(|p| o.read_only(&comps(p))),
+        [false, true, true, false, false]
+    );
     // mount points stay; nothing moves between filesystems
     assert_eq!(o.remove(&[], b"data", true), Err(EBUSY));
     assert_eq!(o.rename(&data, b"file", &[], b"file", false), Err(EXDEV));
