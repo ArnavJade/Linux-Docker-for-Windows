@@ -69,7 +69,7 @@ One more cause, found on the way: `rust-toolchain.toml` says `stable`, without a
 
 | Level | When | What | Where | Time |
 |---|---|---|---|---|
-| **0** | each change | format, clippy, unit tests under Wine, touched fixtures against stored Linux truth, `corpus.sh` if the rewriter changed | cloud container | 1 to 3 min. Measured: check 1 s, unit tests 65 s and release build 39 s after a change, all fixtures on Linux 48 s |
+| **0** | each change | format, clippy, unit tests under Wine, touched fixtures on Linux and in the engine itself (`truth.py engine NAME`, D191), `corpus.sh` if the rewriter changed | cloud container | 1 to 3 min. Measured: check 1 s, unit tests 65 s and release build 39 s after a change, all fixtures on Linux 48 s |
 | **1** | each batch of merged changes | one build; all fixtures and short gate steps; 12 guard images (`tests/guard-set.txt`); images that use what changed, at most 20 in all | one run on GitHub: build, gate, two runners for images | aim: 10 min |
 | **2** | before `main`, at most once a day | full gate, dockerd, containerd, LTP, 20 images: the stalest of the core set first | GitHub | 21 min |
 
@@ -179,7 +179,8 @@ directly would shorten that wait more than anything else on this page.
 - Coverage counts kinds of system calls, options and outcomes. It does not see timing, data or the instruction rewriter, which caused the worst regression. The rewriter has its own check, `corpus.sh`.
 - The recordings leave out calls such as `futex` on purpose, because their results depend on timing. For those, `affected.py` must answer "all images", not "none".
 - "Behaviour that two or more images share" leaves out what a single image does. Such an image is still needed for that behaviour.
-- Level 1 leaves out `unit-tests`, and Wine cannot run the engine: what only fails there (`run_fixtures.rs`) shows at level 2. After a change of that file or of what `/proc/self` shows, run it: `[gate: ^unit-tests$]`, about 10 min.
+- The engine under Wine (D191) shows our logic, not Windows: no sandbox, coarser timers, another network stack. What passes there still needs level 1; what fails there may be Wine (`tests/truth/wine.txt`).
+- Level 1 leaves out `unit-tests`: what only fails there (`run_fixtures.rs`) shows at level 2. After a change of that file or of what `/proc/self` shows, run it: `[gate: ^unit-tests$]`, about 10 min.
 - Measured: level 1 took 7:49 and 9:48 min, of which the build took 4:53 and 6:43; level 2 took 21 min (build 5, gate 16).
 
 ## 7. Sources

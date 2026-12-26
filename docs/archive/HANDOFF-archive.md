@@ -3122,3 +3122,14 @@ Batch 1 went into `main` as `87ea9a2` with the user's consent. Batch 2:
 * **Batch 2, results** (tested at `f82f431`): gate with `unit-tests`, 137 of 137 steps (run 51911210191); 20 images with F184 (51909392454), 10 daemons with F188 (51910498698, whose gate did not run), tini and 7 more (51912843741): 38 images, all pass. Level 0: 143 unit tests under Wine, clippy, fmt, Linux truth.
   In that gate the steps that fork took up to 5 times as long. Not the fixes: probe 51912793788 ran the engines of `main`, F169 and the whole batch by turns on one machine: 300 forks in a shell 2.39, 2.38 and 2.37 s (median of 5), `unix`, `procs` and `children` the same too. `unit-tests` beside them or a slow machine; a gate of the day before had such times without `unit-tests`.
   Not verified: LTP, containerd and dockerd with this batch; they are in the full run.
+
+### Batch 3 of step 6 (2026-12-26): what was decided and found while it was built
+
+* **D191 The engine runs in the cloud container**, under Wine 9 with a patch of ours (`scripts/dev/wine.sh`, `wine-fs.patch`): an x86-64 guest sets FS, and so does Wine's Linux side; Wine switches between them for 32-bit programs only. Now for all. x86-64 and arm64 guests, about 45 s to set up.
+  `truth.py engine NAME` compares a fixture with Linux's record. It finds faults of our logic in seconds; it proves nothing about Windows (no sandbox, no private namespaces, Winsock is Wine's).
+* **D192 `docs/PROBLEMS.md`** holds the list of open problems and their cards. Reason: the failures under Wine were first hunted with debug prints, one by one; the user stopped that. List all, card each, choose the solutions together, then build side by side.
+* **F189** `fwait` (9B) counted as evidence that bytes are data, so a `syscall` near one was not patched: 652 of 9072 calls in Plex. It is ordinary code before x87 instructions. Now 0 missed in Plex, .NET SDK 8 and Debian 12; nothing new is taken for a call in 154 MB of .NET DLLs.
+* **F190** Our Wine patch was wrong and looked like three faults of the engine (lost signals, a child that hangs in read(), hangs of `arch` and `sigstress`): it asked for Wine's TEB while FS was the guest's, and Wine ended the thread. Lesson: a tool of our own is the first suspect.
+* **F191** Wine leaves an auto-reset waitable timer signalled when it is set again, Windows does not (Microsoft, Waitable Timer Objects). A wait then ends at once. Our code is right.
+* The first cards for unix datagrams were merged before their fixture had run in the engine; it then showed four faults of the same file (P7). Rule: merge after the test has passed in the engine.
+

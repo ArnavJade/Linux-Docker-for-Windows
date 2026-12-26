@@ -11,7 +11,7 @@
 > | dockerd, containerd | `docs/docker-api.md`, `docs/containerd.md` |
 > | Original design (881 KB) | `docs/archive/original-design.md`: grep, never read it whole |
 >
-> **Under 120 lines.** Change it in place; decisions (next: D191), findings (next: F189) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
+> **Under 120 lines.** Change it in place; decisions (next: D193), findings (next: F192) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
 
 ## 1. Goal
 
@@ -32,7 +32,7 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 - `x86_64-pc-windows-gnu`, no MSVC. The version is pinned in `rust-toolchain.toml` and nowhere else.
 - **No dependency with C code** (ring, aws-lc, zstd-sys, anything with `cc`), **none with raw-dylib**. Signs of raw-dylib: "error calling dlltool" in the build,
   or a crash at startup in an unknown module. `vendor/windows-link` replaces windows-link for this reason, `schannel` is pinned to `=0.1.27` (F4).
-- A new cloud container needs `scripts/dev/cross.sh setup` and a running `dockerd` (`nohup dockerd &`). Then `scripts/dev/cross.sh build|clippy|test|fixtures`. Windows only in CI (§8).
+- A new cloud container needs `scripts/dev/cross.sh setup` and a running `dockerd` (`nohup dockerd &`). Then `scripts/dev/cross.sh build|clippy|test|fixtures`. **The engine runs there too**, under a patched Wine: `scripts/dev/wine.sh setup`, `wine.sh run ...`, `truth.py engine NAME` (D191). Windows only in CI (§8).
 - **The company's Windows machine is out of use** (F121): its Sophos reported winlinux.exe as "Creds_4a (T1003.001)", credential dumping, on 2026-12-24. The exe must not get there
   until its administrators allow it. Only they can see what triggered it (Sophos Central, threat graph of 2026-12-24 07:10); the cause we removed (D159, D161) is inferred.
 - Linux fixtures: `tests/fixtures/*.rs`, built with rust-lld into `target/fixtures/NAME` (and `NAME_nopie`) by `scripts/dev/build-fixtures.ps1` or `cross.sh fixtures`. Add new ones to `scripts/ci/init.ps1`
@@ -116,4 +116,4 @@ A test that changes between two runs of the same code is a finding, not noise (F
 ## 9. Next steps
 
 `docs/PIPELINE.md` §5, the step marked **next**. Batch 2 of step 6 is done but for its full run: `[level: 2]` on the work branch (from 2026-12-26 20:51 UTC). Green: merge into `main` with `[skip ci]`.
-Batch 3: no image fails, so look where nothing has looked yet: images that have no test, and results of old engines (`status.py --sum`, stale). F187 is small and has its card.
+Batch 3 is being built: **`docs/PROBLEMS.md`** lists every open problem with its cause card, state and the order of building. No code for a problem without a complete card. Nothing of batch 3 has run on Windows.
