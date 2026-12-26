@@ -1,0 +1,7 @@
+key: 30b6f8db721a8decc722909a7ef846e323a275a0eac6b70d7d40472214342b78
+exit: 0
+kernel: 6.18.44-fc-v5705
+date: 2026-12-26
+calls: arch_prctl bind brk clock_nanosleep clone close connect epoll_create1 epoll_ctl epoll_wait eventfd2 execve exit exit_group fcntl fork futex getsockname gettid io_uring_enter io_uring_register io_uring_setup ioctl listen mmap mprotect munmap open pipe2 poll read readlink recvfrom restart_syscall rt_sigaction rt_sigprocmask rt_sigreturn sendto set_tid_address setitimer setsockopt shutdown sigaltstack socket socketpair unlink wait4 write
+--
+uring OK
