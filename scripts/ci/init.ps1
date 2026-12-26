@@ -164,6 +164,8 @@ if ($Stage -ge 0) {
     Invoke-Expect 's3-sleeps-fixture' '^sleeps OK$' { & $wl run --host-elf target/fixtures/sleeps alpine:3.20 }
     Invoke-Expect 's3-timers-fixture' '^timers OK$' { & $wl run --host-elf target/fixtures/timers alpine:3.20 }
     Invoke-Expect 's3-restart-fixture' '^restart OK$' { & $wl run --host-elf target/fixtures/restart alpine:3.20 }
+    # SA_RESTART does not restart a socket call with SO_RCVTIMEO or SO_SNDTIMEO
+    Invoke-Expect 's3-socktimeo-fixture' '^socktimeo OK$' { & $wl run --host-elf target/fixtures/socktimeo alpine:3.20 }
     Invoke-Expect 's3-locks-fixture' '^locks OK$' { & $wl run --host-elf target/fixtures/locks alpine:3.20 }
     # wait/auto-reap/pgrp selectors, signal right after fork, init survives kill -9, FIN at exit
     Invoke-Expect 's3-children-fixture' '^children OK$' { & $wl run --host-elf target/fixtures/children alpine:3.20 }

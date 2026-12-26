@@ -107,6 +107,8 @@ thread_local! {
     static RESTART: Cell<Option<u64>> = const { Cell::new(None) };
     /// When the current syscall gives up, once it has asked (see `deadline`).
     static DEADLINE: Cell<Option<Option<Instant>>> = const { Cell::new(None) };
+    /// The current syscall waits with a socket's SO_RCVTIMEO or SO_SNDTIMEO.
+    static LIMITED: Cell<bool> = const { Cell::new(false) };
     /// The current syscall is being done again (see `redo`).
     static REDONE: Cell<bool> = const { Cell::new(false) };
 }
@@ -169,10 +171,11 @@ impl SigInfo {
 /// SA_RESTART and the call is one Linux restarts (ERESTARTSYS), rt_sigreturn redoes it.
 pub fn set_restart(nr: u64, args: &[u64; 6]) {
     let restartable = match nr {
-        // read write ioctl pread pwrite readv writev sendfile accept sendto recvfrom
+        _ if LIMITED.get() => false, // signal(7): not where a socket has a time limit
+        // read write ioctl pread pwrite readv writev sendfile connect accept sendto recvfrom
         // sendmsg recvmsg wait4 fcntl(F_SETLKW) flock waitid accept4 preadv pwritev;
         // open openat openat2 (FIFO opens wait for a partner: ERESTARTSYS)
-        0 | 1 | 2 | 16..=20 | 40 | 43..=47 | 61 | 73 | 247 | 257 | 288 | 295 | 296 | 437 => true,
+        0 | 1 | 2 | 16..=20 | 40 | 42..=47 | 61 | 73 | 247 | 257 | 288 | 295 | 296 | 437 => true,
         // mq_timedsend mq_timedreceive futex_waitv (their timeouts are absolute)
         242 | 243 | 449 => true,
         72 => args[1] == 7 || args[1] == 38, // F_SETLKW, F_OFD_SETLKW
@@ -191,6 +194,7 @@ pub fn restarts() -> bool {
 /// A new syscall begins on this thread.
 pub fn begin_call() {
     DEADLINE.set(None);
+    LIMITED.set(false);
     REDONE.set(false);
 }
 
@@ -215,6 +219,14 @@ pub fn deadline(d: Option<Duration>) -> Option<Instant> {
         .unwrap_or_else(|| d.and_then(|d| Instant::now().checked_add(d)));
     DEADLINE.set(Some(t));
     t
+}
+
+/// `deadline` of a socket with SO_RCVTIMEO or SO_SNDTIMEO `d`: see `set_restart`.
+pub fn socket_deadline(d: Option<Duration>) -> Option<Instant> {
+    if d.is_some() {
+        LIMITED.set(true);
+    }
+    deadline(d)
 }
 
 /// rt_sigreturn: the syscall number to redo, if the frame asked for a restart.

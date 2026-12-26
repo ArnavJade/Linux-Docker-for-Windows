@@ -1567,7 +1567,7 @@ impl Unix {
     fn deadline(&self, which: usize) -> Option<Instant> {
         let us = self.timeo[which].load(Ordering::Relaxed);
         let limit = Duration::from_micros(us);
-        crate::signal::deadline((us != 0 && !self.nowait(which)).then_some(limit))
+        crate::signal::socket_deadline((us != 0 && !self.nowait(which)).then_some(limit))
     }
 
     /// A negative SO_RCVTIMEO (0) / SO_SNDTIMEO (1): as if O_NONBLOCK.
