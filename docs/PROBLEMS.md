@@ -32,7 +32,7 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 |---|---|---|
 | P13 | Memory: mapping, shadow, sysvipc, unix, overflow, rlimits, gostack, sparse, conform, futex_ops, vdso | research |
 | P14 | Signals and processes: arch, signals, sigstress, forksig, jobctl, ptrace, timers, children, sleeps | research |
-| P15 | Network: inet and net (Wine has no SIO_TCP_INFO: measured for inet), netdiag, packet, mqueue; sockets (this kernel has no IPv6) | research |
+| P15 | Network: inet and net (Wine has no SIO_TCP_INFO: measured for inet), netdiag, packet, mqueue; sockets (this kernel has no IPv6) | card |
 
 ## D. Needs a run on Windows
 
@@ -43,3 +43,12 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | P18 | Two questions to Windows: does draining a socket before its close save the answer; who may bind `[::]:P` twice |
 
 ## Cards
+
+### P15: network fixtures under Wine
+- **Cause:** `inet`: we learn from `SIO_TCP_INFO` who closed first (TIME_WAIT); Wine has it not (measured: `unimplemented ioctl _WSAIORW(IOC_VENDOR, 39)`). `sockets`: errno 97, this container's kernel has no IPv6
+  (measured: no `/proc/net/if_inet6`). No `eth0`: Wine's `GetAdaptersAddresses` fails without `/proc/net/ipv6_route` (measured; one change in its `nsiproxy.sys/ip.c` gave the adapters).
+  `net`: Wine's server turns a UDP bind to an adapter's address into one to every address (its `server/sock.c`, `bind_to_interface`: read, not measured to be line 670). `netdiag`: `SIO_UDP_CONNRESET` is a stub in Wine (read).
+  `packet` (no frames) and `mqueue` (a count of 0 instead of 1, once a hang): **not known**.
+- **On Windows:** all six pass in the gate of `f82f431`, so the engine is not at fault as far as is known.
+- **Solution:** take the `nsiproxy` change into `scripts/dev/wine-fs.patch`; list the others in `tests/truth/wine.txt` with these reasons. No change of the engine.
+- **Risk:** none for the product. **Check:** `ip a` in Alpine under Wine shows `eth0`. **Verdict:** build with P13 and P14, whose changes touch the same patch file.
