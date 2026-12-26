@@ -620,6 +620,9 @@ FROM alpine:3.20
 COPY --from=one --chown=nobody:nogroup /w /copied
 COPY --from=one /w/L /bin/tool.sh
 RUN test ! -e /w && test -e /etc/motd
+COPY --exclude=c sub /none
+COPY --parents --exclude=*.tar sub/* /some/
+RUN test -d /none && test ! -e /none/c && test -e /some/sub/c
 EXPOSE 80
 USER nobody
 CMD ["sh", "-c", "id -u; cat /copied/L /bin/tool.sh; stat -c '%u:%g %N' /copied/L; ls /copied"]

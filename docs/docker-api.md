@@ -149,8 +149,7 @@ rm [-f], tag, history, rmi, network create/ls/inspect/rm/connect, volume create/
   cache import and export, attestations, `--build-context`, `--check`/`--call`, no platform but linux/amd64 (an error each,
   except cache and attestations, which are ignored, as are `--shm-size` and `--ulimit`). `# syntax=` is ignored. `RUN --mount`: writes into
   a bind mount end up in the layer (BuildKit drops them), a secret's mount point stays as an empty file, ssh is
-  missing. A URL in `ADD` is loaded again by every build. Errors: `RUN --security`, `ADD` of git or of xz/bzip2 archives,
-  `COPY --exclude/--parents`.
+  missing. A URL in `ADD` is loaded again by every build. Errors: `RUN --security`, `ADD` of git or of xz/bzip2 archives.
 - `docker load` needs docker's manifest.json (no plain OCI layouts). `docker import` reads plain, gzip and zstd tars.
 - Image id is the manifest digest for pulled images, the config digest (as in docker) for built ones. Blobs of deleted layers stay on disk.
   Untagging a tag a container was created from is refused (409), stricter than docker.
