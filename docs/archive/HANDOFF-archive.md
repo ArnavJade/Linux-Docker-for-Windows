@@ -3142,3 +3142,4 @@ Batch 1 went into `main` as `87ea9a2` with the user's consent. Batch 2:
 * **D195** New images are run in the engine under Wine before they go to Windows: `suricata`'s fault showed there in 12 seconds, and `openvino`'s test proved wrong. What fails there and not on Windows is a gap of Wine (P15).
 * **D196** `scripts/ci/sweep-watch.sh` runs the sweep: it writes to a file and never waits for a process that does not end.
 * **Batch 3, second run** (51980904449, `1181442`): gate ALL GREEN, 20 of 20 images: 14 of them had failed or had no result in the first run, or were new.
+* **Full run of batches 2 and 3** (52007453549, `1f3af68`): LTP, containerd, 20 of 20 images, gate 186 of 187. **F199** (P43) `recv 2 1 with a limit, 1 signals` came back after 900 ms instead of 100; `probe` 52060656915 with the same engine: 73 of 73 good, Windows itself never away for 150 ms.

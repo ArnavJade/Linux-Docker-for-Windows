@@ -46,7 +46,7 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 | # | What |
 |---|---|
 | P16 | Batches 2 and 3: the full run [52007453549](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/52007453549) (`1f3af68`, 2026-12-26 20:56 UTC): LTP, containerd and 20 of 20 images green, gate 186 of 187, red by P43 |
-| P43 | `socktimeo` in the gate: a `recv` that a signal ends came back after more than 900 ms, not 100 | card complete but for the cause: measured by `probe` |
+| P43 | `socktimeo` in the gate: a `recv` that a signal ends came back after more than 900 ms, not 100 | **cause not known**, not seen again: 73 of 73 on Windows, 21 of 21 under Wine. The fixture tells the missing facts if it comes back |
 | P17 | Batch 3: everything built since `9bec4a8` (unix sockets, netlink, TCP_CORK, credentials in /proc, Plex, dockerd, io_uring, P9 to P11), 14 new images; the arm64 truth is recorded |
 | P22 | Half of the images of run 51971465259 have no result: the machine did not end the step in 45 minutes | **cause not known**, did not come again in run 51980904449 with the same ten images; `sweep-watch.sh` reports it if it does |
 | P23 | `openvino` compares with 0.001 what new Intel processors calculate in bf16 | a fault of the test: Linux itself gives 129 of 200 here. Corrected, recorded again |
@@ -180,6 +180,7 @@ Each goes in only after its test failed before and passes after the change, in t
 - **Left:** (a) the timer's thread was late (`fire_loop` looks after 1 s at the latest: a lost `notify` would look exactly like this); (b) the thread was woken and stood in `finish_sockets`, which waits for the cancelled poll request; (c) the machine, or all of the container, stood still for 0.8 s: then the test says something about GitHub's machine, and Linux would fail it as well.
 - **Who:** (a) and (b) are in the path of every timer and of every wait on a socket.
 - **Measurement:** the fixture says how long the call took, and how long a process that only sleeps 10 ms at a time was away meanwhile. `probe` runs it for eight minutes beside a program of Windows' own that does the same. Both away: (c). Neither: (a) or (b), which are then told apart by a time stamp at the tick.
+- **Result** (`probe`, run [52060656915](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/52060656915), the engine of the red run): 73 runs, all good, beside 1938 starts of other containers; Windows' own program was never away for 150 ms. So it is rare, and a machine that stands still is not usual either: (a), (b) and (c) are all still open. No fix without more: the next failure prints which it is.
 - **Not done:** running the gate again until it is green. **Risk** of the change to the fixture: none for the engine; its checks are the same.
 
 ### P22: a machine that does not end

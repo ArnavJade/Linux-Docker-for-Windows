@@ -11,7 +11,7 @@
 > | dockerd, containerd | `docs/docker-api.md`, `docs/containerd.md` |
 > | Original design (881 KB) | `docs/archive/original-design.md`: grep, never read it whole |
 >
-> **Under 120 lines.** Change it in place; decisions (next: D193), findings (next: F193) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
+> **Under 120 lines.** Change it in place; decisions (next: D208), findings (next: F200) and logs go to the END of `docs/archive/HANDOFF-archive.md`.
 
 ## 1. Goal
 
@@ -21,12 +21,11 @@ Windows process, run it on the CPU, translate its system calls to Win32/NT, prov
 
 ## 2. State
 
-- `main` holds all work up to 2026-12-26: batches 1, 2 and 3 of step 6. **Only batch 1 (`87ea9a2`) has passed a full run**, 51846261159 (`c779441`, 2026-12-25 20:51 UTC): LTP **919** of the 967 tests that pass on Linux, containerd,
-  dockerd, 20 images and the gate; only `unit-tests` was red, a fault of that test (F186), and is green since `c829b60` with the same engine (run 51848816310). The user agreed to the merge on that ground.
-  Batch 2 (F169, F184, F188): gate green at `f82f431` (run 51911210191). Batch 3 (`docs/PROBLEMS.md`): level 1 green at `1181442` (run 51980904449); its last fix (P21) is not in `main` yet. The next full run is due from 2026-12-26 20:51 UTC, for both.
+- `main` (`7763541`) holds batches 1, 2 and 3 of step 6 but for the last fixes of batch 3 (`c2c8bbd`, `9d1db54`), which are on the work branch. **Only batch 1 (`87ea9a2`) has passed a full run** (51846261159).
+  Full run of batches 2 and 3: 52007453549 (`1f3af68`, 2026-12-26 20:56 UTC): LTP, containerd, 20 of 20 images green, gate 186 of 187. Red is `s3-socktimeo-fixture` alone (P43): not seen before or since, cause not known, 73 of 73 good in a `probe`. **So the work branch is not merged into `main`**: that needs a green full run (the next one is due from 2026-12-27 20:56 UTC) or the user's word.
 - Images: count them in `tests/status.tsv`. gVisor: 11,090 cases passed at `6de103a`, 859 failed; not run since. A pass from before `34d314a` (memory layout, D172) says little about the present engine.
-- **Waiting for a run of their own on Windows** (level 0 is green, cards in their `docs/PROBLEMS.md`): `clonevm` (P1: memory shared after `clone`; `lsan`); `bindm` (P24: symlinks, modes, owners in folders of the host); `dopts` on top of it (P25, P26: options of `docker run`, Linux paths as mount sources). Not to be merged into the branch of batches 2 and 3 before its full run.
-  Only `clonevm` is on GitHub; the other two exist in the cloud container alone until the user agrees to push them.
+- **Waiting for a run on Windows** (level 0 is green, cards in the `docs/PROBLEMS.md` of that branch): `tools` = batch 4, holds everything below: `clonevm` (P1), `bindm` (P24), `dopts` (P25 to P31), P20, P32, P33, P36, P38, P40 to P42, P44, P45. In work: P34 (`net4`), P35 (`dbg`). It is not merged into the branch of batches 2 and 3 before those are in `main`.
+  Only `clonevm` is on GitHub; the rest exists in the cloud container alone until the user agrees to push it.
 - Branches: work happens on one `claude/...` branch and goes into `main`. `s12`, `s14`, `wip/*` and the older `claude/*` branches hold nothing that `main` lacks.
 
 ## 3. Environment and toolchain (not obvious)
@@ -118,5 +117,4 @@ A test that changes between two runs of the same code is a finding, not noise (F
 ## 9. Next steps
 
 `docs/PIPELINE.md` §5, the step marked **next**. The user had batch 3 merged into `main` before its run on Windows (D193): until a full run is green, go back to `87ea9a2` for a known good state.
-**`docs/PROBLEMS.md`** lists every open problem with its cause card and state. No code for a problem without a complete card. Second run on Windows (51980904449, `1181442`): gate green,
-20 of 20 images pass. In the first one a machine with ten images never ended (**P22, cause not known**, did not come again). Next: the full run `[level: 2] [sweep: factorio yjit]`, then merge into `main` with `[skip ci]`. `lsan` (P1) and P20 come after that, alone.
+**`docs/PROBLEMS.md`** lists every open problem with its cause card and state. No code for a problem without a complete card. Next: a green full run for batches 2 and 3 (P43 was red), merge into `main` with `[skip ci]`; then batch 4 (`tools`) at level 1.
