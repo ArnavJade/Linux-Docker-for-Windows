@@ -45,7 +45,8 @@ State: `research` (no complete card), `card` (ready to build), `built`, `Windows
 
 | # | What |
 |---|---|
-| P16 | Batches 2 and 3: the full run, due from 2026-12-26 20:51 UTC |
+| P16 | Batches 2 and 3: the full run [52007453549](https://github.com/ArnavJade/Linux-Docker-for-Windows/actions/runs/52007453549) (`1f3af68`, 2026-12-26 20:56 UTC): LTP, containerd and 20 of 20 images green, gate 186 of 187, red by P43 |
+| P43 | `socktimeo` in the gate: a `recv` that a signal ends came back after more than 900 ms, not 100 | card complete but for the cause: measured by `probe` |
 | P17 | Batch 3: everything built since `9bec4a8` (unix sockets, netlink, TCP_CORK, credentials in /proc, Plex, dockerd, io_uring, P9 to P11), 14 new images; the arm64 truth is recorded |
 | P22 | Half of the images of run 51971465259 have no result: the machine did not end the step in 45 minutes | **cause not known**, did not come again in run 51980904449 with the same ten images; `sweep-watch.sh` reports it if it does |
 | P23 | `openvino` compares with 0.001 what new Intel processors calculate in bf16 | a fault of the test: Linux itself gives 129 of 200 here. Corrected, recorded again |
@@ -172,6 +173,14 @@ Each goes in only after its test failed before and passes after the change, in t
 - **Cause** (measured in the engine under Wine): `net/packet.rs` ended a ring at 256 MiB, a number of ours. We have no PACKET_FANOUT, so suricata takes one thread, whose ring has 2049 blocks of 128 KiB: one block too many. On Linux it has several threads with 513 blocks each.
 - **Who:** captures only. **Solution:** the limit is 4 GiB; Linux has none but its memory. The ring takes memory only when it is mapped. **Check:** suricata says "Engine started" under Wine (before: "failed to allocate RX Ring"); its alerts only on Windows, as Wine has no frames.
 - **Not built:** PACKET_FANOUT; suricata and others go on without it.
+
+### P43: a signal that ends `recv` more than 0.8 s late
+- **Seen** (full run 52007453549, once; the same engine passed in run 51980904449, and 21 of 21 under Wine, 20 of them six at a time): `recv 2 1 with a limit, 1 signals`, `(Err(EINTR), late)`. A timer rings every 100 ms, SO_RCVTIMEO is 1 s: the result was right, it came after 900 ms, and only one signal had been delivered.
+- **Ruled out by reading:** a lost wake-up of the waiting thread. `kick` (`signal/mod.rs`) sets its event on every tick, also while the signal is pending, so a miss costs 100 ms.
+- **Left:** (a) the timer's thread was late (`fire_loop` looks after 1 s at the latest: a lost `notify` would look exactly like this); (b) the thread was woken and stood in `finish_sockets`, which waits for the cancelled poll request; (c) the machine, or all of the container, stood still for 0.8 s: then the test says something about GitHub's machine, and Linux would fail it as well.
+- **Who:** (a) and (b) are in the path of every timer and of every wait on a socket.
+- **Measurement:** the fixture says how long the call took, and how long a process that only sleeps 10 ms at a time was away meanwhile. `probe` runs it for eight minutes beside a program of Windows' own that does the same. Both away: (c). Neither: (a) or (b), which are then told apart by a time stamp at the tick.
+- **Not done:** running the gate again until it is green. **Risk** of the change to the fixture: none for the engine; its checks are the same.
 
 ### P22: a machine that does not end
 - **Known:** `images (1)` held tsan, scylla, mono, pihole, openmpi, makepkg, openvino, plex, kubo, dragonfly. Neither the 25 minutes of the step nor the 40 of the job ended it; GitHub gave it up after exactly 45 and the log was lost. The other half, the gate and all earlier runs ended in minutes.

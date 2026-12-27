@@ -2,7 +2,7 @@
 // where SO_RCVTIMEO or SO_SNDTIMEO is set, then it ends with EINTR (signal(7)). A read of a
 // terminal with VTIME goes on. Prints "socktimeo OK".
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicI32, AtomicU32, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
@@ -24,6 +24,8 @@ unsafe extern "C" {
     fn fork() -> i32;
     fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32;
     fn _exit(c: i32) -> !;
+    fn getppid() -> i32;
+    fn mmap(at: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
     fn posix_openpt(flags: i32) -> i32;
     fn grantpt(fd: i32) -> i32;
     fn unlockpt(fd: i32) -> i32;
@@ -49,6 +51,34 @@ const EINTR: i32 = 4;
 const MOST: i32 = 8;
 
 static RANG: AtomicI32 = AtomicI32::new(0);
+/// The page of `watch`: the longest that it was away, in ms, since this was last set to 0.
+static AWAY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+/// A process that only sleeps, 10 ms at a time. When a call here comes back late, it tells
+/// whether everything stood still or only this program (P43).
+fn watch() {
+    // SAFETY: a new page, shared with the child, which ends when we are gone.
+    unsafe {
+        let at = mmap(std::ptr::null_mut(), 4096, 3, 0x21, -1, 0);
+        assert_ne!(at as isize, -1);
+        AWAY.set(at as usize).unwrap();
+        let me = std::process::id() as i32;
+        if fork() == 0 {
+            let mut last = Instant::now();
+            while getppid() == me {
+                std::thread::sleep(Duration::from_millis(10));
+                away().fetch_max(last.elapsed().as_millis() as u32, SeqCst);
+                last = Instant::now();
+            }
+            _exit(0);
+        }
+    }
+}
+
+fn away() -> &'static AtomicU32 {
+    // SAFETY: the page of `watch`, which is never unmapped.
+    unsafe { &*(AWAY.get().copied().unwrap_or_default() as *const AtomicU32) }
+}
 
 extern "C" fn ring(_: i32) {
     if RANG.fetch_add(1, SeqCst) + 1 == MOST {
@@ -94,12 +124,14 @@ fn both(
     limit(fd, opt, 1);
     ready();
     RANG.store(0, SeqCst);
+    away().store(0, SeqCst);
     let start = Instant::now();
     every(100);
     let r = wait();
+    let ms = start.elapsed().as_millis();
     every(0);
-    let late = start.elapsed() > Duration::from_millis(900);
-    assert_eq!((r, late), (Err(EINTR), false), "{what} with a limit, {} signals", RANG.load(SeqCst));
+    let told = format!("{} signals, {ms} ms, the watcher was away for {} ms", RANG.load(SeqCst), away().load(SeqCst));
+    assert_eq!((r, ms > 900), (Err(EINTR), false), "{what} with a limit, {told}");
 
     limit(fd, opt, 0);
     ready();
@@ -294,6 +326,7 @@ fn main() {
     act[17] = 0x1000_0000; // sa_flags: SA_RESTART
     // SAFETY: a struct sigaction of musl: handler, mask, flags.
     assert_eq!(unsafe { sigaction(14, &act, std::ptr::null_mut()) }, 0);
+    watch();
     for (name, f) in [
         ("terminal", terminal as fn()),
         ("receive", receive),
